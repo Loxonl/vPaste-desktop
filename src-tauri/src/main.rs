@@ -4052,7 +4052,9 @@ fn cursor_inside_app_windows(app: &tauri::AppHandle) -> bool {
         return true;
     }
     #[cfg(target_os = "macos")]
-    if native_panel::preview::cursor_inside() {
+    if native_panel::preview::cursor_inside()
+        || (main_panel_mode::native() && native_panel::queue_window::cursor_inside())
+    {
         return true;
     }
     [
@@ -4597,6 +4599,18 @@ fn cursor_focus_region(app: &tauri::AppHandle) -> Option<preview_focus::FocusTar
     {
         return Some(FocusTarget::Preview);
     }
+    #[cfg(target_os = "macos")]
+    if native_panel::preview::active()
+        && if main_panel_mode::native() {
+            native_panel::queue_window::cursor_inside()
+        } else {
+            app.get_webview_window("pasteQueue").is_some_and(|window| {
+                window.is_visible().unwrap_or(false) && cursor_inside_window(&window)
+            })
+        }
+    {
+        return None;
+    }
     #[cfg(all(target_os = "windows", feature = "winui"))]
     if winui_panel::preview::cursor_inside() {
         return Some(FocusTarget::Clipboard);
@@ -4786,6 +4800,10 @@ fn handle_main_panel_focus_lost(app: tauri::AppHandle) {
     }
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(35));
+        #[cfg(target_os = "macos")]
+        if main_panel_mode::native() && native_panel::queue_window::confirming() {
+            return;
+        }
         if tab_editor_window_active(&app)
             || text_editor_window_active(&app)
             || memory_monitor_window_active(&app)
@@ -10684,6 +10702,10 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    if main_panel_mode::native() && paste_queue::is_active() {
+        paste_queue::emit_state(&app);
+    }
     let _ = app.emit("language-changed", &saved_config.multilingual);
     let _ = app.emit("theme-changed", next_theme_mode);
     let _ = app.emit("clipboard-behavior-config-changed", saved_config);
@@ -13473,9 +13495,14 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
                 )
             );
             let result = run_paste_queue_interceptor();
-            PASTE_QUEUE_INTERCEPTOR_READY.store(false, Ordering::SeqCst);
+            let was_ready = PASTE_QUEUE_INTERCEPTOR_READY.swap(false, Ordering::SeqCst);
             PASTE_QUEUE_INTERCEPTOR_STARTING.store(false, Ordering::SeqCst);
             if let Err(err) = result {
+                if cfg!(target_os = "macos") && main_panel_mode::native() && !was_ready {
+                    // The opening request owns startup failure, including whether it is still current.
+                    error!("Failed to start the paste queue interceptor: {err}");
+                    return;
+                }
                 let _ = deactivate_paste_queue_window(&app);
                 paste_queue::set_error(None, format!("无法接管系统粘贴快捷键：{err}"));
                 paste_queue::emit_state(&app);
@@ -13494,6 +13521,13 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
     Err("无法启动系统粘贴快捷键拦截".to_string())
 }
 
+fn paste_queue_geometry(bounds: ScreenBounds) -> (f64, f64, f64, f64) {
+    let size = ui_text_scale::logical_size(PASTE_QUEUE_WINDOW_WIDTH, PASTE_QUEUE_WINDOW_HEIGHT);
+    let x = bounds.x + bounds.width - size.width - 24.0;
+    let y = bounds.y + (bounds.height - size.height) / 2.0;
+    (x, y, size.width, size.height)
+}
+
 fn show_paste_queue_window(
     app: &tauri::AppHandle,
     window: &tauri::WebviewWindow,
@@ -13506,10 +13540,12 @@ fn show_paste_queue_window(
     let bounds = native_panel::preview::surface()
         .map(|surface| surface.bounds)
         .unwrap_or(bounds);
-    let size = ui_text_scale::logical_size(PASTE_QUEUE_WINDOW_WIDTH, PASTE_QUEUE_WINDOW_HEIGHT);
-    let x = bounds.x + bounds.width - size.width - 24.0;
-    let y = bounds.y + (bounds.height - size.height) / 2.0;
-    set_window_size_for_scale(&window, size.width, size.height, bounds.scale_factor)?;
+    let (x, y, width, height) = paste_queue_geometry(bounds);
+    #[cfg(target_os = "macos")]
+    if native_panel::preview::active() {
+        return native_panel::order_queue(window, x, y, width, height);
+    }
+    set_window_size_for_scale(&window, width, height, bounds.scale_factor)?;
     set_window_position_for_scale(&window, x, y, bounds.scale_factor)?;
     ui_text_scale::remember(window, ui_text_scale::current());
     #[cfg(target_os = "windows")]
@@ -13518,16 +13554,7 @@ fn show_paste_queue_window(
     }
     window.show().map_err(|err| err.to_string())?;
     #[cfg(target_os = "macos")]
-    {
-        let level = 102;
-        #[cfg(debug_assertions)]
-        let level = if native_panel::preview::active() {
-            104
-        } else {
-            level
-        };
-        set_macos_window_level(window, level);
-    }
+    set_macos_window_level(window, 102);
     Ok(())
 }
 
@@ -13561,6 +13588,12 @@ fn deactivate_paste_queue_window_inner(app: &tauri::AppHandle) -> Result<(), Str
     PASTE_QUEUE_POINTER_GENERATION.fetch_add(1, Ordering::SeqCst);
     PASTE_QUEUE_MENU_GENERATION.fetch_add(1, Ordering::SeqCst);
     PASTE_QUEUE_MENU_OPEN.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    if main_panel_mode::native() {
+        let hide_result = native_panel::queue_window::hide(app);
+        schedule_paste_queue_cleanup(paste_queue::deactivate_with_deferred_cleanup()?);
+        return hide_result;
+    }
     let hide_result = if winui_queue_ui_enabled() {
         #[cfg(all(target_os = "windows", feature = "winui"))]
         {
@@ -13623,6 +13656,9 @@ async fn apply_paste_queue_activation_inner(
                 ),
                 other => other,
             };
+            if !PASTE_QUEUE_ACTIVATION.lock().unwrap().current(request) {
+                return Ok(());
+            }
             if let Some(source_window) = source_window {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -13679,6 +13715,37 @@ async fn apply_paste_queue_activation_inner(
             })
             .await;
         }
+        #[cfg(target_os = "macos")]
+        if main_panel_mode::native() {
+            let app = app.clone();
+            return auxiliary_windows::on_main_thread(app.clone(), move || {
+                let mut requests = PASTE_QUEUE_ACTIVATION.lock().unwrap();
+                if !requests.current(request) {
+                    return Ok(());
+                }
+                if !paste_queue::is_active() {
+                    if !main_surface_visible() {
+                        record_foreground_app_before_clipboard();
+                    }
+                    let bounds = native_panel::preview::surface()
+                        .map(|surface| surface.bounds)
+                        .or_else(|| {
+                            target_main_monitor(&app)
+                                .as_ref()
+                                .map(screen_bounds_from_monitor)
+                        })
+                        .unwrap_or_else(default_screen_bounds);
+                    native_panel::queue_window::initialize(&app);
+                    paste_queue::set_active(true);
+                    paste_queue::clear_error();
+                    paste_queue::emit_state(&app);
+                    native_panel::queue_window::order(bounds)?;
+                }
+                requests.finish(request);
+                Ok(())
+            })
+            .await;
+        }
         let window =
             auxiliary_windows::ensure(app, auxiliary_windows::WindowKind::PasteQueue).await?;
         let app = app.clone();
@@ -13715,6 +13782,12 @@ async fn apply_paste_queue_activation_inner(
             }
             #[cfg(target_os = "macos")]
             if paste_queue::is_active() {
+                if main_panel_mode::native() {
+                    record_foreground_app_before_clipboard();
+                    native_panel::queue_window::confirm_exit(paste_queue::activation_epoch());
+                    requests.finish(request);
+                    return Ok(());
+                }
                 let window = app
                     .get_webview_window("pasteQueue")
                     .ok_or_else(|| "Paste queue window is unavailable".to_string())?;
@@ -13791,7 +13864,6 @@ async fn respond_to_paste_queue_exit(
             Ok(())
         };
         if restore_focus {
-            #[cfg(debug_assertions)]
             if native_panel::preview::active() {
                 let _ = native_panel::show_default(app);
                 return result;
@@ -14993,6 +15065,11 @@ mod ui_text_scale_regression_tests {
 }
 
 fn build_paste_queue_window(handle: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    #[cfg(target_os = "macos")]
+    if main_panel_mode::native() {
+        return Err(io::Error::other("Native paste queue mode does not create a WebView").into());
+    }
+
     let text_scale = ui_text_scale::current();
     let window = WebviewWindowBuilder::new(handle, "pasteQueue", App("paste-queue".into()))
         .title("Paste Queue")

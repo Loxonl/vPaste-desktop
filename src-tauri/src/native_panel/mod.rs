@@ -6,6 +6,7 @@ mod history;
 pub(crate) mod onboarding;
 pub(crate) mod preview;
 pub(crate) mod queue_selection;
+pub(crate) mod queue_window;
 mod rich_text;
 mod tab_editor;
 
@@ -33,6 +34,13 @@ extern "C" {
     fn vpaste_native_panel_receive(response: *const u8, length: usize);
     fn vpaste_native_panel_close(animated: bool);
     fn vpaste_native_panel_activate(toggle: bool) -> bool;
+    fn vpaste_native_panel_order_queue(
+        window: *mut std::ffi::c_void,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    );
 }
 static CALLBACKS: Callbacks = Callbacks {
     abi_version: 1,
@@ -76,7 +84,10 @@ fn dispose() {
     history::suspend();
     CLOSED.notify_waiters();
     if let Some(app) = APP.get() {
-        if let Some(queue) = app.get_webview_window("pasteQueue") {
+        if let Some(queue) = app
+            .get_webview_window("pasteQueue")
+            .filter(|_| !crate::main_panel_mode::native())
+        {
             crate::set_macos_window_level(&queue, 102);
         }
         for id in LISTENERS
@@ -251,7 +262,11 @@ fn present(
                 .unwrap_or_else(crate::default_screen_bounds);
             preview::prepare(bounds, crate::CLIPBOARD_WINDOW_HEIGHT * scale, !preview);
             if crate::paste_queue::is_active() {
-                if let Some(queue) = app.get_webview_window("pasteQueue") {
+                if crate::main_panel_mode::native() {
+                    if let Err(error) = queue_window::order(bounds) {
+                        log::error!("Failed to position native paste queue: {error}");
+                    }
+                } else if let Some(queue) = app.get_webview_window("pasteQueue") {
                     if let Err(error) = crate::show_paste_queue_window(&app, &queue) {
                         log::error!("Failed to position paste queue above native panel: {error}");
                     }
@@ -436,6 +451,22 @@ fn deliver(session: u64, mut value: Value) {
     });
 }
 
+pub(crate) fn order_queue(
+    window: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let window = window.ns_window().map_err(|error| error.to_string())?;
+    if window.is_null() {
+        return Err("Paste queue has no AppKit window".into());
+    }
+    // SAFETY: both callers of show_paste_queue_window run on the AppKit thread.
+    unsafe { vpaste_native_panel_order_queue(window, x, y, width, height) };
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
@@ -546,6 +577,21 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
     match req.op.as_str() {
         "history-checkpoint" => {
             history::checkpoint(&req.view_id, req.checkpoint);
+            return;
+        }
+        "paste-queue-toggle" => {
+            let request = crate::PASTE_QUEUE_ACTIVATION
+                .lock()
+                .unwrap()
+                .toggle(crate::paste_queue::is_active());
+            tauri::async_runtime::spawn(async move {
+                let result = crate::apply_paste_queue_activation(&app, request).await;
+                let reply = match result {
+                    Ok(()) => json!({"id":req.id,"data":null}),
+                    Err(error) => json!({"id":req.id,"error":error}),
+                };
+                deliver(req.session, reply);
+            });
             return;
         }
         "paste-queue-select" => {
@@ -1043,14 +1089,6 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             // A newly opened controller must receive failure/finished state too.
             let _ = app.emit("native-paste-queue-selection-changed", &status);
             Ok(status)
-        }
-        "paste-queue-toggle" => {
-            let request = crate::PASTE_QUEUE_ACTIVATION
-                .lock()
-                .unwrap()
-                .toggle(crate::paste_queue::is_active());
-            crate::apply_paste_queue_activation(app, request).await?;
-            Ok(Value::Null)
         }
         "settings" => {
             let source = app.get_webview_window("clipboard");

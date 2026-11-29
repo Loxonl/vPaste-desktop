@@ -1023,6 +1023,53 @@ multiple-monitor placement and macOS 11 visuals were not exercised at runtime.
 Local regression suites were not run.
 
 
+### Native paste queue wake and window order
+
+The wake and ordering experiments below used an intermediate WebView-backed
+queue. The standalone AppKit implementation supersedes that wake path in native
+mode. Its verification is recorded in the following sections.
+
+| Evidence | Result |
+| --- | --- |
+| S | The native toolbar dispatches toggle intent to Rust in input order. The shared queue waits for its WKWebView listeners before presenting it. A normal native main-panel show prepares the hidden queue, and confirming exit still clears the queue while retaining the window for reuse. The queue sets its frame and level before ordering front without requesting key focus. The close confirmation temporarily takes key focus and returns it to the native main panel if present. |
+| U | The Swift bridge regression forwarded one of three pending toggles before the fix and all three afterwards. The targeted suites passed 11 AppKit tests, 45 Rust tests and 38 frontend tests. The AppKit checks cover geometry, level, the main window's key role, selection and action teardown. |
+| A | On the baseline Debug build with the isolated history and a loopback Vite server, Rust activation to AppKit show took 1,148 ms on the first open and 389 ms after exit and reopen. With a ready hidden queue, the first open and four subsequent reopens took 0.83–1.38 ms. These measurements stop at the AppKit show call and exclude hardware input delivery and compositor latency. Both builds used a temporary permission/interceptor bypass limited to the marked fixture. |
+| A | A fixture-only position override forced actual window overlap. The WindowServer listed the queue at 23 in front of the main panel at 22, and the same queue window stayed in front when the main panel was dismissed and recreated. The exit confirmation accepted Keep and Exit clicks in the overlap. The normal queue controls accepted a synthetic selection and removed its item with the main panel dismissed. The steady-state baseline Debug queue was at 104 above the main panel at 103. The default level of 102 when the higher Debug override was absent, and the level reset on main disposal, were identified from source. |
+| X | Windows XAML was outside this macOS change. |
+| M | A physical small display, non-key pointer hit testing in the overlap, the live keyboard tap and external paste delivery still need manual coverage. The isolated instance used generated history and ran without clipboard capture. |
+
+
+### Standalone AppKit paste queue
+
+| Evidence | Result |
+| --- | --- |
+| S | macOS native mode enters the Rust activation controller and then creates or reuses an AppKit panel. It skips the queue WebView builder and readiness path. The AppKit list, reorder handle, menu, confirmations, retry and restore controls act on the shared queue service. Epochs guard actions across close and reopen. The main panel still receives the shared state event. |
+| U | 45 queue-related Rust tests, 13 AppKit tests with the glass SDK flag, and 38 fallback frontend tests passed. The two new AppKit tests also passed with the glass flag disabled. The no-glass run reproduced an existing footer sizing assertion with the same five half-point differences on the pre-migration snapshot. |
+| A | The isolated Debug app used five generated history records. It showed an actual AppKit table and image thumbnail, added two records from the main panel, reordered them by drag, reversed order, removed rows, and exercised Keep, clear and confirmed exit. The queue stayed at level 23 while the level-22 main panel was closed and recreated. A coordinate click removed a row in the overlap while the main panel retained keyboard focus. |
+| A | The first Rust activation to AppKit order call took 25.8 ms. Four reopens took 2.62–2.77 ms. All five activations and native main-panel presentations logged an empty WebView inventory. An explicit WebView-mode instance created the existing `pasteQueue` WebView and showed `/paste-queue`. The linked arm64 Debug executable reports macOS 11.0 as its deployment target. |
+| X | This macOS change leaves the Windows renderer path in place. |
+| M | Physical small displays, an actual macOS 11 runtime, the system clipboard tap, and external paste delivery remain outside this fixture. The elapsed times exclude key or pointer delivery and compositor latency. |
+
+### Standalone queue appearance
+
+| Evidence | Result |
+| --- | --- |
+| S | The native queue uses the WebView's 10-point gutter, 14-point corner radius, centered title and count, 32-point toolbar targets, 34-point handles, 38-point thumbnails, row separators, and tint-on-hover behavior. The material is `NSGlassEffectView` on macOS 26 with a supported SDK and `NSVisualEffectView` otherwise. The queue retains its AppKit controls and activation path. |
+| U | The new geometry assertions initially failed on the 16-point list inset, 79-point top offset, and 64-point rows. The revised 11/66/67 geometry passed with both material build paths, along with the native row-action test. The focused glass suite passed 13 AppKit tests and the queue suite passed 45 Rust tests. |
+| A | Both actual renderers showed the same five synthetic rows, along with their respective empty fixtures, in Chinese at 360 × 448 points on a 2× display in light and dark themes. The native fixture logged `NSGlassEffectView`. The window-only captures show the same row boundaries and label alignment, slight differences in font rasterization and icon contours, and the expected system glass edge and background variation. Injecting hover in each fixture rendered the first-row tint and a trailing remove glyph with the same horizontal bounds on both captures. |
+| X | No Windows XAML changes in this pass. |
+| M | Older macOS physical appearance, different displays, and live user clipboard input were outside the fixture. The system menu and confirmation sheet use their AppKit presentation. |
+
+### Native paste queue input and interaction
+
+| Evidence | Result |
+| --- | --- |
+| S | The queue toolbar circle accepts clicks outside its glyph. A button press defers the focus-loss callback until release so the queued toggle dispatches first. The queue uses the shared Rust activation service. |
+| U | AppKit regression coverage includes queue-toggle ordering, focus loss during a press, glyph and circle hit testing, row actions, reorder commits and cancellation, row hover, and the confirmation mask after resizing. |
+| A | In isolated runs with synthetic history, the drag preview followed the captured row while neighboring rows moved and the order committed only on drop. The overflow menu opened below its button. Hover on a row used a continuous background, with a small additional fill at an enabled remove button. For both materials eight samples outside the panel remained transparent when native confirmations opened and after resizing the queue from 360 × 448 to 410 × 510 points. Escape and Keep cancelled the respective confirmations; confirming cleared or exited as requested. |
+| X | The Windows renderer is outside this change. |
+| M | Prior app-level checks used synthetic AppKit input. Hardware routing, a physical small display, an older macOS runtime, and actual clipboard delivery were not verified. |
+
 ### Native history selection for the paste queue
 
 Acceptance criteria and behavior mapping:

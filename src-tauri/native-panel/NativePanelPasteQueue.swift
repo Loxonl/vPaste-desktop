@@ -118,3 +118,1087 @@ final class PanelPasteQueueBar: NSView {
   @objc private func submit() { onAdd?() }
   func releaseContent() { onAdd = nil; add.target = nil }
 }
+
+struct NativePasteQueueItem: Decodable, Equatable {
+  let hash: String
+  let kind: String
+  let title: String
+  let color: [Double]?
+  let image: String?
+  let source: String?
+}
+
+struct NativePasteQueueSnapshot: Decodable {
+  struct Failure: Decodable {
+    let hash: String?
+    let message: String
+  }
+  let active: Bool
+  let busy: Bool
+  let capacity: Int
+  let epoch: UInt64
+  var revision: UInt64
+  let language: String
+  let theme: String
+  var items: [NativePasteQueueItem]
+  let error: Failure?
+  let undoExpiresAt: Double?
+}
+
+@MainActor
+private final class PasteQueuePanel: NSPanel {
+  var confirming = false
+  override var canBecomeKey: Bool { confirming }
+  override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private enum PasteQueueStyle {
+  static let border = adaptive(0x1a232e, 0xffffff, lightAlpha: 0.09, darkAlpha: 0.11)
+  static let text = adaptive(0x1f242b, 0xf2f3f5)
+  static let muted = adaptive(0x7f7f7f, 0xa9adb3)
+  static let disabled = adaptive(0x000000, 0xffffff, lightAlpha: 0.078, darkAlpha: 0.09)
+  static let accent = adaptive(0x1e92ee, 0x4aa8ff)
+  static let rowHover = adaptive(0x1f2a36, 0x000000, lightAlpha: 0.075, darkAlpha: 0.24)
+  static let buttonHover = adaptive(0x1f2a36, 0xffffff, lightAlpha: 0.075, darkAlpha: 0.10)
+
+  static func adaptive(_ light: UInt32, _ dark: UInt32,
+    lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> NSColor {
+    NSColor(name: nil) { appearance in
+      let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+      let hex = isDark ? dark : light
+      return NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255,
+        green: CGFloat((hex >> 8) & 255) / 255, blue: CGFloat(hex & 255) / 255,
+        alpha: isDark ? darkAlpha : lightAlpha)
+    }
+  }
+
+  static func separator(in bounds: NSRect) {
+    border.setFill()
+    NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+  }
+}
+
+@MainActor
+private final class PasteQueueSurface: NSView {
+  let content = NSView()
+  let material: NSView
+  private var sheetMask: CALayer?
+  private weak var sheetMaskHost: CALayer?
+
+  override init(frame: NSRect) {
+    #if VPASTE_LIQUID_GLASS_SDK
+      if #available(macOS 26.0, *) {
+        let glass = NSGlassEffectView()
+        glass.style = .regular
+        glass.cornerRadius = 14
+        glass.contentView = content
+        material = glass
+      } else {
+        material = Self.frosted(content)
+      }
+    #else
+      material = Self.frosted(content)
+    #endif
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.cornerRadius = 14
+    layer?.borderWidth = 1
+    layer?.masksToBounds = true
+    material.autoresizingMask = [.width, .height]
+    content.autoresizingMask = [.width, .height]
+    addSubview(material)
+    updateMaterial()
+  }
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  // AppKit dims the window frame, while the sheet and its shadow use separate windows.
+  func clipSheetDimming(_ enabled: Bool) {
+    if !enabled {
+      if let sheetMask, sheetMaskHost?.mask === sheetMask { sheetMaskHost?.mask = nil }
+      sheetMask = nil
+      sheetMaskHost = nil
+      return
+    }
+    guard let host = window?.contentView?.superview?.layer, host.mask == nil else { return }
+    let mask = CALayer()
+    mask.backgroundColor = NSColor.black.cgColor
+    sheetMask = mask
+    sheetMaskHost = host
+    updateSheetMask()
+    host.mask = mask
+  }
+
+  override func layout() {
+    super.layout()
+    updateSheetMask()
+  }
+
+  private func updateSheetMask() {
+    guard let sheetMask, let frame = window?.contentView?.superview, let layer else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    sheetMask.frame = convert(bounds, to: frame)
+    sheetMask.cornerRadius = layer.cornerRadius
+    sheetMask.cornerCurve = layer.cornerCurve
+    CATransaction.commit()
+  }
+
+  private static func frosted(_ content: NSView) -> NSVisualEffectView {
+    let effect = NSVisualEffectView()
+    effect.material = .popover
+    effect.blendingMode = .behindWindow
+    effect.state = .active
+    effect.addSubview(content)
+    return effect
+  }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateMaterial()
+  }
+  private func updateMaterial() {
+    let dark = PanelStyle.dark(self)
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.borderColor = PasteQueueStyle.border.cgColor
+    }
+    var surface = dark ? UInt32(0x1b1e24) : 0xf8f8f6
+    // The reference uses an opaque fill. Tint the content above the system glass
+    // so a non-key window keeps the same text contrast against its backdrop.
+    #if VPASTE_LIQUID_GLASS_SDK
+      if #available(macOS 26.0, *), let glass = material as? NSGlassEffectView {
+        glass.tintColor = PanelStyle.rgb(surface, 0.58)
+        if !dark { surface = 0xfdfdfb }
+      }
+    #endif
+    content.wantsLayer = true
+    content.layer?.backgroundColor = PanelStyle.rgb(surface, dark ? 0.88 : 0.94).cgColor
+  }
+}
+
+private enum PasteQueueGlyph {
+  case close, reverse, more, grip, remove
+
+  func draw(in bounds: NSRect, flipped: Bool, color: NSColor) {
+    guard let context = NSGraphicsContext.current?.cgContext else { return }
+    context.saveGState()
+    defer { context.restoreGState() }
+    context.translateBy(x: bounds.midX - 10, y: bounds.midY + (flipped ? -11 : 11))
+    context.scaleBy(x: 20 / 24, y: flipped ? 20 / 24 : -20 / 24)
+    context.setFillColor(color.cgColor)
+    context.setStrokeColor(color.cgColor)
+    context.setLineWidth(2)
+    context.setLineCap(.round)
+    context.setLineJoin(.round)
+    switch self {
+    case .close:
+      context.move(to: CGPoint(x: 6.4, y: 6.4)); context.addLine(to: CGPoint(x: 17.6, y: 17.6))
+      context.move(to: CGPoint(x: 6.4, y: 17.6)); context.addLine(to: CGPoint(x: 17.6, y: 6.4))
+      context.strokePath()
+    case .reverse:
+      for direction in [1.0, -1.0] {
+        context.saveGState()
+        if direction < 0 {
+          context.translateBy(x: 24, y: 24)
+          context.scaleBy(x: -1, y: -1)
+        }
+        let arrow = CGMutablePath()
+        arrow.move(to: CGPoint(x: 16, y: 17))
+        arrow.addLine(to: CGPoint(x: 16, y: 11))
+        arrow.addQuadCurve(to: CGPoint(x: 14, y: 11), control: CGPoint(x: 15, y: 9))
+        for point in [CGPoint(x: 14, y: 17), CGPoint(x: 12.2, y: 17), CGPoint(x: 15, y: 20.2),
+          CGPoint(x: 17.8, y: 17)] { arrow.addLine(to: point) }
+        arrow.closeSubpath()
+        context.addPath(arrow)
+        context.setLineWidth(0.6)
+        context.drawPath(using: .fillStroke)
+        context.restoreGState()
+      }
+    case .more:
+      for x in [4, 10, 16] { context.fillEllipse(in: CGRect(x: x, y: 10, width: 4, height: 4)) }
+    case .grip:
+      for x in [7, 13] {
+        for y in [4, 10, 16] { context.fillEllipse(in: CGRect(x: x, y: y, width: 4, height: 4)) }
+      }
+    case .remove:
+      context.addPath(CGPath(roundedRect: CGRect(x: 7, y: 8, width: 10, height: 12),
+        cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
+      context.move(to: CGPoint(x: 6, y: 5)); context.addLine(to: CGPoint(x: 18, y: 5))
+      context.move(to: CGPoint(x: 10, y: 4)); context.addLine(to: CGPoint(x: 14, y: 4))
+      context.strokePath()
+    }
+  }
+}
+
+@MainActor
+private final class PasteQueueRow: NSView {
+  weak var remove: PasteQueueButton?
+  var hovered = false {
+    didSet {
+      guard oldValue != hovered else { return }
+      remove?.glyphVisible = hovered
+      needsDisplay = true
+    }
+  }
+  var itemHash = ""
+  var updatePosition: ((Bool) -> Void)?
+
+  override func draw(_ dirtyRect: NSRect) {
+    if hovered {
+      PasteQueueStyle.rowHover.setFill()
+      bounds.fill()
+    }
+    PasteQueueStyle.separator(in: bounds)
+  }
+}
+
+@MainActor
+private final class PasteQueueThumbnail: NSView {
+  var image: NSImage? { didSet { needsDisplay = true } }
+  var swatch: NSColor?
+
+  override func draw(_ dirtyRect: NSRect) {
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    let shape = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
+    shape.addClip()
+    if let swatch {
+      swatch.setFill()
+      bounds.fill()
+    } else {
+      NSColor(white: 0.5, alpha: 0.08).setFill()
+      bounds.fill()
+      NSColor(white: 0.5, alpha: 0.10).setFill()
+      for y in stride(from: 0, to: Int(bounds.height), by: 4) {
+        for x in stride(from: y % 8, to: Int(bounds.width), by: 8) {
+          NSRect(x: x, y: y, width: 4, height: 4).fill()
+        }
+      }
+      if let image, image.size.width > 0, image.size.height > 0 {
+        let scale = max(bounds.width / image.size.width, bounds.height / image.size.height)
+        let size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
+        image.draw(in: NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+          width: size.width, height: size.height), from: .zero, operation: .sourceOver, fraction: 1)
+      }
+    }
+    let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7.5, yRadius: 7.5)
+    PasteQueueStyle.border.setStroke()
+    edge.lineWidth = 1
+    edge.stroke()
+  }
+}
+
+@MainActor
+private class PasteQueueButton: PanelPointerButton {
+  var glyph: PasteQueueGlyph?
+  var glyphVisible = true { didSet { needsDisplay = true } }
+  var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
+
+  override func highlight(_ flag: Bool) {
+    super.highlight(flag)
+    needsDisplay = true
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    if glyph == nil { super.draw(dirtyRect) }
+    let isRemove = glyph == .remove
+    let active = isEnabled && (isRemove ? hovered : !(superview is PasteQueueRow) && (hovered || isHighlighted))
+    let shape = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
+    if active, glyph != .close {
+      (isRemove ? PasteQueueStyle.rowHover : PasteQueueStyle.buttonHover).setFill()
+      shape.fill()
+    }
+    guard let glyph else { return }
+    let focused = window?.isKeyWindow == true && window?.firstResponder === self
+    guard glyphVisible || focused else { return }
+    var color = glyph == .grip ? PasteQueueStyle.muted : PasteQueueStyle.text
+    if active, glyph == .close { color = PasteQueueStyle.accent }
+    if active, glyph == .close, isHighlighted { color = PasteQueueStyle.muted }
+    glyph.draw(in: bounds, flipped: isFlipped, color: isEnabled ? color : PasteQueueStyle.disabled)
+    if focused {
+      PasteQueueStyle.accent.setStroke()
+      shape.lineWidth = 2
+      shape.stroke()
+    }
+  }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    super.hitTest(point) == nil ? nil : self
+  }
+}
+
+@MainActor
+private final class PasteQueueHeader: NSView {
+  private var dragCursorTimer: Timer?
+  var isDragging: Bool { dragCursorTimer != nil }
+
+  override func draw(_ dirtyRect: NSRect) { PasteQueueStyle.separator(in: bounds) }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard let hit = super.hitTest(point) else { return nil }
+    return hit is NSButton ? hit : self
+  }
+  override func mouseDown(with event: NSEvent) {
+    guard let window else { return }
+    NSCursor.closedHand.set()
+    window.performDrag(with: event)
+    // WindowServer can consume mouseUp when it owns the window drag.
+    dragCursorTimer?.invalidate()
+    let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] timer in
+      MainActor.assumeIsolated {
+        guard let self else { timer.invalidate(); return }
+        if NSEvent.pressedMouseButtons & 1 == 0 || self.window?.isVisible != true {
+          self.finishDrag()
+        }
+      }
+    }
+    dragCursorTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
+    (window.contentView as? PasteQueueRoot)?.updatePointer(at: event.locationInWindow)
+  }
+
+  override func mouseUp(with event: NSEvent) { finishDrag() }
+
+  func finishDrag() {
+    guard let dragCursorTimer else { return }
+    dragCursorTimer.invalidate()
+    self.dragCursorTimer = nil
+    (window?.contentView as? PasteQueueRoot)?.updatePointer()
+  }
+}
+
+@MainActor
+private final class PasteQueueHandle: PasteQueueButton {
+  var onPress: ((NSEvent) -> Void)?
+  override func mouseDown(with event: NSEvent) {
+    if isEnabled, let onPress { onPress(event) }
+    else { super.mouseDown(with: event) }
+  }
+  var move: ((Int) -> Bool)?
+  override func resetCursorRects() {
+    if isEnabled, onPress != nil { addCursorRect(bounds.intersection(visibleRect), cursor: .openHand) }
+  }
+  override func keyDown(with event: NSEvent) {
+    if event.keyCode == 126, move?(-1) == true { return }
+    if event.keyCode == 125, move?(1) == true { return }
+    super.keyDown(with: event)
+  }
+}
+
+@MainActor
+private final class PasteQueueRoot: NSView {
+  var locksCursor: (() -> Bool)?
+  private var cursorTracking: NSTrackingArea?
+  private weak var hoveredButton: PasteQueueButton?
+  private weak var hoveredRow: PasteQueueRow?
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let cursorTracking { removeTrackingArea(cursorTracking) }
+    // The floating queue deliberately stays non-key.
+    let tracking = NSTrackingArea(rect: .zero,
+      options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self)
+    addTrackingArea(tracking)
+    cursorTracking = tracking
+  }
+  override func mouseEntered(with event: NSEvent) { updatePointer(at: event.locationInWindow) }
+  override func mouseMoved(with event: NSEvent) { updatePointer(at: event.locationInWindow) }
+  override func mouseExited(with event: NSEvent) { clearPointerFeedback() }
+
+  func clearPointerFeedback() {
+    updateHover(button: nil, row: nil)
+    if locksCursor?() != true { NSCursor.arrow.set() }
+  }
+
+  func updatePointer(at point: NSPoint? = nil) {
+    guard let window, window.isVisible else { clearPointerFeedback(); return }
+    if locksCursor?() == true {
+      updateHover(button: nil, row: nil)
+      NSCursor.closedHand.set()
+      return
+    }
+    let hit = hitTest(convert(point ?? window.mouseLocationOutsideOfEventStream, from: nil))
+    let button = hit as? PasteQueueButton
+    let handle = button as? PasteQueueHandle
+    let enabled = button?.isEnabled == true && (handle == nil || handle?.onPress != nil)
+    let row = hit as? PasteQueueRow ?? hit?.superview as? PasteQueueRow
+    let highlightsButton = row == nil || button === row?.remove
+    updateHover(button: enabled && highlightsButton ? button : nil, row: row?.remove?.isEnabled == true ? row : nil)
+    if hit is PasteQueueHeader || (enabled && handle != nil) {
+      NSCursor.openHand.set()
+    } else {
+      (enabled ? NSCursor.pointingHand : .arrow).set()
+    }
+  }
+
+  private func updateHover(button: PasteQueueButton?, row: PasteQueueRow?) {
+    if hoveredButton !== button {
+      hoveredButton?.hovered = false
+      hoveredButton = button
+      button?.hovered = true
+    }
+    if hoveredRow !== row {
+      hoveredRow?.hovered = false
+      hoveredRow = row
+      row?.hovered = true
+    }
+  }
+}
+
+@MainActor
+private final class PasteQueueDragPreview: NSImageView {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+  private let panel = PasteQueuePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+    backing: .buffered, defer: false)
+  var window: NSWindow { panel }
+  let table = NSTableView()
+  private let header = PasteQueueHeader()
+  private let surface = PasteQueueSurface()
+  private var draggingHash: String?
+  private var dragPreview: (view: PasteQueueDragPreview, offset: NSPoint)?
+  private var pendingReorder: String?
+  private var displayedItems: [NativePasteQueueItem] = []
+  private let visibleCells = NSHashTable<PasteQueueRow>.weakObjects()
+  private var dragMonitor: Any?
+  private let scroll = NSScrollView()
+  private let title = NSTextField(labelWithString: "")
+  private let count = NSTextField(labelWithString: "")
+  private let exit = PasteQueueButton()
+  private let reverse = PasteQueueButton()
+  private let more = PasteQueueButton()
+  private let emptyTitle = NSTextField(labelWithString: "")
+  private let emptyHint = NSTextField(wrappingLabelWithString: "")
+  private let empty = NSStackView()
+  private let errorText = NSTextField(wrappingLabelWithString: "")
+  private let errorBox = NSStackView()
+  private let retry = PasteQueueButton()
+  private let deleteFailed = PasteQueueButton()
+  private let undo = PasteQueueButton()
+  private let media = PanelMedia()
+  private let send: ([String: Any]) -> Void
+  private var state: NativePasteQueueSnapshot?
+  private var observer: NSObjectProtocol?
+  private var undoTimer: Timer?
+  private var alert: NSAlert?
+  private var exitConfirmation = false
+  private var pendingExit: UInt64?
+
+  init(send: @escaping ([String: Any]) -> Void) {
+    self.send = send
+    super.init()
+    panel.delegate = self
+    panel.isReleasedWhenClosed = false
+    panel.isFloatingPanel = true
+    panel.hidesOnDeactivate = false
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = false
+    panel.animationBehavior = .none
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
+    panel.title = "Paste Queue"
+
+    panel.acceptsMouseMovedEvents = true
+    let root = PasteQueueRoot()
+    root.locksCursor = { [weak self] in self?.draggingHash != nil || self?.header.isDragging == true }
+    panel.contentView = root
+    root.addSubview(surface)
+    pin(surface, to: root, inset: 10)
+    #if VPASTE_NATIVE_DEBUG
+      if ProcessInfo.processInfo.arguments.contains("--native-panel-check") {
+        NSLog("[native-queue] material=%@", String(describing: type(of: surface.material)))
+      }
+    #endif
+
+    header.heightAnchor.constraint(equalToConstant: 55).isActive = true
+    let heading = stack([title, count])
+    heading.alignment = .centerX
+    heading.spacing = 0
+    title.font = .systemFont(ofSize: 14, weight: .bold)
+    title.textColor = PasteQueueStyle.text
+    title.heightAnchor.constraint(equalToConstant: 19).isActive = true
+    count.font = .systemFont(ofSize: 10.5)
+    count.textColor = PasteQueueStyle.muted
+    configure(exit, action: #selector(closeQueue), glyph: .close)
+    configure(reverse, action: #selector(reverseQueue), glyph: .reverse)
+    configure(more, action: #selector(showMenu), glyph: .more)
+    let right = stack([reverse, more], vertical: false)
+    right.spacing = 0
+    for view in [exit, heading, right] {
+      view.translatesAutoresizingMaskIntoConstraints = false
+      header.addSubview(view)
+    }
+    NSLayoutConstraint.activate([
+      exit.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 8),
+      exit.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: 0.5),
+      heading.centerXAnchor.constraint(equalTo: header.centerXAnchor),
+      heading.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: 0.5),
+      right.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -8),
+      right.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: 0.5),
+    ])
+
+    let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("queue"))
+    column.resizingMask = .autoresizingMask
+    table.addTableColumn(column)
+    table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+    table.headerView = nil
+    table.backgroundColor = .clear
+    table.style = .plain
+    table.rowHeight = 67
+    table.intercellSpacing = .zero
+    table.selectionHighlightStyle = .none
+    table.allowsEmptySelection = true
+    table.dataSource = self
+    table.delegate = self
+    scroll.documentView = table
+    scroll.contentView.postsBoundsChangedNotifications = true
+    NotificationCenter.default.addObserver(self, selector: #selector(updateHoverAfterScroll),
+      name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    scroll.scrollerStyle = .overlay
+
+    let body = NSView()
+    body.addSubview(scroll)
+    pin(scroll, to: body)
+    empty.orientation = .vertical
+    empty.alignment = .centerX
+    empty.spacing = 8
+    emptyTitle.font = .systemFont(ofSize: 15, weight: .bold)
+    emptyTitle.textColor = PasteQueueStyle.text
+    emptyHint.font = .systemFont(ofSize: 12)
+    emptyHint.alignment = .center
+    emptyHint.textColor = PasteQueueStyle.muted
+    empty.addArrangedSubview(emptyTitle)
+    empty.addArrangedSubview(emptyHint)
+    empty.translatesAutoresizingMaskIntoConstraints = false
+    body.addSubview(empty)
+    NSLayoutConstraint.activate([
+      empty.centerXAnchor.constraint(equalTo: body.centerXAnchor),
+      empty.centerYAnchor.constraint(equalTo: body.centerYAnchor),
+      empty.widthAnchor.constraint(lessThanOrEqualTo: body.widthAnchor, constant: -60),
+    ])
+    body.setContentHuggingPriority(.defaultLow, for: .vertical)
+    body.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+
+    configure(retry, action: #selector(retryPaste))
+    configure(deleteFailed, action: #selector(removeFailed))
+    configure(undo, action: #selector(undoPaste))
+    errorText.textColor = .systemRed
+    errorText.maximumNumberOfLines = 3
+    errorBox.orientation = .vertical
+    errorBox.alignment = .leading
+    errorBox.addArrangedSubview(errorText)
+    errorBox.addArrangedSubview(stack([retry, deleteFailed], vertical: false))
+    let content = stack([header, body, errorBox, undo])
+    content.spacing = 0
+    surface.content.addSubview(content)
+    pin(content, to: surface.content, inset: 1)
+    for view in content.arrangedSubviews {
+      view.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+    }
+  }
+
+  private var chinese: Bool {
+    guard let language = state?.language else { return false }
+    return language == "Chinese" || language.hasPrefix("zh")
+  }
+  private func local(_ english: String, _ chinese: String) -> String { self.chinese ? chinese : english }
+  private func stack(_ views: [NSView], vertical: Bool = true) -> NSStackView {
+    let view = NSStackView(views: views)
+    view.orientation = vertical ? .vertical : .horizontal
+    view.alignment = vertical ? .leading : .centerY
+    view.spacing = 4
+    return view
+  }
+  private func pin(_ child: NSView, to parent: NSView, inset: CGFloat = 0) {
+    child.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      child.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: inset),
+      child.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -inset),
+      child.topAnchor.constraint(equalTo: parent.topAnchor, constant: inset),
+      child.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -inset),
+    ])
+  }
+  private func configure(_ button: PasteQueueButton, action: Selector?, glyph: PasteQueueGlyph? = nil) {
+    button.target = self
+    button.action = action
+    button.bezelStyle = .rounded
+    if let glyph {
+      button.glyph = glyph
+      button.title = ""
+      button.isBordered = false
+      button.focusRingType = .none
+      button.widthAnchor.constraint(equalToConstant: glyph == .grip ? 34 : 32).isActive = true
+      if glyph != .grip { button.heightAnchor.constraint(equalToConstant: 32).isActive = true }
+    }
+  }
+  private func name(_ button: NSButton, _ label: String) {
+    button.setAccessibilityLabel(label)
+    button.toolTip = label
+  }
+
+  func apply(_ next: NativePasteQueueSnapshot) {
+    if let state,
+      next.epoch < state.epoch || (next.epoch == state.epoch && next.revision < state.revision) { return }
+    let reload = state?.items != next.items || state?.busy != next.busy || state?.language != next.language
+    let newSession = state?.epoch != next.epoch
+    if reload || newSession || !next.active {
+      finishRowDrag(at: nil, restoring: !reload && !newSession)
+      pendingReorder = nil
+    }
+    let redraw = displayedItems != next.items || state?.busy != next.busy || state?.language != next.language
+    state = next
+    panel.appearance = next.theme == "dark" ? NSAppearance(named: .darkAqua)
+      : next.theme == "light" ? NSAppearance(named: .aqua) : nil
+    panel.title = local("Paste Queue", "粘贴队列")
+    title.stringValue = panel.title
+    count.stringValue = "\(next.items.count) / \(next.capacity)"
+    name(exit, local("Exit Paste Queue", "退出粘贴队列"))
+    name(reverse, local("Reverse order", "反转顺序"))
+    name(more, local("More queue actions", "更多队列操作"))
+    table.setAccessibilityLabel(local("Items to paste", "待粘贴项目"))
+    emptyTitle.stringValue = local("Queue is empty", "队列为空")
+    emptyHint.stringValue = local("Copy new content, then press ⌘ + V to paste from the queue.",
+      "复制新内容后，按 ⌘ + V 从队列粘贴。")
+    scroll.isHidden = next.items.isEmpty
+    empty.isHidden = !next.items.isEmpty
+    reverse.isEnabled = !next.busy && next.items.count > 1
+    more.isEnabled = !next.busy
+    alert?.buttons.first?.isEnabled = !next.busy
+    showError(next.error?.message, hash: next.error?.hash)
+    updateUndo()
+    if (reload || newSession), redraw {
+      displayedItems = next.items
+      table.reloadData()
+    }
+    if newSession { scroll.contentView.scroll(to: .zero) }
+    if !next.active { hide() }
+    else if reload { (panel.contentView as? PasteQueueRoot)?.updatePointer() }
+  }
+
+  func showActionError(_ message: String, epoch: UInt64) {
+    guard let state, state.epoch == epoch else { return }
+    if let hash = pendingReorder, let target = state.items.firstIndex(where: { $0.hash == hash }) {
+      pendingReorder = nil
+      previewMove(hash, to: target)
+    }
+    showError(message)
+  }
+
+  private func showError(_ message: String?, hash: String? = nil) {
+    errorBox.isHidden = message == nil
+    errorText.stringValue = message ?? ""
+    retry.title = local("Retry", "重试")
+    deleteFailed.title = local("Delete", "删除")
+    retry.isHidden = hash == nil
+    deleteFailed.isHidden = hash == nil
+    retry.isEnabled = state?.busy == false
+    deleteFailed.isEnabled = retry.isEnabled
+  }
+
+  private func updateUndo() {
+    undoTimer?.invalidate()
+    let remaining = (state?.undoExpiresAt ?? 0) / 1000 - Date().timeIntervalSince1970
+    undo.isHidden = remaining <= 0
+    undo.title = local("Pasted from queue · Restore to queue", "已从队列粘贴 · 恢复到队列")
+    undo.isEnabled = state?.busy == false
+    if remaining > 0 {
+      undoTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+        MainActor.assumeIsolated { self?.undo.isHidden = true }
+      }
+    }
+  }
+
+  func order(x: Double, y: Double, width: Double, height: Double) {
+    panel.setContentSize(NSSize(width: width, height: height))
+    let desktopTop = CGFloat(CGDisplayPixelsHigh(CGMainDisplayID()))
+    panel.setFrameTopLeftPoint(NSPoint(x: x, y: desktopTop - y))
+    panel.orderFrontRegardless()
+    publishFrame()
+    if observer == nil {
+      observer = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+      ) { [weak self] notification in
+        MainActor.assumeIsolated {
+          guard let self else { return }
+          if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+            app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            self.finishRowDrag(at: nil)
+            self.header.finishDrag()
+            (self.panel.contentView as? PasteQueueRoot)?.clearPointerFeedback()
+          }
+          self.send(["op": "foreground"])
+        }
+      }
+    }
+  }
+  func hide() {
+    if let observer {
+      NSWorkspace.shared.notificationCenter.removeObserver(observer)
+      self.observer = nil
+    }
+    finishRowDrag(at: nil)
+    pendingExit = nil
+    if let sheet = alert?.window { panel.endSheet(sheet, returnCode: .abort) }
+    panel.confirming = false
+    send(["op": "confirming", "value": false])
+    panel.orderOut(nil)
+    header.finishDrag()
+    (panel.contentView as? PasteQueueRoot)?.clearPointerFeedback()
+    send(["op": "frame"])
+    undoTimer?.invalidate()
+    media.clear()
+  }
+  @objc private func updateHoverAfterScroll() {
+    if panel.isVisible { (panel.contentView as? PasteQueueRoot)?.updatePointer() }
+  }
+
+  func windowDidMove(_ notification: Notification) { if panel.isVisible { publishFrame() } }
+  func windowShouldClose(_ sender: NSWindow) -> Bool { closeQueue(); return false }
+  private func publishFrame() {
+    let frame = panel.frame
+    send(["op": "frame", "frame": [frame.minX, frame.minY, frame.width, frame.height]])
+  }
+  private func action(_ op: String, _ fields: [String: Any] = [:]) {
+    guard let state, state.active else { return }
+    var payload = fields
+    payload["op"] = op
+    payload["epoch"] = state.epoch
+    send(payload)
+  }
+
+  func confirmExit(epoch: UInt64) {
+    guard state?.epoch == epoch, panel.isVisible else { return }
+    if let alert {
+      guard !exitConfirmation, pendingExit == nil else { return }
+      pendingExit = epoch
+      panel.endSheet(alert.window, returnCode: .abort)
+      return
+    }
+    confirm(exit: true)
+  }
+  private func confirm(exit: Bool) {
+    guard let epoch = state?.epoch, alert == nil else { return }
+    let sheet = NSAlert()
+    alert = sheet
+    exitConfirmation = exit
+    sheet.messageText = exit ? local("Exit Paste Queue", "退出粘贴队列") : local("Clear queue", "清空队列")
+    sheet.informativeText = exit
+      ? local("Exit and remove all items from the paste queue?", "退出会清空全部待粘贴项目。确定退出吗？")
+      : local("Clear every queued item? Queue mode will remain active.", "清空全部待粘贴项目？队列模式会保持激活。")
+    let commit = sheet.addButton(withTitle: sheet.messageText)
+    commit.hasDestructiveAction = true
+    commit.isEnabled = state?.busy == false
+    sheet.addButton(withTitle: local("Keep", "保留")).keyEquivalent = "\u{1b}"
+    send(["op": "foreground"])
+    send(["op": "confirming", "value": true])
+    panel.confirming = true
+    NSApp.activate(ignoringOtherApps: true)
+    panel.makeKeyAndOrderFront(nil)
+    sheet.beginSheetModal(for: panel) { [weak self, weak sheet] result in
+      guard let self, let sheet, self.alert === sheet else { return }
+      let restore = NSApp.isActive
+      self.surface.clipSheetDimming(false)
+      self.alert = nil
+      self.panel.confirming = false
+      self.send(["op": "confirming", "value": false])
+      if let pending = self.pendingExit {
+        self.pendingExit = nil
+        DispatchQueue.main.async { [weak self] in self?.confirmExit(epoch: pending) }
+        return
+      }
+      guard result != .abort, self.state?.epoch == epoch else { return }
+      let confirmed = result == .alertFirstButtonReturn
+      self.action(exit ? "exit" : confirmed ? "clear" : "cancel", ["value": confirmed, "restore": restore])
+    }
+    surface.clipSheetDimming(true)
+  }
+  @objc private func closeQueue() { action("close") }
+  @objc private func reverseQueue() { action("reverse") }
+  @objc private func undoPaste() { action("undo") }
+  @objc private func retryPaste() { if let hash = state?.error?.hash { action("paste", ["hash": hash]) } }
+  @objc private func removeFailed() { if let hash = state?.error?.hash { action("remove", ["hash": hash]) } }
+  @objc private func clearQueue() { confirm(exit: false) }
+  @objc private func showMenu() {
+    let menu = NSMenu()
+    menu.autoenablesItems = false
+    let clear = menu.addItem(withTitle: local("Clear queue", "清空队列"),
+      action: #selector(clearQueue), keyEquivalent: "")
+    clear.target = self
+    clear.isEnabled = state?.busy == false && state?.items.isEmpty == false
+    let button = more.convert(more.bounds, to: nil)
+    // Leave room for the menu chrome above AppKit's content anchor.
+    let topLeft = NSPoint(x: button.midX - menu.size.width / 2, y: button.minY - 8)
+    menu.popUp(positioning: nil, at: more.convert(topLeft, from: nil), in: more)
+  }
+
+  func numberOfRows(in tableView: NSTableView) -> Int { displayedItems.count }
+  func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    guard let state, displayedItems.indices.contains(row) else { return nil }
+    let item = displayedItems[row]
+    let cell = PasteQueueRow()
+    cell.itemHash = item.hash
+    if dragPreview != nil, draggingHash == item.hash { cell.alphaValue = 0 }
+    visibleCells.add(cell)
+    let handle = PasteQueueHandle()
+    configure(handle, action: nil, glyph: .grip)
+    if displayedItems.count > 1 {
+      handle.onPress = { [weak self, weak cell] event in
+        if let cell { self?.trackRowDrag(cell, from: event) }
+      }
+    }
+    handle.move = { [weak self] delta in self?.move(item.hash, by: delta) == true }
+    handle.isEnabled = !state.busy
+    name(handle, local("Drag to reorder", "拖动调整顺序"))
+    handle.setAccessibilityCustomActions([
+      NSAccessibilityCustomAction(name: local("Move up", "上移")) { [weak self] in
+        self?.move(item.hash, by: -1) == true
+      },
+      NSAccessibilityCustomAction(name: local("Move down", "下移")) { [weak self] in
+        self?.move(item.hash, by: 1) == true
+      },
+    ])
+    let paste = PasteQueueButton()
+    paste.isBordered = false
+    paste.title = ""
+    paste.target = self
+    paste.action = #selector(pasteRow(_:))
+    paste.identifier = NSUserInterfaceItemIdentifier(item.hash)
+    paste.isEnabled = !state.busy
+    let title = NSTextField(labelWithString: item.title.replacingOccurrences(of: "\n", with: " "))
+    title.lineBreakMode = .byTruncatingTail
+    title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    title.font = .systemFont(ofSize: 12.5)
+    title.textColor = PasteQueueStyle.text
+    title.heightAnchor.constraint(equalToConstant: 18).isActive = true
+    let type = NSTextField(labelWithString: "")
+    type.font = .systemFont(ofSize: 10.5)
+    type.textColor = PasteQueueStyle.muted
+    let labels = stack([title, type])
+    labels.spacing = 3
+    let preview = PasteQueueThumbnail()
+    preview.widthAnchor.constraint(equalToConstant: 38).isActive = true
+    preview.heightAnchor.constraint(equalToConstant: 38).isActive = true
+    if let color = item.color, color.count == 4 {
+      preview.swatch = NSColor(srgbRed: color[0] / 255, green: color[1] / 255,
+        blue: color[2] / 255, alpha: color[3])
+    } else if let image = item.image {
+      media.load(image, pixels: 96) { [weak self, weak preview] result in
+        guard let self, let preview else { return }
+        if let result { preview.image = result }
+        else if let source = item.source, source != image {
+          self.media.load(source, pixels: 96) { [weak preview] in preview?.image = $0 }
+        }
+      }
+    }
+    let rowContent = stack(item.color != nil || item.image != nil ? [preview, labels] : [labels], vertical: false)
+    rowContent.spacing = 10
+    paste.addSubview(rowContent)
+    pin(rowContent, to: paste, inset: 4)
+    let next = local("Next", "下一项")
+    cell.updatePosition = { isFirst in
+      type.stringValue = isFirst ? next : item.kind
+      paste.setAccessibilityLabel("\(title.stringValue), \(type.stringValue)")
+    }
+    cell.updatePosition?(row == 0)
+    let remove = PasteQueueButton()
+    configure(remove, action: #selector(removeRow(_:)), glyph: .remove)
+    name(remove, local("Remove from queue", "从队列移除"))
+    remove.identifier = NSUserInterfaceItemIdentifier(item.hash)
+    remove.isEnabled = !state.busy
+    remove.glyphVisible = false
+    cell.remove = remove
+    for control in [handle, paste, remove] {
+      control.translatesAutoresizingMaskIntoConstraints = false
+      cell.addSubview(control)
+    }
+    NSLayoutConstraint.activate([
+      handle.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+      handle.topAnchor.constraint(equalTo: cell.topAnchor),
+      handle.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: 1),
+      paste.leadingAnchor.constraint(equalTo: handle.trailingAnchor),
+      paste.trailingAnchor.constraint(equalTo: remove.leadingAnchor),
+      paste.topAnchor.constraint(equalTo: handle.topAnchor),
+      paste.bottomAnchor.constraint(equalTo: handle.bottomAnchor),
+      remove.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
+      remove.centerYAnchor.constraint(equalTo: handle.centerYAnchor),
+    ])
+    return cell
+  }
+
+  @objc private func pasteRow(_ sender: NSButton) {
+    if let hash = sender.identifier?.rawValue { action("paste", ["hash": hash]) }
+  }
+  @objc private func removeRow(_ sender: NSButton) {
+    if let hash = sender.identifier?.rawValue { action("remove", ["hash": hash]) }
+  }
+  private func move(_ hash: String, by delta: Int) -> Bool {
+    let items = state?.items ?? []
+    guard let index = items.firstIndex(where: { $0.hash == hash }) else { return false }
+    return move(hash, to: index + delta)
+  }
+  private func move(_ hash: String, to target: Int) -> Bool {
+    guard let state, !state.busy, state.items.indices.contains(target) else { return false }
+    var hashes = state.items.map(\.hash)
+    guard let source = hashes.firstIndex(of: hash), source != target else { return false }
+    hashes.insert(hashes.remove(at: source), at: target)
+    action("reorder", ["hashes": hashes])
+    return true
+  }
+  private func trackRowDrag(_ row: PasteQueueRow, from down: NSEvent) {
+    guard dragMonitor == nil, pendingReorder == nil, displayedItems.count > 1 else { return }
+    let hash = row.itemHash
+    let origin = down.locationInWindow
+    // The original grip can scroll out of view as the table moves.
+    dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown]) {
+      [weak self, weak row] event in
+      guard let self else { return event }
+      if event.type == .keyDown {
+        guard event.keyCode == 53, self.draggingHash != nil else { return event }
+        self.finishRowDrag(at: nil)
+        return nil
+      }
+      let location = event.locationInWindow
+      if event.type == .leftMouseUp {
+        self.finishRowDrag(at: event.window === self.panel ? self.table.convert(location, from: nil) : nil)
+        return event
+      } else if event.window === self.panel,
+        self.draggingHash != nil || hypot(location.x - origin.x, location.y - origin.y) >= 3 {
+        if self.draggingHash == nil {
+          self.draggingHash = hash
+          if let row { self.beginDragPreview(for: row, at: origin) }
+        }
+        if let preview = self.dragPreview, let root = self.panel.contentView {
+          let pointer = root.convert(location, from: nil)
+          preview.view.setFrameOrigin(NSPoint(x: pointer.x - preview.offset.x, y: pointer.y - preview.offset.y))
+        }
+        (self.panel.contentView as? PasteQueueRoot)?.updatePointer(at: location)
+        _ = self.table.autoscroll(with: event)
+        if let target = self.dragTarget(for: hash, at: self.table.convert(location, from: nil)) {
+          self.previewMove(hash, to: target)
+        }
+      }
+      return nil
+    }
+  }
+
+  private func beginDragPreview(for row: PasteQueueRow, at origin: NSPoint) {
+    guard let root = panel.contentView, row.window === panel, !row.bounds.isEmpty,
+      let bitmap = row.bitmapImageRepForCachingDisplay(in: row.bounds) else { return }
+    row.cacheDisplay(in: row.bounds, to: bitmap)
+    let image = NSImage(size: row.bounds.size)
+    image.addRepresentation(bitmap)
+    let frame = row.convert(row.bounds, to: root)
+    let view = PasteQueueDragPreview(frame: frame)
+    view.image = image
+    view.imageScaling = .scaleNone
+    view.identifier = NSUserInterfaceItemIdentifier(row.itemHash)
+    view.setAccessibilityElement(false)
+    view.wantsLayer = true
+    panel.effectiveAppearance.performAsCurrentDrawingAppearance {
+      view.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+    }
+    view.alphaValue = 0.75
+    root.addSubview(view, positioned: .above, relativeTo: nil)
+    let pointer = root.convert(origin, from: nil)
+    dragPreview = (view, NSPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY))
+    row.alphaValue = 0
+  }
+
+  private func dragTarget(for hash: String, at point: NSPoint) -> Int? {
+    guard table.visibleRect.contains(point),
+      let source = displayedItems.firstIndex(where: { $0.hash == hash }) else { return nil }
+    let slot = Self.insertionSlot(y: point.y, rows: displayedItems.indices.map { table.rect(ofRow: $0) })
+    return slot > source ? slot - 1 : slot
+  }
+
+  private func previewMove(_ hash: String, to target: Int) {
+    guard let source = displayedItems.firstIndex(where: { $0.hash == hash }), source != target else { return }
+    displayedItems.insert(displayedItems.remove(at: source), at: target)
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
+      table.beginUpdates()
+      table.moveRow(at: source, to: target)
+      table.endUpdates()
+    }
+    if source == 0 || target == 0 {
+      let first = displayedItems.first?.hash
+      for cell in visibleCells.allObjects {
+        cell.updatePosition?(cell.itemHash == first)
+      }
+    }
+  }
+
+  private func finishRowDrag(at point: NSPoint?, restoring: Bool = true) {
+    if let dragMonitor {
+      NSEvent.removeMonitor(dragMonitor)
+      self.dragMonitor = nil
+    }
+    guard let hash = draggingHash else { return }
+    draggingHash = nil
+    if let dragPreview {
+      dragPreview.view.removeFromSuperview()
+      self.dragPreview = nil
+      for cell in visibleCells.allObjects where cell.itemHash == hash { cell.alphaValue = 1 }
+    }
+    let root = panel.contentView as? PasteQueueRoot
+    defer { root?.updatePointer(at: point.map { table.convert($0, to: nil) }) }
+    guard restoring, let state, let original = state.items.firstIndex(where: { $0.hash == hash }) else { return }
+    let target = point.flatMap { dragTarget(for: hash, at: $0) }
+    previewMove(hash, to: target ?? original)
+    if let target, target != original {
+      pendingReorder = hash
+      action("reorder", ["hashes": displayedItems.map(\.hash)])
+    }
+  }
+  static func insertionSlot(y: CGFloat, rows: [NSRect]) -> Int {
+    rows.firstIndex { y < $0.midY } ?? rows.count
+  }
+}
+
+typealias PasteQueueRequest = @convention(c) (UnsafePointer<UInt8>?, Int) -> Void
+@MainActor private var nativePasteQueue: NativePasteQueueWindow?
+
+@_cdecl("vpaste_native_queue_update")
+func vpasteNativeQueueUpdate(_ callback: PasteQueueRequest, _ bytes: UnsafePointer<UInt8>, _ length: Int) {
+  let data = Data(bytes: bytes, count: length)
+  MainActor.assumeIsolated {
+    if let state = try? JSONDecoder().decode(NativePasteQueueSnapshot.self, from: data) {
+      if nativePasteQueue == nil, state.active {
+        nativePasteQueue = NativePasteQueueWindow { request in
+          guard let data = try? JSONSerialization.data(withJSONObject: request) else { return }
+          data.withUnsafeBytes { callback($0.bindMemory(to: UInt8.self).baseAddress, data.count) }
+        }
+      }
+      nativePasteQueue?.apply(state)
+    } else if let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let epoch = (value["epoch"] as? NSNumber)?.uint64Value,
+      let message = value["actionError"] as? String {
+      nativePasteQueue?.showActionError(message, epoch: epoch)
+    }
+  }
+}
+
+@_cdecl("vpaste_native_queue_order")
+func vpasteNativeQueueOrder(_ x: Double, _ y: Double, _ width: Double, _ height: Double) -> Bool {
+  MainActor.assumeIsolated {
+    guard let nativePasteQueue else { return false }
+    nativePasteQueue.order(x: x, y: y, width: width, height: height)
+    return true
+  }
+}
+
+@_cdecl("vpaste_native_queue_confirm_exit")
+func vpasteNativeQueueConfirmExit(_ epoch: UInt64) {
+  MainActor.assumeIsolated { nativePasteQueue?.confirmExit(epoch: epoch) }
+}
+
+@_cdecl("vpaste_native_queue_hide")
+func vpasteNativeQueueHide() {
+  MainActor.assumeIsolated { nativePasteQueue?.hide() }
+}

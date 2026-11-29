@@ -67,6 +67,9 @@ pub struct PasteQueueState {
     pub undo_hash: Option<String>,
     pub undo_expires_at: Option<u64>,
     pub revision: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) activation_epoch: u64,
 }
 
 const QUEUE_RECORD_COLUMNS: &str = "
@@ -707,6 +710,9 @@ pub fn undo_consume() -> Result<bool, String> {
 }
 
 pub fn state() -> Result<PasteQueueState, String> {
+    let revision = REVISION.load(Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    let activation_epoch = activation_epoch();
     let items = ordered_records_with_conn(&db())?
         .into_iter()
         .map(|record| clipboard::materialize_item(record.stored))
@@ -723,11 +729,13 @@ pub fn state() -> Result<PasteQueueState, String> {
             .clone(),
         undo_hash: undo.as_ref().map(|entry| entry.record.stored.hash.clone()),
         undo_expires_at: undo.map(|entry| entry.expires_at),
-        revision: REVISION.load(Ordering::SeqCst),
+        revision,
+        #[cfg(target_os = "macos")]
+        activation_epoch,
     })
 }
 
-fn truncate_queue_preview(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_queue_preview(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
@@ -851,6 +859,10 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
 pub fn emit_state(app: &AppHandle) {
     match state() {
         Ok(state) => {
+            #[cfg(target_os = "macos")]
+            if crate::main_panel_mode::native() {
+                crate::native_panel::queue_window::publish(app, &state);
+            }
             if let Ok(payload) = serde_json::to_value(state) {
                 let _ = app.emit("paste-queue-state-changed", payload);
             }

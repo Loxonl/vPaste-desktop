@@ -187,3 +187,313 @@ final class NativePanelPasteQueueTests: XCTestCase {
     }
   }
 }
+
+@MainActor
+final class NativePasteQueueWindowTests: XCTestCase {
+  func testDragInsertionUsesRowCentersIncludingTheLastSlot() {
+    let rows = [
+      NSRect(x: 0, y: 0, width: 360, height: 64),
+      NSRect(x: 0, y: 64, width: 360, height: 64),
+    ]
+    XCTAssertEqual(NativePasteQueueWindow.insertionSlot(y: 31, rows: rows), 0)
+    XCTAssertEqual(NativePasteQueueWindow.insertionSlot(y: 48, rows: rows), 1)
+    XCTAssertEqual(NativePasteQueueWindow.insertionSlot(y: 100, rows: rows), 2)
+  }
+
+  func testMouseDragPreviewsTwoPositionsAndOnlyCommitsOnValidRelease() throws {
+    _ = NSApplication.shared
+    var committed: [[String]] = []
+    let queue = NativePasteQueueWindow {
+      if let hashes = $0["hashes"] as? [String] { committed.append(hashes) }
+    }
+    defer { queue.hide() }
+    var snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
+      {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"English",
+       "theme":"light","items":[{"hash":"a","kind":"Text","title":"Duplicate"},
+       {"hash":"b","kind":"Text","title":"Duplicate"},{"hash":"c","kind":"Text","title":"Synthetic C"}]}
+      """.utf8))
+    queue.apply(snapshot)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    let root = try XCTUnwrap(queue.window.contentView)
+    root.layoutSubtreeIfNeeded()
+    func preview() -> NSImageView? { root.subviews.compactMap { $0 as? NSImageView }.first }
+    func assertPreviewCleared() {
+      XCTAssertNil(preview())
+      for row in 0..<queue.table.numberOfRows {
+        XCTAssertEqual(queue.table.view(atColumn: 0, row: row, makeIfNecessary: true)?.alphaValue, 1)
+      }
+    }
+    func order() -> [String] {
+      (0..<queue.table.numberOfRows).compactMap {
+        queue.table.view(atColumn: 0, row: $0, makeIfNecessary: true)?
+          .subviews.last?.identifier?.rawValue
+      }
+    }
+    func nextLabels() -> [Int] {
+      (0..<queue.table.numberOfRows).filter {
+        guard let cell = queue.table.view(atColumn: 0, row: $0, makeIfNecessary: true),
+          let button = cell.subviews.dropFirst().first as? NSButton else { return false }
+        return button.accessibilityLabel()?.hasSuffix(", Next") == true
+      }
+    }
+    func finishAnimation() {
+      // Let AppKit finish moving the cells before pressing another grip.
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+    }
+    var eventNumber = 0
+    @discardableResult
+    func mouse(_ type: NSEvent.EventType, row: Int, x: CGFloat = 17) throws -> NSPoint {
+      eventNumber += 1
+      let location = queue.table.convert(NSPoint(x: x, y: queue.table.rect(ofRow: row).midY + 6), to: nil)
+      let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location,
+        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: queue.window.windowNumber, context: nil, eventNumber: eventNumber,
+        clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1))
+      NSApp.sendEvent(event)
+      return root.convert(location, from: nil)
+    }
+
+    try mouse(.mouseMoved, row: 0)
+    XCTAssertEqual(NSCursor.current, .openHand)
+    try mouse(.mouseMoved, row: 0, x: 100)
+    XCTAssertEqual(NSCursor.current, .pointingHand)
+    let original = try XCTUnwrap(queue.table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+    let frame = original.convert(original.bounds, to: root)
+    let down = try mouse(.leftMouseDown, row: 0)
+    XCTAssertNil(preview())
+    XCTAssertEqual(order(), ["a", "b", "c"])
+    let first = try mouse(.leftMouseDragged, row: 1)
+    XCTAssertEqual(NSCursor.current, .closedHand)
+    XCTAssertEqual(order(), ["b", "a", "c"])
+    let ghost = try XCTUnwrap(preview())
+    XCTAssertEqual(ghost.identifier?.rawValue, "a")
+    XCTAssertNotNil(ghost.image)
+    XCTAssertGreaterThan(ghost.alphaValue, 0)
+    XCTAssertLessThan(ghost.alphaValue, 1)
+    XCTAssertNil(ghost.hitTest(first))
+    XCTAssertEqual(original.alphaValue, 0)
+    XCTAssertEqual(ghost.frame.minX, frame.minX + first.x - down.x, accuracy: 0.5)
+    XCTAssertEqual(ghost.frame.minY, frame.minY + first.y - down.y, accuracy: 0.5)
+    let second = try mouse(.leftMouseDragged, row: 2, x: 52)
+    XCTAssertTrue(preview() === ghost)
+    XCTAssertEqual(ghost.frame.minX, frame.minX + second.x - down.x, accuracy: 0.5)
+    XCTAssertEqual(ghost.frame.minY, frame.minY + second.y - down.y, accuracy: 0.5)
+    XCTAssertEqual(order(), ["b", "c", "a"])
+    XCTAssertEqual(nextLabels(), [0])
+    XCTAssertTrue(committed.isEmpty)
+    try mouse(.leftMouseUp, row: 2, x: -30)
+    assertPreviewCleared()
+    XCTAssertEqual(order(), ["a", "b", "c"])
+    XCTAssertTrue(committed.isEmpty)
+    finishAnimation()
+
+    try mouse(.leftMouseDown, row: 0)
+    try mouse(.leftMouseDragged, row: 2)
+    let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: queue.window.windowNumber,
+      context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+      isARepeat: false, keyCode: 53))
+    NSApp.sendEvent(escape)
+    assertPreviewCleared()
+    try mouse(.leftMouseUp, row: 2)
+    XCTAssertEqual(order(), ["a", "b", "c"])
+    XCTAssertTrue(committed.isEmpty)
+    finishAnimation()
+
+    try mouse(.leftMouseDown, row: 0)
+    try mouse(.leftMouseDragged, row: 2)
+    snapshot.revision += 1
+    queue.apply(snapshot)
+    XCTAssertEqual(order(), ["b", "c", "a"])
+    try mouse(.leftMouseUp, row: 2)
+    assertPreviewCleared()
+    XCTAssertEqual(committed, [["b", "c", "a"]])
+    snapshot.items.append(snapshot.items.removeFirst())
+    snapshot.revision += 1
+    queue.apply(snapshot)
+    XCTAssertEqual(order(), ["b", "c", "a"])
+    finishAnimation()
+
+    try mouse(.leftMouseDown, row: 0)
+    try mouse(.leftMouseDragged, row: 2)
+    XCTAssertEqual(order(), ["c", "a", "b"])
+    snapshot.items.removeLast()
+    snapshot.revision += 1
+    queue.apply(snapshot)
+    try mouse(.leftMouseUp, row: 1)
+    XCTAssertEqual(order(), ["b", "c"])
+    XCTAssertEqual(committed.count, 1)
+    finishAnimation()
+
+    try mouse(.leftMouseDown, row: 0)
+    try mouse(.leftMouseDragged, row: 1)
+    XCTAssertNotNil(preview())
+    queue.hide()
+    assertPreviewCleared()
+    XCTAssertEqual(order(), ["b", "c"])
+    XCTAssertEqual(committed.count, 1)
+  }
+
+  func testHoverAddsFeedbackOnlyToTheRemoveButtonInANonKeyQueue() throws {
+    _ = NSApplication.shared
+    let queue = NativePasteQueueWindow { _ in }
+    defer { queue.hide() }
+    let snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
+      {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"English",
+       "theme":"light","items":[{"hash":"a","kind":"Text","title":"Synthetic A"},
+       {"hash":"b","kind":"Text","title":"Synthetic B"}]}
+      """.utf8))
+    queue.apply(snapshot)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    queue.window.contentView?.layoutSubtreeIfNeeded()
+    XCTAssertFalse(queue.window.isKeyWindow)
+    let cell = try XCTUnwrap(queue.table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+    let controls = cell.subviews.compactMap { $0 as? NSButton }
+    XCTAssertEqual(controls.count, 3)
+    cell.layoutSubtreeIfNeeded()
+    let grip = try XCTUnwrap(controls.first)
+    let paste = try XCTUnwrap(controls.dropFirst().first)
+    let remove = try XCTUnwrap(controls.last)
+    func drawing(_ view: NSView) throws -> Data {
+      let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+      view.cacheDisplay(in: view.bounds, to: bitmap)
+      return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+    func move(_ point: NSPoint) throws {
+      let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point,
+        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: queue.window.windowNumber,
+        context: nil, eventNumber: 141, clickCount: 0, pressure: 0))
+      NSApp.sendEvent(event)
+    }
+    let neighbor = try XCTUnwrap(queue.table.view(atColumn: 0, row: 1, makeIfNecessary: true))
+    let inactiveRow = try drawing(cell)
+    let inactiveNeighbor = try drawing(neighbor)
+    let inactiveRemove = try drawing(remove)
+    try move(paste.convert(NSPoint(x: 1, y: paste.bounds.midY), to: nil))
+    XCTAssertEqual(NSCursor.current, .pointingHand)
+    let hoveredRow = try drawing(cell)
+    XCTAssertNotEqual(hoveredRow, inactiveRow)
+    XCTAssertEqual(try drawing(neighbor), inactiveNeighbor)
+    XCTAssertNotEqual(try drawing(remove), inactiveRemove)
+    try move(grip.convert(NSPoint(x: grip.bounds.maxX - 1, y: grip.bounds.midY), to: nil))
+    XCTAssertEqual(NSCursor.current, .openHand)
+    XCTAssertEqual(try drawing(cell), hoveredRow)
+    let revealedRemove = try drawing(remove)
+    let hoveredPaste = try drawing(paste)
+    let hoveredGrip = try drawing(grip)
+    try move(remove.convert(NSPoint(x: 1, y: remove.bounds.midY), to: nil))
+    XCTAssertEqual(NSCursor.current, .pointingHand)
+    XCTAssertNotEqual(try drawing(remove), revealedRemove)
+    XCTAssertEqual(try drawing(paste), hoveredPaste)
+    XCTAssertEqual(try drawing(grip), hoveredGrip)
+    try move(grip.convert(NSPoint(x: grip.bounds.maxX - 1, y: grip.bounds.midY), to: nil))
+    XCTAssertEqual(NSCursor.current, .openHand)
+    XCTAssertEqual(try drawing(cell), hoveredRow)
+    try move(neighbor.convert(NSPoint(x: 100, y: neighbor.bounds.midY), to: nil))
+    XCTAssertEqual(try drawing(cell), inactiveRow)
+    XCTAssertNotEqual(try drawing(neighbor), inactiveNeighbor)
+    try move(NSPoint(x: 3, y: 3))
+    XCTAssertEqual(NSCursor.current, .arrow)
+    XCTAssertEqual(try drawing(neighbor), inactiveNeighbor)
+    XCTAssertEqual(try drawing(remove), inactiveRemove)
+    remove.isEnabled = false
+    let disabledRemove = try drawing(remove)
+    try move(remove.convert(NSPoint(x: remove.bounds.midX, y: remove.bounds.midY), to: nil))
+    XCTAssertEqual(NSCursor.current, .arrow)
+    XCTAssertEqual(try drawing(remove), disabledRemove)
+  }
+
+  func testConfirmationClipsOnlyTheQueueHostAndTracksTheSurfaceLayout() throws {
+    _ = NSApplication.shared
+    let queue = NativePasteQueueWindow { _ in }
+    defer { queue.hide() }
+    let snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
+      {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"English",
+       "theme":"light","items":[]}
+      """.utf8))
+    queue.apply(snapshot)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    let root = try XCTUnwrap(queue.window.contentView)
+    let surface = try XCTUnwrap(root.subviews.first)
+    let frame = try XCTUnwrap(root.superview)
+    root.layoutSubtreeIfNeeded()
+    queue.confirmExit(epoch: snapshot.epoch)
+    let sheet = try XCTUnwrap(queue.window.attachedSheet)
+    let mask = try XCTUnwrap(frame.layer?.mask)
+    XCTAssertEqual(mask.frame, surface.convert(surface.bounds, to: frame))
+    XCTAssertEqual(mask.cornerRadius, surface.layer?.cornerRadius)
+    XCTAssertFalse(sheet.contentView?.superview?.layer?.mask === mask)
+    queue.window.setContentSize(NSSize(width: 410, height: 510))
+    root.layoutSubtreeIfNeeded()
+    XCTAssertEqual(mask.frame, surface.convert(surface.bounds, to: frame))
+    XCTAssertEqual(mask.frame.size, NSSize(width: 390, height: 490))
+    queue.window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+    XCTAssertNil(frame.layer?.mask)
+  }
+
+  func testQueueWindowUsesLiveNativeControlsAndRejectsStaleSnapshots() throws {
+    _ = NSApplication.shared
+    var actions: [[String: Any]] = []
+    let queue = NativePasteQueueWindow { actions.append($0) }
+    defer { queue.hide() }
+    let snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
+      {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"Chinese",
+       "theme":"dark","items":[{"hash":"a","kind":"Text","title":"Synthetic A"}]}
+      """.utf8))
+    queue.apply(snapshot)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    XCTAssertTrue(queue.window.isVisible)
+    XCTAssertFalse(queue.window.canBecomeKey)
+    XCTAssertFalse(queue.window.hasShadow)
+    XCTAssertEqual(queue.table.numberOfRows, 1)
+    XCTAssertEqual(queue.window.appearance?.name, .darkAqua)
+    XCTAssertEqual(queue.window.title, "粘贴队列")
+    let root = try XCTUnwrap(queue.window.contentView)
+    root.layoutSubtreeIfNeeded()
+    func controls(in view: NSView) -> [NSButton] {
+      if let button = view as? NSButton { return [button] }
+      return view.subviews.flatMap(controls(in:))
+    }
+    let exit = try XCTUnwrap(controls(in: root).first { $0.accessibilityLabel() == "退出粘贴队列" })
+    XCTAssertEqual(exit.bounds.size, NSSize(width: 32, height: 32))
+    XCTAssertFalse(exit.isBordered)
+    exit.performClick(nil)
+    XCTAssertEqual(actions.last?["op"] as? String, "close")
+    let surface = try XCTUnwrap(root.subviews.first)
+    let material = try XCTUnwrap(surface.subviews.first)
+    #if VPASTE_LIQUID_GLASS_SDK
+    if #available(macOS 26.0, *) {
+      XCTAssertTrue(material is NSGlassEffectView)
+    } else {
+      XCTAssertTrue(material is NSVisualEffectView)
+    }
+    #else
+    XCTAssertTrue(material is NSVisualEffectView)
+    #endif
+    XCTAssertEqual(surface.frame, NSRect(x: 10, y: 10, width: 340, height: 428))
+    let firstRow = queue.table.convert(queue.table.rect(ofRow: 0), to: root)
+    XCTAssertEqual(root.bounds.size, NSSize(width: 360, height: 448))
+    XCTAssertEqual(firstRow.minX, 11, accuracy: 0.5)
+    XCTAssertEqual(root.bounds.height - firstRow.maxY, 66, accuracy: 0.5)
+    XCTAssertEqual(firstRow.height, 67, accuracy: 0.5)
+    var stale = snapshot
+    stale.revision = 4
+    stale.items = []
+    queue.apply(stale)
+    XCTAssertEqual(queue.table.numberOfRows, 1)
+    let cell = try XCTUnwrap(queue.table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+    let handle = try XCTUnwrap(cell.subviews.first as? NSButton)
+    let remove = try XCTUnwrap(cell.subviews.last as? NSButton)
+    cell.layoutSubtreeIfNeeded()
+    XCTAssertEqual(handle.frame.width, 34)
+    XCTAssertEqual(remove.frame.width, 32)
+    XCTAssertEqual(remove.convert(remove.bounds, to: root).midX, 325, accuracy: 0.5)
+    remove.performClick(nil)
+    XCTAssertEqual(actions.last?["op"] as? String, "remove")
+    XCTAssertEqual(actions.last?["hash"] as? String, "a")
+    XCTAssertEqual(actions.last?["epoch"] as? UInt64, 2)
+    queue.hide()
+    XCTAssertFalse(queue.window.isVisible)
+  }
+}

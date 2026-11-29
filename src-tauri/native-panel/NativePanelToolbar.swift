@@ -37,6 +37,7 @@ final class PanelToolbar: NSView {
   var onRefresh: (() -> Void)?
   var onClose: (() -> Void)?
   var onPasteQueue: (() -> Void)?
+  var onPasteQueuePress: ((Bool) -> Void)?
   var onSettings: (() -> Void)?
   var onDiagnostics: (() -> Void)?
   var onDeveloper: ((String) -> Void)?
@@ -47,7 +48,9 @@ final class PanelToolbar: NSView {
     guard content == nil else { return }
     let view: NSView & PanelToolbarContent
     if #available(macOS 12.0, *) {
-      view = PanelSwiftUIToolbarHost(scale: scale, chinese: chinese, search: search, developerTools: developerTools)
+      let host = PanelSwiftUIToolbarHost(scale: scale, chinese: chinese, search: search, developerTools: developerTools)
+      host.onPasteQueuePress = { [weak self] in self?.onPasteQueuePress?($0) }
+      view = host
       rendererName = "SwiftUI"
     } else {
       let fallback = PanelLegacyToolbar()
@@ -94,6 +97,7 @@ final class PanelToolbar: NSView {
     onRefresh = nil
     onClose = nil
     onPasteQueue = nil
+    onPasteQueuePress = nil
     onSettings = nil
     onDiagnostics = nil
     onDeveloper = nil
@@ -165,6 +169,7 @@ final class PanelToolbarState: ObservableObject {
   var onRefresh: (() -> Void)?
   var onClose: (() -> Void)?
   var onPasteQueue: (() -> Void)?
+  var onPasteQueuePress: ((Bool) -> Void)?
   var onSettings: (() -> Void)?
   var onDiagnostics: (() -> Void)?
   var onDeveloper: ((String) -> Void)?
@@ -258,6 +263,7 @@ final class PanelToolbarState: ObservableObject {
     onRefresh = nil
     onClose = nil
     onPasteQueue = nil
+    onPasteQueuePress = nil
     onSettings = nil
     onDiagnostics = nil
     onDeveloper = nil
@@ -299,6 +305,10 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
   var onRefresh: (() -> Void)? { get { state.onRefresh } set { state.onRefresh = newValue } }
   var onClose: (() -> Void)? { get { state.onClose } set { state.onClose = newValue } }
   var onPasteQueue: (() -> Void)? { get { state.onPasteQueue } set { state.onPasteQueue = newValue } }
+  var onPasteQueuePress: ((Bool) -> Void)? {
+    get { state.onPasteQueuePress }
+    set { state.onPasteQueuePress = newValue }
+  }
   var onSettings: (() -> Void)? { get { state.onSettings } set { state.onSettings = newValue } }
   var onDiagnostics: (() -> Void)? { get { state.onDiagnostics } set { state.onDiagnostics = newValue } }
   var onDeveloper: ((String) -> Void)? { get { state.onDeveloper } set { state.onDeveloper = newValue } }
@@ -399,7 +409,8 @@ struct PanelToolbarView: View {
         }
         icon("list.bullet", state.queueActive
           ? state.local("Close paste queue", "关闭粘贴队列")
-          : state.local("Open paste queue", "开启粘贴队列"), active: state.queueActive) { state.onPasteQueue?() }
+          : state.local("Open paste queue", "开启粘贴队列"), active: state.queueActive,
+          onPress: { state.onPasteQueuePress?($0) }) { state.onPasteQueue?() }
           .position(x: queueX, y: geometry.size.height / 2)
         icon("gearshape", state.local("Settings", "设置")) { state.onSettings?() }
           .position(x: settingsX, y: geometry.size.height / 2)
@@ -407,10 +418,10 @@ struct PanelToolbarView: View {
     }
   }
   private func icon(_ symbol: String, _ label: String, active: Bool = false,
-    systemGlass: Bool = false,
+    systemGlass: Bool = false, onPress: ((Bool) -> Void)? = nil,
     action: @escaping () -> Void) -> some View {
     PanelSwiftUIIcon(symbol: symbol, label: label, scale: state.scale,
-      dark: dark, active: active, systemGlass: systemGlass, action: action)
+      dark: dark, active: active, systemGlass: systemGlass, onPress: onPress, action: action)
   }
 }
 
@@ -432,6 +443,7 @@ private struct PanelSwiftUIIcon: View {
   let dark: Bool
   let active: Bool
   let systemGlass: Bool
+  let onPress: ((Bool) -> Void)?
   let action: () -> Void
   private var symbolSize: CGFloat {
     // SF Symbols have no SVG viewBox padding. Match the visible glyph size of
@@ -457,10 +469,10 @@ private struct PanelSwiftUIIcon: View {
             .buttonBorderShape(.circle)
             .background(PanelButtonCursor().accessibilityHidden(true))
         } else {
-          button.buttonStyle(PanelIconStyle(scale: scale, dark: dark, active: active))
+          button.buttonStyle(PanelIconStyle(scale: scale, dark: dark, active: active, onPress: onPress))
         }
       #else
-        button.buttonStyle(PanelIconStyle(scale: scale, dark: dark, active: active))
+        button.buttonStyle(PanelIconStyle(scale: scale, dark: dark, active: active, onPress: onPress))
       #endif
     }
     .focusable(false)
@@ -474,6 +486,7 @@ private struct PanelIconStyle: ButtonStyle {
   let scale: CGFloat
   let dark: Bool
   let active: Bool
+  let onPress: ((Bool) -> Void)?
   @State private var hovering = false
   @Environment(\.isEnabled) private var isEnabled
   func makeBody(configuration: Configuration) -> some View {
@@ -482,7 +495,14 @@ private struct PanelIconStyle: ButtonStyle {
     let fill = active ? accent.opacity(0.16)
       : Color(PanelStyle.rgb(dark ? (hovering ? 0x2d333c : 0x21262d) : 0xffffff,
         dark ? (hovering ? 0.82 : 0.64) : (hovering ? 0.92 : 0.72)))
-    return configuration.label.foregroundColor(active ? accent : color)
+    let label = Group {
+      if onPress != nil {
+        configuration.label.contentShape(Circle().inset(by: PanelToolbarMaterial.liquidGlass ? 0 : scale / 2))
+      } else {
+        configuration.label
+      }
+    }
+    return label.foregroundColor(active ? accent : color)
       .background(Circle().fill(PanelToolbarMaterial.liquidGlass
         ? (active ? accent.opacity(0.16) : Color.clear) : fill).padding(scale))
       .modifier(PanelToolbarGlass(interactive: isEnabled, enabled: PanelToolbarMaterial.liquidGlass))
@@ -493,6 +513,8 @@ private struct PanelIconStyle: ButtonStyle {
       .opacity(configuration.isPressed ? 0.72 : 1)
       .background(PanelButtonCursor().accessibilityHidden(true))
       .onHover { hovering = isEnabled && $0 }
+      .onChange(of: configuration.isPressed) { onPress?($0) }
+      .onDisappear { onPress?(false) }
   }
 }
 

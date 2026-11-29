@@ -243,6 +243,15 @@ export default function PasteQueue() {
     }, []);
 
     useEffect(() => {
+        if (state.active) return;
+        setMenuOpen(false);
+        setConfirmingClear(false);
+        setExitRequest(null);
+        setDrag(null);
+        setPointerHash(null);
+    }, [state.active]);
+
+    useEffect(() => {
         if (!("__TAURI_INTERNALS__" in window)) return;
         void invoke("set_paste_queue_menu_open", { open: menuOpen })
             .catch(reason => error(`Failed to sync paste queue menu state: ${reason}`));

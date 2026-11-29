@@ -250,6 +250,100 @@ final class NativePanelSearchTests: XCTestCase {
     }
   }
 
+  func testQueueToolbarForwardsEveryToggleWhileTheFirstRequestIsPending() throws {
+    try withPanel { _, search, _ in
+      let content = try XCTUnwrap(search.window?.contentView)
+      let toolbar = try XCTUnwrap(allViews(content).compactMap { $0 as? PanelToolbar }.first)
+      toolbar.onPasteQueue?()
+      toolbar.onPasteQueue?()
+      toolbar.onPasteQueue?()
+      XCTAssertEqual(searchRequests.filter { $0["op"] as? String == "paste-queue-toggle" }.count, 3)
+    }
+  }
+
+  func testQueueMouseReleaseSendsToggleBeforeFocusLossAtTheSamePosition() throws {
+    guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar") }
+    try withPanel(nonAnimatedStartup: true) { controller, search, _ in
+      let main = try XCTUnwrap(search.window)
+      let toolbar = try XCTUnwrap(allViews(try XCTUnwrap(main.contentView)).compactMap { $0 as? PanelToolbar }.first)
+      let point = toolbar.convert(NSPoint(x: toolbar.bounds.width - 78, y: toolbar.bounds.midY), to: nil)
+      let other = NSWindow(contentRect: NSRect(x: 100, y: 500, width: 120, height: 80),
+        styleMask: [.titled], backing: .buffered, defer: false)
+      other.isReleasedWhenClosed = false
+      defer { other.close() }
+      func mouse(_ type: NSEvent.EventType) throws {
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: main.windowNumber, context: nil,
+          eventNumber: 41, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        NSApp.sendEvent(event)
+      }
+      let start = searchRequests.count
+      try mouse(.leftMouseDown)
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+      other.makeKeyAndOrderFront(nil)
+      XCTAssertFalse(main.isKeyWindow)
+      // XCTest may already be inactive, so deliver the same delegate notification explicitly.
+      controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: main))
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+      try mouse(.leftMouseUp)
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+      XCTAssertEqual(searchRequests.dropFirst(start).compactMap { $0["op"] as? String }
+        .filter { $0 == "blur" || $0 == "paste-queue-toggle" }, ["paste-queue-toggle", "blur"])
+    }
+  }
+
+  func testQueueButtonHitsItsVisibleCircleBeyondTheSymbol() throws {
+    guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar") }
+    try withPanel(nonAnimatedStartup: true) { _, search, _ in
+      let main = try XCTUnwrap(search.window)
+      let toolbar = try XCTUnwrap(allViews(try XCTUnwrap(main.contentView)).compactMap { $0 as? PanelToolbar }.first)
+      let center = toolbar.convert(NSPoint(x: toolbar.bounds.width - 78, y: toolbar.bounds.midY), to: nil)
+      let samples: [(String, CGFloat, CGFloat, Int)] = [
+        ("center", 0, 0, 1), ("top", 0, 11, 1), ("bottom", 0, -11, 1),
+        ("left", -11, 0, 1), ("right", 11, 0, 1),
+        ("outside", 16, 0, 0), ("corner outside the circle", 11, 11, 0),
+      ]
+      for (index, sample) in samples.enumerated() {
+        let (name, dx, dy, expected) = sample
+        let start = searchRequests.count
+        let point = NSPoint(x: center.x + dx, y: center.y + dy)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+          let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: main.windowNumber, context: nil,
+            eventNumber: 50 + index, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+          NSApp.sendEvent(event)
+        }
+        XCTAssertEqual(searchRequests.dropFirst(start).filter {
+          $0["op"] as? String == "paste-queue-toggle"
+        }.count, expected, name)
+      }
+    }
+  }
+
+  func testQueueOrdersAboveMainBelowMenuWithoutTakingKeyFocus() throws {
+    try withPanel { _, search, _ in
+      let main = try XCTUnwrap(search.window)
+      let queue = NSPanel(contentRect: main.frame, styleMask: [.borderless, .nonactivatingPanel],
+        backing: .buffered, defer: false)
+      queue.isReleasedWhenClosed = false
+      defer { queue.close() }
+      let key = NSApp.keyWindow
+      let desktopTop = CGFloat(CGDisplayPixelsHigh(CGMainDisplayID()))
+      let x = main.frame.midX - 180
+      let y = desktopTop - main.frame.midY
+      vpasteNativePanelOrderQueue(Unmanaged.passUnretained(queue).toOpaque(), x, y, 360, 448)
+      XCTAssertTrue(queue.isVisible)
+      XCTAssertEqual(queue.frame.origin.x, x)
+      XCTAssertEqual(queue.frame.maxY, desktopTop - y)
+      XCTAssertEqual(queue.frame.size, NSSize(width: 360, height: 448))
+      XCTAssertTrue(queue.frame.intersects(main.frame))
+      XCTAssertGreaterThan(queue.level.rawValue, main.level.rawValue)
+      XCTAssertLessThan(queue.level.rawValue, NSWindow.Level.mainMenu.rawValue)
+      XCTAssertGreaterThan(main.level.rawValue, Int(CGWindowLevelForKey(.dockWindow)))
+      XCTAssertTrue(NSApp.keyWindow === key)
+    }
+  }
+
   func testTextEditorOpenFailureStaysOnTheNativePanel() throws {
     try withPanel { controller, search, _ in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
@@ -443,14 +537,14 @@ final class NativePanelSearchTests: XCTestCase {
   }
 
   private func withPanel(hashes: [String] = ["A"], tab: [String: Any]? = nil, keywords: String = "",
-    _ body: (NativePanelController, NSSearchField, NSTextView) throws -> Void
+    nonAnimatedStartup: Bool = false, _ body: (NativePanelController, NSSearchField, NSTextView) throws -> Void
   ) throws {
     _ = NSApplication.shared
     let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
       {"session":42,"sizePreview":false,"language":"English","theme":"light","scale":1,
        "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
        "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
-       "showCurve":[],"hideCurve":[]}
+       "showCurve":[],"hideCurve":[],"developerReconfigure":\(nonAnimatedStartup)}
       """.utf8))
     searchRequests = []
     let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in

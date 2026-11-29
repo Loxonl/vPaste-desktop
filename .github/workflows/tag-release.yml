@@ -197,7 +197,7 @@ jobs:
   macos:
     name: Package macOS (${{ matrix.arch }})
     needs: validate
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     environment: release
     strategy:
@@ -218,6 +218,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.validate.outputs.release-version }}
       VPASTE_PUBLIC_UPDATE_FEED: "1"
       VPASTE_UPDATE_CHANNEL: ${{ needs.validate.outputs.channel }}
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Check out tagged source
@@ -255,6 +256,18 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Verify selected macOS SDK
+        shell: bash
+        run: |
+          sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
+          if [[ "$sdk_version" != "26.5" ]]; then
+            echo "Expected macOS SDK 26.5, found $sdk_version ($DEVELOPER_DIR)." >&2
+            exit 1
+          fi
+          echo "Using macOS SDK $sdk_version ($DEVELOPER_DIR)."
+          sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDKROOT=$sdk_path" >> "$GITHUB_ENV"
 
       - name: Import Developer ID certificate
         shell: bash
@@ -368,9 +381,25 @@ jobs:
               exit 1
             fi
           done
-          if [[ "${{ matrix.arch }}" == "universal" ]]; then
-            lipo "$app/Contents/MacOS/vPaste" -verify_arch arm64 x86_64
-          fi
+          binary="$app/Contents/MacOS/vPaste"
+          case "${{ matrix.arch }}" in
+            aarch64) slices=(arm64) ;;
+            x86_64) slices=(x86_64) ;;
+            universal) slices=(arm64 x86_64) ;;
+          esac
+          xcrun lipo "$binary" -verify_arch "${slices[@]}"
+          for slice in "${slices[@]}"; do
+            build_version="$(xcrun vtool -arch "$slice" -show-build "$binary")"
+            printf '%s\n' "$build_version"
+            if ! awk -v minos="$MACOSX_DEPLOYMENT_TARGET" '
+              $1 == "minos" && $2 == minos { min_ok = 1 }
+              $1 == "sdk" && $2 == "26.5" { sdk_ok = 1 }
+              END { exit !(min_ok && sdk_ok) }
+            ' <<< "$build_version"; then
+              echo "Expected $slice to use SDK 26.5 and minos $MACOSX_DEPLOYMENT_TARGET." >&2
+              exit 1
+            fi
+          done
 
           codesign --verify --deep --strict --verbose=2 "$app"
           spctl --assess --type execute --verbose=2 "$app"

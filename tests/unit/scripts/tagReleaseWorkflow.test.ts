@@ -10,6 +10,9 @@ const windowsInstallerScript = readFileSync("installer/windows/vpaste.iss", "utf
 const workflows = [".github/workflows/tag-release.yml", ".github/workflows/tag-build-macos.yml"].map(path => ({
   path,
   contents: readFileSync(path, "utf8"),
+  universalChecks: path === ".github/workflows/tag-release.yml"
+    ? ["universal) slices=(arm64 x86_64) ;;", 'xcrun lipo "$binary" -verify_arch "${slices[@]}"']
+    : ['lipo "$app/Contents/MacOS/vPaste" -verify_arch arm64 x86_64'],
 }));
 
 describe("tag release signing workflow", () => {
@@ -77,18 +80,35 @@ describe("tag release signing workflow", () => {
     expect(contents).not.toContain('xcrun stapler validate "$dmg"');
   });
 
-  it.each(workflows)("adds a download-only universal DMG beside the per-architecture packages in $path", ({ contents }) => {
+  it.each(workflows)("adds a download-only universal DMG beside the per-architecture packages in $path", ({ contents, universalChecks }) => {
     expect(contents).toContain("- target: aarch64-apple-darwin\n            arch: aarch64\n            updater-platform: darwin-aarch64");
     expect(contents).toContain("- target: x86_64-apple-darwin\n            arch: x86_64\n            updater-platform: darwin-x86_64");
     expect(contents).toContain('- target: universal-apple-darwin\n            arch: universal\n            updater-platform: ""');
     expect(contents).toContain("rustup target add aarch64-apple-darwin x86_64-apple-darwin");
     expect(contents).toContain('SKIP_UPDATER="$skip_updater"');
-    expect(contents).toContain('lipo "$app/Contents/MacOS/vPaste" -verify_arch arm64 x86_64');
     const staging = contents.slice(contents.indexOf("- name: Verify and stage macOS packages"));
+    for (const check of universalChecks) {
+      expect(staging).toContain(check);
+    }
     expect(staging.indexOf('cp "$dmg" "$staged_dmg"')).toBeLessThan(staging.indexOf('if [[ -n "$updater_platform" ]]; then\n            staged_updater='));
     expect(staging.indexOf('if [[ -n "$updater_platform" ]]; then\n            staged_updater=')).toBeLessThan(
       staging.indexOf("scripts/generate-updater-manifest.mjs"),
     );
+  });
+
+  it("pins the published macOS SDK before signing and checks each packaged slice", () => {
+    const macos = releaseWorkflow.split("\n  macos:\n")[1].split("\n  upload-release-assets:\n")[0];
+    expect(macos).toContain("runs-on: macos-26");
+    expect(macos).toContain("DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer");
+    expect(macos).toContain('MACOSX_DEPLOYMENT_TARGET: "11.0"');
+    const preflight = macos.indexOf("- name: Verify selected macOS SDK");
+    const signing = macos.indexOf("- name: Import Developer ID certificate");
+    expect(preflight).toBeGreaterThan(-1);
+    expect(signing).toBeGreaterThan(preflight);
+    expect(macos.slice(preflight, signing)).toContain('[[ "$sdk_version" != "26.5" ]]');
+    expect(macos.slice(preflight, signing)).toContain('echo "SDKROOT=$sdk_path" >> "$GITHUB_ENV"');
+    expect(macos).toContain('xcrun vtool -arch "$slice" -show-build "$binary"');
+    expect(macos).toContain('END { exit !(min_ok && sdk_ok) }');
   });
 
   it("keeps the universal DMG out of the updater feed", () => {

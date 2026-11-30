@@ -249,6 +249,8 @@ struct Panel {
     std::shared_ptr<vpaste::winui::MenuOpeningInput> menuInput;
     winrt::Microsoft::UI::Xaml::Controls::Grid header{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Grid shadowReceiver{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Grid dockHost{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Border topBorder{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Viewbox viewport{nullptr};
     winrt::Microsoft::UI::Xaml::Hosting::WindowsXamlManager xamlManager{nullptr};
     winrt::Microsoft::UI::Xaml::Hosting::DesktopWindowXamlSource xamlSource{nullptr};
@@ -791,6 +793,21 @@ winrt::Microsoft::UI::Xaml::Media::Brush CardHeaderBrush(HistoryRowVisual const 
     return TypeBrush(row.visualType.empty() ? row.itemType : row.visualType);
 }
 
+void ApplyWindowBorderPolicy(bool contrast = vpaste::winui::HighContrastEnabled()) {
+    const bool systemBorder = g_panel.tagManagerViewActive || contrast;
+    if (g_panel.window) {
+        // 停靠常规态关闭 Win11 DWM 四边默认灰线并保留系统投影，
+        // 标签管理标准窗口态与高对比度态恢复系统默认窗框；Win10 自动忽略该属性。
+        const COLORREF border = systemBorder ? DWMWA_COLOR_DEFAULT : DWMWA_COLOR_NONE;
+        (void)DwmSetWindowAttribute(g_panel.window, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    }
+    if (g_panel.topBorder) {
+        g_panel.topBorder.Visibility(systemBorder
+            ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+            : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+    }
+}
+
 void ApplyWindowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
     if (!g_panel.windowCanvas) return;
     const bool dark = IsDarkTheme();
@@ -805,6 +822,7 @@ void ApplyWindowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
         (void)DwmSetWindowAttribute(g_panel.window, DWMWA_USE_IMMERSIVE_DARK_MODE,
                                     &darkCaption, sizeof(darkCaption));
     }
+    ApplyWindowBorderPolicy(contrast);
 }
 
 bool ConfigureAcrylicBackdrop(bool enabled) {
@@ -4506,7 +4524,7 @@ void SetTagManagerActive(bool active) {
         g_panel.tagManager->Refresh();
     } else {
         if (!g_panel.tagManagerViewActive) return;
-        g_panel.xamlSource.Content(g_panel.viewport);
+        g_panel.xamlSource.Content(g_panel.dockHost);
         g_panel.tagManagerViewActive = false;
         ApplyActiveLayout();
         if (PanelVisible()) PostMessageW(g_panel.window, kFocusHistory, 0, 0);
@@ -4619,6 +4637,7 @@ void ApplyActiveLayout() {
     // NCCALCSIZE handler preserves its original full client bounds.
     const MARGINS shadow = management ? MARGINS{} : MARGINS{1, 1, 1, 1};
     (void)DwmExtendFrameIntoClientArea(g_panel.window, &shadow);
+    ApplyWindowBorderPolicy();
     ResizeIsland();
     // A display-layout reply may suspend the dock's hidden visibility state.
     // Keep the settings preview mapped without activating it.
@@ -4775,6 +4794,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             // must not rebuild every card, file artwork and auxiliary surface.
             if (g_themeMode == static_cast<std::uint32_t>(wparam) && g_panel.root.RequestedTheme() == theme) return S_OK;
             g_themeMode = static_cast<std::uint32_t>(wparam);
+            if (g_panel.dockHost) g_panel.dockHost.RequestedTheme(theme);
             g_panel.root.RequestedTheme(theme);
             g_panel.viewport.RequestedTheme(theme);
             const auto effectiveTheme = EffectivePanelTheme(theme);
@@ -5114,6 +5134,17 @@ HRESULT CreatePanel() noexcept {
         g_panel.viewport = Viewbox();
         g_panel.viewport.Stretch(Stretch::Uniform);
         g_panel.viewport.Child(root);
+        // 顶边 1 DIP 主题分隔线放在未缩放外层宿主中，避免随面板缩放发虚，且不改变 root 子索引与 header 高度。
+        g_panel.topBorder = Markup::XamlReader::Load(LR"(<Border
+            xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+            Height="1"
+            VerticalAlignment="Top"
+            HorizontalAlignment="Stretch"
+            Background="{ThemeResource SurfaceStrokeColorDefaultBrush}"
+            IsHitTestVisible="False"/>)").as<Border>();
+        g_panel.dockHost = Grid();
+        g_panel.dockHost.Children().Append(g_panel.viewport);
+        g_panel.dockHost.Children().Append(g_panel.topBorder);
         root.Loaded([](auto const &, auto const &) noexcept {
             try {
                 // Switching a management view unloads history. Focus is valid only
@@ -5871,7 +5902,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.reader->SetAppearance(g_english, root.RequestedTheme());
         phase = "attach panel controls";
         root.Children().Append(g_panel.shadowReceiver);
-        g_panel.xamlSource.Content(g_panel.viewport);
+        g_panel.xamlSource.Content(g_panel.dockHost);
         const auto initialScale = GetDpiForWindow(g_panel.window) / 96.0;
         g_dockedLayout = {0, 0, static_cast<int>(std::lround(kWindowWidth * initialScale)),
             static_cast<int>(std::lround(kPanelHeight * initialScale)), initialScale, 1};
@@ -6019,6 +6050,8 @@ void RunUiThread() noexcept {
     g_panel.queueOpen = nullptr;
     g_panel.settings = nullptr;
     g_panel.more = nullptr;
+    g_panel.topBorder = nullptr;
+    g_panel.dockHost = nullptr;
     g_panel.viewport = nullptr;
     g_panel.header = nullptr;
     g_panel.shadowReceiver = nullptr;
@@ -8354,7 +8387,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 winrt::Microsoft::UI::Xaml::Controls::Border fixture;
                 g_panel.xamlSource.Content(fixture); ResizeIsland();
                 co_await vpaste::winui::TestFilterEditorControls(fixture, currentStage);
-                g_panel.xamlSource.Content(g_panel.viewport); ResizeIsland();
+                g_panel.xamlSource.Content(g_panel.dockHost); ResizeIsland();
                 co_await NextNativeFrame();
             }
             currentStage = 88;
@@ -8676,7 +8709,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 rejected.Refresh();
                 winrt::check_hresult(attempts == 2 && name.IsEnabled() && add.IsEnabled() &&
                     name.Text() == L"Keep this draft" && tagRoot.Children().GetAt(3).as<InfoBar>().IsOpen() ? S_OK : E_FAIL);
-                g_panel.xamlSource.Content(g_panel.viewport); ResizeIsland();
+                g_panel.xamlSource.Content(g_panel.dockHost); ResizeIsland();
                 co_await NextNativeFrame();
 
                 currentStage = 115;
@@ -9123,7 +9156,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                             .Content().as<Controls::StackPanel>().Children().Size() == 100 ? S_OK : E_FAIL);
                     }
                     queue.Deactivate();
-                    g_panel.xamlSource.Content(g_panel.viewport); ResizeIsland();
+                    g_panel.xamlSource.Content(g_panel.dockHost); ResizeIsland();
                 }
                 for (int frame = 0; frame < 3; ++frame) co_await NextNativeFrame();
                 winrt::check_hresult(!released.get() ? S_OK : E_FAIL);
@@ -11534,6 +11567,48 @@ winrt::fire_and_forget RunNativeShellRegression(
         winrt::check_hresult((GetWindowLongPtrW(g_panel.window, GWL_STYLE) & WS_THICKFRAME) &&
             outer.right - outer.left == client.right && outer.bottom - outer.top == client.bottom &&
             g_panel.header.Shadow() && g_panel.searchButton.Shadow() && !g_panel.rows[0].tagChip.IsHitTestVisible() ? S_OK : E_FAIL);
+        {
+            // 校验停靠态去 DWM 四边灰线 + 未缩放顶边 1 DIP 主题分隔线，以及标签管理态与高对比度态恢复系统边框。
+            const bool contrast = vpaste::winui::HighContrastEnabled();
+            winrt::check_hresult(g_panel.xamlSource.Content() == g_panel.dockHost &&
+                g_panel.dockHost.Children().Size() == 2 &&
+                g_panel.dockHost.Children().GetAt(0) == g_panel.viewport &&
+                g_panel.dockHost.Children().GetAt(1) == g_panel.topBorder &&
+                g_panel.topBorder.Height() == 1 &&
+                !g_panel.topBorder.IsHitTestVisible() &&
+                g_panel.topBorder.Background() != nullptr &&
+                g_panel.topBorder.Visibility() == (contrast ? Visibility::Collapsed : Visibility::Visible) &&
+                g_panel.root.Children().GetAt(0) == g_panel.header &&
+                g_panel.header.Height() == kHeaderHeight ? S_OK : E_FAIL);
+            COLORREF borderColor = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(g_panel.window, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor)))) {
+                const COLORREF expectedDockBorder = contrast ? DWMWA_COLOR_DEFAULT : DWMWA_COLOR_NONE;
+                winrt::check_hresult(borderColor == expectedDockBorder ? S_OK : E_FAIL);
+            }
+            ApplyWindowBorderPolicy(true);
+            winrt::check_hresult(g_panel.topBorder.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+            if (SUCCEEDED(DwmGetWindowAttribute(g_panel.window, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor)))) {
+                winrt::check_hresult(borderColor == DWMWA_COLOR_DEFAULT ? S_OK : E_FAIL);
+            }
+            ApplyWindowBorderPolicy(contrast);
+            winrt::check_hresult(g_panel.topBorder.Visibility() == (contrast ? Visibility::Collapsed : Visibility::Visible) ? S_OK : E_FAIL);
+
+            SetTagManagerActive(true);
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_panel.topBorder.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+            if (SUCCEEDED(DwmGetWindowAttribute(g_panel.window, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor)))) {
+                winrt::check_hresult(borderColor == DWMWA_COLOR_DEFAULT ? S_OK : E_FAIL);
+            }
+
+            SetTagManagerActive(false);
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_panel.xamlSource.Content() == g_panel.dockHost &&
+                g_panel.topBorder.Visibility() == (contrast ? Visibility::Collapsed : Visibility::Visible) ? S_OK : E_FAIL);
+            if (SUCCEEDED(DwmGetWindowAttribute(g_panel.window, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor)))) {
+                const COLORREF expectedRestoredBorder = contrast ? DWMWA_COLOR_DEFAULT : DWMWA_COLOR_NONE;
+                winrt::check_hresult(borderColor == expectedRestoredBorder ? S_OK : E_FAIL);
+            }
+        }
         stage = 6;
         if (vpaste::winui::NativeAnimationsEnabled()) {
             SetVisible(false);
@@ -12723,7 +12798,7 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
             Border queueHost; queueHost.Padding(vpaste::winui::UniformThickness(12));
             g_panel.xamlSource.Content(queueHost); ResizeIsland();
             co_await TestBatch2QueueControls(queueHost, failures);
-            g_panel.xamlSource.Content(g_panel.viewport); ResizeIsland();
+            g_panel.xamlSource.Content(g_panel.dockHost); ResizeIsland();
             co_await NextNativeFrame();
         }
 

@@ -43,4 +43,18 @@ describe("WinUI window material ownership", () => {
         const cleanup = panel.slice(panel.indexOf("// Release UI objects on their STA"), panel.indexOf("g_panel.search = nullptr"));
         expect(cleanup.includes(".SystemBackdrop(")).toBe(false);
     });
+
+    it("suppresses the docked Win11 DWM border while keeping an unscaled 1 DIP top stroke and system borders for tag manager/high contrast", () => {
+        const panel = nativeFile("WinUiPanel.cpp");
+        expect(panel).toContain("void ApplyWindowBorderPolicy(");
+        expect(panel).toContain("DWMWA_BORDER_COLOR");
+        expect(panel).toContain("DWMWA_COLOR_NONE");
+        expect(panel).toContain("DWMWA_COLOR_DEFAULT");
+        expect(panel).toContain("SurfaceStrokeColorDefaultBrush");
+        expect(panel).toContain("g_panel.dockHost.Children().Append(g_panel.viewport);");
+        expect(panel).toContain("g_panel.dockHost.Children().Append(g_panel.topBorder);");
+        expect(panel).toContain("g_panel.xamlSource.Content(g_panel.dockHost);");
+        expect(panel).toContain("g_panel.topBorder = nullptr;");
+        expect(panel).toContain("g_panel.dockHost = nullptr;");
+    });
 });

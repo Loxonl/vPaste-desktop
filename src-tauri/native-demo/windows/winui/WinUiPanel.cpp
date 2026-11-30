@@ -3143,8 +3143,24 @@ void ApplyResponse(const std::string &bytes) {
                 const auto generation = static_cast<std::uint64_t>(data.GetNamedNumber(L"generation"));
                 const auto error = data.GetNamedString(L"error", L"");
                 if (!error.empty()) {
-                    ShowFeedback(error == L"editor.missing" ? Text(L"找不到原剪贴记录。",
-                        L"The original clipboard record is no longer available.") : failure, true);
+                    // 按具体错误码映射准确反馈，避免把超限或不支持编辑的原因吞成泛化重试提示。
+                    winrt::hstring message = failure;
+                    if (error == L"editor.missing") {
+                        message = Text(L"找不到原剪贴记录。",
+                            L"The original clipboard record is no longer available.");
+                    } else if (error == L"editor.tooLarge") {
+                        message = Text(L"内容超过可保存的大小。",
+                            L"The content exceeds the supported size.");
+                    } else if (error == L"editor.unsupported") {
+                        message = Text(L"该条目不支持文字编辑。",
+                            L"This item does not support text editing.");
+                    } else if (error == L"editor.richUnavailable") {
+                        message = Text(L"富文本读取不完整，无法编辑。原记录未修改。",
+                            L"Rich text could not be fully loaded for editing. The original record is unchanged.");
+                    } else {
+                        message = error;
+                    }
+                    ShowFeedback(message, true);
                     (void)SendDocumentRequest(L"nativeEditorClose", generation, {});
                     return;
                 }
@@ -3173,8 +3189,14 @@ void ApplyResponse(const std::string &bytes) {
         if (operation == L"edit") {
             if (id != g_textEditorOpenRequest) return;
             g_textEditorOpenRequest = 0;
-            // The native open message precedes the acknowledgement. The rich editor owns its focus.
-            g_textEditorRequestedCard.reset();
+            // 原生编辑器会先于 edit 响应消费 g_textEditorRequestedCard；
+            // 若此处仍保留请求目标且 edit 成功，说明后端打开了富文本 WebView 编辑器，需保留归位记录。
+            auto requested = std::exchange(g_textEditorRequestedCard, std::nullopt);
+            if (!response.HasKey(L"error") && !g_panel.textEditor && requested) {
+                g_textEditorOrigin = std::move(requested);
+                g_textEditorRefreshAfterSave = false;
+                g_textEditorReturnAfterQuery.reset();
+            }
         }
         if (operation == L"nativeEditorClosed") {
             const auto generation = static_cast<std::uint64_t>(response.GetNamedObject(L"data").GetNamedNumber(L"generation"));
@@ -3227,8 +3249,23 @@ void ApplyResponse(const std::string &bytes) {
             return;
         }
         if (operation == L"editorClosed") {
-            // Restore this editing context rather than applying fresh-show resets.
+            // 富文本 WebView 编辑器关闭后，与原生纯文本编辑器保持一致：恢复可见并精确定位回原记录或保存后的新 hash。
+            auto origin = std::exchange(g_textEditorOrigin, std::nullopt);
+            const bool refreshAfterSave = std::exchange(g_textEditorRefreshAfterSave, false);
+            std::wstring returnedHash;
+            if (response.HasKey(L"data") && response.GetNamedValue(L"data").ValueType() == JsonValueType::Object) {
+                returnedHash = std::wstring(response.GetNamedObject(L"data").GetNamedString(L"hash", L""));
+            }
+            if (!returnedHash.empty()) {
+                if (origin) origin->hash = returnedHash;
+                else if (const auto card = FindCard(returnedHash)) origin = CardTarget{returnedHash, card->recordId};
+            }
             SetVisible(true, false);
+            if (origin && !g_queueSelectionMode) {
+                if (SelectEditorOrigin(*origin)) ApplyRowTheme();
+                if (refreshAfterSave || !HistoryRowsCurrent())
+                    g_textEditorReturnAfterQuery = TextEditorReturn{*origin, CurrentHistoryQuery(), g_selectedHash};
+            }
             PostMessageW(g_panel.window, kFocusHistory, 0, 0);
             return;
         }
@@ -6130,6 +6167,10 @@ extern "C" __declspec(dllexport) std::uintptr_t vpaste_winui_window_handle() noe
 
 extern "C" __declspec(dllexport) std::uintptr_t vpaste_winui_reader_handle() noexcept {
     return vpaste::winui::ReaderWindowHandle();
+}
+
+extern "C" __declspec(dllexport) std::uintptr_t vpaste_winui_queue_handle() noexcept {
+    return vpaste::winui::QueueWindow::PublishedHandle();
 }
 
 extern "C" __declspec(dllexport) int32_t vpaste_winui_focus_history() noexcept {
@@ -11023,6 +11064,16 @@ winrt::fire_and_forget RunNativeShellRegression(
                     const auto request = JsonObject::Parse(winrt::to_hstring(bytes));
                     return request.GetNamedString(L"op") == L"nativeEditorClose" && request.GetNamedString(L"argument") == L"90";
                 }) ? S_OK : E_FAIL);
+            // 3201: 非 editor.missing 的加载错误需透出精准文案，而非被吞成泛化重试提示。
+            stage = 3201;
+            ApplyResponse(R"({"op":"nativeEditorOpen","data":{"generation":901,"kind":"editor","error":"editor.tooLarge",
+                "rect":{"x":80,"y":80,"width":420,"height":350},"durationMs":0,"easing":[0,0,1,1]}})");
+            winrt::check_hresult(!g_panel.textEditor && g_panel.feedback.IsOpen() &&
+                g_panel.feedback.Message() == L"The content exceeds the supported size." ? S_OK : E_FAIL);
+            ApplyResponse(R"({"op":"nativeEditorOpen","data":{"generation":902,"kind":"editor","error":"editor.unsupported",
+                "rect":{"x":80,"y":80,"width":420,"height":350},"durationMs":0,"easing":[0,0,1,1]}})");
+            winrt::check_hresult(!g_panel.textEditor && g_panel.feedback.IsOpen() &&
+                g_panel.feedback.Message() == L"This item does not support text editing." ? S_OK : E_FAIL);
             stage = 324;
             RequestHistory();
             auto rows = JsonObject::Parse(LR"({"op":"query","data":{"items":[
@@ -11089,6 +11140,36 @@ winrt::fire_and_forget RunNativeShellRegression(
                 winrt::check_hresult(!g_panel.textEditor && g_selectedHash == expected &&
                     g_panel.history.SelectedIndex() == (moveSelection ? 2 : 1) ? S_OK : E_FAIL);
             }
+            // 3291: 富文本 WebView 编辑器回退（无 nativeEditorOpen）保存与取消关闭后均应回焦到原记录或保存后的新 hash。
+            stage = 3291;
+            SetSearchText(L""); RequestHistory();
+            refresh(JsonArray::Parse(LR"([
+                {"id":50,"hash":"rich-a","itemType":"Text","isRichText":true},
+                {"id":51,"hash":"rich-b","itemType":"Text","isRichText":true}])"));
+            const auto richEdit = SendRequest(L"edit", L"rich-a");
+            winrt::check_hresult(richEdit ? S_OK : E_FAIL);
+            ack.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(richEdit)));
+            ApplyResponse(winrt::to_string(ack.Stringify()));
+            g_panel.history.SelectedIndex(1);
+            ApplyResponse(R"({"op":"clipboardItemEdited","data":{"previousHash":"rich-a","hash":"rich-a-saved"}})");
+            ApplyResponse(R"({"op":"editorClosed","data":{"hash":"rich-a-saved"}})");
+            winrt::check_hresult(!g_panel.textEditor && g_selectedHash == L"rich-a-saved" &&
+                g_panel.history.SelectedIndex() == 0 ? S_OK : E_FAIL);
+            const auto richCancel = SendRequest(L"edit", L"rich-b");
+            winrt::check_hresult(richCancel ? S_OK : E_FAIL);
+            ack.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(richCancel)));
+            ApplyResponse(winrt::to_string(ack.Stringify()));
+            g_panel.history.SelectedIndex(0);
+            ApplyResponse(R"({"op":"editorClosed","data":{"hash":"rich-b"}})");
+            winrt::check_hresult(!g_panel.textEditor && g_selectedHash == L"rich-b" &&
+                g_panel.history.SelectedIndex() == 1 ? S_OK : E_FAIL);
+            // 3292: 粘贴队列窗口创建后，导出句柄 vpaste_winui_queue_handle() 应与队列 HWND 一致。
+            stage = 3292;
+            SetQueueViewActive(true);
+            winrt::check_hresult(g_panel.queueWindow &&
+                vpaste_winui_queue_handle() == reinterpret_cast<std::uintptr_t>(g_panel.queueWindow->Handle())
+                ? S_OK : E_FAIL);
+            SetQueueViewActive(false);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_QUEUE_FEEDBACK_CHECK", nullptr, 0)) {

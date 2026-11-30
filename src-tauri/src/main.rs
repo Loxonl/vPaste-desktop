@@ -4051,7 +4051,7 @@ fn cursor_inside_window(window: &tauri::WebviewWindow) -> bool {
 
 fn cursor_inside_app_windows(app: &tauri::AppHandle) -> bool {
     #[cfg(all(target_os = "windows", feature = "winui"))]
-    if winui_panel::preview::reader_cursor_inside() {
+    if winui_panel::preview::reader_cursor_inside() || winui_panel::preview::queue_cursor_inside() {
         return true;
     }
     #[cfg(all(target_os = "windows", feature = "winui"))]
@@ -4616,6 +4616,10 @@ fn cursor_focus_region(app: &tauri::AppHandle) -> Option<preview_focus::FocusTar
             })
         }
     {
+        return None;
+    }
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    if winui_panel::preview::queue_cursor_inside() {
         return None;
     }
     #[cfg(all(target_os = "windows", feature = "winui"))]
@@ -7433,10 +7437,19 @@ async fn save_clipboard_text(
         .unwrap()
         .as_ref()
         .map(|target| target.hash.clone());
-    #[cfg(target_os = "macos")]
-    let native_target = previous_hash.clone().filter(|_| main_panel_mode::native());
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "winui")))]
+    let native_target = previous_hash.clone().filter(|_| {
+        #[cfg(target_os = "macos")]
+        {
+            main_panel_mode::native()
+        }
+        #[cfg(all(target_os = "windows", feature = "winui"))]
+        {
+            main_panel_mode::winui()
+        }
+    });
     let item = save_clipboard_text_for_hash(app, previous_hash, update).await?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "windows", feature = "winui")))]
     if let Some(hash) = native_target {
         if let Some(target) = TEXT_EDITOR_TARGET
             .lock()
@@ -7477,7 +7490,7 @@ fn hide_text_editor_window(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(all(target_os = "windows", feature = "winui"))]
     if main_panel_mode::winui() {
         begin_preview_focus_handoff();
-        return winui_panel::restore_after_editor();
+        return winui_panel::restore_after_editor(_target.map(|target| target.hash));
     }
     #[cfg(target_os = "macos")]
     if main_panel_mode::native() {

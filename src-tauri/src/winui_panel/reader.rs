@@ -12,8 +12,9 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NATIVE: AtomicU64 = AtomicU64::new(0);
 static FOCUS_MAIN: AtomicU64 = AtomicU64::new(0);
 
-fn native_body(item_type: &str, rich_html: &str, text_bytes: usize) -> bool {
+fn native_body(item_type: &str, rich_html: &str, has_rich_format: bool, text_bytes: usize) -> bool {
     matches!(item_type, "Text" | "TextFile" | "Image" | "Color" | "File")
+        && !has_rich_format
         && rich_html.trim().is_empty()
         && (item_type != "Text" || text_bytes <= 2 * 1024 * 1024)
 }
@@ -32,17 +33,23 @@ pub(super) fn geometry(size: crate::PreviewWindowSize, area: crate::ScreenBounds
     })
 }
 
-pub(super) fn prepare(hash: &str, area: crate::ScreenBounds) -> Result<Option<Value>, String> {
-    let card = crate::clipboard::history_card_payload(hash, false)?;
-    let item = card.item;
-    let rich_html = card
-        .rich_render
+pub(super) fn prepare(
+    hash: &str,
+    area: crate::ScreenBounds,
+    mode: crate::PreviewMode,
+) -> Result<Option<Value>, String> {
+    // 使用与共享预览一致的预算与富文本标记：256 KiB–1 MiB 的富文本与超限富文本
+    // 都应交回共享 WebView 阅读器，避免原生纯文本阅读器静默丢失富文本渲染或格式不可用提示。
+    let (item, rich_render, has_rich_format) =
+        crate::clipboard::history_preview_payload(hash, mode)?;
+    let rich_html = rich_render
         .as_ref()
         .map_or("", |render| render.html.as_str());
     let item_type = item.item_type.to_string();
     if !native_body(
         &item_type,
         rich_html,
+        has_rich_format,
         item.content.len().max(item.text_content.len()),
     ) {
         return Ok(None);
@@ -367,7 +374,9 @@ mod tests {
             hash
         };
         let plain = store("Text", "Native text / 原生文本");
-        let body = prepare(&plain, area).unwrap().unwrap();
+        let body = prepare(&plain, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(body["kind"], "text");
         assert_eq!(body["text"], "Native text / 原生文本");
         assert_eq!(body["durationMs"], 240.0);
@@ -376,7 +385,9 @@ mod tests {
             "Text",
             &"a".repeat(crate::clipboard_budget::TEXT_PREVIEW_BYTES + 100),
         );
-        let raw_body = prepare(&raw_text, area).unwrap().unwrap();
+        let raw_body = prepare(&raw_text, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(raw_body["truncated"], true);
         assert!(
             raw_body["text"].as_str().unwrap().len() <= crate::clipboard_budget::TEXT_PREVIEW_BYTES
@@ -384,14 +395,18 @@ mod tests {
         let large_path = directory.path().join("bounded-text.txt");
         std::fs::write(&large_path, "较长的文本\n".repeat(200_000)).unwrap();
         let large = store("TextFile", large_path.to_str().unwrap());
-        let bounded = prepare(&large, area).unwrap().unwrap();
+        let bounded = prepare(&large, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(bounded["kind"], "text");
         assert_eq!(bounded["truncated"], true);
         assert!(
             bounded["text"].as_str().unwrap().len() <= crate::clipboard_budget::TEXT_PREVIEW_BYTES
         );
         let file = store("File", &json!([large_path]).to_string());
-        let file_body = prepare(&file, area).unwrap().unwrap();
+        let file_body = prepare(&file, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(file_body["caption"], "bounded-text.txt");
         assert_eq!(file_body["kind"], "text");
         let picture_path = directory.path().join("图片 #100%.png");
@@ -401,12 +416,16 @@ mod tests {
         )
         .unwrap();
         let picture = store("File", &json!([picture_path]).to_string());
-        let image = prepare(&picture, area).unwrap().unwrap();
+        let image = prepare(&picture, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(image["kind"], "image");
         assert_eq!(image["caption"], "图片 #100%.png");
         assert!(std::path::Path::new(image["imagePath"].as_str().unwrap()).is_file());
         let multi = store("File", &json!([large_path, picture_path]).to_string());
-        let files = prepare(&multi, area).unwrap().unwrap();
+        let files = prepare(&multi, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(files["kind"], "files");
         assert_eq!(files["count"], 2);
         assert!(files["text"].as_str().unwrap().contains("图片 #100%.png"));
@@ -424,22 +443,35 @@ mod tests {
         let folder_path = directory.path().join("素材文件夹");
         std::fs::create_dir(&folder_path).unwrap();
         let folder = store("File", &json!([folder_path]).to_string());
-        let folder_body = prepare(&folder, area).unwrap().unwrap();
+        let folder_body = prepare(&folder, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(folder_body["file"]["light"]["name"], "yellow-folder");
         assert_eq!(folder_body["caption"], "素材文件夹");
         let missing_path = directory.path().join("missing-video.mp4");
         let missing = store("File", &json!([missing_path]).to_string());
-        let missing_body = prepare(&missing, area).unwrap().unwrap();
+        let missing_body = prepare(&missing, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .unwrap();
         assert_eq!(missing_body["kind"], "files");
         assert_eq!(missing_body["file"]["exists"], false);
         assert_eq!(missing_body["caption"], "missing-video.mp4");
         let pdf_path = directory.path().join("document.pdf");
         std::fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
         let pdf = store("File", &json!([pdf_path]).to_string());
-        assert!(prepare(&pdf, area).unwrap().is_none());
+        assert!(prepare(&pdf, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .is_none());
         let link = store("Link", "https://example.com");
-        assert!(prepare(&link, area).unwrap().is_none());
-        assert!(prepare("missing-native-reader-fixture", area).is_err());
+        assert!(prepare(&link, area, crate::PreviewMode::Manual)
+            .unwrap()
+            .is_none());
+        assert!(prepare(
+            "missing-native-reader-fixture",
+            area,
+            crate::PreviewMode::Manual
+        )
+        .is_err());
     }
 
     #[test]
@@ -477,7 +509,9 @@ mod tests {
                     rusqlite::params![kind, content, hash],
                 )
                 .unwrap();
-            let body = prepare(&hash, area).unwrap().unwrap();
+            let body = prepare(&hash, area, crate::PreviewMode::Manual)
+                .unwrap()
+                .unwrap();
             let (width, height) =
                 image::image_dimensions(body["imagePath"].as_str().unwrap()).unwrap();
             assert_eq!(body["imageWidth"], width);
@@ -489,19 +523,21 @@ mod tests {
     #[test]
     fn ordinary_content_uses_native_controls_without_discarding_rich_or_web_content() {
         for item_type in ["Text", "TextFile", "Image", "Color", "File"] {
-            assert!(native_body(item_type, "", 512), "{item_type}");
+            assert!(native_body(item_type, "", false, 512), "{item_type}");
         }
         for item_type in ["Link", "ImageText", "unknown"] {
-            assert!(!native_body(item_type, "", 512));
+            assert!(!native_body(item_type, "", false, 512));
         }
         assert!(!native_body(
             "Text",
             "<table><tr><td>rich</td></tr></table>",
+            false,
             512
         ));
-        assert!(!native_body("Text", "", 3 * 1024 * 1024));
+        assert!(!native_body("Text", "", true, 512));
+        assert!(!native_body("Text", "", false, 3 * 1024 * 1024));
         // TextFile is read through its existing bounded preview API.
-        assert!(native_body("TextFile", "", 3 * 1024 * 1024));
+        assert!(native_body("TextFile", "", false, 3 * 1024 * 1024));
     }
 
     #[test]
@@ -526,6 +562,63 @@ mod tests {
             assert!(
                 rect["y"].as_f64().unwrap() + rect["height"].as_f64().unwrap()
                     <= (area.y + area.height) * scale + 1.0
+            );
+        }
+    }
+
+    #[test]
+    fn rich_text_exceeding_card_budget_falls_back_to_shared_preview_reader() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let _cleanup = crate::auto_cleanup::pause();
+        let directory = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(directory.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config::default());
+        crate::clipboard::db::init();
+        let area = crate::ScreenBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 778.0,
+            scale_factor: 1.0,
+        };
+        let store_rich = |hash: &str, html_body_bytes: usize, time: u64| {
+            let html = format!(
+                "<table><tr><td>{}</td></tr></table>",
+                "x".repeat(html_body_bytes)
+            );
+            crate::clipboard::insert_test_room_rich_text(
+                hash.to_string(),
+                format!("Plain fallback for {hash}"),
+                html.into_bytes(),
+                "Rich reader fixture",
+                time,
+            );
+            hash.to_string()
+        };
+
+        // 300 KiB 超过卡片 256 KiB 预算，但在 1 MiB 阅读器预算内；必须回退给共享富文本预览。
+        let medium_rich = store_rich("winui-reader-medium-rich", 300 * 1024, 100);
+        for mode in [
+            crate::PreviewMode::Manual,
+            crate::PreviewMode::Selection,
+            crate::PreviewMode::Hover,
+        ] {
+            assert!(
+                prepare(&medium_rich, area, mode).unwrap().is_none(),
+                "300 KiB rich text must fall back to the shared preview reader in mode {mode:?}"
+            );
+        }
+        // 1.2 MiB 超过 1 MiB 阅读器预算，但仍需回退给共享预览展示 richFormatUnavailable 提示。
+        let oversized_rich = store_rich("winui-reader-oversized-rich", 1200 * 1024, 101);
+        for mode in [
+            crate::PreviewMode::Manual,
+            crate::PreviewMode::Selection,
+            crate::PreviewMode::Hover,
+        ] {
+            assert!(
+                prepare(&oversized_rich, area, mode).unwrap().is_none(),
+                "oversized rich text must fall back to the shared preview to show the formatting notice in mode {mode:?}"
             );
         }
     }

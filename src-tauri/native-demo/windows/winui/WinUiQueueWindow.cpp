@@ -3,6 +3,7 @@
 #include "WinUiGeometry.h"
 #include <dwmapi.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <utility>
@@ -15,6 +16,8 @@
 namespace vpaste::winui {
 namespace {
 constexpr wchar_t QueueClass[] = L"VPasteWinUiQueueWindow";
+// 仅保存原生 HWND 原子快照，绝不持有任何静态 WinRT 对象。
+std::atomic<HWND> g_publishedQueueWindow{nullptr};
 
 void UpdateQueueFrame(HWND window) {
     // Keep the rounded DWM shadow; the system frame would otherwise paint an
@@ -34,6 +37,7 @@ QueueWindow::QueueWindow(HWND referenceWindow, winrt::Microsoft::UI::Xaml::Frame
         L"vPaste", WS_POPUP | WS_THICKFRAME | WS_SYSMENU, 0, 0, 360, 448,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
     winrt::check_bool(window != nullptr);
+    g_publishedQueueWindow.store(window, std::memory_order_release);
     try {
         source = winrt::Microsoft::UI::Xaml::Hosting::DesktopWindowXamlSource();
         source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
@@ -60,14 +64,20 @@ QueueWindow::QueueWindow(HWND referenceWindow, winrt::Microsoft::UI::Xaml::Frame
             args.Handled(true); ReleaseCapture(); SendMessageW(handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         });
     } catch (...) {
+        g_publishedQueueWindow.store(nullptr, std::memory_order_release);
         if (source) { source.Close(); source = nullptr; }
         DestroyWindow(window); window = nullptr; throw;
     }
 }
 
 QueueWindow::~QueueWindow() {
+    g_publishedQueueWindow.store(nullptr, std::memory_order_release);
     if (source) { source.Content(nullptr); source.Close(); source = nullptr; }
     if (window) { SetWindowLongPtrW(window, GWLP_USERDATA, 0); DestroyWindow(window); }
+}
+
+std::uintptr_t QueueWindow::PublishedHandle() noexcept {
+    return reinterpret_cast<std::uintptr_t>(g_publishedQueueWindow.load(std::memory_order_acquire));
 }
 
 void QueueWindow::Resize() {

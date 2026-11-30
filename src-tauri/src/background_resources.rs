@@ -221,18 +221,23 @@ impl BackgroundResources {
         }
     }
 
-    #[cfg(all(target_os = "windows", feature = "winui"))]
-    pub(crate) fn reset_links_for_view(&self, epoch: u64) {
-        let mut state = self
-            .0
+    #[cfg(test)]
+    pub(crate) fn test_enqueue_links(&self, items: &[Item]) {
+        self.0
             .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if state.visible && state.epoch == epoch {
-            state.enqueue_links(std::iter::empty::<&Item>(), true);
-        }
-        drop(state);
-        self.0.link_wake.notify_one();
+            .unwrap_or_else(|error| error.into_inner())
+            .enqueue_links(items.iter(), false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_link_count(&self) -> usize {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .links
+            .len()
     }
 
     pub(crate) fn submit(

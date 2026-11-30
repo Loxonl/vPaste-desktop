@@ -74,6 +74,7 @@ struct PanelApi {
     refresh_tags: PanelCall,
     window_handle: PanelWindowHandle,
     reader_handle: PanelWindowHandle,
+    queue_handle: Option<PanelWindowHandle>,
     focus_history: PanelCall,
     set_diagnostics_log_path: Option<PanelSetDiagnosticsLogPath>,
     shutdown: PanelShutdown,
@@ -369,6 +370,15 @@ fn load_panel_api() -> Result<PanelApi, String> {
     if set_behavior.is_null() {
         return Err("WinUI behavior export is missing".into());
     }
+    // 队列窗口句柄导出为可选绑定，保持与既有协议版本 8 兼容。
+    let queue_handle =
+        unsafe { GetProcAddress(module, b"vpaste_winui_queue_handle\0".as_ptr().cast()) };
+    let queue_handle = if queue_handle.is_null() {
+        None
+    } else {
+        // SAFETY: 导出函数仅原子读取队列窗口 HWND 快照，无参数、无副作用。
+        Some(unsafe { std::mem::transmute::<*mut c_void, PanelWindowHandle>(queue_handle) })
+    };
     // 诊断日志路径导出为可选绑定，保持与既有协议版本 8 兼容。
     let set_diagnostics_log_path = unsafe {
         GetProcAddress(
@@ -411,6 +421,7 @@ fn load_panel_api() -> Result<PanelApi, String> {
         reader_handle: unsafe {
             std::mem::transmute::<*mut c_void, PanelWindowHandle>(reader_handle)
         },
+        queue_handle,
         focus_history: unsafe { symbol(module, b"vpaste_winui_focus_history\0")? },
         set_diagnostics_log_path,
         shutdown: unsafe { shutdown_symbol(module)? },
@@ -648,12 +659,32 @@ pub(crate) fn hide() -> Result<(), String> {
     hide_on_ui_thread()
 }
 
-pub(crate) fn restore_after_editor() -> Result<(), String> {
+fn editor_closed_event_bytes(hash: Option<&str>) -> Vec<u8> {
+    let data = match hash.filter(|value| !value.is_empty()) {
+        Some(hash) => json!({ "hash": hash }),
+        None => json!({}),
+    };
+    serde_json::to_vec(&json!({ "op": "editorClosed", "data": data }))
+        .unwrap_or_else(|_| br#"{"op":"editorClosed","data":{}}"#.to_vec())
+}
+
+pub(crate) fn restore_after_editor(hash: Option<String>) -> Result<(), String> {
     let panel = api()?;
-    let event = br#"{"op":"editorClosed","data":{}}"#;
+    let event = editor_closed_event_bytes(hash.as_deref());
     // SAFETY: receive copies the bytes and posts restoration to the native STA.
     unsafe { (panel.receive)(event.as_ptr(), event.len()) };
     Ok(())
+}
+
+pub(super) fn queue_window_handle() -> usize {
+    let Ok(panel) = api() else {
+        return 0;
+    };
+    let Some(queue_handle) = panel.queue_handle else {
+        return 0;
+    };
+    // SAFETY: 导出仅原子读取队列窗口 HWND 快照，不触碰 UI 线程。
+    unsafe { queue_handle() }
 }
 
 pub(crate) fn text_editor_focused() -> bool {
@@ -939,7 +970,14 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
     };
     if op == "query" {
         let resources = app.state::<crate::background_resources::BackgroundResources>();
-        resources.reset_links_for_view(resources.epoch());
+        sync_link_preview_view(
+            &resources,
+            resources.epoch(),
+            query_generation,
+            &request.query,
+            &request.filter,
+            &request.tag_name,
+        );
     }
     if op == "panelBlur" {
         focus::lost(app);
@@ -1193,6 +1231,35 @@ fn history_summary(item: crate::history_views::HistoryRef) -> serde_json::Value 
     })
 }
 
+fn resolve_history_query(
+    query: &str,
+    filter: &str,
+    tag_name: &str,
+) -> Result<crate::history_views::HistoryQuery, String> {
+    let label = if let Some(id) = filter.strip_prefix("custom:") {
+        filters::history_label(id, tag_name)?
+    } else {
+        history_filter_label(filter, tag_name)
+    };
+    let (keywords, label) = search::resolve(query, label);
+    Ok(crate::history_views::HistoryQuery { keywords, label })
+}
+
+/// 仅当查询词或筛选视图真正变化时重置后台链接预览队列；
+/// 同一视图下的增量刷新（如首条链接预览完成触发的重载）保留进行中的其余链接抓取。
+fn sync_link_preview_view(
+    resources: &crate::background_resources::BackgroundResources,
+    epoch: u64,
+    generation: u64,
+    query: &str,
+    filter: &str,
+    tag_name: &str,
+) {
+    if let Ok(history_query) = resolve_history_query(query, filter, tag_name) {
+        resources.select_history_link_view(epoch, generation, history_query);
+    }
+}
+
 async fn query_history(
     query: String,
     filter: String,
@@ -1214,21 +1281,16 @@ async fn query_history(
         }
         #[cfg(not(all(target_os = "windows", not(test))))]
         let _ = sync_pending_capture;
-        let label = if let Some(id) = filter.strip_prefix("custom:") {
-            filters::history_label(id, &tag_name)?
-        } else {
-            history_filter_label(&filter, &tag_name)
-        };
-        let (keywords, label) = search::resolve(&query, label);
+        let resolved = resolve_history_query(&query, &filter, &tag_name)?;
         let page = crate::clipboard::history_ref_page_for_winui(
-            &keywords,
+            &resolved.keywords,
             last_id,
             last_time,
             limit,
-            &label,
+            &resolved.label,
             move || is_query_generation_current(query_generation),
         )?;
-        Ok::<_, String>((page, search::highlight_terms(&keywords)))
+        Ok::<_, String>((page, search::highlight_terms(&resolved.keywords)))
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -2275,5 +2337,61 @@ mod tests {
             WinUiStartupOutcome::WinUiReady
         );
         assert!(!ready_state.allows_main_webview());
+    }
+
+    #[test]
+    fn winui_same_view_query_preserves_pending_link_previews_and_view_change_cancels_them() {
+        let resources = crate::background_resources::BackgroundResources::default();
+        resources.set_visible(true);
+        let epoch = resources.epoch();
+
+        // 首次查询链接视图并入队两条待抓取链接。
+        super::sync_link_preview_view(&resources, epoch, 1, "", "Link", "");
+        let make_link = |id: usize| crate::clipboard::item::Item {
+            id,
+            hash: format!("winui-link-{id}"),
+            content: format!("https://example.com/winui/{id}"),
+            item_type: crate::clipboard::item::ItemType::Link,
+            preview_content: String::new(),
+            text_content: String::new(),
+            rich_html: String::new(),
+            app_source: String::new(),
+            source_metadata: Default::default(),
+            app_icon_path: String::new(),
+            title_color: String::new(),
+            time: id as u64,
+            search_index: 1,
+            label: 0,
+            tags: Vec::new(),
+        };
+        resources.test_enqueue_links(&[make_link(1), make_link(2)]);
+        assert_eq!(resources.test_pending_link_count(), 2);
+
+        // 模拟首条链接预览完成触发 clipboard-resources-updated -> refresh() -> 同条件 query：
+        // 队列中剩余的链接预览任务不得被清空。
+        super::sync_link_preview_view(&resources, epoch, 2, "", "Link", "");
+        assert_eq!(resources.test_pending_link_count(), 2);
+
+        // 切换搜索词或筛选视图后，旧视图的待抓取链接队列应被立即清空。
+        super::sync_link_preview_view(&resources, epoch, 3, "rust", "Link", "");
+        assert_eq!(resources.test_pending_link_count(), 0);
+    }
+
+    #[test]
+    fn winui_restore_after_editor_payload_includes_updated_hash_when_present() {
+        let with_hash: serde_json::Value =
+            serde_json::from_slice(&super::editor_closed_event_bytes(Some("saved-hash"))).unwrap();
+        assert_eq!(with_hash["op"], "editorClosed");
+        assert_eq!(with_hash["data"]["hash"], "saved-hash");
+
+        let empty: serde_json::Value =
+            serde_json::from_slice(&super::editor_closed_event_bytes(Some(""))).unwrap();
+        assert_eq!(empty["op"], "editorClosed");
+        assert!(empty["data"].get("hash").is_none());
+
+        let none: serde_json::Value =
+            serde_json::from_slice(&super::editor_closed_event_bytes(None)).unwrap();
+        assert_eq!(none["op"], "editorClosed");
+        assert!(none["data"].get("hash").is_none());
     }
 }

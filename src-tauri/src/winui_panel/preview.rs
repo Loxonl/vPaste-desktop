@@ -382,6 +382,30 @@ pub(crate) fn reader_foreground() -> bool {
 pub(crate) fn reader_cursor_inside() -> bool {
     super::reader::cursor_inside()
 }
+
+fn physical_rect_contains(bounds: RECT, x: i32, y: i32) -> bool {
+    x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
+}
+
+/// 判断系统物理光标当前是否落在可见的 WinUI 原生粘贴队列窗口内。
+pub(crate) fn queue_cursor_inside() -> bool {
+    if !crate::main_panel_mode::winui() {
+        return false;
+    }
+    let handle = super::queue_window_handle();
+    if handle == 0 {
+        return false;
+    }
+    let queue_window = HWND(handle as isize);
+    // SAFETY: 仅查询本进程队列 HWND 可见状态，不激活或修改窗口。
+    if !unsafe { IsWindowVisible(queue_window).as_bool() && !IsIconic(queue_window).as_bool() } {
+        return false;
+    }
+    crate::cursor_physical_position().is_some_and(|point| {
+        super::layout::physical_geometry(queue_window)
+            .is_some_and(|(_, bounds, _)| physical_rect_contains(bounds, point.x, point.y))
+    })
+}
 pub(crate) fn focus_reader() {
     super::send_response(0, "nativeReaderFocus", Ok(serde_json::json!({})));
 }
@@ -557,10 +581,11 @@ pub(super) async fn show(
     };
     let area = owner.preview_area(crate::PREVIEW_CLIPBOARD_GAP);
     let owned_hash = hash.clone();
-    let body =
-        tauri::async_runtime::spawn_blocking(move || super::reader::prepare(&owned_hash, area))
-            .await
-            .map_err(|error| error.to_string())?;
+    let body = tauri::async_runtime::spawn_blocking(move || {
+        super::reader::prepare(&owned_hash, area, mode)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     if !current(request) {
         return Ok(serde_json::Value::Null);
     }
@@ -895,5 +920,15 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn queue_cursor_physical_rect_uses_half_open_window_bounds() {
+        let bounds = rect(100, 200, 460, 648);
+        assert!(super::physical_rect_contains(bounds, 100, 200));
+        assert!(super::physical_rect_contains(bounds, 459, 647));
+        assert!(!super::physical_rect_contains(bounds, 99, 200));
+        assert!(!super::physical_rect_contains(bounds, 460, 200));
+        assert!(!super::physical_rect_contains(bounds, 100, 648));
     }
 }

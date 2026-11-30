@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #undef GetCurrentTime
+#include <cstdint>
 #include <functional>
 #include <winrt/Microsoft.UI.Xaml.Hosting.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
@@ -18,6 +19,8 @@ public:
     void Hide();
     void SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme);
     HWND Handle() const { return window; }
+    // 跨线程只读快照，供 Rust 侧判断光标是否落在可见粘贴队列窗口内。
+    static std::uintptr_t PublishedHandle() noexcept;
 private:
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
     void Place(RECT const &rect);

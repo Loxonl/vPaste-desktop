@@ -1460,7 +1460,7 @@ bool IsQueueOperation(const winrt::hstring &operation) {
            operation == L"queueReorder" || operation == L"queueReverse" ||
            operation == L"queueClear" || operation == L"queuePaste" ||
            operation == L"queueUndo" || operation == L"queueOpen" ||
-           operation == L"queueClose";
+           operation == L"queueClose" || operation == L"queueConfirmExit";
 }
 
 bool IsTagManagerOperation(const winrt::hstring &operation) {
@@ -2646,7 +2646,7 @@ void UpdateQueueSelectionControls() {
     if (g_panel.queueOpen) {
         const auto targetStyleKey = g_queueViewActive ? L"VPaste.ActiveToolbarCommand" : L"VPaste.RoundToolbarCommand";
         vpaste::winui::NameIconButton(g_panel.queueOpen, g_queueViewActive
-            ? Text(L"退出并清空粘贴队列", L"Exit Paste Queue and clear items") : Text(L"粘贴队列", L"Paste Queue"));
+            ? Text(L"退出粘贴队列", L"Exit Paste Queue") : Text(L"粘贴队列", L"Paste Queue"));
         const auto expected = winrt::Microsoft::UI::Xaml::Application::Current().Resources()
             .Lookup(winrt::box_value(targetStyleKey)).as<winrt::Microsoft::UI::Xaml::Style>();
         if (g_panel.queueOpen.Style() != expected) {
@@ -3376,6 +3376,15 @@ void ApplyResponse(const std::string &bytes) {
             }
             return;
         }
+        if (operation == L"queueExitRequested") {
+            if (g_queueViewActive && g_panel.queueWindow && IsWindowVisible(g_panel.queueWindow->Handle())) {
+                if (response.HasKey(L"error"))
+                    g_panel.queueView->SetError(std::wstring{response.GetNamedString(L"error")});
+                else
+                    g_panel.queueView->ConfirmExit(response.GetNamedObject(L"data"));
+            }
+            return;
+        }
         if (IsQueueOperation(operation)) {
             const bool queueHandled = g_panel.queueView && g_panel.queueView->Receive(response);
             const bool selectionAdd = operation == L"queueAdd" && id == g_queueSelectionAddRequest && g_queueSelectionAdding;
@@ -3387,7 +3396,7 @@ void ApplyResponse(const std::string &bytes) {
             if (selectionAdd) g_queueSelectionAdding = false;
             if (response.HasKey(L"error")) {
                 const auto message = response.GetNamedString(L"error");
-                if (!queueHandled && selectionAdd && g_panel.queueView) {
+                if (!queueHandled && (selectionAdd || operation == L"queueClose" || operation == L"queueConfirmExit") && g_panel.queueView) {
                     g_panel.queueView->SetError(std::wstring(message));
                 }
                 if (g_panel.status) g_panel.status.Text(message);
@@ -3397,7 +3406,8 @@ void ApplyResponse(const std::string &bytes) {
                 if (selectionAdd) ShowFeedback(message, true);
                 return;
             }
-            if (!queueHandled && g_panel.queueView && operation != L"queueOpen" && operation != L"queueClose") {
+            if (!queueHandled && g_panel.queueView && operation != L"queueOpen" && operation != L"queueClose" &&
+                operation != L"queueConfirmExit") {
                 g_panel.queueView->SetState(response.GetNamedObject(L"data"));
             }
             if (operation == L"queueStateUpdate") {
@@ -4393,6 +4403,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         }
         if (!visible && g_panel.imageExport) g_panel.imageExport->Cancel();
         if (!visible && g_panel.appActions) g_panel.appActions->Deactivate();
+        if (!visible && g_panel.queueView) g_panel.queueView->DismissExitConfirmation();
         if (!visible && g_panel.deletionDialog) g_panel.deletionDialog.Hide();
         if (!visible && g_panel.filterEditor) g_panel.filterEditor->Hide();
         if (!visible && g_panel.recordTagEditor) g_panel.recordTagEditor->Hide();
@@ -4537,7 +4548,7 @@ void SetQueueViewActive(bool active) {
     if (!g_panel.window || !g_panel.queueView) return;
     if (active) {
         if (!g_panel.queueWindow) g_panel.queueWindow = std::make_unique<vpaste::winui::QueueWindow>(
-            g_panel.window, g_panel.queueView->Root(), [] { (void)SendRequest(L"queueClose"); });
+            g_panel.window, *g_panel.queueView, [] { (void)SendRequest(L"queueClose"); });
         const auto theme = g_panel.root.RequestedTheme();
         g_panel.queueView->SetLanguage(g_english);
         g_panel.queueView->SetTheme(theme);
@@ -4902,7 +4913,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             g_panel.loading, Text(L"正在读取历史", L"Loading history"));
         g_panel.queueAdd.Content(winrt::box_value(Text(L"加入队列", L"Add to queue")));
         vpaste::winui::NameIconButton(g_panel.queueOpen, g_queueViewActive
-            ? Text(L"关闭粘贴队列", L"Close paste queue") : Text(L"粘贴队列", L"Paste queue"));
+            ? Text(L"退出粘贴队列", L"Exit Paste Queue") : Text(L"粘贴队列", L"Paste Queue"));
         vpaste::winui::NameIconButton(g_panel.settings, Text(L"设置", L"Settings"));
         if (g_panel.appActions) g_panel.appActions->SetLanguage(g_english);
         if (g_panel.queueView) g_panel.queueView->SetLanguage(g_english);
@@ -5840,7 +5851,11 @@ HRESULT CreatePanel() noexcept {
                const std::vector<std::wstring> &hashes) {
                 return SendRequest(operation.c_str(), hash, false, 0, hashes);
             },
-            [] { (void)SendRequest(L"queueClose"); });
+            [](std::optional<std::uint64_t> revision) {
+                if (revision) (void)SendRequest(L"queueConfirmExit", {}, false, 0, {}, {}, 0, std::to_wstring(*revision));
+                else (void)SendRequest(L"queueClose");
+            },
+            [](bool active) { return g_panel.queueWindow && g_panel.queueWindow->SetExitConfirmationFocus(active); });
         g_panel.queueView->SetLanguage(g_english);
         g_panel.queueView->SetTheme(root.RequestedTheme());
         g_panel.cardDrag = std::make_unique<vpaste::winui::CardDragSource>(
@@ -9135,7 +9150,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 vpaste::winui::RecordNativeResources("queue-before");
                 winrt::weak_ref<FrameworkElement> released;
                 {
-                    vpaste::winui::QueueView queue{[](auto const &, auto const &, auto const &) { return std::uint64_t{1}; }, [] {}};
+                    vpaste::winui::QueueView queue{[](auto const &, auto const &, auto const &) { return std::uint64_t{1}; }, [](auto) {}};
                     const auto root = queue.Root().as<Controls::Grid>();
                     released = winrt::make_weak(queue.Root());
                     g_panel.xamlSource.Content(root); ResizeIsland();
@@ -11046,6 +11061,119 @@ winrt::Windows::Foundation::IAsyncAction CheckSearchSendFailure(const std::vecto
     SetQueueViewActive(false);
 }
 
+winrt::Windows::Foundation::IAsyncAction CheckQueueExitConfirmation(
+    std::vector<std::string> const &requests, std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    using namespace winrt::Windows::Data::Json;
+    const auto invoke = [](FrameworkElement const &element) {
+        Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(element)
+            .GetPattern(Automation::Peers::PatternInterface::Invoke)
+            .as<Automation::Provider::IInvokeProvider>().Invoke();
+    };
+    const auto countRequests = [&](winrt::hstring const &operation) {
+        return std::count_if(requests.begin(), requests.end(), [&](auto const &request) {
+            return JsonObject::Parse(winrt::to_hstring(request)).GetNamedString(L"op") == operation;
+        });
+    };
+    // Use revisions newer than the queue geometry fixture in the full shell.
+    const auto nonempty = R"({"op":"queueExitRequested","data":{"active":true,"revision":2000,
+        "items":[{"hash":"exit-first"},{"hash":"exit-second"}]}})";
+    const auto show = [&] { ApplyResponse(nonempty); };
+    const auto previousLanguage = g_english;
+    WindowProc(g_panel.window, kSetLanguage, true, 0);
+    SetVisible(true, false, false);
+    SetQueueViewActive(true);
+    const auto root = g_panel.queueView->Root().as<Grid>();
+    co_await AwaitNativeLoaded(root);
+    const auto handle = g_panel.queueWindow->Handle();
+    const auto bar = root.Children().GetAt(root.Children().Size() - 1).as<Border>();
+    const auto layout = bar.Child().as<Grid>();
+    const auto warning = layout.Children().GetAt(0).as<TextBlock>();
+    const auto actions = layout.Children().GetAt(1).as<StackPanel>();
+    const auto keep = actions.Children().GetAt(0).as<Button>();
+    const auto exit = actions.Children().GetAt(1).as<Button>();
+    const auto rows = root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
+    const auto asked = countRequests(L"queueClose");
+    const auto confirmed = countRequests(L"queueConfirmExit");
+
+    stage = 3299;
+    invoke(g_panel.queueOpen);
+    co_await NextNativeFrame();
+    winrt::check_hresult(countRequests(L"queueClose") == asked + 1 ? S_OK : E_FAIL);
+    stage = 3300;
+    show(); co_await NextNativeFrame();
+    winrt::check_hresult(IsWindowVisible(handle) && (GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_NOACTIVATE) &&
+        bar.Visibility() == Visibility::Visible && warning.Text() == L"Exit and remove all items from the paste queue?" &&
+        winrt::unbox_value<winrt::hstring>(keep.Content()) == L"Keep" &&
+        winrt::unbox_value<winrt::hstring>(exit.Content()) == L"Exit Paste Queue" &&
+        rows.Children().Size() == 2 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
+
+    stage = 3301;
+    invoke(keep); co_await NextNativeFrame();
+    winrt::check_hresult(g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
+        rows.Children().Size() == 2 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
+    invoke(root.Children().GetAt(0).as<Grid>().Children().GetAt(1).as<Button>());
+    co_await NextNativeFrame();
+    SendMessageW(handle, WM_CLOSE, 0, 0);
+    winrt::check_hresult(countRequests(L"queueClose") == asked + 3 ? S_OK : E_FAIL);
+    show(); show(); co_await NextNativeFrame();
+    SendMessageW(handle, WM_KEYDOWN, VK_ESCAPE, 0);
+    winrt::check_hresult(g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
+        rows.Children().Size() == 2 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
+
+    stage = 3302;
+    show();
+    WindowProc(g_panel.window, kSetLanguage, false, 0);
+    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+    show();
+    winrt::check_hresult(warning.Text() == L"退出会清空全部待粘贴项目。确定退出吗？" &&
+        winrt::unbox_value<winrt::hstring>(exit.Content()) == L"退出粘贴队列" &&
+        winrt::unbox_value<winrt::hstring>(keep.Content()) == L"保留" ? S_OK : E_FAIL);
+    SetVisible(false, false, false);
+    winrt::check_hresult(g_queueViewActive && IsWindowVisible(handle) &&
+        bar.Visibility() == Visibility::Collapsed && rows.Children().Size() == 2 ? S_OK : E_FAIL);
+    show();
+    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":true,"revision":2001,"items":[]}})");
+    winrt::check_hresult(g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
+        rows.Children().Size() == 0 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
+    show(); // A delayed exit request for the consumed contents must stay dismissed.
+    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+    stage = 3303;
+    ApplyResponse(R"({"op":"queueExitRequested","data":{"active":true,"revision":2002,"items":[{"hash":"new-item"}]}})");
+    co_await NextNativeFrame();
+    invoke(exit); co_await NextNativeFrame();
+    const auto submitted = std::find_if(requests.rbegin(), requests.rend(), [](auto const &request) {
+        return JsonObject::Parse(winrt::to_hstring(request)).GetNamedString(L"op") == L"queueConfirmExit";
+    });
+    winrt::check_hresult(countRequests(L"queueConfirmExit") == confirmed + 1 && g_queueViewActive &&
+        submitted != requests.rend() &&
+        JsonObject::Parse(winrt::to_hstring(*submitted)).GetNamedString(L"argument") == L"2002" ? S_OK : E_FAIL);
+    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":false,"revision":2003,"items":[]}})");
+    winrt::check_hresult(!g_queueViewActive && !IsWindowVisible(handle) && rows.Children().Size() == 0 ? S_OK : E_FAIL);
+
+    stage = 3304;
+    SetQueueViewActive(true);
+    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":true,"revision":2004,"items":[]}})");
+    SendMessageW(handle, WM_CLOSE, 0, 0);
+    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":false,"revision":2005,"items":[]}})");
+    winrt::check_hresult(!g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
+        countRequests(L"queueClose") == asked + 4 && countRequests(L"queueConfirmExit") == confirmed + 1 ? S_OK : E_FAIL);
+
+    stage = 3305;
+    SetQueueViewActive(true);
+    ApplyResponse(R"({"op":"queueExitRequested","data":{"active":true,"revision":2006,"items":[{"hash":"keyboard"}]}})");
+    SendMessageW(handle, WM_KEYDOWN, VK_RETURN, LPARAM{1} << 30);
+    winrt::check_hresult(bar.Visibility() == Visibility::Visible &&
+        countRequests(L"queueConfirmExit") == confirmed + 1 ? S_OK : E_FAIL);
+    SendMessageW(handle, WM_KEYDOWN, VK_RETURN, 0);
+    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed &&
+        countRequests(L"queueConfirmExit") == confirmed + 2 ? S_OK : E_FAIL);
+    SetQueueViewActive(false);
+    WindowProc(g_panel.window, kSetLanguage, previousLanguage, 0);
+}
+
 winrt::fire_and_forget RunNativeShellRegression(
     std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) {
     std::uint32_t stage = 1;
@@ -11283,6 +11411,7 @@ winrt::fire_and_forget RunNativeShellRegression(
             co_await vpaste::winui::TestQueueUndoExpiryControls(fixture, stage);
             co_await vpaste::winui::TestQueueFocusContinuityControls(fixture, stage);
             SetTagManagerActive(false);
+            co_await CheckQueueExitConfirmation(requests, stage);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_CARD_PREVIEW_CHECK", nullptr, 0)) {
@@ -12590,6 +12719,7 @@ winrt::fire_and_forget RunNativeShellRegression(
         ApplyResponse(R"({"op":"nativeTutorialClose","data":{"session":106}})");
         }
         co_await vpaste::winui::TestCardPreviewControls(g_panel.root, stage);
+        co_await CheckQueueExitConfirmation(requests, stage);
         completion->set_value({S_OK, stage});
     } catch (...) { completion->set_value({winrt::to_hresult(), stage}); }
 }

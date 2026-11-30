@@ -142,18 +142,56 @@ pub fn set_active(active: bool) {
 
 pub(crate) fn deactivate_with_deferred_cleanup() -> Result<DeferredCleanup, String> {
     DEACTIVATING.store(true, Ordering::SeqCst);
-    ACTIVE.store(false, Ordering::SeqCst);
-    ACTIVATION_EPOCH.fetch_add(1, Ordering::SeqCst);
-    BUSY.store(false, Ordering::SeqCst);
-    bump_revision();
-    #[cfg(target_os = "macos")]
-    crate::native_panel::queue_selection::deactivate();
+    mark_inactive();
 
     let _operation = lock_operation();
     let result = detach_all_records();
     DEACTIVATING.store(false, Ordering::SeqCst);
     DEACTIVATION_FINISHED.notify_all();
     result
+}
+
+fn mark_inactive() {
+    ACTIVE.store(false, Ordering::SeqCst);
+    ACTIVATION_EPOCH.fetch_add(1, Ordering::SeqCst);
+    BUSY.store(false, Ordering::SeqCst);
+    bump_revision();
+    #[cfg(target_os = "macos")]
+    crate::native_panel::queue_selection::deactivate();
+}
+
+#[cfg(all(target_os = "windows", feature = "winui"))]
+pub(crate) enum WinUiExit {
+    Confirm(serde_json::Value),
+    Exited(DeferredCleanup),
+    Ignored,
+}
+
+#[cfg(all(target_os = "windows", feature = "winui"))]
+pub(crate) fn request_winui_exit(confirmed_revision: Option<u64>) -> Result<WinUiExit, String> {
+    // Serialize the empty check and detach with capture, paste, and queue edits.
+    let _operation = lock_operation();
+    if !is_active() {
+        return Ok(WinUiExit::Ignored);
+    }
+    let has_items: bool = db()
+        .query_row("SELECT EXISTS(SELECT 1 FROM paste_queue)", [], |row| {
+            row.get(0)
+        })
+        .map_err(|err| err.to_string())?;
+    match confirmed_revision {
+        None if has_items => return Ok(WinUiExit::Confirm(winui_state_value()?)),
+        Some(revision) if !has_items || revision != REVISION.load(Ordering::SeqCst) => {
+            return Ok(WinUiExit::Ignored);
+        }
+        _ => {}
+    }
+    if BUSY.load(Ordering::SeqCst) {
+        return Err("正在粘贴，请稍后再操作".into());
+    }
+    let cleanup = detach_all_records()?;
+    mark_inactive();
+    Ok(WinUiExit::Exited(cleanup))
 }
 
 fn detach_all_records() -> Result<DeferredCleanup, String> {
@@ -773,6 +811,7 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
         revision: u64,
     }
 
+    let revision = REVISION.load(Ordering::SeqCst);
     let records = ordered_records_with_conn(&db())?;
     let items = records
         .iter()
@@ -851,7 +890,7 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
             .clone(),
         undo_hash: undo.as_ref().map(|entry| entry.record.stored.hash.clone()),
         undo_expires_at: undo.map(|entry| entry.expires_at),
-        revision: REVISION.load(Ordering::SeqCst),
+        revision,
     })
     .map_err(|err| err.to_string())
 }
@@ -1360,6 +1399,54 @@ mod tests {
             assert!(ordered_hashes().unwrap().is_empty());
             assert!(clipboard::try_get_by_hash(&hash).is_some());
             run_deferred_cleanup(cleanup);
+        });
+    }
+
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    #[test]
+    fn winui_exit_checks_queue_contents_and_the_confirmed_revision() {
+        with_test_database(|| {
+            set_active(true);
+            assert!(matches!(request_winui_exit(None), Ok(WinUiExit::Exited(_))));
+            assert!(!is_active());
+
+            set_active(true);
+            let hashes = ["exit-a", "exit-b"].map(str::to_string);
+            seed_history(&hashes);
+            add_items(&hashes).unwrap();
+            let Ok(WinUiExit::Confirm(state)) = request_winui_exit(None) else {
+                panic!("a nonempty queue must ask for confirmation");
+            };
+            assert!(is_active());
+            assert_eq!(ordered_hashes().unwrap(), hashes);
+            let revision = state["revision"].as_u64().unwrap();
+            assert!(matches!(
+                request_winui_exit(Some(revision - 1)),
+                Ok(WinUiExit::Ignored)
+            ));
+            assert!(is_active());
+            assert_eq!(ordered_hashes().unwrap(), hashes);
+
+            clear().unwrap();
+            assert!(matches!(
+                request_winui_exit(Some(revision)),
+                Ok(WinUiExit::Ignored)
+            ));
+            assert!(is_active());
+            add_items(&hashes).unwrap();
+            assert!(matches!(
+                request_winui_exit(Some(revision)),
+                Ok(WinUiExit::Ignored)
+            ));
+            assert_eq!(ordered_hashes().unwrap(), hashes);
+
+            let revision = REVISION.load(Ordering::SeqCst);
+            let Ok(WinUiExit::Exited(cleanup)) = request_winui_exit(Some(revision)) else {
+                panic!("a confirmed current queue must exit");
+            };
+            assert!(!is_active());
+            assert!(ordered_hashes().unwrap().is_empty());
+            assert_eq!(cleanup.records.len(), hashes.len());
         });
     }
 

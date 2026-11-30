@@ -1,4 +1,5 @@
 #include "WinUiQueueWindow.h"
+#include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
 #include "WinUiGeometry.h"
 #include <dwmapi.h>
@@ -27,8 +28,9 @@ void UpdateQueueFrame(HWND window) {
 }
 }
 
-QueueWindow::QueueWindow(HWND referenceWindow, winrt::Microsoft::UI::Xaml::FrameworkElement content,
-    std::function<void()> onClose) : reference(referenceWindow), close(std::move(onClose)) {
+QueueWindow::QueueWindow(HWND referenceWindow, QueueView &queueView, std::function<void()> onClose)
+    : reference(referenceWindow), view(queueView), close(std::move(onClose)) {
+    const auto content = view.Root();
     WNDCLASSEXW type{sizeof(WNDCLASSEXW)};
     type.lpfnWndProc = WindowProc; type.hInstance = GetModuleHandleW(nullptr);
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW); type.lpszClassName = QueueClass;
@@ -138,6 +140,25 @@ void QueueWindow::Show(double scale, bool reposition) {
 
 void QueueWindow::Hide() { ShowWindow(window, SW_HIDE); }
 
+bool QueueWindow::SetExitConfirmationFocus(bool active) {
+    if (!active) {
+        const auto previous = std::exchange(previousForeground, nullptr);
+        if (GetForegroundWindow() == window && previous && IsWindowVisible(previous))
+            (void)SetForegroundWindow(previous);
+        return false;
+    }
+    if (!IsWindowVisible(window)) return false;
+    const auto foreground = GetForegroundWindow();
+    if (foreground != window) previousForeground = foreground;
+    (void)SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    // Enter and Escape belong to the queue only while it has foreground focus.
+    // Ordinary queue clicks and placement still use WS_EX_NOACTIVATE.
+    if (!ActivateWindowFromBackground(window)) return false;
+    const auto island = winrt::Microsoft::UI::GetWindowFromWindowId(source.SiteBridge().WindowId());
+    if (island && GetFocus() != island && !IsChild(island, GetFocus())) SetFocus(island);
+    return true;
+}
+
 void QueueWindow::SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme) {
     SetWindowTextW(window, english ? L"vPaste — Paste queue" : L"vPaste — 粘贴队列");
     viewport.RequestedTheme(theme);
@@ -171,6 +192,10 @@ LRESULT CALLBACK QueueWindow::WindowProc(HWND handle, UINT message, WPARAM wpara
             break;
         case WM_EXITSIZEMOVE: self->Constrain(); return 0;
         case WM_CLOSE: if (self->close) self->close(); return 0;
+        case WM_KEYDOWN:
+            if (self->view.HandleExitKey(static_cast<unsigned>(wparam), (lparam & (LPARAM{1} << 30)) != 0))
+                return 0;
+            break;
         case WM_GETMINMAXINFO: {
             const auto scale = GetDpiForWindow(handle) / 96.0 * self->textScale;
             auto limits = reinterpret_cast<MINMAXINFO *>(lparam);

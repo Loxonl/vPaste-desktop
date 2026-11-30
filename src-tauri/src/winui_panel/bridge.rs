@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub(super) const PROTOCOL_VERSION: u32 = 8;
+pub(super) const PROTOCOL_VERSION: u32 = 9;
 pub(super) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 // An editor document can use the full clipboard text budget. A JSON control
@@ -94,6 +94,7 @@ mod tests {
         assert!(check_version(1).is_err());
         assert!(check_version(6).is_err());
         assert!(check_version(7).is_err());
+        assert!(check_version(8).is_err());
         assert!(check_version(0).unwrap_err().contains("rebuild"));
         assert!(check_version(PROTOCOL_VERSION + 1).is_err());
     }

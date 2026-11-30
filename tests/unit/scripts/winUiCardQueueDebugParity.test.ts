@@ -39,11 +39,16 @@ describe("card, queue and developer reference parity", () => {
             }
         }
     });
-    it("explains that ending the Windows queue clears its items", () => {
-        for (const surface of ["WinUiPanel.cpp", "WinUiQueueView.cpp"]) {
-            const source = native(surface);
-            expect(source).toContain('L"退出并清空粘贴队列"');
-            expect(source).toContain('L"Exit Paste Queue and clear items"');
+    it("uses the reference labels and warning for the WinUI queue exit confirmation", () => {
+        const panel = native("WinUiPanel.cpp");
+        const queue = native("WinUiQueueView.cpp");
+        for (const locale of ["zh-CN", "en-US"]) {
+            const translations = readFileSync(resolve("src/lang/locales", locale + ".ts"), "utf8");
+            const exit = translations.match(/"pasteQueue\.close": "([^"]+)"/)?.[1];
+            const warning = translations.match(/"pasteQueue\.exitConfirm": "([^"]+)"/)?.[1];
+            expect(panel).toContain(`L"${exit}"`);
+            expect(queue).toContain(`L"${exit}"`);
+            expect(queue).toContain(`L"${warning}"`);
         }
     });
     it("removes only Copy as plain text from the native card menu", () => {

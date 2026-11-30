@@ -4,6 +4,7 @@
 #include <functional>
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,9 +52,10 @@ public:
     using RequestCallback = std::function<std::uint64_t(
         const std::wstring &operation, const std::wstring &hash,
         const std::vector<std::wstring> &hashes)>;
-    using CloseCallback = std::function<void()>;
+    using CloseCallback = std::function<void(std::optional<std::uint64_t> confirmedRevision)>;
+    using ExitFocusCallback = std::function<bool(bool)>;
 
-    QueueView(RequestCallback request, CloseCallback close);
+    QueueView(RequestCallback request, CloseCallback close, ExitFocusCallback exitFocus = {});
     ~QueueView();
 
     QueueView(const QueueView &) = delete;
@@ -68,6 +70,9 @@ public:
     void SetLanguage(bool english);
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
     void AddItems(const std::vector<std::wstring> &hashes);
+    void ConfirmExit(winrt::Windows::Data::Json::JsonObject const &state);
+    void DismissExitConfirmation();
+    bool HandleExitKey(unsigned key, bool repeated);
     void CancelDrag();
     void Activate();
     void Deactivate();

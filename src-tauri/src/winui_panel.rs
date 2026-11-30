@@ -1232,16 +1232,16 @@ fn history_summary(item: crate::history_views::HistoryRef) -> serde_json::Value 
 }
 
 fn resolve_history_query(
-    query: &str,
+    query: String,
     filter: &str,
-    tag_name: &str,
+    tag_name: String,
 ) -> Result<crate::history_views::HistoryQuery, String> {
     let label = if let Some(id) = filter.strip_prefix("custom:") {
-        filters::history_label(id, tag_name)?
+        filters::history_label(id, &tag_name)?
     } else {
-        history_filter_label(filter, tag_name)
+        history_filter_label(filter, &tag_name)
     };
-    let (keywords, label) = search::resolve(query, label);
+    let (keywords, label) = search::resolve(&query, label);
     Ok(crate::history_views::HistoryQuery { keywords, label })
 }
 
@@ -1255,7 +1255,9 @@ fn sync_link_preview_view(
     filter: &str,
     tag_name: &str,
 ) {
-    if let Ok(history_query) = resolve_history_query(query, filter, tag_name) {
+    if let Ok(history_query) =
+        resolve_history_query(query.to_string(), filter, tag_name.to_string())
+    {
         resources.select_history_link_view(epoch, generation, history_query);
     }
 }
@@ -1281,7 +1283,7 @@ async fn query_history(
         }
         #[cfg(not(all(target_os = "windows", not(test))))]
         let _ = sync_pending_capture;
-        let resolved = resolve_history_query(&query, &filter, &tag_name)?;
+        let resolved = resolve_history_query(query, &filter, tag_name)?;
         let page = crate::clipboard::history_ref_page_for_winui(
             &resolved.keywords,
             last_id,

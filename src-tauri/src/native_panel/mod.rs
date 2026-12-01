@@ -289,6 +289,7 @@ fn present(
                 "scale": scale,
                 "mousePasteMode": config.mouse_paste_mode,
                 "hoverPreviewEnabled": config.hover_preview_enabled,
+                "linkAutoPreview": config.link_auto_preview,
                 "tabQuickSelectEnabled": config.tab_quick_select_enabled,
                 "dockedFrame": main_docked_frame(&app),
                 "panelHeight": crate::CLIPBOARD_WINDOW_HEIGHT * scale,
@@ -1248,7 +1249,8 @@ fn bounded(s: &str) -> String {
 fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item::Item>), String> {
     let payload = clipboard::history_card_payload(hash, false)?;
     let item = payload.item;
-    let link_item = (item.item_type == ItemType::Link).then(|| item.clone());
+    let link_auto_preview = crate::config::get().link_auto_preview;
+    let link_item = (item.item_type == ItemType::Link && link_auto_preview).then(|| item.clone());
     let mut asset_path = String::new();
     let mut animation_path = String::new();
     let mut dimensions = String::new();
@@ -1271,10 +1273,13 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
             .as_ref()
             .filter(|v| v.kind == "single-preview")
             .map(|v| v.preview_path.clone()),
-        ItemType::Link => link
-            .get(1)
-            .filter(|path| std::path::Path::new(**path).is_absolute())
-            .map(|path| path.to_string()),
+        ItemType::Link => link_auto_preview
+            .then(|| {
+                link.get(1)
+                    .filter(|path| std::path::Path::new(**path).is_absolute())
+                    .map(|path| path.to_string())
+            })
+            .flatten(),
         _ => None,
     };
     if let Some(path) = path.filter(|s| !s.is_empty()) {

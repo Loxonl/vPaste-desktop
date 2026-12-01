@@ -1732,6 +1732,37 @@ body {
   line-height: 16px;
 }
 
+.link-preview.compact {
+  gap: 0;
+}
+
+.link-preview.compact .link-preview-text {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px;
+  overflow: hidden;
+}
+
+.link-preview.compact .link-preview-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.link-preview.compact .link-preview-url {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
+}
+
 .card-preview-color {
   width: 100%;
   height: 100%;

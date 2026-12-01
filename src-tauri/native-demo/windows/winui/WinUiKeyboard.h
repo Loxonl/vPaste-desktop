@@ -15,6 +15,7 @@ struct PanelBehavior {
     bool retainPosition = false;
     bool quickInput = true, tabSelection = true;
     bool hoverPreview = false;
+    bool linkAutoPreview = true;
     std::wstring plainShortcut = L"Shift+Enter";
     KeyBinding plainBinding = ParseKeyBinding(plainShortcut);
 };

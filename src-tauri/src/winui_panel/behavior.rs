@@ -8,6 +8,7 @@ pub(super) fn from_config(config: &crate::config::Config) -> Value {
     "quickInput":config.quick_input_enabled,
     "tabSelection":config.tab_quick_select_enabled,
     "hoverPreview":config.hover_preview_enabled,
+    "linkAutoPreview":config.link_auto_preview,
     "plainShortcut":config.shortcut_keys.paste_into_plain_text.as_deref()
         .filter(|shortcut| !shortcut.is_empty()).unwrap_or("Shift+Enter"),
     "dockMotion": {
@@ -44,7 +45,7 @@ mod tests {
             data,
             json!({
             "retainSearch":false, "retainCategory":false, "retainPosition":false, "quickInput":true,
-            "tabSelection":true, "hoverPreview":false, "plainShortcut":"Shift+Enter"})
+            "tabSelection":true, "hoverPreview":false, "linkAutoPreview":true, "plainShortcut":"Shift+Enter"})
         );
     }
     #[test]
@@ -55,13 +56,14 @@ mod tests {
         config.quick_input_enabled = false;
         config.tab_quick_select_enabled = false;
         config.hover_preview_enabled = true;
+        config.link_auto_preview = false;
         config.shortcut_keys.paste_into_plain_text = Some("Control+Shift+V".into());
         let mut data = from_config(&config);
         data.as_object_mut().unwrap().remove("dockMotion");
         assert_eq!(
             data,
             json!({"retainSearch":true, "retainCategory":true, "retainPosition":false,
-            "quickInput":false, "tabSelection":false, "hoverPreview":true, "plainShortcut":"Control+Shift+V"})
+            "quickInput":false, "tabSelection":false, "hoverPreview":true, "linkAutoPreview":false, "plainShortcut":"Control+Shift+V"})
         );
         for shortcut in [None, Some(String::new())] {
             config.shortcut_keys.paste_into_plain_text = shortcut;

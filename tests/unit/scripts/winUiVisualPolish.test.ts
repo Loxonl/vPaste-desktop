@@ -106,4 +106,24 @@ describe("WinUI complete native presentation", () => {
         contains(tags, "TextBlock count");
         contains(tags, "EmptyState(");
     });
+
+    it("hides the link media placeholder when linkAutoPreview is disabled and reloads thumbnails on re-enable", () => {
+        const panel = native("WinUiPanel.cpp");
+        const behavior = readFileSync(resolve("src-tauri/src/winui_panel/behavior.rs"), "utf8");
+        contains(behavior, '"linkAutoPreview":config.link_auto_preview');
+        contains(panel, 'next.linkAutoPreview = data.GetNamedBoolean(L"linkAutoPreview", true);');
+        contains(panel, 'const bool showLinkMedia = row.itemType == L"Link" && g_behavior.linkAutoPreview;');
+        contains(panel, 'const bool compactLink = row.itemType == L"Link" && !g_behavior.linkAutoPreview;');
+
+        // 切回开启态时必须重新请求已加载链接卡片详情以恢复缩略图，且能覆盖在途旧请求
+        const applyBehavior = panel.slice(panel.indexOf("void ApplyBehavior("), panel.indexOf("void DismissFeedback("));
+        contains(applyBehavior, "RequestCardDetails(g_hashes[index], true, true)");
+        contains(applyBehavior, "g_refreshLinksOnShow = true;");
+
+        // 关闭态下迟到的 Bitmap 回调（含失败分支）和媒体错误不得污染卡片
+        const completeBitmap = panel.slice(panel.indexOf("void CompleteCardBitmap("), panel.indexOf("void HighlightCard("));
+        expect(completeBitmap.indexOf('row->itemType == L"Link" && !g_behavior.linkAutoPreview'))
+            .toBeLessThan(completeBitmap.indexOf("if (loaded)"));
+        contains(panel, 'const bool allowMedia = row.itemType != L"Link" || g_behavior.linkAutoPreview;');
+    });
 });

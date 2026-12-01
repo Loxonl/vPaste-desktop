@@ -60,6 +60,7 @@ type ClipboardCardPreviewProps = {
     refreshKey: number;
     searchQuery: string;
     mediaPlaybackReady: boolean;
+    linkAutoPreview?: boolean;
     t: TFunction;
     onGifFormatChange: (isGif: boolean) => void;
 };
@@ -631,19 +632,27 @@ function FilePreview({
 
 function linkHost(url: string): string {
     try {
-        return new URL(url).host;
+        return new URL(url).host || url;
     } catch {
         return url;
     }
 }
 
-function LinkPreview({ item, searchQuery }: { item: Item; searchQuery: string }) {
+function LinkPreview({
+    item,
+    searchQuery,
+    linkAutoPreview = true,
+}: {
+    item: Item;
+    searchQuery: string;
+    linkAutoPreview?: boolean;
+}) {
     const pixelWidth = useCardPreviewPixelWidth();
     const { url, imagePath, title, imageKind } = parseLinkContent(item.getContent());
     const [imageFailed, setImageFailed] = useState(false);
     const [imageSrc, setImageSrc] = useState("");
     const [imageNaturalSize, setImageNaturalSize] = useState<{ width: number; height: number } | null>(null);
-    const showImage = Boolean(imagePath) && Boolean(imageSrc) && !imageFailed;
+    const showImage = linkAutoPreview && Boolean(imagePath) && Boolean(imageSrc) && !imageFailed;
     const displayTitle = title || linkHost(url);
     const isSmallImage = imageKind === "icon"
         || Boolean(imageNaturalSize && Math.max(imageNaturalSize.width, imageNaturalSize.height) <= 96);
@@ -653,7 +662,7 @@ function LinkPreview({ item, searchQuery }: { item: Item; searchQuery: string })
         setImageNaturalSize(null);
         let cancelled = false;
         setImageSrc("");
-        if (imagePath) {
+        if (linkAutoPreview && imagePath) {
             loadHistoryPreviewSrc(imagePath)
                 .then(src => {
                     if (!cancelled) setImageSrc(src);
@@ -662,29 +671,31 @@ function LinkPreview({ item, searchQuery }: { item: Item; searchQuery: string })
         return () => {
             cancelled = true;
         };
-    }, [item.getHash(), imagePath, pixelWidth]);
+    }, [item.getHash(), imagePath, linkAutoPreview, pixelWidth]);
 
     return (
-        <div className={classes(styles, "link-preview")}>
-            <div className={classes(styles, `link-preview-media ${showImage ? '' : 'fallback'} ${isSmallImage ? 'icon' : ''}`)}>
-                {showImage ? (
-                    <HistoryMediaImage
-                        src={imageSrc}
-                        alt=""
-                        draggable={false}
-                        onLoad={event => {
-                            const image = event.currentTarget;
-                            setImageNaturalSize({
-                                width: image.naturalWidth,
-                                height: image.naturalHeight,
-                            });
-                        }}
-                        onError={() => setImageFailed(true)}
-                    />
-                ) : (
-                    <LinkOutlinedIcon />
-                )}
-            </div>
+        <div className={classes(styles, `link-preview ${linkAutoPreview ? "" : "compact"}`)}>
+            {linkAutoPreview && (
+                <div className={classes(styles, `link-preview-media ${showImage ? '' : 'fallback'} ${isSmallImage ? 'icon' : ''}`)}>
+                    {showImage ? (
+                        <HistoryMediaImage
+                            src={imageSrc}
+                            alt=""
+                            draggable={false}
+                            onLoad={event => {
+                                const image = event.currentTarget;
+                                setImageNaturalSize({
+                                    width: image.naturalWidth,
+                                    height: image.naturalHeight,
+                                });
+                            }}
+                            onError={() => setImageFailed(true)}
+                        />
+                    ) : (
+                        <LinkOutlinedIcon />
+                    )}
+                </div>
+            )}
             <div className={classes(styles, "link-preview-text")}>
                 <div className={classes(styles, "link-preview-title")} title={displayTitle}>
                     <HighlightedText text={displayTitle} query={searchQuery} />
@@ -733,6 +744,7 @@ export default function ClipboardCardPreview({
     refreshKey,
     searchQuery,
     mediaPlaybackReady,
+    linkAutoPreview = true,
     t,
     onGifFormatChange,
 }: ClipboardCardPreviewProps) {
@@ -756,7 +768,7 @@ export default function ClipboardCardPreview({
         );
     }
     if (item.getType() === ItemType.Link) {
-        return <LinkPreview item={item} searchQuery={searchQuery} />;
+        return <LinkPreview item={item} searchQuery={searchQuery} linkAutoPreview={linkAutoPreview} />;
     }
     if (item.getType() === ItemType.File) {
         return <FilePreview item={item} refreshKey={refreshKey} searchQuery={searchQuery} t={t} />;

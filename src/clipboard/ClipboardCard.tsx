@@ -47,6 +47,7 @@ type ClipboardCardProps = {
     filterMotionRequestSeq?: number;
     filterMotionIndex: number;
     mediaPlaybackReady: boolean;
+    linkAutoPreview?: boolean;
     t: TFunction;
     onContextMenu: (item: Item, x: number, y: number) => void;
     onActivate?: (hash: string, plainText: boolean) => void;
@@ -144,6 +145,7 @@ const ClipboardCardComponent = forwardRef<HTMLDivElement, ClipboardCardProps>(fu
     filterMotionRequestSeq,
     filterMotionIndex,
     mediaPlaybackReady,
+    linkAutoPreview = true,
     t,
     onContextMenu,
     onActivate,
@@ -605,6 +607,7 @@ const ClipboardCardComponent = forwardRef<HTMLDivElement, ClipboardCardProps>(fu
                     refreshKey={refreshKey}
                     searchQuery={searchQuery}
                     mediaPlaybackReady={mediaPlaybackReady}
+                    linkAutoPreview={linkAutoPreview}
                     t={t}
                     onGifFormatChange={updateGifFormat}
                 />
@@ -640,6 +643,7 @@ const ClipboardCard = React.memo(ClipboardCardComponent, (prev, next) => (
     && prev.filterMotionRequestSeq === next.filterMotionRequestSeq
     && prev.filterMotionIndex === next.filterMotionIndex
     && prev.mediaPlaybackReady === next.mediaPlaybackReady
+    && prev.linkAutoPreview === next.linkAutoPreview
     && prev.animateEntry === next.animateEntry
     && prev.virtualLeft === next.virtualLeft
     && prev.t === next.t

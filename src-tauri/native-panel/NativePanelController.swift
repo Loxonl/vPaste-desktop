@@ -1340,7 +1340,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     view.configure(
       card, placeholder: local("Loading…", "加载中…"), media: media, scale: config.scale,
       chinese: chinese, query: search.stringValue, selected: pasteQueue.active
-        ? entry.map { pasteQueue.selectedHashes.contains($0.hash) } ?? false : index == selected)
+        ? entry.map { pasteQueue.selectedHashes.contains($0.hash) } ?? false : index == selected,
+      linkAutoPreview: config.isLinkAutoPreviewEnabled)
     view.queueSelectionMode = pasteQueue.active
     view.queueKeyboardFocused = index == queueKeyboardIndex
     if let hash = entry?.hash, filterEntryHashes.contains(hash), !filterEntryAnimated.contains(hash) {

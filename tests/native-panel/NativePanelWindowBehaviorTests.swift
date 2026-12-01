@@ -333,4 +333,51 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     XCTAssertEqual(root.frame.origin, .zero)
     surface.layer?.removeAllAnimations()
   }
+
+  func testLinkCardRemovesMediaAreaWhenLinkAutoPreviewIsDisabled() {
+    _ = NSApplication.shared
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 260, height: 262))
+    defer { view.releaseContent() }
+    let card = PanelCard(
+      hash: "link-compact", itemType: "Link", text: "https://example.com:8080/preview",
+      source: "Safari", sourceIcon: "", remote: false, time: 0, color: "", favorite: false,
+      tags: [], assetPath: "", animationPath: "", dimensions: "", mediaWidth: 0, mediaHeight: 0,
+      displayTitle: "example.com:8080", displaySubtitle: "https://example.com:8080/preview",
+      displaySymbol: "link", fileFormat: "", isGif: false, rich: [])
+
+    view.configure(card, placeholder: "", media: PanelMedia(), scale: 1, chinese: true,
+      query: "", selected: false, linkAutoPreview: true)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertTrue(view.linkMediaVisible)
+    XCTAssertFalse(view.linkKindIconHidden)
+    XCTAssertGreaterThan(view.linkTitleFrame.minY, 150)
+
+    let cachedCard = PanelCard(
+      hash: "link-compact-cached", itemType: "Link", text: "https://example.com/docs/guide",
+      source: "Safari", sourceIcon: "", remote: false, time: 0, color: "", favorite: false,
+      tags: [], assetPath: "/tmp/stale-link-preview.png", animationPath: "", dimensions: "",
+      mediaWidth: 320, mediaHeight: 180, displayTitle: "Example Docs",
+      displaySubtitle: "https://example.com/docs/guide", displaySymbol: "link", fileFormat: "",
+      isGif: false, rich: [])
+    view.configure(cachedCard, placeholder: "", media: PanelMedia(), scale: 1, chinese: true,
+      query: "", selected: false, linkAutoPreview: false)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertFalse(view.linkMediaVisible)
+    XCTAssertTrue(view.linkKindIconHidden)
+    XCTAssertTrue(view.linkImageHidden)
+    XCTAssertLessThan(view.linkTitleFrame.minY, 70)
+    XCTAssertGreaterThan(view.linkSubtitleFrame.height, 40)
+    XCTAssertGreaterThanOrEqual(view.linkSubtitleFrame.minY, view.linkTitleFrame.maxY)
+
+    // 重新启用链接自动预览时，应恢复媒体区域与缓存缩略图可见状态
+    view.configure(cachedCard, placeholder: "", media: PanelMedia(), scale: 1, chinese: true,
+      query: "", selected: false, linkAutoPreview: true)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertTrue(view.linkMediaVisible)
+    XCTAssertFalse(view.linkImageHidden)
+    XCTAssertGreaterThan(view.linkTitleFrame.minY, 150)
+  }
 }

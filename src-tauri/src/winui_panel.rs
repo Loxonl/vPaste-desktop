@@ -1489,6 +1489,53 @@ async fn delete_history_item(app: AppHandle, hash: String) -> Result<serde_json:
     Ok(json!({ "deleted": true, "hash": hash }))
 }
 
+struct LinkCardFields {
+    media_path: Option<String>,
+    display_title: String,
+    display_subtitle: String,
+    image_kind: String,
+    display_text: String,
+}
+
+fn parse_link_card_fields(content: &str, link_auto_preview: bool) -> LinkCardFields {
+    let parts = content.split("|||").collect::<Vec<_>>();
+    let media_path = if link_auto_preview {
+        parts
+            .get(1)
+            .filter(|path| std::path::Path::new(**path).is_absolute())
+            .map(|path| (*path).to_string())
+    } else {
+        None
+    };
+    let title = parts.get(2).filter(|title| !title.is_empty()).copied();
+    let display_subtitle = parts.first().copied().unwrap_or("").to_string();
+    let display_title = title.map(str::to_string).unwrap_or_else(|| {
+        reqwest::Url::parse(&display_subtitle)
+            .ok()
+            .and_then(|url| {
+                url.host_str().map(|host| match url.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_string(),
+                })
+            })
+            .filter(|host| !host.is_empty())
+            .unwrap_or_else(|| display_subtitle.clone())
+    });
+    let image_kind = parts.get(3).copied().unwrap_or("").to_string();
+    let display_text = format!(
+        "{}\n{}",
+        title.unwrap_or_else(|| parts.first().copied().unwrap_or("")),
+        parts.first().copied().unwrap_or("")
+    );
+    LinkCardFields {
+        media_path,
+        display_title,
+        display_subtitle,
+        image_kind,
+        display_text,
+    }
+}
+
 async fn query_card(
     app: AppHandle,
     hash: String,
@@ -1569,32 +1616,13 @@ async fn query_card(
                 }
             }
             crate::clipboard::item::ItemType::Link => {
-                let parts = item.content.split("|||").collect::<Vec<_>>();
-                if let Some(path) = parts
-                    .get(1)
-                    .filter(|path| std::path::Path::new(**path).is_absolute())
-                {
-                    media_path = Some(path.to_string());
-                }
-                let title = parts.get(2).filter(|title| !title.is_empty()).copied();
-                display_subtitle = parts.first().copied().unwrap_or("").to_string();
-                display_title = title.map(str::to_string).unwrap_or_else(|| {
-                    reqwest::Url::parse(&display_subtitle)
-                        .ok()
-                        .and_then(|url| {
-                            url.host_str().map(|host| match url.port() {
-                                Some(port) => format!("{host}:{port}"),
-                                None => host.to_string(),
-                            })
-                        })
-                        .unwrap_or_else(|| display_subtitle.clone())
-                });
-                image_kind = parts.get(3).copied().unwrap_or("").to_string();
-                format!(
-                    "{}\n{}",
-                    title.unwrap_or_else(|| parts.first().copied().unwrap_or("")),
-                    parts.first().copied().unwrap_or("")
-                )
+                let parsed =
+                    parse_link_card_fields(&item.content, crate::config::get().link_auto_preview);
+                media_path = parsed.media_path;
+                display_subtitle = parsed.display_subtitle;
+                display_title = parsed.display_title;
+                image_kind = parsed.image_kind;
+                parsed.display_text
             }
             crate::clipboard::item::ItemType::TextFile => {
                 crate::clipboard::plain_text_preview(&item.hash)
@@ -2417,5 +2445,46 @@ mod tests {
             serde_json::from_slice(&super::editor_closed_event_bytes(None)).unwrap();
         assert_eq!(none["op"], "editorClosed");
         assert!(none["data"].get("hash").is_none());
+    }
+
+    #[test]
+    fn winui_link_card_fields_respect_link_auto_preview_and_url_fallbacks() {
+        let cached_path = if cfg!(windows) {
+            r"C:\cache\link-preview.png"
+        } else {
+            "/cache/link-preview.png"
+        };
+        let cached_content =
+            format!("https://example.com:8080/docs|||{cached_path}|||Example Docs|||image");
+
+        let enabled = super::parse_link_card_fields(&cached_content, true);
+        assert_eq!(enabled.media_path.as_deref(), Some(cached_path));
+        assert_eq!(enabled.display_title, "Example Docs");
+        assert_eq!(enabled.display_subtitle, "https://example.com:8080/docs");
+        assert_eq!(enabled.image_kind, "image");
+
+        let disabled = super::parse_link_card_fields(&cached_content, false);
+        assert_eq!(disabled.media_path, None);
+        assert_eq!(disabled.display_title, "Example Docs");
+        assert_eq!(disabled.display_subtitle, "https://example.com:8080/docs");
+
+        let port_url = super::parse_link_card_fields("https://example.com:8080/preview", false);
+        assert_eq!(port_url.display_title, "example.com:8080");
+        assert_eq!(
+            port_url.display_subtitle,
+            "https://example.com:8080/preview"
+        );
+
+        let no_scheme = super::parse_link_card_fields("example.com/docs", false);
+        assert_eq!(no_scheme.display_title, "example.com/docs");
+        assert_eq!(no_scheme.display_subtitle, "example.com/docs");
+
+        let malformed = super::parse_link_card_fields("http://[::1", false);
+        assert_eq!(malformed.display_title, "http://[::1");
+        assert_eq!(malformed.display_subtitle, "http://[::1");
+
+        let mailto = super::parse_link_card_fields("mailto:support@example.com", false);
+        assert_eq!(mailto.display_title, "mailto:support@example.com");
+        assert_eq!(mailto.display_subtitle, "mailto:support@example.com");
     }
 }

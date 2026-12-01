@@ -20,6 +20,7 @@ struct PanelConfiguration: Decodable {
   let scale: Double
   let mousePasteMode: String
   let hoverPreviewEnabled: Bool
+  var linkAutoPreview: Bool? = nil
   let tabQuickSelectEnabled: Bool
   let dockedFrame: PanelFrame?
   let panelHeight: Double
@@ -29,6 +30,7 @@ struct PanelConfiguration: Decodable {
   let showCurve: [Double]
   let hideCurve: [Double]
   var chinese: Bool { language == "Chinese" || language.hasPrefix("zh") }
+  var isLinkAutoPreviewEnabled: Bool { linkAutoPreview ?? true }
 }
 // Queue selection carries metadata and hashes, never card/image payloads.
 struct PanelPasteQueueStatus: Decodable {

@@ -178,6 +178,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   private var scale: CGFloat = 1
   private var chinese = false
   private var query = ""
+  private var linkAutoPreview = true
   private(set) var card: PanelCard?
   var select: (() -> Void)?
   var hoverEntered: (() -> Void)?
@@ -197,6 +198,12 @@ final class PanelCardView: NSView, NSDraggingSource {
     }
   }
   var queueCheckVisible: Bool { !queueCheck.isHidden }
+  private var showsLinkMedia: Bool { card?.itemType == "Link" && linkAutoPreview }
+  var linkMediaVisible: Bool { showsLinkMedia }
+  var linkTitleFrame: NSRect { detailTitle.frame }
+  var linkSubtitleFrame: NSRect { detailSubtitle.frame }
+  var linkKindIconHidden: Bool { kindIcon.isHidden }
+  var linkImageHidden: Bool { image.isHidden }
   var queueKeyboardFocused = false {
     didSet {
       if oldValue != queueKeyboardFocused { selectionOutline.isHidden = !showsSelectionOutline }
@@ -306,7 +313,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   private var mediaRect: NSRect {
     var rect = bodyRect
-    if card?.itemType == "Link" { rect.size.height = max(1, rect.height - 46 * scale) }
+    if showsLinkMedia { rect.size.height = max(1, rect.height - 46 * scale) }
     if card?.itemType == "File" { rect.size.height = max(1, rect.height - 24 * scale) }
     return rect
   }
@@ -381,15 +388,28 @@ final class PanelCardView: NSView, NSDraggingSource {
       x: (bounds.width - dimensionWidth) / 2, y: mediaRect.maxY - 26 * scale, width: dimensionWidth,
       height: 18 * scale)
     let link = card?.itemType == "Link"
+    let compactLink = link && !linkAutoPreview
     let kindSize: CGFloat = (link ? 42 : 54) * scale
     kindIcon.frame = NSRect(
       x: (bounds.width - kindSize) / 2,
       y: mediaRect.midY - kindSize / 2, width: kindSize,
       height: kindSize)
-    detailTitle.frame = NSRect(
-      x: 12 * scale, y: link ? mediaRect.maxY + 8 * scale : bodyRect.midY + 10 * scale,
-      width: bounds.width - 24 * scale, height: 20 * scale)
-    detailSubtitle.frame = detailTitle.frame.offsetBy(dx: 0, dy: 21 * scale)
+    if compactLink {
+      let textWidth = max(1, bounds.width - 24 * scale)
+      let topY = bodyRect.minY + (tagBadges.isEmpty ? 2 : 6) * scale
+      let fittedTitle = detailTitle.sizeThatFits(NSSize(width: textWidth, height: 40 * scale))
+      let titleHeight = max(18 * scale, min(ceil(fittedTitle.height), 40 * scale))
+      detailTitle.frame = NSRect(x: 12 * scale, y: topY, width: textWidth, height: titleHeight)
+      let subtitleY = detailTitle.frame.maxY + 4 * scale
+      detailSubtitle.frame = NSRect(
+        x: 12 * scale, y: subtitleY, width: textWidth,
+        height: max(16 * scale, bodyRect.maxY - subtitleY))
+    } else {
+      detailTitle.frame = NSRect(
+        x: 12 * scale, y: link ? mediaRect.maxY + 8 * scale : bodyRect.midY + 10 * scale,
+        width: bounds.width - 24 * scale, height: 20 * scale)
+      detailSubtitle.frame = detailTitle.frame.offsetBy(dx: 0, dy: 21 * scale)
+    }
     if card?.itemType == "File" {
       detailSubtitle.frame = NSRect(
         x: 10 * scale, y: bodyRect.maxY - 18 * scale, width: bounds.width - 20 * scale,
@@ -455,7 +475,7 @@ final class PanelCardView: NSView, NSDraggingSource {
             .font: font, .foregroundColor: card.fileFormat == "JS" ? NSColor.black : NSColor.white,
           ])
       }
-    } else if card?.itemType == "Link" {
+    } else if showsLinkMedia {
       let color = PanelStyle.accent(self).withAlphaComponent(0.12)
       NSGradient(
         starting: color,
@@ -479,7 +499,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   func configure(
     _ card: PanelCard?, placeholder: String, media: PanelMedia, scale: CGFloat,
-    chinese: Bool, query: String, selected: Bool
+    chinese: Bool, query: String, selected: Bool, linkAutoPreview: Bool = true
   ) {
     let previous = self.card?.hash
     if previous != card?.hash { releaseContent() }
@@ -489,6 +509,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     self.chinese = chinese
     self.media = media
     self.query = query
+    self.linkAutoPreview = linkAutoPreview
     layer?.cornerRadius = PanelStyle.cardRadius * scale
     title.font = .systemFont(ofSize: 13 * scale, weight: .bold)
     age.font = .systemFont(ofSize: 11 * scale, weight: .medium)
@@ -582,13 +603,24 @@ final class PanelCardView: NSView, NSDraggingSource {
       card.itemType == "Link"
       ? PanelStyle.accent(self)
       : (PanelStyle.dark(self) ? PanelStyle.rgb(0xd7deea) : PanelStyle.rgb(0x7b8794))
+    let hasVisibleAsset = !card.assetPath.isEmpty && (card.itemType != "Link" || linkAutoPreview)
+    let compactLink = card.itemType == "Link" && !linkAutoPreview
     kindIcon.isHidden =
-      !["File", "Link"].contains(card.itemType) || !card.assetPath.isEmpty
+      !(card.itemType == "File" || showsLinkMedia) || hasVisibleAsset
       || (card.itemType == "File" && fileTile(card.fileFormat) != nil)
     detailTitle.stringValue = card.displayTitle
     detailSubtitle.stringValue = card.displaySubtitle
-    detailSubtitle.lineBreakMode = card.itemType == "File" ? .byTruncatingHead : .byTruncatingTail
-    detailTitle.lineBreakMode = .byTruncatingTail
+    detailTitle.usesSingleLineMode = !compactLink
+    detailTitle.cell?.wraps = compactLink
+    detailTitle.cell?.truncatesLastVisibleLine = compactLink
+    detailTitle.maximumNumberOfLines = compactLink ? 2 : 1
+    detailTitle.lineBreakMode = compactLink ? .byWordWrapping : .byTruncatingTail
+    detailSubtitle.usesSingleLineMode = !compactLink
+    detailSubtitle.cell?.wraps = compactLink
+    detailSubtitle.cell?.truncatesLastVisibleLine = compactLink
+    detailSubtitle.maximumNumberOfLines = compactLink ? 6 : 1
+    detailSubtitle.lineBreakMode =
+      compactLink ? .byCharWrapping : (card.itemType == "File" ? .byTruncatingHead : .byTruncatingTail)
     detailTitle.isHidden = !["Link", "Color"].contains(card.itemType)
     detailSubtitle.isHidden = !["File", "Link"].contains(card.itemType)
     fileFormat.stringValue = card.fileFormat
@@ -628,9 +660,10 @@ final class PanelCardView: NSView, NSDraggingSource {
         if let value { self?.icon.image = value }
       }
     }
-    image.isHidden = card.assetPath.isEmpty
+    image.isHidden = !hasVisibleAsset
+    if !hasVisibleAsset { image.image = nil }
     textScroll.isHidden =
-      !card.assetPath.isEmpty || ["Color", "File", "Link"].contains(card.itemType)
+      hasVisibleAsset || ["Color", "File", "Link"].contains(card.itemType)
     let runs = card.rich.flatMap { $0.runs + $0.rows.flatMap { $0.flatMap { $0 } } }
     richDark = runs.contains { run in
       (!run.color.isEmpty && run.background.isEmpty
@@ -642,10 +675,12 @@ final class PanelCardView: NSView, NSDraggingSource {
       card.rich.isEmpty ? NSColor.clear.cgColor : PanelStyle.previewCanvas(richDark).cgColor
     text.textContainerInset =
       card.rich.isEmpty ? .zero : NSSize(width: 8 * scale, height: 8 * scale)
-    if !card.assetPath.isEmpty {
+    if hasVisibleAsset {
       media.load(card.assetPath, pixels: 720) { [weak self] value in
-        guard self?.card?.hash == hash, self?.card?.assetPath == card.assetPath else { return }
-        self?.image.image = value
+        guard let self, self.card?.hash == hash, self.card?.assetPath == card.assetPath,
+          card.itemType != "Link" || self.linkAutoPreview
+        else { return }
+        self.image.image = value
       }
     } else {
       text.textStorage?.setAttributedString(attributed(card, media: media))

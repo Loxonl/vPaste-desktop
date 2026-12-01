@@ -117,10 +117,12 @@ final class NativeHistoryPanel: NSPanel {
     // window. Keep main commands available without stealing text-copy, cursor
     // movement or Escape from an active input-method composition.
     let toolbarCommand = !composing && command && (character == "f" || character == "r")
+    let historyUndo = isKeyWindow && event.window === self && editor == nil && character == "z"
+      && event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command
     let dismissCommand = event.keyCode == 53 && editor == nil
     let categoryCommand = !composing && event.keyCode == 48 && event.modifierFlags.contains(.control)
       && !event.modifierFlags.contains(.command) && !event.modifierFlags.contains(.option)
-    if (firstResponder is PanelList || toolbarCommand || dismissCommand || categoryCommand),
+    if (firstResponder is PanelList || historyUndo || toolbarCommand || dismissCommand || categoryCommand),
       keyHandler?(event) == true { return true }
     if let editor, Self.forwardStandardTextEditShortcut(event, to: editor, sender: self) {
       return true
@@ -183,6 +185,9 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var surface: NSView { backdrop.contentView }
   private let search = NSSearchField()
   private let toolbar = PanelToolbar()
+  private var removalUndo: UInt64?
+  private var pointerRemovalHash: String?
+  private var historyActionError: String?
   private var onboarding: PanelOnboardingHost?
   private var pasteQueue = PanelPasteQueueIndicator()
   private let queueBar: PanelPasteQueueBar
@@ -464,6 +469,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       }
     }
     toolbar.onSettings = { [weak self] in self?.bridge.send("settings") }
+    toolbar.onUndoHistory = { [weak self] in _ = self?.undoHistoryDeletion() }
     toolbar.onDiagnostics = { [weak self] in self?.setInfoVisible(self?.infoBar.isHidden ?? true) }
     toolbar.onDeveloper = { [weak self] action in
       guard let self, !self.closed else { return }
@@ -853,6 +859,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     if onboarding?.model.state.step == 1 { onboarding?.model.perform("status") }
   }
   func windowDidResignKey(_ notification: Notification) {
+    pointerRemovalHash = nil
     bridge.setKey(false)
     searchEnter = nil
     scheduleFocusLoss()
@@ -1006,9 +1013,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   private func reload(revalidatePreview: Bool = false) {
     guard !closed, !hiding, onboarding == nil, searchEditor?.hasMarkedText() != true else { return }
+    pointerRemovalHash = nil
     abandonQuery()
     clearPreviewFeedback()
     tagActionError = nil
+    historyActionError = nil
     readyQuery = nil
     let query = currentQuery
     loadingQuery = query
@@ -1189,9 +1198,33 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private func applyHistoryDelta(_ delta: PanelHistoryDelta) throws {
     let next = try delta.merging(pages, token: token)
     let previousSelection = ref(selected)?.hash
+    let previousIndex = selected
     let targetX = (CGFloat(delta.anchorIndex) + CGFloat(delta.offset)) * (layout.cardWidth + layout.gap)
     let nextCount = delta.knownCount + (delta.hasMore ? 1 : 0)
     let edits = PanelHistoryEdits(old: pages, new: next, oldCount: layout.itemCount, newCount: nextCount)
+    let directRemoval = delta.removalUndo != nil && delta.removalUndo != removalUndo
+    let duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.18
+    let oldClipX = scroll.contentView.bounds.minX
+    var originalX: [String: CGFloat] = [:]
+    var fading: CALayer?
+    if directRemoval, duration > 0 {
+      // Collection relayout can snap its implicit animations when the extent shrinks.
+      for item in list.visibleItems().compactMap({ $0 as? PanelCardItem }) {
+        guard let hash = item.cardView.card?.hash, let layer = item.view.layer else { continue }
+        let presented = layer.presentation() ?? layer
+        originalX[hash] = presented.position.x
+        if hash == delta.removedHash, let path = list.indexPath(for: item),
+          edits.removed.contains(path), let parent = layer.superlayer,
+          let image = item.cardView.dragPreviewImage()?.representations.first as? NSBitmapImageRep {
+          let ghost = CALayer()
+          ghost.frame = presented.frame
+          ghost.contents = image.cgImage
+          ghost.name = "history-removal"
+          parent.addSublayer(ghost)
+          fading = ghost
+        }
+      }
+    }
     applyingHistory = true
     defer { applyingHistory = false }
     generation &+= 1
@@ -1204,6 +1237,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     hasMore = delta.hasMore
     terminalCount = hasMore ? nil : count
     selected = delta.selectedIndex
+    if directRemoval, let previousSelection, previousSelection == delta.removedHash,
+      !containsRecord(previousSelection) {
+      selected = min(previousIndex, max(0, count - 1))
+    }
+    removalUndo = delta.removalUndo
+    toolbar.setHistoryUndoAvailable(removalUndo != nil)
     for hash in delta.invalidated {
       cards.removeValue(forKey: hash)
       missingCards.remove(hash)
@@ -1217,7 +1256,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
     if !edits.removed.isEmpty || !edits.inserted.isEmpty {
       NSAnimationContext.runAnimationGroup { context in
-        context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.18
+        context.duration = directRemoval ? 0 : duration
         list.performBatchUpdates {
           layout.itemCount = nextCount
           list.deleteItems(at: edits.removed)
@@ -1238,6 +1277,17 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         configure(item, index: path.item)
       }
     }
+    let removedHash = delta.removedHash
+    let undoRevision = delta.removalUndo
+    let settlePointer = { [weak self] in
+      if let removedHash, let undoRevision {
+        self?.settleRemovalPointer(hash: removedHash, undoRevision: undoRevision)
+      }
+    }
+    if directRemoval, duration > 0 {
+      animateHistoryRemoval(from: originalX, offset: x - oldClipX, fading: fading, duration: duration,
+        completion: settlePointer)
+    }
     updateVisibleSelection()
     showResultState()
     lastViewport = ""
@@ -1246,6 +1296,49 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     refreshSelectedPreview()
     status()
     scheduleViewport()
+    if directRemoval, duration == 0 { settlePointer() }
+  }
+  private func settleRemovalPointer(hash: String, undoRevision: UInt64) {
+    guard pointerRemovalHash == hash, removalUndo == undoRevision else { return }
+    pointerRemovalHash = nil
+    guard !closed, !hiding, hasCurrentResults, !dragging, !pasteQueue.active, window.isKeyWindow,
+      window.attachedSheet == nil, !(window.firstResponder is NSTextView) else { return }
+    let point = list.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+    guard list.visibleRect.contains(point), let path = list.indexPathForItem(at: point),
+      let item = list.item(at: path) as? PanelCardItem, let visibleHash = item.cardView.card?.hash,
+      visibleHash == ref(path.item)?.hash else { return }
+    select(path.item, scroll: false)
+  }
+  private func animateHistoryRemoval(
+    from positions: [String: CGFloat], offset: CGFloat, fading: CALayer?, duration: TimeInterval,
+    completion: @escaping @MainActor () -> Void
+  ) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    CATransaction.setCompletionBlock {
+      fading?.removeFromSuperlayer()
+      MainActor.assumeIsolated { completion() }
+    }
+    if let fading {
+      fading.position.x += offset
+      fading.opacity = 0
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = 1
+      fade.toValue = 0
+      fade.duration = duration
+      fading.add(fade, forKey: "opacity")
+    }
+    for item in list.visibleItems().compactMap({ $0 as? PanelCardItem }) {
+      guard let hash = item.cardView.card?.hash, let start = positions[hash],
+        let layer = item.view.layer, abs(start + offset - layer.position.x) > 0.5 else { continue }
+      let motion = CABasicAnimation(keyPath: "position.x")
+      motion.fromValue = start + offset
+      motion.toValue = layer.position.x
+      motion.duration = duration
+      motion.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      layer.add(motion, forKey: PanelCardItem.removalMotionKey)
+    }
+    CATransaction.commit()
   }
   private func accept(_ page: PanelPage) {
     if filterEntryPending, page.pageIndex == 0 {
@@ -1349,10 +1442,19 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       view.playFilterEntry(sequence: filterEntrySequence, hash: hash, index: index)
     }
     view.singleClick = config.mousePasteMode == "single"
-    view.select = { [weak self] in self?.select(index, scroll: false) }
+    // Incremental layout can move an existing card without configuring it again.
+    let liveIndex = { [weak self, weak item] () -> Int? in
+      guard let self, let item, let entry, let path = self.list.indexPath(for: item),
+        self.ref(path.item)?.hash == entry.hash else { return nil }
+      return path.item
+    }
+    view.select = { [weak self] in
+      if let index = liveIndex() { self?.select(index, scroll: false) }
+    }
     let previewItem = entry.map { PanelPreviewItem(hash: $0.hash, itemType: $0.itemType) }
     view.hoverEntered = { [weak self] in
-      guard let self, let previewItem, !self.pasteQueue.active, !self.dragging, !self.busyAction,
+      guard let self, let index = liveIndex(), let previewItem, !self.pasteQueue.active,
+        !self.dragging, !self.busyAction,
         self.window.attachedSheet == nil else { return }
       self.select(index, scroll: false)
       self.previews.enter(previewItem)
@@ -1361,15 +1463,16 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       if let previewItem { self?.previews.leave(previewItem) }
     }
     view.activate = { [weak self] in
-      guard let self, let entry, self.ref(index)?.hash == entry.hash else { return }
-      self.action("paste", at: index)
+      guard let index = liveIndex() else { return }
+      self?.action("paste", at: index)
     }
     view.requestMenu = { [weak self] point in
-      guard let self, let entry, self.ref(index)?.hash == entry.hash else { return }
-      self.openContextMenu(at: index, point: point)
+      guard let index = liveIndex() else { return }
+      self?.openContextMenu(at: index, point: point)
     }
     view.prepareDrag = { [weak self] completion in
-      guard let self, !self.pasteQueue.active, let hash = self.ref(index)?.hash else { return }
+      guard let self, !self.pasteQueue.active, let index = liveIndex(),
+        let hash = self.ref(index)?.hash else { return }
       self.dragging = true
       self.heldHash = hash
       self.bridge.send("drag", ["hash": hash]) { [weak self] result in
@@ -1528,7 +1631,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       }
     }
 
-    if let error = pasteQueue.error ?? tagActionError ?? previewError {
+    if let error = pasteQueue.error ?? historyActionError ?? tagActionError ?? previewError {
       footer.stringValue = error
       return
     }
@@ -1565,6 +1668,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     return selected
   }
   private func select(_ index: Int, scroll shouldScroll: Bool) {
+    if shouldScroll { pointerRemovalHash = nil }
     guard index >= 0, index < count else { return }
     let previous = selected
     selected = index
@@ -1606,6 +1710,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       return true
     }
     if event.modifierFlags.contains(.command) {
+      if event.charactersIgnoringModifiers?.lowercased() == "z",
+        window.isKeyWindow, event.window === window, !(window.firstResponder is NSTextView),
+        !event.isARepeat, event.modifierFlags.intersection([.shift, .option, .control]).isEmpty {
+        return undoHistoryDeletion()
+      }
       if event.charactersIgnoringModifiers?.lowercased() == "f" {
         toolbar.beginSearch()
         return true
@@ -1646,7 +1755,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       }
       return true
     case 51, 117:
-      if !event.isARepeat, let entry = ref(selected) { confirmDeleteRecord(entry.hash) }
+      if !event.isARepeat, let entry = ref(selected) { deleteRecord(entry.hash) }
       return true
     default: return false
     }
@@ -1684,22 +1793,21 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
   }
 
-  private func confirmDeleteRecord(_ hash: String) {
-    guard !busyAction, hasCurrentResults, window.attachedSheet == nil else { return }
-    let alert = NSAlert()
-    alert.alertStyle = .warning
-    alert.messageText = local("Delete record?", "删除记录？")
-    alert.informativeText = local("This clipboard record will be permanently removed.", "这条剪贴板记录将被永久删除。")
-    let delete = alert.addButton(withTitle: local("Delete", "删除"))
-    delete.hasDestructiveAction = true
-    delete.keyEquivalent = ""
-    alert.addButton(withTitle: local("Cancel", "取消")).keyEquivalent = "\u{1b}"
-    alert.beginSheetModal(for: window) { [weak self] response in
-      guard let self, !self.closed, !self.hiding else { return }
-      if response == .alertFirstButtonReturn, self.hasCurrentResults, self.containsRecord(hash) {
-        self.menuRun("delete", ["hash": hash], success: nil)
-      } else { self.synchronizeHistoryIfNeeded() }
-    }
+  private func deleteRecord(_ hash: String, fromPointer: Bool = false) {
+    guard !busyAction, hasCurrentResults, window.attachedSheet == nil, containsRecord(hash)
+    else { return }
+    pointerRemovalHash = fromPointer ? hash : nil
+    menuRun("delete", ["hash": hash], success: nil, failed: { [weak self] in
+      self?.pointerRemovalHash = nil
+    })
+  }
+
+  private func undoHistoryDeletion() -> Bool {
+    guard onboarding == nil, !hiding, !busyAction, window.attachedSheet == nil, let removalUndo
+    else { return false }
+    pointerRemovalHash = nil
+    menuRun("undo-delete", ["removalUndo": removalUndo], success: nil)
+    return true
   }
 
   // MARK: Card context menu
@@ -1890,6 +1998,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     if point == nil { select(index, scroll: true) }
     guard let view = (list.item(at: IndexPath(item: index, section: 0)) as? PanelCardItem)?.cardView,
       view.card?.hash == card.hash else { return }
+    pointerRemovalHash = nil
     menuRequest &+= 1
     let request = menuRequest
     searchEnter = nil
@@ -1917,7 +2026,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       }
     }
     guard let chosen, request == menuRequest else { return }
-    performMenu(chosen, card: card)
+    performMenu(chosen, card: card, fromPointer: point != nil)
   }
 
   private func refreshMenuTags() {
@@ -1950,7 +2059,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     pages.values.contains { $0.contains { $0.hash == hash } }
   }
 
-  func performMenu(_ menuAction: PanelMenuAction, card: PanelCard) {
+  func performMenu(_ menuAction: PanelMenuAction, card: PanelCard, fromPointer: Bool = false) {
     let hash = card.hash
     guard !busyAction, hasCurrentResults, window.attachedSheet == nil, containsRecord(hash) else { return }
     switch menuAction {
@@ -1963,7 +2072,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       menuRun("favorite", ["hash": hash, "favorite": favorite], success: nil)
     case .pastePlainText:
       if !pasteQueue.active { perform("paste-plain", hash: hash) }
-    case .delete: confirmDeleteRecord(hash)
+    case .delete: deleteRecord(hash, fromPointer: fromPointer)
     case .retryTags:
       refreshMenuTags()
     case .createTag:
@@ -2003,6 +2112,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   ) {
     guard !busyAction else { failed?(); return }
     busyAction = true
+    let changesHistory = op == "delete" || op == "undo-delete"
+    if changesHistory { historyActionError = nil }
     if reloadAfterFailure { tagActionError = nil }
     if bridge.send(op, args, completion: { [weak self] result in
       guard let self, !self.closed else {
@@ -2024,6 +2135,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         }
         let message = self.local("Action failed: \(error.localizedDescription)",
           "操作失败：\(error.localizedDescription)")
+        if changesHistory { self.historyActionError = message }
         if reloadAfterFailure, self.hasCurrentResults {
           self.reload()
           self.tagActionError = message

@@ -511,6 +511,8 @@ struct Request {
     #[serde(default)]
     activation_epoch: u64,
     #[serde(default)]
+    removal_undo: u64,
+    #[serde(default)]
     plain: bool,
     #[serde(default)]
     favorite: bool,
@@ -875,10 +877,22 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             Ok(Value::Null)
         }
         "delete" => {
-            let worker_app = app.clone();
-            blocking(move || crate::delete_clipboard_item(worker_app, hash)).await?;
-            app.emit("listen_new_clipboard", ())
-                .map_err(|e| e.to_string())?;
+            blocking(move || history::mutate_removal(|| clipboard::native_removal::remove(&hash)))
+                .await?;
+            crate::paste_queue::emit_state(app);
+            let _ = app.emit("listen_new_clipboard", ());
+            Ok(Value::Null)
+        }
+        "undo-delete" => {
+            let token = r.removal_undo;
+            if blocking(move || {
+                history::mutate_removal(|| clipboard::native_removal::restore(token))
+            })
+            .await?
+            {
+                crate::paste_queue::emit_state(app);
+                let _ = app.emit("listen_new_clipboard", ());
+            }
             Ok(Value::Null)
         }
         "tabs" => {

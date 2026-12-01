@@ -523,6 +523,13 @@ pub(super) fn resume(
     )
 }
 
+pub(super) fn mutate_removal<T>(
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _operation = OPERATIONS.lock().unwrap_or_else(|err| err.into_inner());
+    operation()
+}
+
 pub(super) fn synchronize(view_id: &str, revision: u64, known: &[String]) -> Result<Value, String> {
     let _operation = OPERATIONS.lock().unwrap_or_else(|err| err.into_inner());
     let token = STATE
@@ -687,12 +694,14 @@ fn snapshot(
         .find(|(_, item)| item.hash == checkpoint.selected_hash)
         .map(|(index, _)| index)
         .unwrap_or(anchor_index.min(count.saturating_sub(1)));
+    let removal = clipboard::native_removal::pending();
     let result = json!({"token":token,"baseRevision":base,"full":full,
         "pages":pages.iter().map(|page| json!({"pageIndex":page.page_index,"hashes":page.items.iter().map(|item| &item.hash).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "refs":changed_items,"knownCount":count,"hasMore":terminal.is_none(),
         "anchorIndex":anchor_index.min(count.saturating_sub(1)),"offset":checkpoint.offset,
         "selectedIndex":selected,"viewportRevision":checkpoint.viewport_revision,
-        "invalidated":invalidated,"resourcesChanged":reset});
+        "invalidated":invalidated,"resourcesChanged":reset,
+        "removalUndo":removal.as_ref().map(|entry| entry.0), "removedHash":removal.map(|entry| entry.1)});
     let sent = summarize(&refs);
     let mut state = STATE.lock().unwrap_or_else(|err| err.into_inner());
     if !state

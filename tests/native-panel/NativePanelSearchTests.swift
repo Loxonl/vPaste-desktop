@@ -110,7 +110,7 @@ final class NativePanelSearchTests: XCTestCase {
     }
   }
 
-  func testRepeatedDeleteDoesNotDeleteOrOpenAConfirmation() throws {
+  func testDeleteSendsOneImmediateRequestAndIgnoresKeyRepeat() throws {
     try withPanel { controller, search, editor in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
       _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
@@ -118,10 +118,11 @@ final class NativePanelSearchTests: XCTestCase {
       XCTAssertNil(window.attachedSheet)
       XCTAssertTrue(actions.isEmpty)
       _ = window.keyHandler?(try key(51, characters: "\u{7f}", window: window))
-      let sheet = try XCTUnwrap(window.attachedSheet)
-      XCTAssertTrue(actions.isEmpty)
-      window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
-      XCTAssertTrue(actions.isEmpty)
+      XCTAssertNil(window.attachedSheet)
+      XCTAssertEqual(actions.compactMap { $0["op"] as? String }, ["delete"])
+      XCTAssertEqual(actions.first?["hash"] as? String, "A")
+      _ = window.keyHandler?(try key(51, characters: "\u{7f}", window: window, repeating: true))
+      XCTAssertEqual(actions.count, 1)
     }
   }
 
@@ -150,6 +151,37 @@ final class NativePanelSearchTests: XCTestCase {
       reader.makeKeyAndOrderFront(nil)
       NSApp.sendEvent(try key(53, characters: "\u{1b}", window: reader))
       XCTAssertEqual(searchRequests.filter { $0["op"] as? String == "preview-close" }.count, 1)
+    }
+  }
+
+  func testCardThatSlidesAfterDeleteUsesItsCurrentIndexForMouseSelection() throws {
+    try withPanel(hashes: ["A", "B", "C"]) { controller, search, editor in
+      let window = try XCTUnwrap(search.window)
+      _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+      let cards = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "cards" })
+      reply(controller, cards, data: ["cards": ["A", "B", "C"].map(card)])
+      let root = try XCTUnwrap(window.contentView)
+      let b = try XCTUnwrap(allViews(root).compactMap { $0 as? PanelCardView }.first { $0.card?.hash == "B" })
+
+      controller.performMenu(.delete, card: try panelDecode(PanelCard.self, card("A")))
+      let deletion = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "delete" })
+      reply(controller, deletion, data: [:])
+      let sync = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "history-sync" })
+      let checkpoint = try XCTUnwrap(sync["checkpoint"] as? [String: Any])
+      reply(controller, sync, data: [
+        "token": ["viewId": "old", "revision": 2], "baseRevision": 1, "full": false,
+        "pages": [["pageIndex": 0, "hashes": ["B", "C"]]], "refs": [ref("B"), ref("C")],
+        "knownCount": 2, "hasMore": false, "anchorIndex": 0, "selectedIndex": 0, "offset": 0,
+        "viewportRevision": checkpoint["viewportRevision"] ?? 0, "invalidated": [],
+        "resourcesChanged": false, "removalUndo": 1, "removedHash": "A",
+      ])
+      let event = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: b.convert(.zero, to: nil),
+        modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 0, pressure: 0))
+      b.mouseMoved(with: event)
+      XCTAssertTrue(b.selected)
+      _ = window.performKeyEquivalent(with: try key(8, characters: "c", window: window, flags: .command))
+      XCTAssertEqual(searchRequests.last { $0["op"] as? String == "copy" }?["hash"] as? String, "B")
     }
   }
 

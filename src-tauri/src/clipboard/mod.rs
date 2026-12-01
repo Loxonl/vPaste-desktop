@@ -22,6 +22,9 @@ pub(crate) use crate::preview_http::{is_previewable_domain_link, preview_http_cl
 use crate::preview_http::{PreviewHttpClient, PreviewHttpError};
 use crate::{app_runtime_dir, history_storage_dir, history_store, search::engine};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod native_removal;
+
 pub mod color;
 pub(crate) mod db;
 pub(crate) mod editor;
@@ -2389,6 +2392,7 @@ pub fn delete_by_hash(hash: &str) -> Result<usize, String> {
 
     let candidates = std::slice::from_ref(&candidate);
     let paths_to_delete = internal_paths_for_candidates(candidates);
+    #[cfg(not(target_os = "macos"))]
     let retained_paths = internal_paths_referenced_by_survivors(candidates, &paths_to_delete)?;
 
     engine::delete(&candidate.hash);
@@ -2405,11 +2409,14 @@ pub fn delete_by_hash(hash: &str) -> Result<usize, String> {
         .map_err(|err| err.to_string())?;
     transaction.commit().map_err(|err| err.to_string())?;
 
-    for path in paths_to_delete {
-        if !retained_paths.contains(&path)
-            && path.is_file()
-            && is_path_inside_history_storage(&path)
-        {
+    #[cfg(target_os = "macos")]
+    {
+        drop(conn);
+        delete_unreferenced_internal_paths(paths_to_delete);
+    }
+    #[cfg(not(target_os = "macos"))]
+    for path in paths_to_delete.difference(&retained_paths) {
+        if path.is_file() && is_path_inside_history_storage(path) {
             let _ = fs::remove_file(path);
         }
     }
@@ -2590,12 +2597,28 @@ pub(crate) fn delete_unreferenced_internal_paths(paths: HashSet<PathBuf>) {
     if paths.is_empty() {
         return;
     }
-    let retained = internal_paths_referenced_by_survivors(&[], &paths).unwrap_or_default();
-    for path in paths {
-        if !retained.contains(&path) && path.is_file() && is_path_inside_history_storage(&path) {
-            let _ = fs::remove_file(path);
+    let remove = |undo_files: Option<&HashSet<PathBuf>>| {
+        let retained = internal_paths_referenced_by_survivors(&[], &paths);
+        #[cfg(target_os = "macos")]
+        let Ok(retained) = retained
+        else {
+            return;
+        };
+        #[cfg(not(target_os = "macos"))]
+        let retained = retained.unwrap_or_default();
+        for path in paths.difference(&retained) {
+            if !undo_files.is_some_and(|files| files.contains(path))
+                && path.is_file()
+                && is_path_inside_history_storage(path)
+            {
+                let _ = fs::remove_file(path);
+            }
         }
-    }
+    };
+    #[cfg(target_os = "macos")]
+    native_removal::with_retained_files(remove);
+    #[cfg(not(target_os = "macos"))]
+    remove(None);
 }
 
 fn cleanup_estimate_for_candidates(
@@ -2740,11 +2763,14 @@ fn delete_cleanup_candidates(candidates: Vec<CleanupCandidate>) -> Result<Cleanu
         .map_err(|err| err.to_string())?;
     transaction.commit().map_err(|err| err.to_string())?;
 
-    for path in paths_to_delete {
-        if !retained_paths.contains(&path)
-            && path.is_file()
-            && is_path_inside_history_storage(&path)
-        {
+    #[cfg(target_os = "macos")]
+    {
+        drop(conn);
+        delete_unreferenced_internal_paths(paths_to_delete);
+    }
+    #[cfg(not(target_os = "macos"))]
+    for path in paths_to_delete.difference(&retained_paths) {
+        if path.is_file() && is_path_inside_history_storage(path) {
             let _ = fs::remove_file(path);
         }
     }

@@ -133,10 +133,12 @@ final class PanelScroll: NSScrollView {
 
 @MainActor
 final class PanelCardItem: NSCollectionViewItem {
+  static let removalMotionKey = "history-removal-position"
   var cardView: PanelCardView { view as! PanelCardView }
   override func loadView() { view = PanelCardView(frame: .zero) }
   override func prepareForReuse() {
     super.prepareForReuse()
+    cardView.layer?.removeAnimation(forKey: Self.removalMotionKey)
     cardView.releaseContent()
   }
 }

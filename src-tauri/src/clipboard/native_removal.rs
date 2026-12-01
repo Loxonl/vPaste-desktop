@@ -1,0 +1,266 @@
+// History and queue undo are independent. Keep one exact database row and its
+// owned relationships until the next successful removal or a storage reset.
+use super::*;
+use rusqlite::{params, params_from_iter, types::Value, Connection, TransactionBehavior};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+
+const ITEM_COLUMNS: &str = "id, hash, time, content, preview_content, item_type, search_index,
+    source, app_source, app_icon_path, source_is_remote, source_bundle_id, title_color, icon, label";
+const OCR_COLUMNS: &str = "hash, clipboard_id, status, text, error, manual, requested_at,
+    request_id, engine_version";
+
+struct Removed {
+    token: u64,
+    store: String,
+    hash: String,
+    id: i64,
+    row: Vec<Value>,
+    tags: Vec<(i64, i64)>,
+    ocr: Option<Vec<Value>>,
+    files: HashSet<PathBuf>,
+}
+
+static UNDO: Mutex<Option<Removed>> = Mutex::new(None);
+static NEXT: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn with_retained_files<T>(action: impl FnOnce(Option<&HashSet<PathBuf>>) -> T) -> T {
+    let undo = UNDO.lock().unwrap();
+    action(undo.as_ref().map(|entry| &entry.files))
+}
+
+pub(crate) fn pending() -> Option<(u64, String)> {
+    let store = history_storage_dir();
+    UNDO.lock()
+        .unwrap()
+        .as_ref()
+        .filter(|entry| entry.store == store)
+        .map(|entry| (entry.token, entry.hash.clone()))
+}
+
+fn read_row(
+    conn: &Connection,
+    table: &str,
+    columns: &str,
+    hash: &str,
+) -> rusqlite::Result<Option<Vec<Value>>> {
+    let mut stmt = conn.prepare(&format!("SELECT {columns} FROM {table} WHERE hash = ?1"))?;
+    let count = stmt.column_count();
+    stmt.query_row([hash], |row| {
+        (0..count).map(|index| row.get(index)).collect()
+    })
+    .optional()
+}
+
+fn write_row(
+    conn: &Connection,
+    table: &str,
+    columns: &str,
+    values: &[Value],
+) -> rusqlite::Result<()> {
+    let parameters = vec!["?"; values.len()].join(",");
+    conn.execute(
+        &format!("INSERT INTO {table} ({columns}) VALUES ({parameters})"),
+        params_from_iter(values),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn remove(hash: &str) -> Result<u64, String> {
+    let _cleanup = crate::auto_cleanup::pause();
+    let _storage = crate::image_ocr::storage_guard();
+    let store = history_storage_dir();
+    let mut undo = UNDO.lock().unwrap();
+    let mut conn = db();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    let (row, id, tags, ocr, files) = (|| -> rusqlite::Result<_> {
+        let mut row =
+            read_row(&tx, "clipboard", ITEM_COLUMNS, hash)?.ok_or(Error::QueryReturnedNoRows)?;
+        // Pending index work must reflect the restored data, even after a restart.
+        row[6] = Value::Integer(0);
+        let (id, item_type, content, source): (
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = tx.query_row(
+            "SELECT id, item_type, content, source FROM clipboard WHERE hash = ?1",
+            [hash],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let files = internal_paths_for_cleanup(
+            item_type.as_deref().unwrap_or(""),
+            hash,
+            content.as_deref().unwrap_or(""),
+            source.as_deref().unwrap_or(""),
+        )
+        .into_iter()
+        .collect();
+        let tags = tx
+            .prepare("SELECT tag_id, created_at FROM clipboard_tags WHERE clipboard_id = ?1")?
+            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // The history delete trigger removes this cache. Requeue interrupted jobs.
+        let mut ocr = read_row(&tx, "image_ocr", OCR_COLUMNS, hash)?;
+        if let Some(values) = &mut ocr {
+            if values[2] == Value::Text("running".into()) {
+                values[2] = Value::Text("pending".into());
+            }
+        }
+        tx.execute("DELETE FROM clipboard_tags WHERE clipboard_id = ?1", [id])?;
+        tx.execute("DELETE FROM clipboard WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok((row, id, tags, ocr, files))
+    })()
+    .map_err(|error| match error {
+        Error::QueryReturnedNoRows => "粘贴项不存在".to_string(),
+        _ => error.to_string(),
+    })?;
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
+    let previous = undo.replace(Removed {
+        token,
+        store,
+        hash: hash.into(),
+        id,
+        row,
+        tags,
+        ocr,
+        files,
+    });
+    // Re-read the authoritative row if a new capture of the same hash wins the race.
+    engine::refresh_stored(hash);
+    drop(undo);
+    drop(conn);
+    release(previous);
+    Ok(token)
+}
+
+pub(crate) fn restore(token: u64) -> Result<bool, String> {
+    let _cleanup = crate::auto_cleanup::pause();
+    let _storage = crate::image_ocr::storage_guard();
+    let store = history_storage_dir();
+    let mut undo = UNDO.lock().unwrap();
+    let Some(entry) = undo
+        .as_ref()
+        .filter(|entry| entry.store == store && entry.token == token)
+    else {
+        return Ok(false);
+    };
+    let mut conn = db();
+    let result = (|| -> rusqlite::Result<bool> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clipboard WHERE hash = ?1 OR id = ?2)",
+            params![entry.hash, entry.id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        write_row(&tx, "clipboard", ITEM_COLUMNS, &entry.row)?;
+        for (tag_id, time) in &entry.tags {
+            // An explicitly removed category must not be recreated by history undo.
+            tx.execute(
+                "INSERT INTO clipboard_tags SELECT ?1, id, ?3 FROM tags WHERE id = ?2",
+                params![entry.id, tag_id, time],
+            )?;
+        }
+        if let Some(ocr) = &entry.ocr {
+            write_row(&tx, "image_ocr", OCR_COLUMNS, ocr)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    })()
+    .map_err(|err| err.to_string())?;
+    if !result {
+        return Err("该剪贴板记录已存在".into());
+    }
+    let hash = undo.take().unwrap().hash;
+    drop(undo);
+    drop(conn);
+    engine::refresh_stored(&hash);
+    crate::image_ocr::wake();
+    Ok(true)
+}
+
+// Call while storage is stable so detached files are only reclaimed in their own store.
+pub(crate) fn discard() -> bool {
+    let removed = UNDO.lock().unwrap().take();
+    let changed = removed.is_some();
+    release(removed);
+    changed
+}
+
+fn release(removed: Option<Removed>) {
+    if let Some(entry) = removed.filter(|entry| entry.store == history_storage_dir()) {
+        delete_unreferenced_internal_paths(entry.files);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_history_removal_restores_identity_files_and_metadata_once() {
+        let _test = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().display().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().display().to_string(),
+            ..Default::default()
+        });
+        db::init();
+        let asset = data_dir().join("sample");
+        fs::create_dir_all(asset.parent().unwrap()).unwrap();
+        fs::write(&asset, b"synthetic attachment").unwrap();
+        let conn = db();
+        conn.execute("INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, label, title_color)
+            VALUES(47, 'sample', 62, ?1, 'preview', 'Image', 1, '')", [asset.to_str().unwrap()]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tags VALUES(2, 'example', 1, 1);
+            INSERT INTO clipboard_tags VALUES(47, 2, 71);
+            INSERT INTO image_ocr(hash, clipboard_id, status, text, requested_at, request_id)
+              VALUES('sample', 47, 'done', 'visible text', 1, 1);",
+        )
+        .unwrap();
+        let id = remove("sample").unwrap();
+        assert_eq!(count_by_hash(&"sample".to_string()), 0);
+        assert!(asset.is_file());
+        assert!(remove("missing").is_err());
+        conn.execute_batch(
+            "CREATE TRIGGER test_reject_restore BEFORE INSERT ON clipboard
+            BEGIN SELECT RAISE(ABORT, 'synthetic database failure'); END;",
+        )
+        .unwrap();
+        assert!(restore(id).is_err());
+        assert_eq!(count_by_hash(&"sample".to_string()), 0);
+        conn.execute_batch("DROP TRIGGER test_reject_restore;")
+            .unwrap();
+        assert_eq!(pending(), Some((id, "sample".into())));
+        assert!(restore(id).unwrap());
+        assert!(!restore(id).unwrap());
+        let fields = conn.query_row(
+            "SELECT c.id, c.time, c.label, ct.created_at, o.text FROM clipboard c
+               JOIN clipboard_tags ct ON ct.clipboard_id=c.id JOIN image_ocr o ON o.clipboard_id=c.id",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?))).unwrap();
+        assert_eq!(
+            fields,
+            (47_i64, 62_i64, 1_i64, 71_i64, "visible text".into())
+        );
+        assert_eq!(fs::read(&asset).unwrap(), b"synthetic attachment");
+
+        let id = remove("sample").unwrap();
+        conn.execute("INSERT INTO clipboard(hash, time, content, item_type) VALUES ('sample', 100, 'new', 'Text')", []).unwrap();
+        assert!(restore(id).is_err());
+        assert_eq!(count_by_hash(&"sample".to_string()), 1);
+        discard();
+        assert!(!asset.exists());
+        assert!(!restore(id).unwrap());
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+}

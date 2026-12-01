@@ -22,7 +22,6 @@ pub(crate) use crate::preview_http::{is_previewable_domain_link, preview_http_cl
 use crate::preview_http::{PreviewHttpClient, PreviewHttpError};
 use crate::{app_runtime_dir, history_storage_dir, history_store, search::engine};
 
-#[cfg(target_os = "macos")]
 pub(crate) mod native_removal;
 
 pub mod color;
@@ -2392,8 +2391,6 @@ pub fn delete_by_hash(hash: &str) -> Result<usize, String> {
 
     let candidates = std::slice::from_ref(&candidate);
     let paths_to_delete = internal_paths_for_candidates(candidates);
-    #[cfg(not(target_os = "macos"))]
-    let retained_paths = internal_paths_referenced_by_survivors(candidates, &paths_to_delete)?;
 
     engine::delete(&candidate.hash);
     let transaction = conn.transaction().map_err(|err| err.to_string())?;
@@ -2409,17 +2406,8 @@ pub fn delete_by_hash(hash: &str) -> Result<usize, String> {
         .map_err(|err| err.to_string())?;
     transaction.commit().map_err(|err| err.to_string())?;
 
-    #[cfg(target_os = "macos")]
-    {
-        drop(conn);
-        delete_unreferenced_internal_paths(paths_to_delete);
-    }
-    #[cfg(not(target_os = "macos"))]
-    for path in paths_to_delete.difference(&retained_paths) {
-        if path.is_file() && is_path_inside_history_storage(path) {
-            let _ = fs::remove_file(path);
-        }
-    }
+    drop(conn);
+    delete_unreferenced_internal_paths(paths_to_delete);
 
     Ok(affected)
 }
@@ -2541,6 +2529,7 @@ fn internal_paths_for_candidates(candidates: &[CleanupCandidate]) -> HashSet<Pat
 fn internal_paths_referenced_by_survivors(
     candidates: &[CleanupCandidate],
     paths_to_check: &HashSet<PathBuf>,
+    mut retained_paths: HashSet<PathBuf>,
 ) -> Result<HashSet<PathBuf>, String> {
     if paths_to_check.is_empty() {
         return Ok(HashSet::new());
@@ -2549,7 +2538,6 @@ fn internal_paths_referenced_by_survivors(
         .iter()
         .map(|candidate| candidate.id)
         .collect::<HashSet<_>>();
-    let mut retained_paths = crate::paste_queue::undo_internal_paths();
     for candidate in cleanup_candidates(0, true)? {
         if candidate_ids.contains(&candidate.id) {
             continue;
@@ -2597,28 +2585,22 @@ pub(crate) fn delete_unreferenced_internal_paths(paths: HashSet<PathBuf>) {
     if paths.is_empty() {
         return;
     }
-    let remove = |undo_files: Option<&HashSet<PathBuf>>| {
-        let retained = internal_paths_referenced_by_survivors(&[], &paths);
-        #[cfg(target_os = "macos")]
-        let Ok(retained) = retained
-        else {
-            return;
-        };
-        #[cfg(not(target_os = "macos"))]
-        let retained = retained.unwrap_or_default();
-        for path in paths.difference(&retained) {
-            if !undo_files.is_some_and(|files| files.contains(path))
-                && path.is_file()
-                && is_path_inside_history_storage(path)
-            {
-                let _ = fs::remove_file(path);
+    native_removal::with_retained_files(|undo_files| {
+        crate::paste_queue::with_undo_internal_paths(|queue_files| {
+            let Ok(retained) = internal_paths_referenced_by_survivors(&[], &paths, queue_files)
+            else {
+                return;
+            };
+            for path in paths.difference(&retained) {
+                if !undo_files.is_some_and(|files| files.contains(path))
+                    && path.is_file()
+                    && is_path_inside_history_storage(path)
+                {
+                    let _ = fs::remove_file(path);
+                }
             }
-        }
-    };
-    #[cfg(target_os = "macos")]
-    native_removal::with_retained_files(remove);
-    #[cfg(not(target_os = "macos"))]
-    remove(None);
+        });
+    });
 }
 
 fn cleanup_estimate_for_candidates(
@@ -2646,7 +2628,9 @@ pub fn cleanup_estimate(days: u64) -> Result<CleanupEstimate, String> {
     let _cleanup = crate::auto_cleanup::pause();
     let candidates = cleanup_candidates(days, false)?;
     let paths = internal_paths_for_candidates(&candidates);
-    let retained_paths = internal_paths_referenced_by_survivors(&candidates, &paths)?;
+    let retained_paths = crate::paste_queue::with_undo_internal_paths(|queue_files| {
+        internal_paths_referenced_by_survivors(&candidates, &paths, queue_files)
+    })?;
     Ok(cleanup_estimate_for_candidates(
         &candidates,
         &paths,
@@ -2709,7 +2693,9 @@ pub fn auto_cleanup_estimate(
     let _cleanup = crate::auto_cleanup::pause();
     let candidates = auto_cleanup_candidates(policy, usize::MAX)?;
     let paths = internal_paths_for_candidates(&candidates);
-    let retained = internal_paths_referenced_by_survivors(&candidates, &paths)?;
+    let retained = crate::paste_queue::with_undo_internal_paths(|queue_files| {
+        internal_paths_referenced_by_survivors(&candidates, &paths, queue_files)
+    })?;
     Ok(cleanup_estimate_for_candidates(
         &candidates,
         &paths,
@@ -2727,7 +2713,9 @@ pub(crate) fn auto_cleanup_batch(
 
 fn delete_cleanup_candidates(candidates: Vec<CleanupCandidate>) -> Result<CleanupEstimate, String> {
     let paths_to_delete = internal_paths_for_candidates(&candidates);
-    let retained_paths = internal_paths_referenced_by_survivors(&candidates, &paths_to_delete)?;
+    let retained_paths = crate::paste_queue::with_undo_internal_paths(|queue_files| {
+        internal_paths_referenced_by_survivors(&candidates, &paths_to_delete, queue_files)
+    })?;
     let estimate = cleanup_estimate_for_candidates(&candidates, &paths_to_delete, &retained_paths);
     if candidates.is_empty() {
         return Ok(estimate);
@@ -2763,17 +2751,8 @@ fn delete_cleanup_candidates(candidates: Vec<CleanupCandidate>) -> Result<Cleanu
         .map_err(|err| err.to_string())?;
     transaction.commit().map_err(|err| err.to_string())?;
 
-    #[cfg(target_os = "macos")]
-    {
-        drop(conn);
-        delete_unreferenced_internal_paths(paths_to_delete);
-    }
-    #[cfg(not(target_os = "macos"))]
-    for path in paths_to_delete.difference(&retained_paths) {
-        if path.is_file() && is_path_inside_history_storage(path) {
-            let _ = fs::remove_file(path);
-        }
-    }
+    drop(conn);
+    delete_unreferenced_internal_paths(paths_to_delete);
 
     Ok(estimate)
 }

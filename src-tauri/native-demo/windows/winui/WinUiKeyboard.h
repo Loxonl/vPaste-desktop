@@ -27,6 +27,10 @@ struct MainKeyInput {
     InputArea area = InputArea::History;
     bool searchHasText = false;
 };
+inline bool IsUndoShortcut(MainKeyInput const &input) {
+    return input.key == 'Z' && input.control && !input.shift && !input.alt && !input.meta;
+}
+
 enum class MainKeyAction {
     None, Ignore, ShowHints, FocusSearch, NextCategory, PreviousCategory,
     NextCard, PreviousCard, PasteCard, PastePlain, SearchPaste, SearchPastePlain,

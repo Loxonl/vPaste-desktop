@@ -51,7 +51,7 @@ class QueueView {
 public:
     using RequestCallback = std::function<std::uint64_t(
         const std::wstring &operation, const std::wstring &hash,
-        const std::vector<std::wstring> &hashes)>;
+        const std::vector<std::wstring> &hashes, std::uint64_t removalUndo)>;
     using CloseCallback = std::function<void()>;
 
     QueueView(RequestCallback request, CloseCallback close);
@@ -69,6 +69,7 @@ public:
     void SetLanguage(bool english);
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
     void AddItems(const std::vector<std::wstring> &hashes);
+    bool UndoRemoval();
     void CancelDrag();
     void Activate();
     void Deactivate();

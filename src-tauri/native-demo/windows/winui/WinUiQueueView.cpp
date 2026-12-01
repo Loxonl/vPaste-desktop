@@ -98,7 +98,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     StackPanel errorActions{nullptr};
     Button retryFailed{nullptr}, removeFailed{nullptr};
     std::wstring failedHash;
-    Button reverse{nullptr};
+    Button undoRemoval{nullptr}, reverse{nullptr};
     Button clear{nullptr};
     Button undo{nullptr};
     TextBlock undoLabel{nullptr};
@@ -253,6 +253,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         heading.VerticalAlignment(VerticalAlignment::Center);
         title = MakeText(L"", 14, true);
         title.HorizontalAlignment(HorizontalAlignment::Center);
+        title.TextWrapping(TextWrapping::NoWrap);
         ApplyStyle(title, L"VPaste.CompactTitle");
         count = MakeText(L"0 / 100", 12);
         count.FontSize(10.5); count.HorizontalAlignment(HorizontalAlignment::Center);
@@ -265,6 +266,11 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         toolbar.Orientation(Orientation::Horizontal);
         toolbar.HorizontalAlignment(HorizontalAlignment::Right);
         toolbar.VerticalAlignment(VerticalAlignment::Center);
+        undoRemoval = NamedIconButton(SymbolIcon{Symbol::Undo}, L"");
+        undoRemoval.Visibility(Visibility::Collapsed);
+        undoRemoval.Click([weak](auto const &, auto const &) {
+            if (auto self = weak.lock()) self->UndoRemoval();
+        });
         reverse = NamedIconButton(SymbolIcon{Symbol::Switch}, L"");
         reverse.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->Send(L"queueReverse");
@@ -274,9 +280,10 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         clear.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->ConfirmClear();
         });
+        Automation::AutomationProperties::SetAutomationId(undoRemoval, L"queue-undo-removal");
         Automation::AutomationProperties::SetAutomationId(reverse, L"queue-reverse");
         Automation::AutomationProperties::SetAutomationId(clear, L"queue-clear");
-        for (const auto &command : {reverse, clear}) {
+        for (const auto &command : {undoRemoval, reverse, clear}) {
             command.Width(QueueCommandSize); command.Height(QueueCommandSize);
             toolbar.Children().Append(command);
         }
@@ -479,13 +486,14 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     }
 
     void Send(const wchar_t *operation, const std::wstring &hash = {},
-              const std::vector<std::wstring> &hashes = {}, bool previewDrop = false) {
+              const std::vector<std::wstring> &hashes = {}, bool previewDrop = false,
+              std::uint64_t removalUndo = 0) {
         if (!request || busy || !draggingHash.empty()) return;
         showError = false;
         status.Text(L"");
         busy = true;
         pendingOperation = operation;
-        pendingRequest = request(operation, hash, hashes);
+        pendingRequest = request(operation, hash, hashes, removalUndo);
         if (!pendingRequest) {
             busy = serverBusy;
             SetError(std::wstring{Text(L"操作未能发送，请重试", L"Could not send this action; try again")});
@@ -509,8 +517,27 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         Send(operation, hash);
     }
 
+    std::uint64_t RemovalUndo() const {
+        const auto token = state ? state.GetNamedValue(L"removalUndo", nullptr) : JsonValue{nullptr};
+        return token && token.ValueType() == JsonValueType::Number
+            ? static_cast<std::uint64_t>(token.GetNumber()) : 0;
+    }
+
+    bool UndoRemoval() {
+        const auto token = RemovalUndo();
+        if (!token || suspended || busy || Confirming() || !draggingHash.empty()) return false;
+        Send(L"queueUndoRemove", {}, {}, false, token);
+        return true;
+    }
+
     void UpdateUndo() {
         if (!undo) return;
+        const bool canRestoreRemoval = RemovalUndo() != 0 && !suspended;
+        undoRemoval.Visibility(canRestoreRemoval ? Visibility::Visible : Visibility::Collapsed);
+        undoRemoval.IsEnabled(canRestoreRemoval && !busy && !Confirming());
+        const GridLength sideWidth{(canRestoreRemoval ? 3 : 2) * QueueCommandSize, GridUnitType::Pixel};
+        for (const auto side : {0u, 2u}) header.ColumnDefinitions().GetAt(side).Width(sideWidth);
+        header.ColumnSpacing(canRestoreRemoval ? 0 : 8);
         undoExpiry.Stop();
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -573,7 +600,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         const bool preserveFeedback = std::exchange(pendingDragStatePreservesFeedback, false);
         pointerId = 0;
         if (auto owner = std::exchange(pointerOwner, nullptr)) owner.ReleasePointerCaptures();
-        if (!source.empty() && request) request(L"dragEnd", {}, {});
+        if (!source.empty() && request) request(L"dragEnd", {}, {}, 0);
         if (latest) SetState(latest, preserveFeedback);
     }
 
@@ -585,7 +612,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         draggingHash = hash;
         suppressDragPaste = true;
         dragScroll.Start();
-        if (request) request(L"dragBegin", {}, {});
+        if (request) request(L"dragBegin", {}, {}, 0);
         return true;
     }
 
@@ -1083,6 +1110,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
 
     void ApplyLanguage() {
         title.Text(Text(L"粘贴队列", L"Paste Queue"));
+        NameIconButton(undoRemoval, Text(L"恢复到队列", L"Restore to queue"));
         NameIconButton(reverse, Text(L"反转顺序", L"Reverse order"));
         NameIconButton(clear, Text(L"清空队列", L"Clear queue"));
         undoLabel.Text(Text(L"恢复到队列", L"Restore to queue"));
@@ -1177,6 +1205,10 @@ void QueueView::AddItems(const std::vector<std::wstring> &hashes) {
     if (m_impl) m_impl->Send(L"queueAdd", {}, hashes);
 }
 
+bool QueueView::UndoRemoval() {
+    return m_impl && m_impl->UndoRemoval();
+}
+
 void QueueView::CancelDrag() {
     if (m_impl) m_impl->FinishDrag();
 }
@@ -1211,7 +1243,7 @@ void QueueView::TestEndPointerReorder(bool commit) { if (m_impl) m_impl->EndPoin
 winrt::Windows::Foundation::IAsyncAction TestQueuePointerReorderControls(FrameworkElement fixture, std::uint32_t &stage) {
     stage = 258;
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes) {
+    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes, auto) {
         JsonObject value; value.Insert(L"op", JsonValue::CreateStringValue(operation));
         JsonArray order; for (auto const &hash : hashes) order.Append(JsonValue::CreateStringValue(hash));
         value.Insert(L"hashes", order); requests.push_back(value);
@@ -1326,11 +1358,12 @@ winrt::Windows::Foundation::IAsyncAction TestQueuePointerReorderControls(Framewo
 
 winrt::Windows::Foundation::IAsyncAction TestQueueConsolidationControls(FrameworkElement fixture, std::uint32_t &stage) {
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &operation, auto const &hash, auto const &hashes) {
+    QueueView queue{[&](auto const &operation, auto const &hash, auto const &hashes, auto removalUndo) {
         JsonObject value;
         value.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(requests.size() + 1)));
         value.Insert(L"op", JsonValue::CreateStringValue(operation));
         value.Insert(L"hash", JsonValue::CreateStringValue(hash));
+        if (removalUndo) value.Insert(L"removalUndo", JsonValue::CreateNumberValue(static_cast<double>(removalUndo)));
         JsonArray order; for (auto const &item : hashes) order.Append(JsonValue::CreateStringValue(item));
         value.Insert(L"hashes", order); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
@@ -1444,7 +1477,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueConsolidationControls(Framewor
 winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(FrameworkElement fixture, std::uint32_t &stage) {
     stage = 260;
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &op, auto const &hash, auto const &) {
+    QueueView queue{[&](auto const &op, auto const &hash, auto const &, auto) {
         JsonObject value; value.Insert(L"op", JsonValue::CreateStringValue(op));
         value.Insert(L"hash", JsonValue::CreateStringValue(hash)); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
@@ -1489,7 +1522,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(Framew
     failure.Insert(L"revision", JsonValue::CreateNumberValue(6));
     failure.Insert(L"items", JsonArray::Parse(LR"([{"hash":"first"},{"hash":"failed"}])")); queue.SetState(failure);
     const auto toolbar = root.Children().GetAt(0).as<Grid>().Children().GetAt(2).as<StackPanel>();
-    invoke(toolbar.Children().GetAt(0).as<Button>());
+    invoke(toolbar.Children().GetAt(1).as<Button>());
     const auto reverse = requests.back();
     JsonObject generalError; generalError.Insert(L"id", JsonValue::CreateNumberValue(requests.size()));
     generalError.Insert(L"op", reverse.GetNamedValue(L"op"));
@@ -1509,7 +1542,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(Framew
 
 winrt::Windows::Foundation::IAsyncAction TestQueueRowContinuityControls(FrameworkElement fixture, std::uint32_t &stage) {
     stage = 261;
-    QueueView queue{[](auto const &, auto const &, auto const &) { return std::uint64_t{1}; }, [] {}};
+    QueueView queue{[](auto const &, auto const &, auto const &, auto) { return std::uint64_t{1}; }, [] {}};
     const auto state = queue.m_impl;
     const auto root = queue.Root().as<Grid>(); root.Width(360); root.Height(448); fixture.as<Border>().Child(root);
     state->testAnimations = true;
@@ -1573,7 +1606,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueRowContinuityControls(Framewor
 
 winrt::Windows::Foundation::IAsyncAction TestQueueUndoExpiryControls(FrameworkElement fixture, std::uint32_t &stage) {
     std::size_t sent = 0;
-    QueueView queue{[&](auto const &, auto const &, auto const &) { return ++sent; }, [] {}};
+    QueueView queue{[&](auto const &, auto const &, auto const &, auto) { return ++sent; }, [] {}};
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto undo = root.Children().GetAt(4).as<Border>().Child().as<StackPanel>().Children().GetAt(1).as<Button>();
     auto state = JsonObject::Parse(LR"({"revision":1,"items":[],"undoHash":"consumed","undoExpiresAt":1})");
@@ -1615,7 +1648,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueUndoExpiryControls(FrameworkEl
 }
 
 winrt::Windows::Foundation::IAsyncAction TestQueueFocusContinuityControls(FrameworkElement fixture, std::uint32_t &stage) {
-    QueueView queue{[](auto const &, auto const &, auto const &) { return std::uint64_t{1}; }, [] {}};
+    QueueView queue{[](auto const &, auto const &, auto const &, auto) { return std::uint64_t{1}; }, [] {}};
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto rows = root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
     const auto control = [&](std::uint32_t index, std::uint32_t action) {
@@ -1668,7 +1701,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFocusContinuityControls(Framew
 winrt::Windows::Foundation::IAsyncAction TestBatch2QueueControls(
     FrameworkElement fixture, std::vector<std::string> &failures) {
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes) {
+    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes, auto) {
         JsonObject value; value.Insert(L"op", JsonValue::CreateStringValue(operation));
         JsonArray order; for (auto const &hash : hashes) order.Append(JsonValue::CreateStringValue(hash));
         value.Insert(L"hashes", order); requests.push_back(value);

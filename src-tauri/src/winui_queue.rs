@@ -28,6 +28,10 @@ pub(crate) enum QueueRequest {
         hash: Option<String>,
     },
     QueueUndo,
+    QueueUndoRemove {
+        #[serde(rename = "removalUndo")]
+        removal_undo: u64,
+    },
 }
 
 impl QueueRequest {
@@ -52,6 +56,7 @@ impl QueueRequest {
             Self::QueueClear => "queueClear",
             Self::QueuePaste { .. } => "queuePaste",
             Self::QueueUndo => "queueUndo",
+            Self::QueueUndoRemove { .. } => "queueUndoRemove",
         }
     }
 }
@@ -68,6 +73,7 @@ fn validate_fields(payload: &Value) -> Result<(), String> {
         "queueState" | "queueReverse" | "queueClear" | "queueUndo" => &["op", "id"][..],
         "queueAdd" | "queueReorder" => &["op", "id", "hashes"][..],
         "queueRemove" | "queuePaste" => &["op", "id", "hash"][..],
+        "queueUndoRemove" => &["op", "id", "removalUndo"][..],
         _ => return Err(format!("Unknown WinUI queue operation: {operation}")),
     };
     if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -94,7 +100,11 @@ pub async fn dispatch(app: AppHandle, op: String, payload: Value) -> Result<Valu
             crate::add_paste_queue_items(app.clone(), hashes)?;
         }
         QueueRequest::QueueRemove { hash } => {
-            crate::remove_paste_queue_item(app.clone(), hash)?;
+            let cleanup = crate::paste_queue::run_user_operation(|| {
+                crate::paste_queue::remove_native_item(&hash)
+            })?;
+            crate::paste_queue::emit_state(&app);
+            crate::schedule_paste_queue_cleanup(cleanup);
         }
         QueueRequest::QueueReorder { hashes } => {
             crate::reorder_paste_queue(app.clone(), hashes)?;
@@ -110,6 +120,13 @@ pub async fn dispatch(app: AppHandle, op: String, payload: Value) -> Result<Valu
         }
         QueueRequest::QueueUndo => {
             crate::undo_paste_queue_consume(app.clone())?;
+        }
+        QueueRequest::QueueUndoRemove { removal_undo } => {
+            if crate::paste_queue::run_user_operation(|| {
+                crate::paste_queue::undo_native_removal(removal_undo)
+            })? {
+                crate::paste_queue::emit_state(&app);
+            }
         }
     }
 
@@ -158,6 +175,10 @@ mod tests {
             QueueRequest::parse(br#"{"op":"queueUndo"}"#),
             Ok(QueueRequest::QueueUndo)
         ));
+        assert!(matches!(
+            QueueRequest::parse(br#"{"op":"queueUndoRemove","removalUndo":42}"#),
+            Ok(QueueRequest::QueueUndoRemove { removal_undo: 42 })
+        ));
     }
 
     #[test]
@@ -166,5 +187,8 @@ mod tests {
         assert!(QueueRequest::parse(br#"{"op":"queueAdd","hashes":"a"}"#).is_err());
         assert!(QueueRequest::parse(br#"{"op":"queueRemove"}"#).is_err());
         assert!(QueueRequest::parse(br#"{"op":"queueClear","unexpected":true}"#).is_err());
+        assert!(QueueRequest::parse(br#"{"op":"queueUndoRemove"}"#).is_err());
+        assert!(QueueRequest::parse(br#"{"op":"queueUndoRemove","removalUndo":"42"}"#).is_err());
+        assert!(QueueRequest::parse(br#"{"op":"queueUndo","removalUndo":42}"#).is_err());
     }
 }

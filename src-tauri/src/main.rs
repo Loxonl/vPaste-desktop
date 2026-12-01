@@ -9679,19 +9679,24 @@ fn should_emit_history_reset_after_storage_cleanup(cleaned_items: usize) -> bool
     cleaned_items > 0
 }
 
+fn discard_native_history_removal() -> bool {
+    let discarded = clipboard::native_removal::discard();
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    if discarded {
+        winui_panel::history_removal_discarded();
+    }
+    discarded
+}
+
 #[tauri::command]
 async fn cleanup_storage_history(
     app: tauri::AppHandle,
     days: u64,
 ) -> Result<StorageCleanupInfo, String> {
     let info = tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
         let (_activity, _storage) = (auto_cleanup::pause(), image_ocr::storage_guard());
         let estimate = clipboard::cleanup_older_than(days)?;
-        #[cfg(target_os = "macos")]
-        let discarded = clipboard::native_removal::discard();
-        #[cfg(not(target_os = "macos"))]
-        let discarded = false;
+        let discarded = discard_native_history_removal();
         Ok::<_, String>((
             StorageCleanupInfo {
                 bytes: estimate.bytes,
@@ -10720,9 +10725,8 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     }
     sync_tray_visibility(&app, config_struct.display_tray_icon)?;
 
-    #[cfg(target_os = "macos")]
     if previous_history_dir != next_history_dir {
-        clipboard::native_removal::discard();
+        discard_native_history_removal();
     }
     let saved_config = persist_settings_config(config_struct)?;
     app_updater::set_automatic_updates_enabled(automatic_updates_enabled);
@@ -14331,16 +14335,14 @@ async fn search(
 #[tauri::command]
 fn clear_history(app: tauri::AppHandle, clear_type: String) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
-    #[cfg(target_os = "macos")]
     let _storage = image_ocr::storage_guard();
     if clear_type == "all" {
         clipboard::db::clear_all().map_err(|e| e.to_string())?;
     } else if clear_type == "images" {
         clipboard::db::clear_images().map_err(|e| e.to_string())?;
     }
-    #[cfg(target_os = "macos")]
     if matches!(clear_type.as_str(), "all" | "images") {
-        clipboard::native_removal::discard();
+        discard_native_history_removal();
     }
     paste_queue::emit_state(&app);
     let _ = app.emit("history-reset", ());
@@ -16391,8 +16393,10 @@ fn main() {
             }
             if matches!(&event, tauri::RunEvent::Exit) {
                 image_ocr::stop();
-                #[cfg(target_os = "macos")]
-                clipboard::native_removal::discard();
+                {
+                    let (_activity, _storage) = (auto_cleanup::pause(), image_ocr::storage_guard());
+                    discard_native_history_removal();
+                }
                 #[cfg(all(target_os = "windows", feature = "winui"))]
                 if main_panel_mode::winui() {
                     winui_panel::shutdown();

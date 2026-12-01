@@ -2,6 +2,7 @@
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
 #include "WinUiGeometry.h"
+#include "WinUiKeyboard.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <atomic>
@@ -54,6 +55,18 @@ QueueWindow::QueueWindow(HWND referenceWindow, QueueView &queueView, std::functi
         content.Width(QueueContentWidth); content.Height(QueueContentHeight);
         viewport.Child(content); source.Content(viewport);
         source.SiteBridge().Show();
+        undoKey = content.PreviewKeyDown(winrt::auto_revoke, [this](auto const &, auto const &args) {
+            // A routed key can reach this island only while it owns input.
+            // Keep the foreground guard independent of its retained XAML focus.
+            if (GetForegroundWindow() != window || args.KeyStatus().WasKeyDown) return;
+            MainKeyInput input;
+            input.key = static_cast<std::uint32_t>(args.Key());
+            input.control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            input.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            input.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            input.meta = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
+            if (IsUndoShortcut(input) && view.UndoRemoval()) args.Handled(true);
+        });
         const auto corners = DWMWCP_ROUND;
         (void)DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
         const MARGINS shadow{1, 1, 1, 1}; (void)DwmExtendFrameIntoClientArea(window, &shadow);
@@ -66,6 +79,7 @@ QueueWindow::QueueWindow(HWND referenceWindow, QueueView &queueView, std::functi
             args.Handled(true); ReleaseCapture(); SendMessageW(handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         });
     } catch (...) {
+        undoKey.revoke();
         g_publishedQueueWindow.store(nullptr, std::memory_order_release);
         if (source) { source.Close(); source = nullptr; }
         DestroyWindow(window); window = nullptr; throw;
@@ -73,6 +87,7 @@ QueueWindow::QueueWindow(HWND referenceWindow, QueueView &queueView, std::functi
 }
 
 QueueWindow::~QueueWindow() {
+    undoKey.revoke();
     g_publishedQueueWindow.store(nullptr, std::memory_order_release);
     if (source) { source.Content(nullptr); source.Close(); source = nullptr; }
     if (window) { SetWindowLongPtrW(window, GWLP_USERDATA, 0); DestroyWindow(window); }

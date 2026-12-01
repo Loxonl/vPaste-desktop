@@ -152,10 +152,9 @@ inline winrt::Microsoft::UI::Composition::SpringVector2NaturalMotionAnimation Se
 
 inline constexpr wchar_t FeedbackAnimationResource[] = L"VPaste.FeedbackAnimation";
 
-// The dedicated outer frame owns filter motion; inner cards retain elevation,
-// hover and native drag transforms. All ages use the same bounded batch stagger.
-inline bool AnimateResultItem(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
-                              std::size_t index, bool enabled = NativeAnimationsEnabled()) {
+// The outer frame owns list motion. Inner cards retain elevation and drag transforms.
+inline bool AnimateHistoryTranslation(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                                      float offset, double duration, double delay, bool enabled) {
     const auto key = winrt::box_value(L"VPaste.ResultAnimation");
     if (const auto previous = element.Resources().TryLookup(key)) {
         element.StopAnimation(previous.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
@@ -164,21 +163,27 @@ inline bool AnimateResultItem(winrt::Microsoft::UI::Xaml::FrameworkElement const
     element.Translation({0, 0, 0});
     if (!enabled || !element.IsLoaded()) return false;
     const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
-    const auto &timing = CachedMotionTiming();
-    const auto &curve = timing.easingEnter;
+    const auto &curve = CachedMotionTiming().easingEnter;
     const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
     const auto animation = compositor.CreateVector3KeyFrameAnimation();
     animation.Target(L"Translation");
-    animation.InsertKeyFrame(0, {timing.distanceEmphasis, 0, 0});
+    animation.InsertKeyFrame(0, {offset, 0, 0});
     animation.InsertKeyFrame(1, {0, 0, 0}, easing);
     animation.Duration(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
-        std::chrono::duration<double>{timing.durationSlow}));
+        std::chrono::duration<double>{duration}));
     animation.DelayTime(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
-        std::chrono::duration<double>{(index % 12) * timing.staggerTight}));
+        std::chrono::duration<double>{delay}));
     animation.DelayBehavior(winrt::Microsoft::UI::Composition::AnimationDelayBehavior::SetInitialValueBeforeDelay);
     element.StartAnimation(animation);
     element.Resources().Insert(key, animation);
     return true;
+}
+
+inline bool AnimateResultItem(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                              std::size_t index, bool enabled = NativeAnimationsEnabled()) {
+    const auto &timing = CachedMotionTiming();
+    return AnimateHistoryTranslation(element, timing.distanceEmphasis, timing.durationSlow,
+        (index % 12) * timing.staggerTight, enabled);
 }
 
 inline void ResetFeedbackOpacity(winrt::Microsoft::UI::Xaml::FrameworkElement const &element) {

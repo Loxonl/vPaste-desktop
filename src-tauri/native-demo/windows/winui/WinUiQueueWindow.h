@@ -32,6 +32,7 @@ private:
     HWND previousForeground = nullptr;
     QueueView &view;
     std::function<void()> close;
+    winrt::Microsoft::UI::Xaml::UIElement::PreviewKeyDown_revoker undoKey;
     winrt::Microsoft::UI::Xaml::Hosting::DesktopWindowXamlSource source{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Viewbox viewport{nullptr};
     double textScale = 1;

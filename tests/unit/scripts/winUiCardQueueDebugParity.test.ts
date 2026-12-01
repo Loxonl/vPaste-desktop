@@ -16,10 +16,10 @@ describe("card, queue and developer reference parity", () => {
         expect(actions).not.toContain("tools.Flyout(toolsMenu)");
         expect(actions).toContain("developer && toolsVisible");
     });
-    it("exposes both queue commands without overflow and previews the actual sorted rows", () => {
+    it("exposes queue commands without overflow and previews the actual sorted rows", () => {
         const queue = native("WinUiQueueView.cpp");
         expect(queue).toContain("toolbar.Children().Append(command)");
-        expect(queue).toContain("{reverse, clear}");
+        expect(queue).toContain("{undoRemoval, reverse, clear}");
         expect(queue).not.toContain("CommandBar");
         expect(queue).toContain('ApplyStyle(root, L"VPaste.QueueCanvas")');
         expect(queue).not.toContain("position.Children().Append(ordinal)");
@@ -68,6 +68,26 @@ describe("card, queue and developer reference parity", () => {
         expect(window).toContain("DWMWA_COLOR_NONE");
         expect(window).toContain("case WM_MOUSEACTIVATE: return MA_NOACTIVATE;");
         expect(window).toContain("DwmExtendFrameIntoClientArea");
+    });
+    it("routes single-card deletion and undo while retaining tab deletion confirmation", () => {
+        const panel = native("WinUiPanel.cpp");
+        expect(panel).toContain('SendRequest(L"delete", hash)');
+        expect(panel).toContain('SendEditorRequest(L"undoDelete", payload)');
+        expect(panel).toContain("g_panel.commands.Children().Append(g_panel.undoDelete)");
+        expect(panel).toContain("ConfirmDeleteTab(");
+        expect(panel).not.toContain("Delete this history record?");
+        expect(rust("winui_panel.rs")).toContain("native_removal::remove(&hash)");
+        expect(rust("winui_panel.rs")).toContain("native_removal::restore(token)");
+    });
+    it("keeps queue removal undo distinct from the paste consumption undo", () => {
+        const queue = native("WinUiQueueView.cpp");
+        const window = native("WinUiQueueWindow.cpp");
+        expect(queue).toContain('Send(L"queueUndoRemove"');
+        expect(queue).toContain('Send(L"queueUndo")');
+        expect(queue).toContain('L"removalUndo"');
+        expect(window).toMatch(/GetForegroundWindow\(\) != window/);
+        expect(rust("winui_queue.rs")).toContain("paste_queue::remove_native_item");
+        expect(rust("winui_queue.rs")).toContain("paste_queue::undo_native_removal");
     });
     it("automatically scrolls card text without changing reader scroll behavior", () => {
         const panel = native("WinUiPanel.cpp");

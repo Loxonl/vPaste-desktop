@@ -247,6 +247,11 @@ pub fn activation_epoch() -> u64 {
     ACTIVATION_EPOCH.load(Ordering::SeqCst)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn is_busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
+
 pub fn set_busy(busy: bool) {
     BUSY.store(busy, Ordering::SeqCst);
     bump_revision();

@@ -1070,6 +1070,14 @@ mode. Its verification is recorded in the following sections.
 | X | The Windows renderer is outside this change. |
 | M | Prior app-level checks used synthetic AppKit input. Hardware routing, a physical small display, an older macOS runtime, and actual clipboard delivery were not verified. |
 
+### macOS paste queue exit and confirmation transitions
+
+| Evidence | Result |
+| --- | --- |
+| S | The main-panel toggle, queue close button and configured shortcut exit directly in macOS AppKit and WebView modes. The shared exit clears temporary queue entries and undo state while preserving clipboard history. A busy paste still rejects exit. Clear Queue keeps its confirmation, and the actual rounded backplate clips the AppKit host before the sheet opens and throughout dismissal and resize. |
+| U/A | Queue activation and clear confirmation regressions cover window reuse, focus, and clipping. Isolated runs use synthetic history and window-only captures to inspect the open and dismiss animations under both materials. |
+| X/M | Windows behavior follows the Windows acceptance matrix. Physical input, older macOS and multi-display composition were outside the macOS fixture. |
+
 ### Native history selection for the paste queue
 
 Acceptance criteria and behavior mapping:

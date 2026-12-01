@@ -16,7 +16,6 @@ type RequestFn = unsafe extern "C" fn(*const u8, usize);
 extern "C" {
     fn vpaste_native_queue_update(callback: RequestFn, bytes: *const u8, length: usize);
     fn vpaste_native_queue_order(x: f64, y: f64, width: f64, height: f64) -> bool;
-    fn vpaste_native_queue_confirm_exit(epoch: u64);
     fn vpaste_native_queue_hide();
 }
 
@@ -55,11 +54,6 @@ pub(crate) fn order(bounds: ScreenBounds) -> Result<(), String> {
 pub(crate) fn hide(app: &AppHandle) -> Result<(), String> {
     app.run_on_main_thread(|| unsafe { vpaste_native_queue_hide() })
         .map_err(|error| error.to_string())
-}
-
-pub(crate) fn confirm_exit(epoch: u64) {
-    // SAFETY: activation runs on the AppKit thread.
-    unsafe { vpaste_native_queue_confirm_exit(epoch) };
 }
 
 pub(crate) fn publish(app: &AppHandle, state: &PasteQueueState) {
@@ -176,14 +170,12 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
 
     let result = match request.op.as_str() {
         "close" => {
+            let epoch = request.epoch;
             let request = crate::PASTE_QUEUE_ACTIVATION.lock().unwrap().request(false);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = crate::apply_paste_queue_activation(&app, request).await {
-                    send(
-                        &app,
-                        json!({"actionError":error,"epoch":paste_queue::activation_epoch()}),
-                    );
+                    send(&app, json!({"actionError":error,"epoch":epoch}));
                 }
             });
             return;
@@ -194,17 +186,7 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
         "reorder" => crate::reorder_paste_queue(app.clone(), request.hashes).map(|_| ()),
         "clear" => crate::clear_paste_queue(app.clone()).map(|_| ()),
         "undo" => crate::undo_paste_queue_consume(app.clone()).map(|_| ()),
-        "exit" if request.value => {
-            let result = if paste_queue::state().is_ok_and(|state| state.busy) {
-                Err("正在粘贴，请稍后再操作".to_owned())
-            } else {
-                let result = crate::deactivate_paste_queue_window(app);
-                paste_queue::emit_state(app);
-                result
-            };
-            result
-        }
-        "exit" | "cancel" => Ok(()),
+        "cancel" => Ok(()),
         _ => return,
     };
     if request.restore {

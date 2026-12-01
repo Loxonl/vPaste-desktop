@@ -183,8 +183,7 @@ private enum PasteQueueStyle {
 private final class PasteQueueSurface: NSView {
   let content = NSView()
   let material: NSView
-  private var sheetMask: CALayer?
-  private weak var sheetMaskHost: CALayer?
+  private let windowMask = CALayer()
 
   override init(frame: NSRect) {
     #if VPASTE_LIQUID_GLASS_SDK
@@ -201,6 +200,7 @@ private final class PasteQueueSurface: NSView {
       material = Self.frosted(content)
     #endif
     super.init(frame: frame)
+    windowMask.backgroundColor = NSColor.black.cgColor
     wantsLayer = true
     layer?.cornerRadius = 14
     layer?.borderWidth = 1
@@ -212,35 +212,18 @@ private final class PasteQueueSurface: NSView {
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  // AppKit dims the window frame, while the sheet and its shadow use separate windows.
-  func clipSheetDimming(_ enabled: Bool) {
-    if !enabled {
-      if let sheetMask, sheetMaskHost?.mask === sheetMask { sheetMaskHost?.mask = nil }
-      sheetMask = nil
-      sheetMaskHost = nil
-      return
-    }
-    guard let host = window?.contentView?.superview?.layer, host.mask == nil else { return }
-    let mask = CALayer()
-    mask.backgroundColor = NSColor.black.cgColor
-    sheetMask = mask
-    sheetMaskHost = host
-    updateSheetMask()
-    host.mask = mask
-  }
-
   override func layout() {
     super.layout()
-    updateSheetMask()
-  }
-
-  private func updateSheetMask() {
-    guard let sheetMask, let frame = window?.contentView?.superview, let layer else { return }
+    guard let frame = window?.contentView?.superview, let layer else { return }
+    frame.wantsLayer = true
+    guard let host = frame.layer, host.mask == nil || host.mask === windowMask else { return }
+    // AppKit animates the frame's dimming outside both sheet callbacks.
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    sheetMask.frame = convert(bounds, to: frame)
-    sheetMask.cornerRadius = layer.cornerRadius
-    sheetMask.cornerCurve = layer.cornerCurve
+    windowMask.frame = convert(bounds, to: frame)
+    windowMask.cornerRadius = layer.cornerRadius
+    windowMask.cornerCurve = layer.cornerCurve
+    if host.mask == nil { host.mask = windowMask }
     CATransaction.commit()
   }
 
@@ -582,8 +565,6 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
   private var observer: NSObjectProtocol?
   private var undoTimer: Timer?
   private var alert: NSAlert?
-  private var exitConfirmation = false
-  private var pendingExit: UInt64?
 
   init(send: @escaping ([String: Any]) -> Void) {
     self.send = send
@@ -817,6 +798,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     panel.setContentSize(NSSize(width: width, height: height))
     let desktopTop = CGFloat(CGDisplayPixelsHigh(CGMainDisplayID()))
     panel.setFrameTopLeftPoint(NSPoint(x: x, y: desktopTop - y))
+    panel.contentView?.layoutSubtreeIfNeeded()
     panel.orderFrontRegardless()
     publishFrame()
     if observer == nil {
@@ -842,8 +824,10 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
       self.observer = nil
     }
     finishRowDrag(at: nil)
-    pendingExit = nil
-    if let sheet = alert?.window { panel.endSheet(sheet, returnCode: .abort) }
+    if let alert {
+      self.alert = nil
+      panel.endSheet(alert.window, returnCode: .abort)
+    }
     panel.confirming = false
     send(["op": "confirming", "value": false])
     panel.orderOut(nil)
@@ -871,25 +855,12 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     send(payload)
   }
 
-  func confirmExit(epoch: UInt64) {
-    guard state?.epoch == epoch, panel.isVisible else { return }
-    if let alert {
-      guard !exitConfirmation, pendingExit == nil else { return }
-      pendingExit = epoch
-      panel.endSheet(alert.window, returnCode: .abort)
-      return
-    }
-    confirm(exit: true)
-  }
-  private func confirm(exit: Bool) {
+  @objc private func clearQueue() {
     guard let epoch = state?.epoch, alert == nil else { return }
     let sheet = NSAlert()
     alert = sheet
-    exitConfirmation = exit
-    sheet.messageText = exit ? local("Exit Paste Queue", "退出粘贴队列") : local("Clear queue", "清空队列")
-    sheet.informativeText = exit
-      ? local("Exit and remove all items from the paste queue?", "退出会清空全部待粘贴项目。确定退出吗？")
-      : local("Clear every queued item? Queue mode will remain active.", "清空全部待粘贴项目？队列模式会保持激活。")
+    sheet.messageText = local("Clear queue", "清空队列")
+    sheet.informativeText = local("Clear every queued item? Queue mode will remain active.", "清空全部待粘贴项目？队列模式会保持激活。")
     let commit = sheet.addButton(withTitle: sheet.messageText)
     commit.hasDestructiveAction = true
     commit.isEnabled = state?.busy == false
@@ -902,27 +873,19 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     sheet.beginSheetModal(for: panel) { [weak self, weak sheet] result in
       guard let self, let sheet, self.alert === sheet else { return }
       let restore = NSApp.isActive
-      self.surface.clipSheetDimming(false)
       self.alert = nil
       self.panel.confirming = false
       self.send(["op": "confirming", "value": false])
-      if let pending = self.pendingExit {
-        self.pendingExit = nil
-        DispatchQueue.main.async { [weak self] in self?.confirmExit(epoch: pending) }
-        return
-      }
       guard result != .abort, self.state?.epoch == epoch else { return }
       let confirmed = result == .alertFirstButtonReturn
-      self.action(exit ? "exit" : confirmed ? "clear" : "cancel", ["value": confirmed, "restore": restore])
+      self.action(confirmed ? "clear" : "cancel", ["restore": restore])
     }
-    surface.clipSheetDimming(true)
   }
   @objc private func closeQueue() { action("close") }
   @objc private func reverseQueue() { action("reverse") }
   @objc private func undoPaste() { action("undo") }
   @objc private func retryPaste() { if let hash = state?.error?.hash { action("paste", ["hash": hash]) } }
   @objc private func removeFailed() { if let hash = state?.error?.hash { action("remove", ["hash": hash]) } }
-  @objc private func clearQueue() { confirm(exit: false) }
   @objc private func showMenu() {
     let menu = NSMenu()
     menu.autoenablesItems = false
@@ -1191,11 +1154,6 @@ func vpasteNativeQueueOrder(_ x: Double, _ y: Double, _ width: Double, _ height:
     nativePasteQueue.order(x: x, y: y, width: width, height: height)
     return true
   }
-}
-
-@_cdecl("vpaste_native_queue_confirm_exit")
-func vpasteNativeQueueConfirmExit(_ epoch: UInt64) {
-  MainActor.assumeIsolated { nativePasteQueue?.confirmExit(epoch: epoch) }
 }
 
 @_cdecl("vpaste_native_queue_hide")

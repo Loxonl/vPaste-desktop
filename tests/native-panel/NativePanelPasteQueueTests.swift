@@ -403,13 +403,13 @@ final class NativePasteQueueWindowTests: XCTestCase {
     XCTAssertEqual(try drawing(remove), disabledRemove)
   }
 
-  func testConfirmationClipsOnlyTheQueueHostAndTracksTheSurfaceLayout() throws {
+  func testClearConfirmationClipsOnlyTheQueueHostAndTracksTheSurfaceLayout() throws {
     _ = NSApplication.shared
     let queue = NativePasteQueueWindow { _ in }
     defer { queue.hide() }
     let snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
       {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"English",
-       "theme":"light","items":[]}
+       "theme":"light","items":[{"hash":"a","kind":"Text","title":"Synthetic A"}]}
       """.utf8))
     queue.apply(snapshot)
     queue.order(x: 100, y: 100, width: 360, height: 448)
@@ -417,9 +417,9 @@ final class NativePasteQueueWindowTests: XCTestCase {
     let surface = try XCTUnwrap(root.subviews.first)
     let frame = try XCTUnwrap(root.superview)
     root.layoutSubtreeIfNeeded()
-    queue.confirmExit(epoch: snapshot.epoch)
-    let sheet = try XCTUnwrap(queue.window.attachedSheet)
     let mask = try XCTUnwrap(frame.layer?.mask)
+    XCTAssertTrue(NSApp.sendAction(Selector("clearQueue"), to: queue, from: nil))
+    let sheet = try XCTUnwrap(queue.window.attachedSheet)
     XCTAssertEqual(mask.frame, surface.convert(surface.bounds, to: frame))
     XCTAssertEqual(mask.cornerRadius, surface.layer?.cornerRadius)
     XCTAssertFalse(sheet.contentView?.superview?.layer?.mask === mask)
@@ -429,7 +429,15 @@ final class NativePasteQueueWindowTests: XCTestCase {
     XCTAssertEqual(mask.frame.size, NSSize(width: 390, height: 490))
     queue.window.endSheet(sheet, returnCode: .alertSecondButtonReturn)
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
-    XCTAssertNil(frame.layer?.mask)
+    XCTAssertTrue(frame.layer?.mask === mask)
+
+    XCTAssertTrue(NSApp.sendAction(Selector("clearQueue"), to: queue, from: nil))
+    XCTAssertNotNil(queue.window.attachedSheet)
+    queue.hide()
+    queue.hide()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
+    XCTAssertNil(queue.window.attachedSheet)
+    XCTAssertTrue(frame.layer?.mask === mask)
   }
 
   func testQueueWindowUsesLiveNativeControlsAndRejectsStaleSnapshots() throws {

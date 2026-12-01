@@ -4819,8 +4819,6 @@ fn handle_main_panel_focus_lost(app: tauri::AppHandle) {
             || text_editor_window_active(&app)
             || memory_monitor_window_active(&app)
             || native_auxiliary_window_active()
-            || (cfg!(target_os = "macos")
-                && app_window_is_foreground(&app, "pasteQueue", "paste queue exit confirmation"))
         {
             return;
         }
@@ -13887,35 +13885,46 @@ async fn apply_paste_queue_activation_inner(
                 return result;
             }
             #[cfg(target_os = "macos")]
-            if paste_queue::is_active() {
-                if main_panel_mode::native() {
-                    record_foreground_app_before_clipboard();
-                    native_panel::queue_window::confirm_exit(paste_queue::activation_epoch());
-                    requests.finish(request);
-                    return Ok(());
-                }
-                let window = app
-                    .get_webview_window("pasteQueue")
-                    .ok_or_else(|| "Paste queue window is unavailable".to_string())?;
-                record_foreground_app_before_clipboard();
-                window.set_focusable(true).map_err(|err| err.to_string())?;
-                if let Err(err) = window
-                    .emit(
-                        "paste-queue-exit-requested",
-                        paste_queue::activation_epoch(),
-                    )
-                    .and_then(|()| window.set_focus())
-                {
-                    let _ = window.set_focusable(false);
-                    return Err(err.to_string());
-                }
+            {
+                let restore_focus = if paste_queue::is_active() {
+                    if paste_queue::is_busy() {
+                        return Err("正在粘贴，请稍后再操作".into());
+                    }
+                    if main_panel_mode::native() {
+                        native_panel::queue_window::confirming()
+                            && macos_foreground_app_pid() == Some(std::process::id() as i32)
+                    } else {
+                        app.get_webview_window("pasteQueue")
+                            .is_some_and(|window| window.is_focused().unwrap_or(false))
+                    }
+                } else {
+                    false
+                };
+                let result = deactivate_paste_queue_window_inner(&app);
                 requests.finish(request);
-                return Ok(());
+                drop(requests);
+                paste_queue::emit_state(&app);
+                if restore_focus {
+                    if native_panel::preview::active() {
+                        let _ = native_panel::preview::focus(&app);
+                    } else if let Some(main) = app
+                        .get_webview_window("clipboard")
+                        .filter(|main| main_surface_visible() && main.is_visible().unwrap_or(false))
+                    {
+                        let _ = main.set_focus();
+                    } else {
+                        restore_foreground_app_before_paste();
+                    }
+                }
+                result
             }
-            deactivate_paste_queue_window_inner(&app)?;
-            requests.finish(request);
-            paste_queue::emit_state(&app);
-            Ok(())
+            #[cfg(not(target_os = "macos"))]
+            {
+                deactivate_paste_queue_window_inner(&app)?;
+                requests.finish(request);
+                paste_queue::emit_state(&app);
+                Ok(())
+            }
         })
         .await?;
     }
@@ -13943,49 +13952,6 @@ async fn set_paste_queue_active(
 ) -> Result<paste_queue::PasteQueueState, String> {
     set_paste_queue_active_impl(&app, active).await?;
     paste_queue::state()
-}
-
-#[cfg(target_os = "macos")]
-#[tauri::command]
-async fn respond_to_paste_queue_exit(
-    window: tauri::WebviewWindow,
-    activation_epoch: u64,
-    confirmed: bool,
-) -> Result<(), String> {
-    if window.label() != "pasteQueue" {
-        return Err("Paste queue confirmation must come from the queue window".into());
-    }
-    let app = window.app_handle().clone();
-    auxiliary_windows::on_main_thread(app.clone(), move || {
-        if !paste_queue::is_active() || activation_epoch != paste_queue::activation_epoch() {
-            return Ok(());
-        }
-        let restore_focus = window.is_focused().unwrap_or(false);
-        window.set_focusable(false).map_err(|err| err.to_string())?;
-        let result = if confirmed {
-            let result = deactivate_paste_queue_window(&app);
-            paste_queue::emit_state(&app);
-            result
-        } else {
-            Ok(())
-        };
-        if restore_focus {
-            if native_panel::preview::active() {
-                let _ = native_panel::show_default(app);
-                return result;
-            }
-            if let Some(main) = app
-                .get_webview_window("clipboard")
-                .filter(|main| main_surface_visible() && main.is_visible().unwrap_or(false))
-            {
-                let _ = main.set_focus();
-            } else {
-                restore_foreground_app_before_paste();
-            }
-        }
-        result
-    })
-    .await
 }
 
 #[tauri::command]
@@ -16277,8 +16243,6 @@ fn main() {
             get_paste_queue_state,
             set_paste_queue_menu_open,
             set_paste_queue_active,
-            #[cfg(target_os = "macos")]
-            respond_to_paste_queue_exit,
             add_paste_queue_items,
             reorder_paste_queue,
             reverse_paste_queue,

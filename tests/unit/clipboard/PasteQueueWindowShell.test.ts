@@ -45,10 +45,10 @@ describe("paste queue native window", () => {
         expect(mainSource).toContain('window.emit("paste-queue-dismiss-menu", ())');
     });
 
-    it("keeps the Mac main panel open while its queue exit confirmation has focus", () => {
+    it("keeps the Mac main panel open while the native Clear Queue sheet has focus", () => {
         const blur = mainSource.split("fn handle_main_panel_focus_lost")[1]
             .split("fn handle_preview_focus_lost")[0];
-        expect(blur).toMatch(/app_window_is_foreground\(&app, "pasteQueue", "paste queue exit confirmation"\)[\s\S]*return;/);
+        expect(blur).toMatch(/main_panel_mode::native\(\) && native_panel::queue_window::confirming\(\) \{\s*return;/);
     });
 
     it("restores the previous target app for queue-window item clicks only", () => {

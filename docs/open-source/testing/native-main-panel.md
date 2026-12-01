@@ -1235,3 +1235,30 @@ Verification on 2026-11-18: macOS Debug build, `cargo check`, Swift typecheck
 without the Liquid Glass SDK condition, style architecture check and diff check
 passed. The existing native-panel process was left running, so hover appearance
 was not visually rechecked in this pass. Local regression suites were not run.
+
+### Single-item deletion and undo on macOS
+
+In the native history panel, Delete or **Delete record** removes one history
+entry immediately. After the last successful deletion, the toolbar Undo button
+or Command-Z in the focused list restores the entry, its original position,
+and its associated content and metadata. Text editors retain their own undo.
+When a removal starts from the mouse menu, the card under the pointer is
+selected after the layout settles. Keyboard navigation and switching views take
+priority over this selection.
+
+The native paste queue also slides remaining rows into place after removing
+one entry. Its toolbar Undo and Command-Z restore the latest removed queue
+entry in that queue session, independent of history. The trash button removes
+only the queue entry. Clear Queue retains its confirmation, and exiting the
+queue discards its temporary entries and undo.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | AppKit single deletion, storage-backed restore, animation completion and pointer hit-testing. Explicit WebView and WinUI retain their existing behavior. |
+| U | Rust tests cover restoration, attachment retention and cleanup, stale tokens, and queue capacity. |
+| X | AppKit tests cover stable queue rows, history paging, and the command target of a card that moved after deletion. |
+| A | Isolated Debug runs use synthetic queue and history data to exercise the two macOS materials, reduced-motion branches, and attachment and metadata restoration. |
+| M | Physical mouse and keyboard, external app focus, VoiceOver, and older macOS remain unverified locally. |
+
+Undo is held for the running session. Force-quitting can leave an unreferenced
+attachment on disk if the process exits before cleanup.

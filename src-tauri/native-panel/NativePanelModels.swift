@@ -126,6 +126,8 @@ struct PanelHistoryDelta: Decodable {
   let viewportRevision: UInt64
   let invalidated: [String]
   let resourcesChanged: Bool
+  var removalUndo: UInt64? = nil
+  var removedHash: String? = nil
 
   func merging(_ previous: [Int: [PanelRef]], token current: PanelToken?) throws -> [Int: [PanelRef]] {
     guard full || (current?.viewId == token.viewId && current?.revision == baseRevision),

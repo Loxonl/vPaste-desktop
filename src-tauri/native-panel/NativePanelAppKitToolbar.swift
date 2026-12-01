@@ -202,6 +202,7 @@ final class PanelLegacyToolbar: NSView {
   var onTabDragging: ((Bool) -> Void)?
   var onRefresh: (() -> Void)?
   var onClose: (() -> Void)?
+  var onUndoHistory: (() -> Void)?
   var onPasteQueue: (() -> Void)?
   var onSettings: (() -> Void)?
   var onDiagnostics: (() -> Void)?
@@ -213,6 +214,7 @@ final class PanelLegacyToolbar: NSView {
   private var developer: PanelDeveloperToolbar!
   private var tools: PanelDeveloperTools!
   private var searchButton: PanelIconButton!
+  private var undoButton: PanelIconButton!
   private var queueButton: PanelIconButton!
   private var settingsButton: PanelIconButton!
   private weak var search: NSSearchField?
@@ -288,6 +290,9 @@ final class PanelLegacyToolbar: NSView {
     }
     tools.onExpansionChanged = { [weak self] in self?.needsLayout = true }
     if developerTools { addSubview(developer) }
+    undoButton = icon("arrow.uturn.backward", local("Undo history deletion", "撤销删除历史记录"),
+      #selector(undoHistory))
+    undoButton.isHidden = true
     queueButton = icon("list.bullet", local("Open paste queue", "开启粘贴队列"), #selector(toggleQueue))
     settingsButton = icon("gearshape", local("Settings", "设置"), #selector(settings))
     setSelection(0)
@@ -332,6 +337,7 @@ final class PanelLegacyToolbar: NSView {
     onTabDragging = nil
     onRefresh = nil
     onClose = nil
+    onUndoHistory = nil
     onPasteQueue = nil
     onSettings = nil
     onDiagnostics = nil
@@ -367,9 +373,10 @@ final class PanelLegacyToolbar: NSView {
     let center = (bounds.height - button) / 2
     searchButton.frame = NSRect(x: pad, y: center, width: button, height: button)
     let devWidth = tools.width(toolbarWidth: bounds.width, searching: searchOpen)
+    let undoWidth = undoButton.isHidden ? 0 : button + gap
     let fieldWidth = min(
       276 * scale,
-      max(100 * scale, bounds.width - 2 * pad - devWidth - 3 * button - 4 * gap - 68 * scale))
+      max(100 * scale, bounds.width - 2 * pad - devWidth - undoWidth - 3 * button - 4 * gap - 68 * scale))
     let expanded: CGFloat = searchOpen ? fieldWidth + 12 * scale : 0
     search?.frame = NSRect(
       x: pad + button + 7 * scale, y: (bounds.height - 32 * scale) / 2, width: fieldWidth,
@@ -377,8 +384,9 @@ final class PanelLegacyToolbar: NSView {
     settingsButton.frame = NSRect(
       x: bounds.width - pad - button, y: center, width: button, height: button)
     queueButton.frame = settingsButton.frame.offsetBy(dx: -button - gap, dy: 0)
+    undoButton.frame = queueButton.frame.offsetBy(dx: -button - gap, dy: 0)
     developer.frame = NSRect(
-      x: queueButton.frame.minX - gap - devWidth, y: (bounds.height - 32 * scale) / 2,
+      x: queueButton.frame.minX - undoWidth - gap - devWidth, y: (bounds.height - 32 * scale) / 2,
       width: devWidth, height: 32 * scale)
     let left = searchButton.frame.maxX + 15 * scale + expanded
     tabScroll.frame = NSRect(
@@ -455,6 +463,11 @@ final class PanelLegacyToolbar: NSView {
   @objc private func requestAddTab() {
     if !navigationLocked && !tabStrip.isReordering { onAddTab?() }
   }
+  func setHistoryUndoAvailable(_ available: Bool) {
+    undoButton.isHidden = !available
+    needsLayout = true
+  }
+  @objc private func undoHistory() { if !navigationLocked { onUndoHistory?() } }
   @objc private func toggleQueue() { onPasteQueue?() }
   @objc private func settings() { onSettings?() }
 }

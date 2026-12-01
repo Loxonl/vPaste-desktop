@@ -10,6 +10,7 @@ protocol PanelToolbarContent: AnyObject {
   var onTabDragging: ((Bool) -> Void)? { get set }
   var onRefresh: (() -> Void)? { get set }
   var onClose: (() -> Void)? { get set }
+  var onUndoHistory: (() -> Void)? { get set }
   var onPasteQueue: (() -> Void)? { get set }
   var onSettings: (() -> Void)? { get set }
   var onDiagnostics: (() -> Void)? { get set }
@@ -19,6 +20,7 @@ protocol PanelToolbarContent: AnyObject {
   func setSelection(_ index: Int)
   func setTabs(_ tabs: [PanelTab])
   func setInfoVisible(_ visible: Bool)
+  func setHistoryUndoAvailable(_ available: Bool)
   func setQueueActive(_ active: Bool)
   func setNavigationLocked(_ locked: Bool)
   func cancelInteraction()
@@ -36,6 +38,7 @@ final class PanelToolbar: NSView {
   var onTabDragging: ((Bool) -> Void)?
   var onRefresh: (() -> Void)?
   var onClose: (() -> Void)?
+  var onUndoHistory: (() -> Void)?
   var onPasteQueue: (() -> Void)?
   var onPasteQueuePress: ((Bool) -> Void)?
   var onSettings: (() -> Void)?
@@ -68,6 +71,7 @@ final class PanelToolbar: NSView {
     view.onTabDragging = { [weak self] in self?.onTabDragging?($0) }
     view.onRefresh = { [weak self] in self?.onRefresh?() }
     view.onClose = { [weak self] in self?.onClose?() }
+    view.onUndoHistory = { [weak self] in self?.onUndoHistory?() }
     view.onPasteQueue = { [weak self] in self?.onPasteQueue?() }
     view.onSettings = { [weak self] in self?.onSettings?() }
     view.onDiagnostics = { [weak self] in self?.onDiagnostics?() }
@@ -82,6 +86,7 @@ final class PanelToolbar: NSView {
   func setSelection(_ index: Int) { content?.setSelection(index) }
   func setTabs(_ tabs: [PanelTab]) { content?.setTabs(tabs) }
   func setInfoVisible(_ visible: Bool) { content?.setInfoVisible(visible) }
+  func setHistoryUndoAvailable(_ available: Bool) { content?.setHistoryUndoAvailable(available) }
   func setQueueActive(_ active: Bool) { content?.setQueueActive(active) }
   func setNavigationLocked(_ locked: Bool) { content?.setNavigationLocked(locked) }
   func cancelInteraction() { content?.cancelInteraction() }
@@ -96,6 +101,7 @@ final class PanelToolbar: NSView {
     onTabDragging = nil
     onRefresh = nil
     onClose = nil
+    onUndoHistory = nil
     onPasteQueue = nil
     onPasteQueuePress = nil
     onSettings = nil
@@ -151,6 +157,7 @@ final class PanelToolbarState: ObservableObject {
   var cancelTabDrag: ((Bool) -> Void)?
   var releaseTabDrag: (() -> Void)?
   @Published var infoVisible = false
+  @Published var historyUndoAvailable = false
   @Published var queueActive = false
   @Published private(set) var navigationLocked = false
   @Published private(set) var searchOpen = false
@@ -168,6 +175,7 @@ final class PanelToolbarState: ObservableObject {
   var onTabDragging: ((Bool) -> Void)?
   var onRefresh: (() -> Void)?
   var onClose: (() -> Void)?
+  var onUndoHistory: (() -> Void)?
   var onPasteQueue: (() -> Void)?
   var onPasteQueuePress: ((Bool) -> Void)?
   var onSettings: (() -> Void)?
@@ -262,6 +270,7 @@ final class PanelToolbarState: ObservableObject {
     onTabDragging = nil
     onRefresh = nil
     onClose = nil
+    onUndoHistory = nil
     onPasteQueue = nil
     onPasteQueuePress = nil
     onSettings = nil
@@ -303,6 +312,7 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
     get { state.onTabReorder } set { state.onTabReorder = newValue }
   }
   var onTabDragging: ((Bool) -> Void)? { get { state.onTabDragging } set { state.onTabDragging = newValue } }
+  var onUndoHistory: (() -> Void)? { get { state.onUndoHistory } set { state.onUndoHistory = newValue } }
   var onRefresh: (() -> Void)? { get { state.onRefresh } set { state.onRefresh = newValue } }
   var onClose: (() -> Void)? { get { state.onClose } set { state.onClose = newValue } }
   var onPasteQueue: (() -> Void)? { get { state.onPasteQueue } set { state.onPasteQueue = newValue } }
@@ -336,6 +346,7 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
     state.select(index)
   }
   func setInfoVisible(_ visible: Bool) { state.infoVisible = visible }
+  func setHistoryUndoAvailable(_ available: Bool) { state.historyUndoAvailable = available }
   func setQueueActive(_ active: Bool) { state.queueActive = active }
   func setNavigationLocked(_ locked: Bool) { state.setNavigationLocked(locked) }
   func cancelInteraction() { state.cancelInteraction() }
@@ -366,9 +377,11 @@ struct PanelToolbarView: View {
       let developerWidth = tools.width(toolbarWidth: geometry.size.width, searching: state.searchOpen)
       let settingsX = geometry.size.width - pad - button / 2
       let queueX = settingsX - button - gap
-      let developerX = queueX - button / 2 - gap - developerWidth / 2
+      let undoX = queueX - button - gap
+      let undoWidth = state.historyUndoAvailable ? button + gap : 0
+      let developerX = queueX - undoWidth - button / 2 - gap - developerWidth / 2
       let fieldWidth = min(276 * s, max(100 * s,
-        geometry.size.width - 2 * pad - developerWidth - 3 * button - 4 * gap - 68 * s))
+        geometry.size.width - 2 * pad - developerWidth - undoWidth - 3 * button - 4 * gap - 68 * s))
       let left = pad + button + 15 * s + (state.searchOpen ? fieldWidth + 12 * s : 0)
       let tabsWidth = max(50 * s, developerX - developerWidth / 2 - left - 10 * s)
       let liquidGlass = PanelToolbarMaterial.liquidGlass
@@ -407,6 +420,13 @@ struct PanelToolbarView: View {
           PanelDeveloperToolsView(tools: tools, infoVisible: state.infoVisible)
             .frame(width: developerWidth, height: 32 * s)
             .position(x: developerX, y: geometry.size.height / 2)
+        }
+        if state.historyUndoAvailable {
+          icon("arrow.uturn.backward", state.local("Undo history deletion", "撤销删除历史记录")) {
+            state.onUndoHistory?()
+          }
+          .disabled(state.navigationLocked)
+          .position(x: undoX, y: geometry.size.height / 2)
         }
         icon("list.bullet", state.queueActive
           ? state.local("Close paste queue", "关闭粘贴队列")

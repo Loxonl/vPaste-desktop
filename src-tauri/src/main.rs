@@ -9685,16 +9685,28 @@ async fn cleanup_storage_history(
     days: u64,
 ) -> Result<StorageCleanupInfo, String> {
     let info = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let (_activity, _storage) = (auto_cleanup::pause(), image_ocr::storage_guard());
         let estimate = clipboard::cleanup_older_than(days)?;
-        Ok::<_, String>(StorageCleanupInfo {
-            bytes: estimate.bytes,
-            items: estimate.items,
-        })
+        #[cfg(target_os = "macos")]
+        let discarded = clipboard::native_removal::discard();
+        #[cfg(not(target_os = "macos"))]
+        let discarded = false;
+        Ok::<_, String>((
+            StorageCleanupInfo {
+                bytes: estimate.bytes,
+                items: estimate.items,
+            },
+            discarded,
+        ))
     })
     .await
     .map_err(|err| err.to_string())??;
+    let (info, discarded) = info;
     if should_emit_history_reset_after_storage_cleanup(info.items) {
         let _ = app.emit("history-reset", ());
+    } else if discarded {
+        let _ = app.emit("listen_new_clipboard", ());
     }
     Ok(info)
 }
@@ -10653,7 +10665,7 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         config_struct.storage_dir.trim().to_string()
     };
     clipboard::db::validate_existing_database(
-        &PathBuf::from(next_history_dir).join(HISTORY_ARCHIVE_DB),
+        &PathBuf::from(&next_history_dir).join(HISTORY_ARCHIVE_DB),
     )
     .map_err(|err| err.to_string())?;
     let previous_main_shortcut = match parse_optional_shortcut(
@@ -10708,6 +10720,10 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     }
     sync_tray_visibility(&app, config_struct.display_tray_icon)?;
 
+    #[cfg(target_os = "macos")]
+    if previous_history_dir != next_history_dir {
+        clipboard::native_removal::discard();
+    }
     let saved_config = persist_settings_config(config_struct)?;
     app_updater::set_automatic_updates_enabled(automatic_updates_enabled);
     sync_tray_theme_for_mode(&app, &next_theme_mode);
@@ -14338,10 +14354,16 @@ async fn search(
 #[tauri::command]
 fn clear_history(app: tauri::AppHandle, clear_type: String) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
+    #[cfg(target_os = "macos")]
+    let _storage = image_ocr::storage_guard();
     if clear_type == "all" {
         clipboard::db::clear_all().map_err(|e| e.to_string())?;
     } else if clear_type == "images" {
         clipboard::db::clear_images().map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(clear_type.as_str(), "all" | "images") {
+        clipboard::native_removal::discard();
     }
     paste_queue::emit_state(&app);
     let _ = app.emit("history-reset", ());
@@ -16398,6 +16420,8 @@ fn main() {
             }
             if matches!(&event, tauri::RunEvent::Exit) {
                 image_ocr::stop();
+                #[cfg(target_os = "macos")]
+                clipboard::native_removal::discard();
                 #[cfg(all(target_os = "windows", feature = "winui"))]
                 if main_panel_mode::winui() {
                     winui_panel::shutdown();

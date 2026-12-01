@@ -71,6 +71,7 @@ pub(crate) fn publish(app: &AppHandle, state: &PasteQueueState) {
         "items": items,
         "error": state.error,
         "undoExpiresAt": state.undo_expires_at,
+        "removalUndo": state.removal_undo,
         "language": config.multilingual,
         "theme": config.theme_mode,
     });
@@ -132,6 +133,8 @@ struct Request {
     #[serde(default)]
     hashes: Vec<String>,
     frame: Option<[f64; 4]>,
+    #[serde(rename = "removalUndo")]
+    removal_undo: Option<u64>,
     #[serde(default)]
     value: bool,
     #[serde(default)]
@@ -181,7 +184,23 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
             return;
         }
         "paste" => crate::paste_queue_item(app.clone(), Some(request.hash)),
-        "remove" => crate::remove_paste_queue_item(app.clone(), request.hash).map(|_| ()),
+        "remove" => {
+            paste_queue::run_user_operation(|| paste_queue::remove_native_item(&request.hash)).map(
+                |cleanup| {
+                    paste_queue::emit_state(app);
+                    crate::schedule_paste_queue_cleanup(cleanup);
+                },
+            )
+        }
+        "undo-remove" => request.removal_undo.map_or(Ok(()), |id| {
+            paste_queue::run_user_operation(|| paste_queue::undo_native_removal(id)).map(
+                |changed| {
+                    if changed {
+                        paste_queue::emit_state(app);
+                    }
+                },
+            )
+        }),
         "reverse" => crate::reverse_paste_queue(app.clone()).map(|_| ()),
         "reorder" => crate::reorder_paste_queue(app.clone(), request.hashes).map(|_| ()),
         "clear" => crate::clear_paste_queue(app.clone()).map(|_| ()),

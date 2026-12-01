@@ -403,6 +403,55 @@ final class NativePasteQueueWindowTests: XCTestCase {
     XCTAssertEqual(try drawing(remove), disabledRemove)
   }
 
+  func testRemovalAndUndoKeepSurvivingCellsAndNextLabel() throws {
+    _ = NSApplication.shared
+    var actions: [[String: Any]] = []
+    let queue = NativePasteQueueWindow { actions.append($0) }
+    defer { queue.hide() }
+    var state = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
+      {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"English",
+       "theme":"light","items":[{"hash":"a","kind":"Text","title":"Synthetic A"},
+       {"hash":"b","kind":"Text","title":"Synthetic B"},{"hash":"c","kind":"Text","title":"Synthetic C"}]}
+      """.utf8))
+    queue.apply(state)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    let root = try XCTUnwrap(queue.window.contentView)
+    root.layoutSubtreeIfNeeded()
+    func cell(_ row: Int) throws -> NSView {
+      try XCTUnwrap(queue.table.view(atColumn: 0, row: row, makeIfNecessary: true))
+    }
+    func button(in view: NSView, named label: String) -> NSButton? {
+      if let button = view as? NSButton, button.accessibilityLabel() == label { return button }
+      return view.subviews.lazy.compactMap { button(in: $0, named: label) }.first
+    }
+    let b = try cell(1)
+    let c = try cell(2)
+    let remove = try XCTUnwrap(button(in: try cell(0), named: "Remove from queue"))
+    remove.performClick(nil)
+    XCTAssertEqual(actions.last?["hash"] as? String, "a")
+    let a = state.items.removeFirst()
+    state.revision += 1
+    state.removalUndo = state.revision
+    queue.apply(state)
+    XCTAssertTrue(try cell(0) === b)
+    XCTAssertTrue(try cell(1) === c)
+    XCTAssertNotNil(button(in: b, named: "Synthetic B, Next"))
+    let undo = try XCTUnwrap(button(in: root, named: "Restore to queue"))
+    XCTAssertFalse(undo.isHidden)
+    undo.performClick(nil)
+    XCTAssertEqual(actions.last?["op"] as? String, "undo-remove")
+    XCTAssertEqual(actions.last?["removalUndo"] as? UInt64, state.removalUndo)
+    state.items.insert(a, at: 0)
+    state.revision += 1
+    state.removalUndo = nil
+    queue.apply(state)
+    XCTAssertTrue(try cell(1) === b)
+    XCTAssertTrue(try cell(2) === c)
+    XCTAssertNotNil(button(in: try cell(0), named: "Synthetic A, Next"))
+    XCTAssertTrue(undo.isHidden)
+    XCTAssertEqual(queue.table.enclosingScrollView?.contentView.bounds.minY, 0)
+  }
+
   func testClearConfirmationClipsOnlyTheQueueHostAndTracksTheSurfaceLayout() throws {
     _ = NSApplication.shared
     let queue = NativePasteQueueWindow { _ in }

@@ -143,12 +143,24 @@ struct NativePasteQueueSnapshot: Decodable {
   var items: [NativePasteQueueItem]
   let error: Failure?
   let undoExpiresAt: Double?
+  var removalUndo: UInt64? = nil
 }
 
 @MainActor
 private final class PasteQueuePanel: NSPanel {
   var confirming = false
-  override var canBecomeKey: Bool { confirming }
+  var undoRemoval: (() -> Bool)?
+  override var canBecomeKey: Bool { confirming || undoRemoval != nil }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    if isKeyWindow, event.window === self, !confirming, attachedSheet == nil,
+      !(firstResponder is NSTextView), !event.isARepeat,
+      event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+      event.charactersIgnoringModifiers?.lowercased() == "z", undoRemoval?() == true {
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
   override var canBecomeMain: Bool { false }
 }
 
@@ -259,7 +271,7 @@ private final class PasteQueueSurface: NSView {
 }
 
 private enum PasteQueueGlyph {
-  case close, reverse, more, grip, remove
+  case close, reverse, more, grip, remove, undo
 
   func draw(in bounds: NSRect, flipped: Bool, color: NSColor) {
     guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -302,6 +314,13 @@ private enum PasteQueueGlyph {
       for x in [7, 13] {
         for y in [4, 10, 16] { context.fillEllipse(in: CGRect(x: x, y: y, width: 4, height: 4)) }
       }
+    case .undo:
+      context.move(to: CGPoint(x: 8, y: 4)); context.addLine(to: CGPoint(x: 4, y: 9))
+      context.addLine(to: CGPoint(x: 8, y: 14))
+      context.move(to: CGPoint(x: 4, y: 9)); context.addLine(to: CGPoint(x: 14, y: 9))
+      context.addQuadCurve(to: CGPoint(x: 14, y: 19), control: CGPoint(x: 25, y: 14))
+      context.addLine(to: CGPoint(x: 10, y: 19))
+      context.strokePath()
     case .remove:
       context.addPath(CGPath(roundedRect: CGRect(x: 7, y: 8, width: 10, height: 12),
         cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
@@ -315,6 +334,7 @@ private enum PasteQueueGlyph {
 @MainActor
 private final class PasteQueueRow: NSView {
   weak var remove: PasteQueueButton?
+  weak var handle: PasteQueueHandle?
   var hovered = false {
     didSet {
       guard oldValue != hovered else { return }
@@ -451,13 +471,14 @@ private final class PasteQueueHeader: NSView {
 @MainActor
 private final class PasteQueueHandle: PasteQueueButton {
   var onPress: ((NSEvent) -> Void)?
+  var canDrag = false
   override func mouseDown(with event: NSEvent) {
-    if isEnabled, let onPress { onPress(event) }
+    if isEnabled, canDrag, let onPress { onPress(event) }
     else { super.mouseDown(with: event) }
   }
   var move: ((Int) -> Bool)?
   override func resetCursorRects() {
-    if isEnabled, onPress != nil { addCursorRect(bounds.intersection(visibleRect), cursor: .openHand) }
+    if isEnabled, canDrag { addCursorRect(bounds.intersection(visibleRect), cursor: .openHand) }
   }
   override func keyDown(with event: NSEvent) {
     if event.keyCode == 126, move?(-1) == true { return }
@@ -476,7 +497,7 @@ private final class PasteQueueRoot: NSView {
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     if let cursorTracking { removeTrackingArea(cursorTracking) }
-    // The floating queue deliberately stays non-key.
+    // Keep pointer feedback when the floating panel has no key focus.
     let tracking = NSTrackingArea(rect: .zero,
       options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self)
     addTrackingArea(tracking)
@@ -501,7 +522,7 @@ private final class PasteQueueRoot: NSView {
     let hit = hitTest(convert(point ?? window.mouseLocationOutsideOfEventStream, from: nil))
     let button = hit as? PasteQueueButton
     let handle = button as? PasteQueueHandle
-    let enabled = button?.isEnabled == true && (handle == nil || handle?.onPress != nil)
+    let enabled = button?.isEnabled == true && (handle == nil || handle?.canDrag == true)
     let row = hit as? PasteQueueRow ?? hit?.superview as? PasteQueueRow
     let highlightsButton = row == nil || button === row?.remove
     updateHover(button: enabled && highlightsButton ? button : nil, row: row?.remove?.isEnabled == true ? row : nil)
@@ -559,6 +580,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
   private let retry = PasteQueueButton()
   private let deleteFailed = PasteQueueButton()
   private let undo = PasteQueueButton()
+  private let removalUndo = PasteQueueButton()
   private let media = PanelMedia()
   private let send: ([String: Any]) -> Void
   private var state: NativePasteQueueSnapshot?
@@ -605,7 +627,9 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     configure(exit, action: #selector(closeQueue), glyph: .close)
     configure(reverse, action: #selector(reverseQueue), glyph: .reverse)
     configure(more, action: #selector(showMenu), glyph: .more)
-    let right = stack([reverse, more], vertical: false)
+    configure(removalUndo, action: #selector(undoRemovedItem), glyph: .undo)
+    removalUndo.isHidden = true
+    let right = stack([removalUndo, reverse, more], vertical: false)
     right.spacing = 0
     for view in [exit, heading, right] {
       view.translatesAutoresizingMaskIntoConstraints = false
@@ -731,7 +755,8 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
       finishRowDrag(at: nil, restoring: !reload && !newSession)
       pendingReorder = nil
     }
-    let redraw = displayedItems != next.items || state?.busy != next.busy || state?.language != next.language
+    let rebuild = newSession || state?.busy != next.busy || state?.language != next.language
+    let focusForUndo = next.removalUndo != nil && next.removalUndo != state?.removalUndo
     state = next
     panel.appearance = next.theme == "dark" ? NSAppearance(named: .darkAqua)
       : next.theme == "light" ? NSAppearance(named: .aqua) : nil
@@ -745,20 +770,72 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     emptyTitle.stringValue = local("Queue is empty", "队列为空")
     emptyHint.stringValue = local("Copy new content, then press ⌘ + V to paste from the queue.",
       "复制新内容后，按 ⌘ + V 从队列粘贴。")
-    scroll.isHidden = next.items.isEmpty
     empty.isHidden = !next.items.isEmpty
     reverse.isEnabled = !next.busy && next.items.count > 1
     more.isEnabled = !next.busy
     alert?.buttons.first?.isEnabled = !next.busy
     showError(next.error?.message, hash: next.error?.hash)
     updateUndo()
-    if (reload || newSession), redraw {
+    if rebuild {
       displayedItems = next.items
       table.reloadData()
+    } else if reload, displayedItems != next.items {
+      updateRows(next.items)
     }
+    let canUndo = next.active && !next.busy && next.removalUndo != nil
+    removalUndo.isHidden = next.removalUndo == nil
+    removalUndo.isEnabled = canUndo
+    name(removalUndo, local("Restore to queue", "恢复到队列"))
+    panel.undoRemoval = canUndo ? { [weak self] in
+      guard let self else { return false }
+      self.undoRemovedItem()
+      return true
+    } : nil
+    if focusForUndo, canUndo, panel.isVisible, !panel.confirming { panel.makeKey() }
     if newSession { scroll.contentView.scroll(to: .zero) }
     if !next.active { hide() }
     else if reload { (panel.contentView as? PasteQueueRoot)?.updatePointer() }
+  }
+
+  private var rowAnimationDuration: TimeInterval {
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
+  }
+
+  private func updateRows(_ next: [NativePasteQueueItem]) {
+    let oldHashes = Set(displayedItems.map(\.hash))
+    let newHashes = Set(next.map(\.hash))
+    guard displayedItems.filter({ newHashes.contains($0.hash) }) == next.filter({ oldHashes.contains($0.hash) }) else {
+      displayedItems = next
+      table.reloadData()
+      return
+    }
+    let vanished = IndexSet(displayedItems.indices.filter { !newHashes.contains(displayedItems[$0].hash) })
+    let inserted = IndexSet(next.indices.filter { !oldHashes.contains(next[$0].hash) })
+    let clip = scroll.contentView
+    let origin = clip.bounds.origin
+    let firstVisible = table.row(at: NSPoint(x: 1, y: table.visibleRect.minY))
+    let anchor = origin.y > 0 && displayedItems.indices.contains(firstVisible)
+      ? next.firstIndex(where: { $0.hash == displayedItems[firstVisible].hash }) : nil
+    let anchorDelta = anchor.map { CGFloat($0 - firstVisible) * table.rowHeight } ?? 0
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = rowAnimationDuration
+      let fade: NSTableView.AnimationOptions = context.duration > 0 ? .effectFade : []
+      table.beginUpdates()
+      displayedItems = next
+      if !vanished.isEmpty { table.removeRows(at: vanished, withAnimation: fade) }
+      if !inserted.isEmpty { table.insertRows(at: inserted, withAnimation: fade) }
+      table.endUpdates()
+    }
+    let target = NSPoint(x: origin.x, y: origin.y + anchorDelta)
+    if clip.bounds.origin != target {
+      clip.scroll(to: target)
+      scroll.reflectScrolledClipView(clip)
+    }
+    for cell in visibleCells.allObjects {
+      cell.updatePosition?(cell.itemHash == next.first?.hash)
+      cell.handle?.canDrag = next.count > 1
+    }
+    panel.invalidateCursorRects(for: table)
   }
 
   func showActionError(_ message: String, epoch: UInt64) {
@@ -819,6 +896,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     }
   }
   func hide() {
+    panel.undoRemoval = nil
     if let observer {
       NSWorkspace.shared.notificationCenter.removeObserver(observer)
       self.observer = nil
@@ -883,6 +961,10 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
   }
   @objc private func closeQueue() { action("close") }
   @objc private func reverseQueue() { action("reverse") }
+  @objc private func undoRemovedItem() {
+    guard state?.busy == false, let id = state?.removalUndo else { return }
+    action("undo-remove", ["removalUndo": id])
+  }
   @objc private func undoPaste() { action("undo") }
   @objc private func retryPaste() { if let hash = state?.error?.hash { action("paste", ["hash": hash]) } }
   @objc private func removeFailed() { if let hash = state?.error?.hash { action("remove", ["hash": hash]) } }
@@ -910,10 +992,10 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     visibleCells.add(cell)
     let handle = PasteQueueHandle()
     configure(handle, action: nil, glyph: .grip)
-    if displayedItems.count > 1 {
-      handle.onPress = { [weak self, weak cell] event in
-        if let cell { self?.trackRowDrag(cell, from: event) }
-      }
+    cell.handle = handle
+    handle.canDrag = displayedItems.count > 1
+    handle.onPress = { [weak self, weak cell] event in
+      if let cell { self?.trackRowDrag(cell, from: event) }
     }
     handle.move = { [weak self] delta in self?.move(item.hash, by: delta) == true }
     handle.isEnabled = !state.busy
@@ -1084,7 +1166,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     guard let source = displayedItems.firstIndex(where: { $0.hash == hash }), source != target else { return }
     displayedItems.insert(displayedItems.remove(at: source), at: target)
     NSAnimationContext.runAnimationGroup { context in
-      context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.14
+      context.duration = rowAnimationDuration
       table.beginUpdates()
       table.moveRow(at: source, to: target)
       table.endUpdates()

@@ -246,6 +246,16 @@ pub fn insert(search_content: &str, hash: &str, id: &u64, time: u64) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn refresh_stored(hash: &str) {
+    if is_ready() {
+        if let Err(err) = with_runtime(|runtime| queue_update(runtime, hash, false, None)) {
+            invalidate();
+            error!("failed to queue history removal/restore for indexing: {err}");
+        }
+    }
+}
+
 pub fn delete(hash: &str) {
     delete_many(&[hash]);
 }

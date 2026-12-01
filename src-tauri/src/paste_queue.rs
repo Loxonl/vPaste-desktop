@@ -24,6 +24,8 @@ static DEACTIVATING: AtomicBool = AtomicBool::new(false);
 lazy_static! {
     static ref LAST_ERROR: Mutex<Option<PasteQueueError>> = Mutex::new(None);
     static ref UNDO: Mutex<Option<UndoEntry>> = Mutex::new(None);
+    #[cfg(target_os = "macos")]
+    static ref REMOVAL_UNDO: Mutex<Option<RemovalUndo>> = Mutex::new(None);
     static ref OPERATION: Mutex<()> = Mutex::new(());
     static ref DEACTIVATION_FINISHED: Condvar = Condvar::new();
 }
@@ -44,6 +46,13 @@ struct QueueRecord {
 struct UndoEntry {
     record: QueueRecord,
     expires_at: u64,
+}
+
+#[cfg(target_os = "macos")]
+struct RemovalUndo {
+    record: QueueRecord,
+    index: usize,
+    id: u64,
 }
 
 pub(crate) struct DeferredCleanup {
@@ -70,6 +79,9 @@ pub struct PasteQueueState {
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     pub(crate) activation_epoch: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) removal_undo: Option<u64>,
 }
 
 const QUEUE_RECORD_COLUMNS: &str = "
@@ -203,6 +215,10 @@ fn detach_all_records() -> Result<DeferredCleanup, String> {
         .map_err(|err| err.to_string())?;
     transaction.commit().map_err(|err| err.to_string())?;
     if let Some(undo) = take_undo() {
+        records.push(undo.record);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(undo) = REMOVAL_UNDO.lock().unwrap().take() {
         records.push(undo.record);
     }
     Ok(DeferredCleanup { records })
@@ -542,25 +558,74 @@ fn cleanup_records(records: &[QueueRecord]) {
     clipboard::delete_unreferenced_internal_paths(paths);
 }
 
-pub(crate) fn remove_item_with_deferred_cleanup(hash: &str) -> Result<DeferredCleanup, String> {
+fn detach_item(hash: &str) -> Result<Option<(usize, QueueRecord)>, String> {
     let mut conn = db();
     let transaction = conn.transaction().map_err(|err| err.to_string())?;
-    let records = ordered_records_with_conn(&transaction)?;
-    let removed = records
-        .iter()
-        .find(|record| record.stored.hash == hash)
-        .cloned();
-    let remaining = records
-        .into_iter()
-        .filter(|record| record.stored.hash != hash)
-        .collect::<Vec<_>>();
-    rewrite_records(&transaction, &remaining)?;
+    let mut records = ordered_records_with_conn(&transaction)?;
+    let Some(index) = records.iter().position(|record| record.stored.hash == hash) else {
+        return Ok(None);
+    };
+    let record = records.remove(index);
+    rewrite_records(&transaction, &records)?;
     transaction.commit().map_err(|err| err.to_string())?;
+    Ok(Some((index, record)))
+}
+
+pub(crate) fn remove_item_with_deferred_cleanup(hash: &str) -> Result<DeferredCleanup, String> {
+    let removed = detach_item(hash)?;
     clear_error();
     bump_revision();
     Ok(DeferredCleanup {
-        records: removed.into_iter().collect(),
+        records: removed.map(|(_, record)| record).into_iter().collect(),
     })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn remove_native_item(hash: &str) -> Result<DeferredCleanup, String> {
+    let Some((index, record)) = detach_item(hash)? else {
+        return Ok(DeferredCleanup {
+            records: Vec::new(),
+        });
+    };
+    clear_error();
+    let mut undo = REMOVAL_UNDO.lock().unwrap();
+    let id = bump_revision();
+    let previous = undo.replace(RemovalUndo { record, index, id });
+    Ok(DeferredCleanup {
+        records: previous.map(|entry| entry.record).into_iter().collect(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native_removal_undo() -> Option<u64> {
+    REMOVAL_UNDO.lock().unwrap().as_ref().map(|entry| entry.id)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn undo_native_removal(id: u64) -> Result<bool, String> {
+    let mut conn = db();
+    let transaction = conn.transaction().map_err(|err| err.to_string())?;
+    let mut undo = REMOVAL_UNDO.lock().unwrap();
+    let Some(entry) = undo.as_ref().filter(|entry| entry.id == id) else {
+        return Ok(false);
+    };
+    let mut records = ordered_records_with_conn(&transaction)?;
+    if records
+        .iter()
+        .any(|record| record.stored.hash == entry.record.stored.hash)
+    {
+        return Err("该项目已在粘贴队列中".into());
+    }
+    if records.len() >= CAPACITY {
+        return Err(format!("粘贴队列最多保留 {CAPACITY} 项"));
+    }
+    records.insert(entry.index.min(records.len()), entry.record.clone());
+    rewrite_records(&transaction, &records)?;
+    transaction.commit().map_err(|err| err.to_string())?;
+    undo.take();
+    clear_error();
+    bump_revision();
+    Ok(true)
 }
 
 pub fn remove_item(hash: &str) -> Result<(), String> {
@@ -682,11 +747,20 @@ fn take_undo() -> Option<UndoEntry> {
 }
 
 pub(crate) fn undo_internal_paths() -> std::collections::HashSet<std::path::PathBuf> {
-    UNDO.lock()
+    let paths: HashSet<_> = UNDO
+        .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
-        .map(|undo| clipboard::internal_paths_for_stored_item(&undo.record.stored))
-        .unwrap_or_default()
+        .map(|undo| record_paths(&undo.record))
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    if let Some(undo) = REMOVAL_UNDO.lock().unwrap().as_ref() {
+        return paths
+            .into_iter()
+            .chain(record_paths(&undo.record))
+            .collect();
+    }
+    paths
 }
 
 fn live_undo() -> Option<UndoEntry> {
@@ -775,6 +849,8 @@ pub fn state() -> Result<PasteQueueState, String> {
         revision,
         #[cfg(target_os = "macos")]
         activation_epoch,
+        #[cfg(target_os = "macos")]
+        removal_undo: native_removal_undo(),
     })
 }
 
@@ -1073,6 +1149,60 @@ mod tests {
             merged_queue_order(&current, &["h9".into()]).unwrap().len(),
             CAPACITY
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_removal_restores_only_the_latest_snapshot_at_its_original_index() {
+        with_test_database(|| {
+            set_active(true);
+            let hashes = ["a", "b", "c", "d"].map(String::from);
+            seed_history(&hashes);
+            add_items(&hashes).unwrap();
+            run_user_operation(|| remove_native_item("b")).unwrap();
+            let stale = native_removal_undo().unwrap();
+            run_user_operation(|| remove_native_item("c")).unwrap();
+            let current = native_removal_undo().unwrap();
+            run_user_operation(|| remove_native_item("missing")).unwrap();
+            assert_eq!(native_removal_undo(), Some(current));
+            assert!(!run_user_operation(|| undo_native_removal(stale)).unwrap());
+            assert_eq!(ordered_hashes().unwrap(), ["a", "d"]);
+            db().execute("DELETE FROM clipboard WHERE hash = 'c'", [])
+                .unwrap();
+            reverse().unwrap();
+            assert!(run_user_operation(|| undo_native_removal(current)).unwrap());
+            assert_eq!(ordered_hashes().unwrap(), ["d", "c", "a"]);
+            assert_eq!(state().unwrap().items[1].content, "c");
+
+            run_user_operation(|| remove_native_item("d")).unwrap();
+            let current = native_removal_undo().unwrap();
+            add_items(&["d".into()]).unwrap();
+            assert!(run_user_operation(|| undo_native_removal(current)).is_err());
+            assert_eq!(ordered_hashes().unwrap(), ["c", "a", "d"]);
+            clear().unwrap();
+            assert!(native_removal_undo().is_none());
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_removal_undo_survives_full_capacity_but_not_exit() {
+        with_test_database(|| {
+            set_active(true);
+            let hashes: Vec<_> = (0..=CAPACITY).map(|index| format!("row-{index}")).collect();
+            seed_history(&hashes);
+            add_items(&hashes[..CAPACITY]).unwrap();
+            run_user_operation(|| remove_native_item(&hashes[1])).unwrap();
+            let id = native_removal_undo().unwrap();
+            add_items(&hashes[CAPACITY..]).unwrap();
+            assert!(run_user_operation(|| undo_native_removal(id)).is_err());
+            assert_eq!(native_removal_undo(), Some(id));
+            assert_eq!(ordered_hashes().unwrap().len(), CAPACITY);
+            set_active(false);
+            set_active(true);
+            assert!(!run_user_operation(|| undo_native_removal(id)).unwrap());
+            assert!(ordered_hashes().unwrap().is_empty());
+        });
     }
 
     #[test]

@@ -66,6 +66,21 @@ final class NativePanelHistoryTests: XCTestCase {
     XCTAssertTrue(edit.inserted.isEmpty)
   }
 
+  func testSingleFilteredRecordCanBeRemovedAndRestoredWithoutReplacingOtherCards() {
+    let before = [0: ["left", "removed", "right"].map(ref)]
+    let after = [0: ["left", "right"].map(ref)]
+    let path = IndexPath(item: 1, section: 0)
+    let removal = PanelHistoryEdits(old: before, new: after, oldCount: 3, newCount: 2)
+    let undo = PanelHistoryEdits(old: after, new: before, oldCount: 2, newCount: 3)
+    XCTAssertEqual(removal.removed, [path])
+    XCTAssertTrue(removal.inserted.isEmpty)
+    XCTAssertEqual(undo.inserted, [path])
+    XCTAssertTrue(undo.removed.isEmpty)
+    let last = PanelHistoryEdits(old: [0: [ref("removed")]], new: [:], oldCount: 1, newCount: 0)
+    XCTAssertEqual(last.removed, [IndexPath(item: 0, section: 0)])
+    XCTAssertTrue(last.inserted.isEmpty)
+  }
+
   private func ref(_ hash: String) -> PanelRef {
     PanelRef(hash: hash, itemType: "Text", time: 1, label: 0, appSource: "", titleColor: "")
   }

@@ -755,15 +755,6 @@ pub(crate) fn set_queue_view(active: bool) -> Result<(), String> {
     })
 }
 
-pub(crate) fn request_queue_exit(state: serde_json::Value) -> Result<(), String> {
-    let bytes = response_bytes(0, "queueExitRequested", Ok(state))
-        .ok_or_else(|| "Failed to encode the paste queue exit request".to_string())?;
-    let panel = api()?;
-    // SAFETY: the native export copies these bytes before it returns.
-    unsafe { (panel.receive)(bytes.as_ptr(), bytes.len()) };
-    Ok(())
-}
-
 pub(crate) fn show_size_preview(
     source: &tauri::WebviewWindow,
     panel_scale: f64,
@@ -1102,19 +1093,6 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
             "queueClose" => crate::set_paste_queue_active_impl(&app, false)
                 .await
                 .map(|_| json!({})),
-            "queueConfirmExit" => {
-                let app = app.clone();
-                crate::auxiliary_windows::on_main_thread(app.clone(), move || {
-                    let revision = request
-                        .argument
-                        .parse()
-                        .map_err(|_| "Invalid paste queue confirmation revision".to_string())?;
-                    let _activation = crate::PASTE_QUEUE_ACTIVATION.lock().unwrap();
-                    crate::apply_winui_paste_queue_exit(&app, Some(revision))
-                })
-                .await
-                .map(|_| json!({}))
-            }
             "queueAdd" => {
                 async {
                     if !crate::paste_queue::is_active() {

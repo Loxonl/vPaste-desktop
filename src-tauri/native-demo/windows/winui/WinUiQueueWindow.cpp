@@ -138,25 +138,17 @@ void QueueWindow::Show(double scale, bool reposition) {
     Constrain(); Resize(); ShowWindow(window, SW_SHOWNOACTIVATE);
 }
 
-void QueueWindow::Hide() { ShowWindow(window, SW_HIDE); }
-
-bool QueueWindow::SetExitConfirmationFocus(bool active) {
-    if (!active) {
-        const auto previous = std::exchange(previousForeground, nullptr);
-        if (GetForegroundWindow() == window && previous && IsWindowVisible(previous))
-            (void)SetForegroundWindow(previous);
-        return false;
+void QueueWindow::Hide() {
+    // 队列悬浮窗平时保持 WS_EX_NOACTIVATE；若 Clear 确认条等交互曾使其获得焦点，退出时安全归还焦点。
+    const bool hadForeground = window && GetForegroundWindow() == window;
+    const auto previous = std::exchange(previousForeground, nullptr);
+    ShowWindow(window, SW_HIDE);
+    if (!hadForeground) return;
+    if (reference && IsWindow(reference) && IsWindowVisible(reference)) {
+        (void)SetForegroundWindow(reference);
+    } else if (previous && previous != window && IsWindow(previous) && IsWindowVisible(previous)) {
+        (void)SetForegroundWindow(previous);
     }
-    if (!IsWindowVisible(window)) return false;
-    const auto foreground = GetForegroundWindow();
-    if (foreground != window) previousForeground = foreground;
-    (void)SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    // Enter and Escape belong to the queue only while it has foreground focus.
-    // Ordinary queue clicks and placement still use WS_EX_NOACTIVATE.
-    if (!ActivateWindowFromBackground(window)) return false;
-    const auto island = winrt::Microsoft::UI::GetWindowFromWindowId(source.SiteBridge().WindowId());
-    if (island && GetFocus() != island && !IsChild(island, GetFocus())) SetFocus(island);
-    return true;
 }
 
 void QueueWindow::SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme) {
@@ -179,6 +171,12 @@ LRESULT CALLBACK QueueWindow::WindowProc(HWND handle, UINT message, WPARAM wpara
         // Keep the frame for DWM shadow, but preserve the fixed-size queue.
         case WM_NCHITTEST: return HTCLIENT;
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_ACTIVATE:
+            if (LOWORD(wparam) != WA_INACTIVE) {
+                const auto prior = reinterpret_cast<HWND>(lparam);
+                if (prior && prior != handle && IsWindowVisible(prior)) self->previousForeground = prior;
+            }
+            break;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE: if (self->window) self->Resize(); return 0;
         case WM_DPICHANGED: {
@@ -192,10 +190,6 @@ LRESULT CALLBACK QueueWindow::WindowProc(HWND handle, UINT message, WPARAM wpara
             break;
         case WM_EXITSIZEMOVE: self->Constrain(); return 0;
         case WM_CLOSE: if (self->close) self->close(); return 0;
-        case WM_KEYDOWN:
-            if (self->view.HandleExitKey(static_cast<unsigned>(wparam), (lparam & (LPARAM{1} << 30)) != 0))
-                return 0;
-            break;
         case WM_GETMINMAXINFO: {
             const auto scale = GetDpiForWindow(handle) / 96.0 * self->textScale;
             auto limits = reinterpret_cast<MINMAXINFO *>(lparam);

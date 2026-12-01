@@ -39,17 +39,22 @@ describe("card, queue and developer reference parity", () => {
             }
         }
     });
-    it("uses the reference labels and warning for the WinUI queue exit confirmation", () => {
+    it("exits the WinUI paste queue directly while keeping Clear Queue confirmation and busy protection", () => {
         const panel = native("WinUiPanel.cpp");
         const queue = native("WinUiQueueView.cpp");
+        const rustMain = readFileSync(resolve("src-tauri/src/main.rs"), "utf8");
         for (const locale of ["zh-CN", "en-US"]) {
             const translations = readFileSync(resolve("src/lang/locales", locale + ".ts"), "utf8");
             const exit = translations.match(/"pasteQueue\.close": "([^"]+)"/)?.[1];
             const warning = translations.match(/"pasteQueue\.exitConfirm": "([^"]+)"/)?.[1];
             expect(panel).toContain(`L"${exit}"`);
             expect(queue).toContain(`L"${exit}"`);
-            expect(queue).toContain(`L"${warning}"`);
+            expect(queue).not.toContain(`L"${warning}"`);
         }
+        expect(panel).not.toContain("queueConfirmExit");
+        expect(panel).not.toContain("queueExitRequested");
+        expect(queue).toContain("clearConfirmBar");
+        expect(rustMain).toContain("paste_queue::ensure_can_exit()?");
     });
     it("removes only Copy as plain text from the native card menu", () => {
         const actions = native("WinUiCardActions.cpp");

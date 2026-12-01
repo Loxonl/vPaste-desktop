@@ -13709,23 +13709,6 @@ fn hide_paste_queue_window(app: &tauri::AppHandle) -> Result<(), String> {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "winui"))]
-fn apply_winui_paste_queue_exit(
-    app: &tauri::AppHandle,
-    confirmed_revision: Option<u64>,
-) -> Result<(), String> {
-    match paste_queue::request_winui_exit(confirmed_revision)? {
-        paste_queue::WinUiExit::Confirm(state) => winui_panel::request_queue_exit(state),
-        paste_queue::WinUiExit::Exited(cleanup) => {
-            let result = hide_paste_queue_window(app);
-            schedule_paste_queue_cleanup(cleanup);
-            paste_queue::emit_state(app);
-            result
-        }
-        paste_queue::WinUiExit::Ignored => Ok(()),
-    }
-}
-
 async fn set_paste_queue_active_impl(app: &tauri::AppHandle, active: bool) -> Result<(), String> {
     let request = PASTE_QUEUE_ACTIVATION.lock().unwrap().request(active);
     apply_paste_queue_activation(app, request).await
@@ -13894,18 +13877,10 @@ async fn apply_paste_queue_activation_inner(
             if !requests.current(request) {
                 return Ok(());
             }
-            #[cfg(all(target_os = "windows", feature = "winui"))]
-            if winui_queue_ui_enabled() {
-                let result = apply_winui_paste_queue_exit(&app, None);
-                requests.finish(request);
-                return result;
-            }
             #[cfg(target_os = "macos")]
             {
                 let restore_focus = if paste_queue::is_active() {
-                    if paste_queue::is_busy() {
-                        return Err("正在粘贴，请稍后再操作".into());
-                    }
+                    paste_queue::ensure_can_exit()?;
                     if main_panel_mode::native() {
                         native_panel::queue_window::confirming()
                             && macos_foreground_app_pid() == Some(std::process::id() as i32)
@@ -13936,10 +13911,12 @@ async fn apply_paste_queue_activation_inner(
             }
             #[cfg(not(target_os = "macos"))]
             {
-                deactivate_paste_queue_window_inner(&app)?;
+                paste_queue::ensure_can_exit()?;
+                let result = deactivate_paste_queue_window_inner(&app);
                 requests.finish(request);
+                drop(requests);
                 paste_queue::emit_state(&app);
-                Ok(())
+                result
             }
         })
         .await?;
@@ -15760,16 +15737,10 @@ fn main() {
                         if let Some(s) = config.shortcut_keys.paste_queue_toggle {
                             if let Ok(parsed) = s.parse::<Shortcut>() {
                                 if shortcut == &parsed {
-                                    let request = {
-                                        let mut requests = PASTE_QUEUE_ACTIVATION.lock().unwrap();
-                                        let active = paste_queue::is_active();
-                                        // Repeated close intents keep the current activation while the prompt opens.
-                                        if active && winui_queue_ui_enabled() {
-                                            requests.request(false)
-                                        } else {
-                                            requests.toggle(active)
-                                        }
-                                    };
+                                    let request = PASTE_QUEUE_ACTIVATION
+                                        .lock()
+                                        .unwrap()
+                                        .toggle(paste_queue::is_active());
                                     let app = app.clone();
                                     tauri::async_runtime::spawn(async move {
                                         if let Err(err) =

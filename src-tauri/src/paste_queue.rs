@@ -20,12 +20,12 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DEACTIVATING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static REMOVAL_UNDO: Mutex<Option<RemovalUndo>> = Mutex::new(None);
 
 lazy_static! {
     static ref LAST_ERROR: Mutex<Option<PasteQueueError>> = Mutex::new(None);
     static ref UNDO: Mutex<Option<UndoEntry>> = Mutex::new(None);
-    #[cfg(target_os = "macos")]
-    static ref REMOVAL_UNDO: Mutex<Option<RemovalUndo>> = Mutex::new(None);
     static ref OPERATION: Mutex<()> = Mutex::new(());
     static ref DEACTIVATION_FINISHED: Condvar = Condvar::new();
 }

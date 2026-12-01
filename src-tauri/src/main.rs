@@ -9679,19 +9679,24 @@ fn should_emit_history_reset_after_storage_cleanup(cleaned_items: usize) -> bool
     cleaned_items > 0
 }
 
+fn discard_native_history_removal() -> bool {
+    let discarded = clipboard::native_removal::discard();
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    if discarded {
+        winui_panel::history_removal_discarded();
+    }
+    discarded
+}
+
 #[tauri::command]
 async fn cleanup_storage_history(
     app: tauri::AppHandle,
     days: u64,
 ) -> Result<StorageCleanupInfo, String> {
     let info = tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
         let (_activity, _storage) = (auto_cleanup::pause(), image_ocr::storage_guard());
         let estimate = clipboard::cleanup_older_than(days)?;
-        #[cfg(target_os = "macos")]
-        let discarded = clipboard::native_removal::discard();
-        #[cfg(not(target_os = "macos"))]
-        let discarded = false;
+        let discarded = discard_native_history_removal();
         Ok::<_, String>((
             StorageCleanupInfo {
                 bytes: estimate.bytes,
@@ -10720,9 +10725,8 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     }
     sync_tray_visibility(&app, config_struct.display_tray_icon)?;
 
-    #[cfg(target_os = "macos")]
     if previous_history_dir != next_history_dir {
-        clipboard::native_removal::discard();
+        discard_native_history_removal();
     }
     let saved_config = persist_settings_config(config_struct)?;
     app_updater::set_automatic_updates_enabled(automatic_updates_enabled);
@@ -13709,23 +13713,6 @@ fn hide_paste_queue_window(app: &tauri::AppHandle) -> Result<(), String> {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "winui"))]
-fn apply_winui_paste_queue_exit(
-    app: &tauri::AppHandle,
-    confirmed_revision: Option<u64>,
-) -> Result<(), String> {
-    match paste_queue::request_winui_exit(confirmed_revision)? {
-        paste_queue::WinUiExit::Confirm(state) => winui_panel::request_queue_exit(state),
-        paste_queue::WinUiExit::Exited(cleanup) => {
-            let result = hide_paste_queue_window(app);
-            schedule_paste_queue_cleanup(cleanup);
-            paste_queue::emit_state(app);
-            result
-        }
-        paste_queue::WinUiExit::Ignored => Ok(()),
-    }
-}
-
 async fn set_paste_queue_active_impl(app: &tauri::AppHandle, active: bool) -> Result<(), String> {
     let request = PASTE_QUEUE_ACTIVATION.lock().unwrap().request(active);
     apply_paste_queue_activation(app, request).await
@@ -13894,18 +13881,10 @@ async fn apply_paste_queue_activation_inner(
             if !requests.current(request) {
                 return Ok(());
             }
-            #[cfg(all(target_os = "windows", feature = "winui"))]
-            if winui_queue_ui_enabled() {
-                let result = apply_winui_paste_queue_exit(&app, None);
-                requests.finish(request);
-                return result;
-            }
             #[cfg(target_os = "macos")]
             {
                 let restore_focus = if paste_queue::is_active() {
-                    if paste_queue::is_busy() {
-                        return Err("正在粘贴，请稍后再操作".into());
-                    }
+                    paste_queue::ensure_can_exit()?;
                     if main_panel_mode::native() {
                         native_panel::queue_window::confirming()
                             && macos_foreground_app_pid() == Some(std::process::id() as i32)
@@ -13936,10 +13915,12 @@ async fn apply_paste_queue_activation_inner(
             }
             #[cfg(not(target_os = "macos"))]
             {
-                deactivate_paste_queue_window_inner(&app)?;
+                paste_queue::ensure_can_exit()?;
+                let result = deactivate_paste_queue_window_inner(&app);
                 requests.finish(request);
+                drop(requests);
                 paste_queue::emit_state(&app);
-                Ok(())
+                result
             }
         })
         .await?;
@@ -14354,16 +14335,14 @@ async fn search(
 #[tauri::command]
 fn clear_history(app: tauri::AppHandle, clear_type: String) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
-    #[cfg(target_os = "macos")]
     let _storage = image_ocr::storage_guard();
     if clear_type == "all" {
         clipboard::db::clear_all().map_err(|e| e.to_string())?;
     } else if clear_type == "images" {
         clipboard::db::clear_images().map_err(|e| e.to_string())?;
     }
-    #[cfg(target_os = "macos")]
     if matches!(clear_type.as_str(), "all" | "images") {
-        clipboard::native_removal::discard();
+        discard_native_history_removal();
     }
     paste_queue::emit_state(&app);
     let _ = app.emit("history-reset", ());
@@ -15760,16 +15739,10 @@ fn main() {
                         if let Some(s) = config.shortcut_keys.paste_queue_toggle {
                             if let Ok(parsed) = s.parse::<Shortcut>() {
                                 if shortcut == &parsed {
-                                    let request = {
-                                        let mut requests = PASTE_QUEUE_ACTIVATION.lock().unwrap();
-                                        let active = paste_queue::is_active();
-                                        // Repeated close intents keep the current activation while the prompt opens.
-                                        if active && winui_queue_ui_enabled() {
-                                            requests.request(false)
-                                        } else {
-                                            requests.toggle(active)
-                                        }
-                                    };
+                                    let request = PASTE_QUEUE_ACTIVATION
+                                        .lock()
+                                        .unwrap()
+                                        .toggle(paste_queue::is_active());
                                     let app = app.clone();
                                     tauri::async_runtime::spawn(async move {
                                         if let Err(err) =
@@ -16420,8 +16393,10 @@ fn main() {
             }
             if matches!(&event, tauri::RunEvent::Exit) {
                 image_ocr::stop();
-                #[cfg(target_os = "macos")]
-                clipboard::native_removal::discard();
+                {
+                    let (_activity, _storage) = (auto_cleanup::pause(), image_ocr::storage_guard());
+                    discard_native_history_removal();
+                }
                 #[cfg(all(target_os = "windows", feature = "winui"))]
                 if main_panel_mode::winui() {
                     winui_panel::shutdown();

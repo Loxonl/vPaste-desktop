@@ -264,16 +264,7 @@ pub fn save(update: TextUpdate) -> Result<Item, String> {
         &(update.id as u64),
         time,
     );
-    let old_paths = internal_paths_for_stored_item(&stored);
-    // Keep old attachments if reference inspection fails; queued snapshots own them too.
-    if let Ok(retained) = internal_paths_referenced_by_survivors(&[], &old_paths) {
-        for path in old_paths {
-            if !retained.contains(&path) && path.is_file() && is_path_inside_history_storage(&path)
-            {
-                let _ = fs::remove_file(path);
-            }
-        }
-    }
+    delete_unreferenced_internal_paths(internal_paths_for_stored_item(&stored));
     Ok(item)
 }
 

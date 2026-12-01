@@ -79,12 +79,11 @@ winrt::hstring FileName(const winrt::hstring &path) {
 } // namespace
 
 struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
-    explicit Impl(RequestCallback requestCallback, CloseCallback closeCallback, ExitFocusCallback focusCallback)
-        : request(std::move(requestCallback)), close(std::move(closeCallback)), exitFocus(std::move(focusCallback)) {}
+    explicit Impl(RequestCallback requestCallback, CloseCallback closeCallback)
+        : request(std::move(requestCallback)), close(std::move(closeCallback)) {}
 
     RequestCallback request;
     CloseCallback close;
-    ExitFocusCallback exitFocus;
     Grid root{nullptr};
     std::shared_ptr<MenuOpeningInput> menuInput;
     Grid header{nullptr};
@@ -99,7 +98,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     StackPanel errorActions{nullptr};
     Button retryFailed{nullptr}, removeFailed{nullptr};
     std::wstring failedHash;
-    Button reverse{nullptr};
+    Button undoRemoval{nullptr}, reverse{nullptr};
     Button clear{nullptr};
     Button undo{nullptr};
     TextBlock undoLabel{nullptr};
@@ -109,7 +108,6 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     Border clearConfirmBar{nullptr};
     TextBlock clearConfirmText{nullptr};
     Button clearConfirmAction{nullptr}, clearCancelAction{nullptr};
-    StackPanel confirmActions{nullptr};
     ContentDialog confirmation{nullptr};
     MenuFlyout openItemMenu{nullptr};
     JsonObject state{nullptr};
@@ -144,8 +142,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     };
     std::optional<RowFocus> rowFocus;
     std::uint64_t renderGeneration = 0;
-    enum class Confirmation { None, Clear, Exit };
-    Confirmation confirmationMode = Confirmation::None;
+    bool confirmingClear = false;
     std::uint64_t confirmationGeneration = 0;
     bool showError = false;
     std::wstring draggingHash;
@@ -199,10 +196,6 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         });
         root.PreviewKeyDown([weak](auto const &, auto const &args) {
             if (auto self = weak.lock()) {
-                if (self->HandleExitKey(static_cast<unsigned>(args.Key()), args.KeyStatus().WasKeyDown)) {
-                    args.Handled(true);
-                    return;
-                }
                 self->rowFocus.reset();
                 if (args.Key() == winrt::Windows::System::VirtualKey::Escape && !self->draggingHash.empty()) {
                     self->FinishDrag(); args.Handled(true);
@@ -260,6 +253,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         heading.VerticalAlignment(VerticalAlignment::Center);
         title = MakeText(L"", 14, true);
         title.HorizontalAlignment(HorizontalAlignment::Center);
+        title.TextWrapping(TextWrapping::NoWrap);
         ApplyStyle(title, L"VPaste.CompactTitle");
         count = MakeText(L"0 / 100", 12);
         count.FontSize(10.5); count.HorizontalAlignment(HorizontalAlignment::Center);
@@ -272,6 +266,11 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         toolbar.Orientation(Orientation::Horizontal);
         toolbar.HorizontalAlignment(HorizontalAlignment::Right);
         toolbar.VerticalAlignment(VerticalAlignment::Center);
+        undoRemoval = NamedIconButton(SymbolIcon{Symbol::Undo}, L"");
+        undoRemoval.Visibility(Visibility::Collapsed);
+        undoRemoval.Click([weak](auto const &, auto const &) {
+            if (auto self = weak.lock()) self->UndoRemoval();
+        });
         reverse = NamedIconButton(SymbolIcon{Symbol::Switch}, L"");
         reverse.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->Send(L"queueReverse");
@@ -281,9 +280,10 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         clear.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->ConfirmClear();
         });
+        Automation::AutomationProperties::SetAutomationId(undoRemoval, L"queue-undo-removal");
         Automation::AutomationProperties::SetAutomationId(reverse, L"queue-reverse");
         Automation::AutomationProperties::SetAutomationId(clear, L"queue-clear");
-        for (const auto &command : {reverse, clear}) {
+        for (const auto &command : {undoRemoval, reverse, clear}) {
             command.Width(QueueCommandSize); command.Height(QueueCommandSize);
             toolbar.Children().Append(command);
         }
@@ -316,7 +316,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         closeButton.HorizontalAlignment(HorizontalAlignment::Left);
         closeButton.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) {
-                if (self->close) self->close(std::nullopt);
+                if (self->close) self->close();
             }
         });
         header.Children().Append(closeButton);
@@ -391,22 +391,17 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         confirmLayout.ColumnDefinitions().Append(ColumnDefinition{});
         ColumnDefinition confirmBtnsCol; confirmBtnsCol.Width(GridLength{1, GridUnitType::Auto});
         confirmLayout.ColumnDefinitions().Append(confirmBtnsCol);
-        for (int i = 0; i < 2; ++i) {
-            RowDefinition row; row.Height(GridLength{1, GridUnitType::Auto});
-            confirmLayout.RowDefinitions().Append(row);
-        }
         clearConfirmText = MakeText(L"", 12);
         clearConfirmText.VerticalAlignment(VerticalAlignment::Center);
         confirmLayout.Children().Append(clearConfirmText);
-        confirmActions = StackPanel();
+        StackPanel confirmActions;
         confirmActions.Orientation(Orientation::Horizontal);
         confirmActions.Spacing(6);
-        confirmActions.HorizontalAlignment(HorizontalAlignment::Right);
         clearCancelAction = Button();
         ApplyStyle(clearCancelAction, L"VPaste.CompactButton");
         Automation::AutomationProperties::SetAutomationId(clearCancelAction, L"queue-clear-cancel");
         clearCancelAction.Click([weak](auto const &, auto const &) {
-            if (auto self = weak.lock()) self->CancelConfirmation();
+            if (auto self = weak.lock()) self->CancelClearConfirmation();
         });
         clearConfirmAction = Button();
         StyleAuxiliaryAction(clearConfirmAction, true);
@@ -414,14 +409,14 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         clearConfirmAction.FontSize(12);
         Automation::AutomationProperties::SetAutomationId(clearConfirmAction, L"queue-clear-confirm");
         clearConfirmAction.Click([weak](auto const &, auto const &) {
-            if (auto self = weak.lock()) self->ExecuteConfirmation();
+            if (auto self = weak.lock()) self->ExecuteClearConfirmation();
         });
         confirmActions.Children().Append(clearCancelAction);
         confirmActions.Children().Append(clearConfirmAction);
         Grid::SetColumn(confirmActions, 1);
         confirmLayout.Children().Append(confirmActions);
         clearConfirmBar.Child(confirmLayout);
-        // Share the final row with Undo. Only one of the two bars is visible at a time.
+        // 与 undoToast 共用第 3 行并通过 confirmingClear 互斥显隐，保持 Grid 4 行与子节点 0..5 索引契约不变
         Grid::SetRow(clearConfirmBar, 3);
         root.Children().Append(clearConfirmBar);
         ApplyLanguage();
@@ -429,99 +424,45 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     }
 
     void LocalizeConfirmation() {
-        const bool exit = confirmationMode == Confirmation::Exit;
-        const auto clearLabel = Text(L"清空队列", L"Clear queue");
-        clearConfirmText.Text(exit
-            ? Text(L"退出会清空全部待粘贴项目。确定退出吗？", L"Exit and remove all items from the paste queue?")
-            : Text(L"确定清空队列？", L"Clear every item?"));
-        clearConfirmText.TextWrapping(exit ? TextWrapping::Wrap : TextWrapping::NoWrap);
-        Grid::SetColumnSpan(clearConfirmText, exit ? 2 : 1);
-        Grid::SetRow(confirmActions, exit ? 1 : 0);
-        Grid::SetColumn(confirmActions, exit ? 0 : 1);
-        Grid::SetColumnSpan(confirmActions, exit ? 2 : 1);
-        confirmActions.Margin(Thickness{0, exit ? 6.0 : 0.0, 0, 0});
-        confirmActions.TabFocusNavigation(exit ? Input::KeyboardNavigationMode::Cycle
-            : Input::KeyboardNavigationMode::Local);
-        Automation::AutomationProperties::SetAutomationId(clearConfirmAction,
-            exit ? L"queue-exit-confirm" : L"queue-clear-confirm");
-        Automation::AutomationProperties::SetAutomationId(clearCancelAction,
-            exit ? L"queue-exit-keep" : L"queue-clear-cancel");
-        clearConfirmAction.Content(winrt::box_value(exit ? Text(L"退出粘贴队列", L"Exit Paste Queue") : clearLabel));
-        clearCancelAction.Content(winrt::box_value(Text(L"保留", L"Keep")));
+        const auto label = Text(L"清空队列", L"Clear queue");
+        if (clearConfirmText) clearConfirmText.Text(Text(L"确定清空队列？", L"Clear every item?"));
+        if (clearConfirmAction) clearConfirmAction.Content(winrt::box_value(label));
+        if (clearCancelAction) clearCancelAction.Content(winrt::box_value(Text(L"保留", L"Keep")));
         if (!confirmation) return;
-        confirmation.Title(winrt::box_value(clearLabel));
+        confirmation.Title(winrt::box_value(label));
         confirmation.Content(winrt::box_value(Text(L"清空全部待粘贴项目？队列模式会保持激活。",
             L"Clear every queued item? Queue mode will remain active.")));
-        confirmation.PrimaryButtonText(clearLabel);
+        confirmation.PrimaryButtonText(label);
         confirmation.CloseButtonText(Text(L"保留", L"Keep"));
     }
 
-    bool Confirming() const { return confirmationMode != Confirmation::None; }
+    bool Confirming() const { return confirmingClear; }
 
     void DismissConfirmation() {
-        const auto previous = std::exchange(confirmationMode, Confirmation::None);
-        clearConfirmBar.Visibility(Visibility::Collapsed);
-        if (previous == Confirmation::Exit && exitFocus) exitFocus(false);
+        confirmingClear = false;
+        if (clearConfirmBar) clearConfirmBar.Visibility(Visibility::Collapsed);
     }
 
-    void CancelConfirmation() {
-        const bool fromClear = confirmationMode == Confirmation::Clear;
+    void CancelClearConfirmation() {
         DismissConfirmation();
         RenderItems();
-        if (fromClear && clear.IsEnabled()) clear.Focus(FocusState::Programmatic);
+        if (clear && clear.IsEnabled()) clear.Focus(FocusState::Programmatic);
     }
 
-    void ExecuteConfirmation() {
-        if (!Confirming() || busy || items.empty()) return;
-        const bool exit = confirmationMode == Confirmation::Exit;
-        const auto revision = lastRevision;
+    void ExecuteClearConfirmation() {
+        if (!confirmingClear) return;
         DismissConfirmation();
         RenderItems();
-        if (exit) {
-            if (close) close(revision);
-        } else {
-            Send(L"queueClear");
-        }
+        if (!busy && !items.empty()) Send(L"queueClear");
     }
 
     void ConfirmClear() {
-        if (busy || Confirming() || items.empty() || !root.IsLoaded()) return;
-        confirmationMode = Confirmation::Clear;
-        ShowConfirmation();
-    }
-
-    void ConfirmExit(JsonObject const &snapshot) {
-        const auto revision = static_cast<std::uint64_t>(snapshot.GetNamedNumber(L"revision"));
-        if (suspended || revision < lastRevision) return;
-        FinishDrag();
-        SetState(snapshot, /*preserveFeedback=*/true);
-        if (revision != lastRevision || items.empty() || confirmationMode == Confirmation::Exit) return;
-        if (const auto menu = std::exchange(openItemMenu, nullptr)) menu.Hide();
-        confirmationMode = Confirmation::Exit;
-        ShowConfirmation();
-        if (exitFocus && exitFocus(true) && root.IsLoaded()) {
-            root.UpdateLayout();
-            (busy ? clearCancelAction : clearConfirmAction).Focus(FocusState::Programmatic);
-        }
-    }
-
-    void ShowConfirmation() {
+        if (busy || confirmingClear || items.empty() || !root.IsLoaded()) return;
+        confirmingClear = true;
         LocalizeConfirmation();
-        clearConfirmBar.Visibility(Visibility::Visible);
+        // WS_EX_NOACTIVATE 悬浮窗不抢系统前台激活，改用内联确认条避免 ContentDialog 拦截键盘失效。
+        if (clearConfirmBar) clearConfirmBar.Visibility(Visibility::Visible);
         RenderItems();
-    }
-
-    bool HandleExitKey(unsigned key, bool repeated) {
-        if (confirmationMode != Confirmation::Exit || (key != VK_ESCAPE && key != VK_RETURN) ||
-            ((GetKeyState(VK_CONTROL) | GetKeyState(VK_SHIFT) | GetKeyState(VK_MENU) |
-              GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0) return false;
-        if (!repeated) {
-            const auto xamlRoot = root.XamlRoot();
-            const bool keepFocused = xamlRoot && Input::FocusManager::GetFocusedElement(xamlRoot) == clearCancelAction;
-            if (key == VK_ESCAPE || keepFocused) CancelConfirmation();
-            else ExecuteConfirmation();
-        }
-        return true;
     }
 
     void Activate() {
@@ -545,13 +486,14 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     }
 
     void Send(const wchar_t *operation, const std::wstring &hash = {},
-              const std::vector<std::wstring> &hashes = {}, bool previewDrop = false) {
+              const std::vector<std::wstring> &hashes = {}, bool previewDrop = false,
+              std::uint64_t removalUndo = 0) {
         if (!request || busy || !draggingHash.empty()) return;
         showError = false;
         status.Text(L"");
         busy = true;
         pendingOperation = operation;
-        pendingRequest = request(operation, hash, hashes);
+        pendingRequest = request(operation, hash, hashes, removalUndo);
         if (!pendingRequest) {
             busy = serverBusy;
             SetError(std::wstring{Text(L"操作未能发送，请重试", L"Could not send this action; try again")});
@@ -575,8 +517,27 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         Send(operation, hash);
     }
 
+    std::uint64_t RemovalUndo() const {
+        const auto token = state ? state.GetNamedValue(L"removalUndo", nullptr) : JsonValue{nullptr};
+        return token && token.ValueType() == JsonValueType::Number
+            ? static_cast<std::uint64_t>(token.GetNumber()) : 0;
+    }
+
+    bool UndoRemoval() {
+        const auto token = RemovalUndo();
+        if (!token || suspended || busy || Confirming() || !draggingHash.empty()) return false;
+        Send(L"queueUndoRemove", {}, {}, false, token);
+        return true;
+    }
+
     void UpdateUndo() {
         if (!undo) return;
+        const bool canRestoreRemoval = RemovalUndo() != 0 && !suspended;
+        undoRemoval.Visibility(canRestoreRemoval ? Visibility::Visible : Visibility::Collapsed);
+        undoRemoval.IsEnabled(canRestoreRemoval && !busy && !Confirming());
+        const GridLength sideWidth{(canRestoreRemoval ? 3 : 2) * QueueCommandSize, GridUnitType::Pixel};
+        for (const auto side : {0u, 2u}) header.ColumnDefinitions().GetAt(side).Width(sideWidth);
+        header.ColumnSpacing(canRestoreRemoval ? 0 : 8);
         undoExpiry.Stop();
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -639,7 +600,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         const bool preserveFeedback = std::exchange(pendingDragStatePreservesFeedback, false);
         pointerId = 0;
         if (auto owner = std::exchange(pointerOwner, nullptr)) owner.ReleasePointerCaptures();
-        if (!source.empty() && request) request(L"dragEnd", {}, {});
+        if (!source.empty() && request) request(L"dragEnd", {}, {}, 0);
         if (latest) SetState(latest, preserveFeedback);
     }
 
@@ -651,7 +612,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         draggingHash = hash;
         suppressDragPaste = true;
         dragScroll.Start();
-        if (request) request(L"dragBegin", {}, {});
+        if (request) request(L"dragBegin", {}, {}, 0);
         return true;
     }
 
@@ -1053,7 +1014,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         reverse.IsEnabled(!busy && items.size() > 1);
         clear.IsEnabled(!busy && !items.empty() && !Confirming());
         if (clearConfirmAction) clearConfirmAction.IsEnabled(!busy && !items.empty());
-        if (clearCancelAction) clearCancelAction.IsEnabled(!busy || confirmationMode == Confirmation::Exit);
+        if (clearCancelAction) clearCancelAction.IsEnabled(!busy);
         if (confirmation) confirmation.IsPrimaryButtonEnabled(!busy && !items.empty());
         UpdateUndo();
         if (!reorderFocusHash.empty() && std::none_of(items.begin(), items.end(), [&](auto const &item) { return item.hash == reorderFocusHash; }))
@@ -1149,6 +1110,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
 
     void ApplyLanguage() {
         title.Text(Text(L"粘贴队列", L"Paste Queue"));
+        NameIconButton(undoRemoval, Text(L"恢复到队列", L"Restore to queue"));
         NameIconButton(reverse, Text(L"反转顺序", L"Reverse order"));
         NameIconButton(clear, Text(L"清空队列", L"Clear queue"));
         undoLabel.Text(Text(L"恢复到队列", L"Restore to queue"));
@@ -1183,7 +1145,6 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     }
 
     void SetLanguage(bool useEnglish) {
-        if (english != useEnglish && confirmationMode == Confirmation::Exit) DismissConfirmation();
         FinishDrag();
         english = useEnglish;
         ApplyLanguage();
@@ -1207,8 +1168,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     }
 };
 
-QueueView::QueueView(RequestCallback request, CloseCallback close, ExitFocusCallback exitFocus)
-    : m_impl(std::make_shared<Impl>(std::move(request), std::move(close), std::move(exitFocus))) {
+QueueView::QueueView(RequestCallback request, CloseCallback close)
+    : m_impl(std::make_shared<Impl>(std::move(request), std::move(close))) {
     m_impl->Build();
 }
 
@@ -1244,16 +1205,8 @@ void QueueView::AddItems(const std::vector<std::wstring> &hashes) {
     if (m_impl) m_impl->Send(L"queueAdd", {}, hashes);
 }
 
-void QueueView::ConfirmExit(JsonObject const &state) {
-    if (m_impl) m_impl->ConfirmExit(state);
-}
-
-void QueueView::DismissExitConfirmation() {
-    if (m_impl && m_impl->confirmationMode == Impl::Confirmation::Exit) m_impl->CancelConfirmation();
-}
-
-bool QueueView::HandleExitKey(unsigned key, bool repeated) {
-    return m_impl && m_impl->HandleExitKey(key, repeated);
+bool QueueView::UndoRemoval() {
+    return m_impl && m_impl->UndoRemoval();
 }
 
 void QueueView::CancelDrag() {
@@ -1290,12 +1243,12 @@ void QueueView::TestEndPointerReorder(bool commit) { if (m_impl) m_impl->EndPoin
 winrt::Windows::Foundation::IAsyncAction TestQueuePointerReorderControls(FrameworkElement fixture, std::uint32_t &stage) {
     stage = 258;
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes) {
+    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes, auto) {
         JsonObject value; value.Insert(L"op", JsonValue::CreateStringValue(operation));
         JsonArray order; for (auto const &hash : hashes) order.Append(JsonValue::CreateStringValue(hash));
         value.Insert(L"hashes", order); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
-    }, [](auto) {}};
+    }, [] {}};
     const auto root = queue.Root().as<Grid>(); root.Width(360); root.Height(448);
     queue.m_impl->testAnimations = true;
     fixture.as<Border>().Child(root);
@@ -1405,15 +1358,16 @@ winrt::Windows::Foundation::IAsyncAction TestQueuePointerReorderControls(Framewo
 
 winrt::Windows::Foundation::IAsyncAction TestQueueConsolidationControls(FrameworkElement fixture, std::uint32_t &stage) {
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &operation, auto const &hash, auto const &hashes) {
+    QueueView queue{[&](auto const &operation, auto const &hash, auto const &hashes, auto removalUndo) {
         JsonObject value;
         value.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(requests.size() + 1)));
         value.Insert(L"op", JsonValue::CreateStringValue(operation));
         value.Insert(L"hash", JsonValue::CreateStringValue(hash));
+        if (removalUndo) value.Insert(L"removalUndo", JsonValue::CreateNumberValue(static_cast<double>(removalUndo)));
         JsonArray order; for (auto const &item : hashes) order.Append(JsonValue::CreateStringValue(item));
         value.Insert(L"hashes", order); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
-    }, [](auto) {}};
+    }, [] {}};
     queue.SetLanguage(true);
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto rows = root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
@@ -1523,11 +1477,11 @@ winrt::Windows::Foundation::IAsyncAction TestQueueConsolidationControls(Framewor
 winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(FrameworkElement fixture, std::uint32_t &stage) {
     stage = 260;
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &op, auto const &hash, auto const &) {
+    QueueView queue{[&](auto const &op, auto const &hash, auto const &, auto) {
         JsonObject value; value.Insert(L"op", JsonValue::CreateStringValue(op));
         value.Insert(L"hash", JsonValue::CreateStringValue(hash)); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
-    }, [](auto) {}};
+    }, [] {}};
     queue.SetLanguage(true);
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto feedback = root.Children().GetAt(3).as<InfoBar>();
@@ -1568,7 +1522,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(Framew
     failure.Insert(L"revision", JsonValue::CreateNumberValue(6));
     failure.Insert(L"items", JsonArray::Parse(LR"([{"hash":"first"},{"hash":"failed"}])")); queue.SetState(failure);
     const auto toolbar = root.Children().GetAt(0).as<Grid>().Children().GetAt(2).as<StackPanel>();
-    invoke(toolbar.Children().GetAt(0).as<Button>());
+    invoke(toolbar.Children().GetAt(1).as<Button>());
     const auto reverse = requests.back();
     JsonObject generalError; generalError.Insert(L"id", JsonValue::CreateNumberValue(requests.size()));
     generalError.Insert(L"op", reverse.GetNamedValue(L"op"));
@@ -1588,7 +1542,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(Framew
 
 winrt::Windows::Foundation::IAsyncAction TestQueueRowContinuityControls(FrameworkElement fixture, std::uint32_t &stage) {
     stage = 261;
-    QueueView queue{[](auto const &, auto const &, auto const &) { return std::uint64_t{1}; }, [](auto) {}};
+    QueueView queue{[](auto const &, auto const &, auto const &, auto) { return std::uint64_t{1}; }, [] {}};
     const auto state = queue.m_impl;
     const auto root = queue.Root().as<Grid>(); root.Width(360); root.Height(448); fixture.as<Border>().Child(root);
     state->testAnimations = true;
@@ -1652,7 +1606,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueRowContinuityControls(Framewor
 
 winrt::Windows::Foundation::IAsyncAction TestQueueUndoExpiryControls(FrameworkElement fixture, std::uint32_t &stage) {
     std::size_t sent = 0;
-    QueueView queue{[&](auto const &, auto const &, auto const &) { return ++sent; }, [](auto) {}};
+    QueueView queue{[&](auto const &, auto const &, auto const &, auto) { return ++sent; }, [] {}};
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto undo = root.Children().GetAt(4).as<Border>().Child().as<StackPanel>().Children().GetAt(1).as<Button>();
     auto state = JsonObject::Parse(LR"({"revision":1,"items":[],"undoHash":"consumed","undoExpiresAt":1})");
@@ -1694,7 +1648,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueUndoExpiryControls(FrameworkEl
 }
 
 winrt::Windows::Foundation::IAsyncAction TestQueueFocusContinuityControls(FrameworkElement fixture, std::uint32_t &stage) {
-    QueueView queue{[](auto const &, auto const &, auto const &) { return std::uint64_t{1}; }, [](auto) {}};
+    QueueView queue{[](auto const &, auto const &, auto const &, auto) { return std::uint64_t{1}; }, [] {}};
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto rows = root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
     const auto control = [&](std::uint32_t index, std::uint32_t action) {
@@ -1747,12 +1701,12 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFocusContinuityControls(Framew
 winrt::Windows::Foundation::IAsyncAction TestBatch2QueueControls(
     FrameworkElement fixture, std::vector<std::string> &failures) {
     std::vector<JsonObject> requests;
-    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes) {
+    QueueView queue{[&](auto const &operation, auto const &, auto const &hashes, auto) {
         JsonObject value; value.Insert(L"op", JsonValue::CreateStringValue(operation));
         JsonArray order; for (auto const &hash : hashes) order.Append(JsonValue::CreateStringValue(hash));
         value.Insert(L"hashes", order); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
-    }, [](auto) {}};
+    }, [] {}};
     const auto root = queue.Root().as<Grid>(); root.Width(360); root.Height(448);
     fixture.as<Border>().Child(root);
     auto state = JsonObject::Parse(LR"({"revision":1,"items":[{"hash":"a","previewText":"First"},{"hash":"b","previewText":"Second"},{"hash":"c","previewText":"Third"}]})");

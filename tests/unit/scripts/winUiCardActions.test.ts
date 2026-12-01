@@ -3,16 +3,21 @@ import { describe, expect, it } from "vitest";
 
 describe("WinUI card action wiring", () => {
     const native = "src-tauri/native-demo/windows/winui/";
-    it("requires confirmation for menu and non-repeated keyboard deletion of a single record", () => {
+    it("deletes directly from the menu or an initial Delete keydown and still confirms tab deletion", () => {
         const panel = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
         const menu = panel.slice(panel.indexOf("MenuFlyoutItem deleteItem;"), panel.indexOf("flyout.Items().Append(deleteItem);"));
-        const keyboard = panel.slice(panel.indexOf("args.Key() == winrt::Windows::System::VirtualKey::Delete"), panel.indexOf("EditSelectedItem();"));
+        const keyboard = panel.slice(panel.indexOf("bool HandleMainKey("), panel.indexOf("const auto result = ResolveMainKey"));
+        const deletion = panel.slice(panel.indexOf("void DeleteCard(std::wstring const &hash) {"), panel.indexOf("void EditSelectedItem()"));
+        const tabDeletion = panel.slice(panel.indexOf("winrt::fire_and_forget ConfirmDeleteTab(std::wstring id) {"),
+            panel.indexOf("bool HistoryRemovalAllowed()"));
         expect(menu).toContain('deleteItem.KeyboardAcceleratorTextOverride(L"Delete")');
-        expect(menu).toContain("DeleteCard(rowHash)");
-        expect(keyboard).toContain("DeleteCard(g_selectedHash)");
-        expect(keyboard).toContain("!args.KeyStatus().WasKeyDown");
-        const deletion = panel.slice(panel.indexOf("winrt::fire_and_forget DeleteCard("), panel.indexOf("void EditSelectedItem()"));
-        expect(deletion).toMatch(/co_await dialog.ShowAsync\(\)[\s\S]*ContentDialogResult::Primary[\s\S]*SendRequest\(L"delete"/);
+        expect(menu).toContain("if (FindCard(target)) DeleteCard(rowHash)");
+        expect(keyboard).toContain("if (!input.repeated) DeleteCard(g_selectedHash)");
+        expect(keyboard).toContain("!input.blocked && !input.composing");
+        expect(keyboard).toContain("!g_queueSelectionMode && input.area == InputArea::History");
+        expect(deletion).toContain('SendRequest(L"delete", hash)');
+        expect(deletion).not.toContain("MakeConfirmationDialog");
+        expect(tabDeletion).toMatch(/co_await dialog.ShowAsync\(\)[\s\S]*ContentDialogResult::Primary/);
     });
     it("builds the native menu/picker and preserves native auxiliary actions and rich editing", () => {
         const project = readFileSync(`${native}WinUiPanel.vcxproj`, "utf8");

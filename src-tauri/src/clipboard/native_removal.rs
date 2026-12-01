@@ -27,14 +27,14 @@ static UNDO: Mutex<Option<Removed>> = Mutex::new(None);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn with_retained_files<T>(action: impl FnOnce(Option<&HashSet<PathBuf>>) -> T) -> T {
-    let undo = UNDO.lock().unwrap();
+    let undo = UNDO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     action(undo.as_ref().map(|entry| &entry.files))
 }
 
 pub(crate) fn pending() -> Option<(u64, String)> {
     let store = history_storage_dir();
     UNDO.lock()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .filter(|entry| entry.store == store)
         .map(|entry| (entry.token, entry.hash.clone()))
@@ -72,7 +72,7 @@ pub(crate) fn remove(hash: &str) -> Result<u64, String> {
     let _cleanup = crate::auto_cleanup::pause();
     let _storage = crate::image_ocr::storage_guard();
     let store = history_storage_dir();
-    let mut undo = UNDO.lock().unwrap();
+    let mut undo = UNDO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut conn = db();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -143,7 +143,7 @@ pub(crate) fn restore(token: u64) -> Result<bool, String> {
     let _cleanup = crate::auto_cleanup::pause();
     let _storage = crate::image_ocr::storage_guard();
     let store = history_storage_dir();
-    let mut undo = UNDO.lock().unwrap();
+    let mut undo = UNDO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(entry) = undo
         .as_ref()
         .filter(|entry| entry.store == store && entry.token == token)
@@ -188,7 +188,10 @@ pub(crate) fn restore(token: u64) -> Result<bool, String> {
 
 // Call while storage is stable so detached files are only reclaimed in their own store.
 pub(crate) fn discard() -> bool {
-    let removed = UNDO.lock().unwrap().take();
+    let removed = UNDO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
     let changed = removed.is_some();
     release(removed);
     changed
@@ -230,6 +233,20 @@ mod tests {
         let id = remove("sample").unwrap();
         assert_eq!(count_by_hash(&"sample".to_string()), 0);
         assert!(asset.is_file());
+        conn.execute(
+            "INSERT INTO clipboard(hash,time,content,item_type) VALUES ('alias',1,?1,'Image')",
+            [asset.to_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(delete_by_hash("alias").unwrap(), 1);
+        assert!(asset.is_file());
+        conn.execute(
+            "INSERT INTO clipboard(hash,time,content,item_type) VALUES ('old',2,?1,'Image')",
+            [asset.to_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(cleanup_older_than(1).unwrap().items, 1);
+        assert!(asset.is_file());
         assert!(remove("missing").is_err());
         conn.execute_batch(
             "CREATE TRIGGER test_reject_restore BEFORE INSERT ON clipboard
@@ -262,5 +279,24 @@ mod tests {
         assert!(!restore(id).unwrap());
         crate::config::save(crate::config::Config::default());
         *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn snapshot_columns_cover_all_clipboard_and_image_ocr_schema_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_schema(&conn).unwrap();
+        for (table, snapshot) in [("clipboard", ITEM_COLUMNS), ("image_ocr", OCR_COLUMNS)] {
+            let mut schema = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut captured: Vec<_> = snapshot.split(',').map(str::trim).collect();
+            schema.sort_unstable();
+            captured.sort_unstable();
+            assert_eq!(captured, schema, "undo snapshot columns for {table}");
+        }
     }
 }

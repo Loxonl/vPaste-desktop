@@ -20,7 +20,6 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static ACTIVATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DEACTIVATING: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "macos")]
 static REMOVAL_UNDO: Mutex<Option<RemovalUndo>> = Mutex::new(None);
 
 lazy_static! {
@@ -48,7 +47,6 @@ struct UndoEntry {
     expires_at: u64,
 }
 
-#[cfg(target_os = "macos")]
 struct RemovalUndo {
     record: QueueRecord,
     index: usize,
@@ -79,7 +77,7 @@ pub struct PasteQueueState {
     #[cfg(target_os = "macos")]
     #[serde(skip)]
     pub(crate) activation_epoch: u64,
-    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[serde(skip)]
     pub(crate) removal_undo: Option<u64>,
 }
@@ -172,41 +170,15 @@ fn mark_inactive() {
     crate::native_panel::queue_selection::deactivate();
 }
 
-#[cfg(all(target_os = "windows", feature = "winui"))]
-pub(crate) enum WinUiExit {
-    Confirm(serde_json::Value),
-    Exited(DeferredCleanup),
-    Ignored,
-}
-
-#[cfg(all(target_os = "windows", feature = "winui"))]
-pub(crate) fn request_winui_exit(confirmed_revision: Option<u64>) -> Result<WinUiExit, String> {
-    // Serialize the empty check and detach with capture, paste, and queue edits.
-    let _operation = lock_operation();
-    if !is_active() {
-        return Ok(WinUiExit::Ignored);
-    }
-    let has_items: bool = db()
-        .query_row("SELECT EXISTS(SELECT 1 FROM paste_queue)", [], |row| {
-            row.get(0)
-        })
-        .map_err(|err| err.to_string())?;
-    match confirmed_revision {
-        None if has_items => return Ok(WinUiExit::Confirm(winui_state_value()?)),
-        Some(revision) if !has_items || revision != REVISION.load(Ordering::SeqCst) => {
-            return Ok(WinUiExit::Ignored);
-        }
-        _ => {}
-    }
-    if BUSY.load(Ordering::SeqCst) {
+pub(crate) fn ensure_can_exit() -> Result<(), String> {
+    if is_active() && is_busy() {
         return Err("正在粘贴，请稍后再操作".into());
     }
-    let cleanup = detach_all_records()?;
-    mark_inactive();
-    Ok(WinUiExit::Exited(cleanup))
+    Ok(())
 }
 
 fn detach_all_records() -> Result<DeferredCleanup, String> {
+    let mut removal = lock_removal_undo();
     let mut conn = db();
     let transaction = conn.transaction().map_err(|err| err.to_string())?;
     let mut records = ordered_records_with_conn(&transaction)?;
@@ -214,11 +186,11 @@ fn detach_all_records() -> Result<DeferredCleanup, String> {
         .execute("DELETE FROM paste_queue", [])
         .map_err(|err| err.to_string())?;
     transaction.commit().map_err(|err| err.to_string())?;
+    drop(conn);
     if let Some(undo) = take_undo() {
         records.push(undo.record);
     }
-    #[cfg(target_os = "macos")]
-    if let Some(undo) = REMOVAL_UNDO.lock().unwrap().take() {
+    if let Some(undo) = removal.take() {
         records.push(undo.record);
     }
     Ok(DeferredCleanup { records })
@@ -263,7 +235,6 @@ pub fn activation_epoch() -> u64 {
     ACTIVATION_EPOCH.load(Ordering::SeqCst)
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn is_busy() -> bool {
     BUSY.load(Ordering::SeqCst)
 }
@@ -580,15 +551,29 @@ pub(crate) fn remove_item_with_deferred_cleanup(hash: &str) -> Result<DeferredCl
     })
 }
 
-#[cfg(target_os = "macos")]
+fn lock_removal_undo() -> MutexGuard<'static, Option<RemovalUndo>> {
+    REMOVAL_UNDO
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "winui"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn remove_native_item(hash: &str) -> Result<DeferredCleanup, String> {
+    // Cleanup must see either the queued row or the retained snapshot.
+    let mut undo = lock_removal_undo();
     let Some((index, record)) = detach_item(hash)? else {
         return Ok(DeferredCleanup {
             records: Vec::new(),
         });
     };
     clear_error();
-    let mut undo = REMOVAL_UNDO.lock().unwrap();
     let id = bump_revision();
     let previous = undo.replace(RemovalUndo { record, index, id });
     Ok(DeferredCleanup {
@@ -596,19 +581,25 @@ pub(crate) fn remove_native_item(hash: &str) -> Result<DeferredCleanup, String> 
     })
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn native_removal_undo() -> Option<u64> {
-    REMOVAL_UNDO.lock().unwrap().as_ref().map(|entry| entry.id)
+    lock_removal_undo().as_ref().map(|entry| entry.id)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "winui"),
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn undo_native_removal(id: u64) -> Result<bool, String> {
-    let mut conn = db();
-    let transaction = conn.transaction().map_err(|err| err.to_string())?;
-    let mut undo = REMOVAL_UNDO.lock().unwrap();
+    let mut undo = lock_removal_undo();
     let Some(entry) = undo.as_ref().filter(|entry| entry.id == id) else {
         return Ok(false);
     };
+    let mut conn = db();
+    let transaction = conn.transaction().map_err(|err| err.to_string())?;
     let mut records = ordered_records_with_conn(&transaction)?;
     if records
         .iter()
@@ -746,21 +737,20 @@ fn take_undo() -> Option<UndoEntry> {
         .take()
 }
 
-pub(crate) fn undo_internal_paths() -> std::collections::HashSet<std::path::PathBuf> {
-    let paths: HashSet<_> = UNDO
+pub(crate) fn with_undo_internal_paths<T>(
+    action: impl FnOnce(HashSet<std::path::PathBuf>) -> T,
+) -> T {
+    let removal = lock_removal_undo();
+    let mut paths: HashSet<_> = UNDO
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .map(|undo| record_paths(&undo.record))
         .unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    if let Some(undo) = REMOVAL_UNDO.lock().unwrap().as_ref() {
-        return paths
-            .into_iter()
-            .chain(record_paths(&undo.record))
-            .collect();
+    if let Some(undo) = removal.as_ref() {
+        paths.extend(record_paths(&undo.record));
     }
-    paths
+    action(paths)
 }
 
 fn live_undo() -> Option<UndoEntry> {
@@ -849,7 +839,6 @@ pub fn state() -> Result<PasteQueueState, String> {
         revision,
         #[cfg(target_os = "macos")]
         activation_epoch,
-        #[cfg(target_os = "macos")]
         removal_undo: native_removal_undo(),
     })
 }
@@ -889,11 +878,18 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
         error: Option<PasteQueueError>,
         undo_hash: Option<String>,
         undo_expires_at: Option<u64>,
+        removal_undo: Option<u64>,
         revision: u64,
     }
 
-    let revision = REVISION.load(Ordering::SeqCst);
-    let records = ordered_records_with_conn(&db())?;
+    let (revision, records, removal_undo) = {
+        let removal = lock_removal_undo();
+        (
+            REVISION.load(Ordering::SeqCst),
+            ordered_records_with_conn(&db())?,
+            removal.as_ref().map(|entry| entry.id),
+        )
+    };
     let items = records
         .iter()
         .map(|record| {
@@ -971,6 +967,7 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
             .clone(),
         undo_hash: undo.as_ref().map(|entry| entry.record.stored.hash.clone()),
         undo_expires_at: undo.map(|entry| entry.expires_at),
+        removal_undo,
         revision,
     })
     .map_err(|err| err.to_string())
@@ -1151,7 +1148,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn native_removal_restores_only_the_latest_snapshot_at_its_original_index() {
         with_test_database(|| {
@@ -1184,7 +1180,6 @@ mod tests {
         });
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn native_removal_undo_survives_full_capacity_but_not_exit() {
         with_test_database(|| {
@@ -1202,6 +1197,40 @@ mod tests {
             set_active(true);
             assert!(!run_user_operation(|| undo_native_removal(id)).unwrap());
             assert!(ordered_hashes().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn native_removal_keeps_detached_media_and_is_independent_of_consume_undo() {
+        with_test_database(|| {
+            set_active(true);
+            let image = include_bytes!("../icons/32x32.png").to_vec();
+            let hash = clipboard::capture_image_with_text_and_app(&image, "", "ImageApp", "", true)
+                .unwrap();
+            let path = std::path::PathBuf::from(item(&hash).unwrap().unwrap().content);
+            seed_history(&["consumed".into()]);
+            add_items(&["consumed".into()]).unwrap();
+            consume("consumed").unwrap();
+
+            let cleanup = run_user_operation(|| remove_native_item(&hash)).unwrap();
+            run_deferred_cleanup(cleanup);
+            let token = native_removal_undo().unwrap();
+            clipboard::delete_by_hash(&hash).unwrap();
+            assert!(path.is_file());
+            #[cfg(all(target_os = "windows", feature = "winui"))]
+            {
+                let state = winui_state_value().unwrap();
+                assert_eq!(state["removalUndo"], token);
+                assert_eq!(state["undoHash"], "consumed");
+            }
+            assert!(run_user_operation(|| undo_native_removal(token)).unwrap());
+            assert!(path.is_file());
+            assert_eq!(live_undo().unwrap().record.stored.hash, "consumed");
+            assert!(undo_consume().unwrap());
+            assert_eq!(ordered_hashes().unwrap(), ["consumed", hash.as_str()]);
+            assert!(native_removal_undo().is_none());
+            clear().unwrap();
+            assert!(!path.exists());
         });
     }
 
@@ -1537,51 +1566,32 @@ mod tests {
         });
     }
 
-    #[cfg(all(target_os = "windows", feature = "winui"))]
     #[test]
-    fn winui_exit_checks_queue_contents_and_the_confirmed_revision() {
+    fn direct_exit_rejects_when_busy_and_clears_nonempty_queue_preserving_history() {
         with_test_database(|| {
-            set_active(true);
-            assert!(matches!(request_winui_exit(None), Ok(WinUiExit::Exited(_))));
-            assert!(!is_active());
-
             set_active(true);
             let hashes = ["exit-a", "exit-b"].map(str::to_string);
             seed_history(&hashes);
             add_items(&hashes).unwrap();
-            let Ok(WinUiExit::Confirm(state)) = request_winui_exit(None) else {
-                panic!("a nonempty queue must ask for confirmation");
-            };
-            assert!(is_active());
-            assert_eq!(ordered_hashes().unwrap(), hashes);
-            let revision = state["revision"].as_u64().unwrap();
-            assert!(matches!(
-                request_winui_exit(Some(revision - 1)),
-                Ok(WinUiExit::Ignored)
-            ));
+
+            set_busy(true);
+            assert!(is_busy());
+            assert!(ensure_can_exit().is_err());
             assert!(is_active());
             assert_eq!(ordered_hashes().unwrap(), hashes);
 
-            clear().unwrap();
-            assert!(matches!(
-                request_winui_exit(Some(revision)),
-                Ok(WinUiExit::Ignored)
-            ));
-            assert!(is_active());
-            add_items(&hashes).unwrap();
-            assert!(matches!(
-                request_winui_exit(Some(revision)),
-                Ok(WinUiExit::Ignored)
-            ));
-            assert_eq!(ordered_hashes().unwrap(), hashes);
+            set_busy(false);
+            assert!(!is_busy());
+            assert!(ensure_can_exit().is_ok());
 
-            let revision = REVISION.load(Ordering::SeqCst);
-            let Ok(WinUiExit::Exited(cleanup)) = request_winui_exit(Some(revision)) else {
-                panic!("a confirmed current queue must exit");
-            };
+            let cleanup = deactivate_with_deferred_cleanup().unwrap();
             assert!(!is_active());
             assert!(ordered_hashes().unwrap().is_empty());
             assert_eq!(cleanup.records.len(), hashes.len());
+            for hash in &hashes {
+                assert!(clipboard::try_get_by_hash(hash).is_some());
+            }
+            run_deferred_cleanup(cleanup);
         });
     }
 

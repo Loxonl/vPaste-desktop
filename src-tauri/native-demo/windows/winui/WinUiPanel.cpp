@@ -289,6 +289,7 @@ struct Panel {
     winrt::Microsoft::UI::Xaml::Controls::ContentDialog deletionDialog{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::InfoBar feedback{nullptr}, staleHistory{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button queueAdd{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Button undoDelete{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button queueOpen{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button settings{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button more{nullptr};
@@ -450,6 +451,15 @@ bool g_suppressDragTap = false;
 PanelLayout g_dockedLayout{0, 0, kWindowWidth, static_cast<int>(kPanelHeight), 1, 1};
 std::uint32_t g_themeMode = 0;
 std::uint64_t g_requestId = 0;
+std::uint64_t g_historyRemovalRequest = 0, g_removalUndo = 0, g_removalStateAfter = 0;
+struct HistoryRemovalMotion {
+    std::wstring hash;
+    vpaste::winui::HistoryQuery query;
+    winrt::Microsoft::UI::Xaml::FrameworkElement frame{nullptr};
+    winrt::Microsoft::UI::Composition::ScalarKeyFrameAnimation fade{nullptr};
+    std::string pendingReply;
+};
+std::optional<HistoryRemovalMotion> g_historyRemovalMotion;
 std::uint64_t g_latestQueryId = 0;
 std::uint64_t g_latestHistoryRequestId = 0;
 std::uint64_t g_latestTagsRequestId = 0;
@@ -497,6 +507,7 @@ constexpr std::chrono::milliseconds kLoadingIndicatorDelay{250};
 winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_searchTimer{nullptr};
 winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_feedbackTimer{nullptr};
 winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_loadingTimer{nullptr};
+winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_historyRemovalTimer{nullptr};
 
 bool IsHistorySearching();
 void SetLoadingIndicatorVisible(bool visible);
@@ -658,7 +669,17 @@ bool HistoryRowsCurrent() {
     return HistoryRowsMatchSearch() && !(g_historyLoading && g_latestHistoryRequestId == g_latestQueryId);
 }
 
+void CancelHistoryRemovalMotion() {
+    if (g_historyRemovalTimer) g_historyRemovalTimer.Stop();
+    if (g_historyRemovalMotion && g_historyRemovalMotion->fade) {
+        g_historyRemovalMotion->frame.StopAnimation(g_historyRemovalMotion->fade);
+        g_historyRemovalMotion->frame.Opacity(1);
+    }
+    g_historyRemovalMotion.reset();
+}
+
 void RetireHistoryQuery() {
+    CancelHistoryRemovalMotion();
     g_historyView.discardThrough = g_latestHistoryRequestId;
     g_historyLoading = false;
     g_searchSubmitRequestId = 0;
@@ -925,7 +946,7 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
     vpaste::winui::ApplyElevation(g_panel.header, vpaste::winui::HeaderElevation, contrast, g_panel.shadowReceiver);
     for (const auto &button : {g_panel.searchButton, g_panel.addTag})
         vpaste::winui::ApplyElevation(button, vpaste::winui::ControlElevation, contrast, g_panel.shadowReceiver);
-    for (const auto &command : {g_panel.queueOpen, g_panel.settings})
+    for (const auto &command : {g_panel.undoDelete, g_panel.queueOpen, g_panel.settings})
         vpaste::winui::ApplyElevation(command, vpaste::winui::ControlElevation, contrast, g_panel.shadowReceiver);
     if (g_panel.appActions) {
         vpaste::winui::ApplyElevation(g_panel.appActions->ToolsButton(), vpaste::winui::ControlElevation, contrast, g_panel.shadowReceiver);
@@ -1515,8 +1536,8 @@ bool IsQueueOperation(const winrt::hstring &operation) {
            operation == L"queueAdd" || operation == L"queueRemove" ||
            operation == L"queueReorder" || operation == L"queueReverse" ||
            operation == L"queueClear" || operation == L"queuePaste" ||
-           operation == L"queueUndo" || operation == L"queueOpen" ||
-           operation == L"queueClose" || operation == L"queueConfirmExit";
+           operation == L"queueUndo" || operation == L"queueUndoRemove" || operation == L"queueOpen" ||
+           operation == L"queueClose";
 }
 
 bool IsTagManagerOperation(const winrt::hstring &operation) {
@@ -2530,6 +2551,9 @@ void SelectBuiltinCategory(std::uint32_t index, bool refresh = true) {
     }
 }
 
+void DeleteCard(std::wstring const &hash);
+void UndoHistoryRemoval();
+
 bool HandleMainKey(vpaste::winui::MainKeyInput input,
                    winrt::Windows::Foundation::IInspectable const &source = nullptr) {
     using namespace vpaste::winui;
@@ -2537,6 +2561,17 @@ bool HandleMainKey(vpaste::winui::MainKeyInput input,
     input.blocked = input.blocked || g_panel.tagManagerViewActive || g_deleteConfirmationOpen ||
         NativeEditorOpen() || (g_panel.cardDrag && g_panel.cardDrag->Active()) ||
         (g_panel.imageExport && g_panel.imageExport->Active());
+    if (!input.blocked && !input.composing) {
+        if (input.area != InputArea::Search && IsUndoShortcut(input) && g_removalUndo) {
+            if (!input.repeated) UndoHistoryRemoval();
+            return true;
+        }
+        if (!g_queueSelectionMode && input.area == InputArea::History && input.key == VK_DELETE &&
+            !input.control && !input.shift && !input.alt && !input.meta) {
+            if (!input.repeated) DeleteCard(g_selectedHash);
+            return true;
+        }
+    }
     // Search dismissal has priority even after focus moves back to cards or
     // ordinary toolbar buttons. Native modal/menu ownership still wins.
     if (input.key == VK_ESCAPE && !input.control && !input.shift && !input.alt && !input.meta &&
@@ -2831,41 +2866,48 @@ winrt::fire_and_forget ConfirmDeleteTab(std::wstring id) {
     }
 }
 
-winrt::fire_and_forget DeleteCard(std::wstring hash) {
-    const auto card = FindCard(hash);
-    if (g_queueSelectionMode || g_panel.tagManagerViewActive || g_deleteConfirmationOpen ||
-        NativeEditorOpen() || !HistoryRowsCurrent() || !card ||
-        (g_panel.cardDrag && g_panel.cardDrag->Active())) co_return;
-    const CardTarget target{hash, card->recordId};
-    using namespace winrt::Microsoft::UI::Xaml::Controls;
-    const auto restoreFocus = EditorFocusReturn({}, hash);
+bool HistoryRemovalAllowed() {
+    return PanelVisible() && !g_historyRemovalRequest &&
+        !g_panel.tagManagerViewActive && !g_panel.onboarding && !g_deleteConfirmationOpen &&
+        !NativeEditorOpen() && !g_panel.textEditor &&
+        !(g_panel.reader && g_panel.reader->HasOcrDraft()) &&
+        !(g_panel.cardDrag && g_panel.cardDrag->Active()) &&
+        !(g_panel.imageExport && g_panel.imageExport->Active());
+}
+
+void UpdateHistoryRemovalUndo() {
+    using winrt::Microsoft::UI::Xaml::Visibility;
+    if (!g_panel.undoDelete) return;
+    g_panel.undoDelete.Visibility(g_removalUndo ? Visibility::Visible : Visibility::Collapsed);
+    g_panel.undoDelete.IsEnabled(g_removalUndo && !g_historyRemovalRequest);
+}
+
+void ResetHistoryRemovalUndo() {
+    g_historyRemovalRequest = g_removalUndo = 0;
+    g_removalStateAfter = g_requestId;
+    UpdateHistoryRemovalUndo();
+}
+
+void DeleteCard(std::wstring const &hash) {
+    if (g_queueSelectionMode || !HistoryRemovalAllowed() || !HistoryRowsCurrent() || !FindCard(hash)) return;
     g_searchSubmitRequestId = 0;
-    ContentDialog dialog{nullptr};
-    g_deleteConfirmationOpen = true;
-    try {
-        dialog = vpaste::winui::MakeConfirmationDialog(g_panel.root, Text(L"删除记录", L"Delete record"),
-            Text(L"删除这条历史记录？", L"Delete this history record?"), Text(L"删除", L"Delete"), Text(L"取消", L"Cancel"));
-        g_panel.deletionDialog = dialog;
-        const auto result = co_await dialog.ShowAsync();
-        if (g_panel.deletionDialog != dialog) co_return;
-        if (result == ContentDialogResult::Primary && PanelVisible() && !g_queueSelectionMode) {
-            if (!HistoryRowsMatchSearch() || !FindCard(target)) {
-                ShowFeedback(Text(L"历史记录已变更，请重新选择要删除的记录", L"History changed. Select the record again to delete it."), true);
-            } else if (!HistoryRowsCurrent()) {
-                ShowFeedback(Text(L"历史记录正在刷新，请加载完成后重试", L"History is refreshing. Try deleting again after it loads."), true);
-            } else {
-                (void)SendRequest(L"previewDismiss");
-                if (!SendRequest(L"delete", target.hash))
-                    ShowFeedback(Text(L"删除失败，请重试", L"Could not delete. Try again."), true);
-            }
-        }
-    } catch (winrt::hresult_error const &error) {
-        if (g_panel.deletionDialog != dialog) co_return;
-        ShowFeedback(error.message(), true);
-    }
-    g_panel.deletionDialog = nullptr;
-    g_deleteConfirmationOpen = false;
-    restoreFocus();
+    (void)SendRequest(L"previewDismiss");
+    g_historyRemovalRequest = SendRequest(L"delete", hash);
+    if (!g_historyRemovalRequest)
+        ShowFeedback(Text(L"删除失败，请重试", L"Could not delete. Try again."), true);
+    UpdateHistoryRemovalUndo();
+}
+
+void UndoHistoryRemoval() {
+    using namespace winrt::Windows::Data::Json;
+    if (!g_removalUndo || !HistoryRemovalAllowed()) return;
+    g_searchSubmitRequestId = 0;
+    JsonObject payload;
+    payload.Insert(L"removalUndo", JsonValue::CreateNumberValue(static_cast<double>(g_removalUndo)));
+    g_historyRemovalRequest = SendEditorRequest(L"undoDelete", payload);
+    if (!g_historyRemovalRequest)
+        ShowFeedback(Text(L"撤销失败，请重试", L"Could not undo deletion. Try again."), true);
+    UpdateHistoryRemovalUndo();
 }
 
 void EditSelectedItem() {
@@ -3031,6 +3073,63 @@ winrt::hstring ItemTypeLabel(const winrt::hstring &type) {
     return vpaste::winui::TypeLabel(type, g_english);
 }
 
+#ifdef _DEBUG
+std::optional<bool> g_testHistoryRemovalAnimations;
+#endif
+bool HistoryRemovalAnimationsEnabled() {
+#ifdef _DEBUG
+    if (g_testHistoryRemovalAnimations) return *g_testHistoryRemovalAnimations;
+#endif
+    return vpaste::winui::NativeAnimationsEnabled();
+}
+
+bool DeferHistoryRemovalReply(const std::string &reply, winrt::Windows::Data::Json::JsonArray const &items) {
+    if (!g_historyRemovalMotion) return false;
+    if (!g_historyRemovalTimer || !HistoryRemovalAnimationsEnabled() ||
+        !PanelVisible() || g_historyView.resetOnShow || g_panel.tagManagerViewActive || g_panel.onboarding ||
+        (g_panel.cardDrag && g_panel.cardDrag->Active()) ||
+        g_historyRemovalMotion->query != g_historyView.requestedQuery) {
+        CancelHistoryRemovalMotion();
+        return false;
+    }
+    auto &motion = *g_historyRemovalMotion;
+    const auto card = FindCard(motion.hash);
+    if (!card || !card->frame.IsLoaded() || std::any_of(items.begin(), items.end(), [&](auto const &item) {
+        return item.GetObject().GetNamedString(L"hash", L"") == motion.hash;
+    })) {
+        CancelHistoryRemovalMotion();
+        return false;
+    }
+    if (!motion.fade) {
+        const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
+        const auto &timing = vpaste::winui::CachedMotionTiming();
+        const auto &curve = timing.easingExit;
+        const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+        motion.frame = card->frame;
+        motion.fade = compositor.CreateScalarKeyFrameAnimation();
+        motion.fade.Target(L"Opacity");
+        motion.fade.InsertKeyFrame(0, 1);
+        motion.fade.InsertKeyFrame(1, 0, easing);
+        motion.fade.Duration(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+            std::chrono::duration<double>{timing.durationFast}));
+        motion.frame.StartAnimation(motion.fade);
+        g_historyRemovalTimer.Interval(motion.fade.Duration());
+        g_historyRemovalTimer.Start();
+    }
+    if (!g_historyRemovalTimer.IsRunning()) return false;
+    // Keep the old slot during its fade. Only the latest valid reply can commit.
+    motion.pendingReply = reply;
+    return true;
+}
+
+void ReadHistoryRemovalState(winrt::Windows::Data::Json::JsonObject const &data) {
+    using winrt::Windows::Data::Json::JsonValueType;
+    const auto token = data.GetNamedValue(L"removalUndo", nullptr);
+    g_removalUndo = token && token.ValueType() == JsonValueType::Number
+        ? static_cast<std::uint64_t>(token.GetNumber()) : 0;
+    UpdateHistoryRemovalUndo();
+}
+
 void ApplyResponse(const std::string &bytes) {
     bool applyingQuery = false;
     try {
@@ -3038,6 +3137,39 @@ void ApplyResponse(const std::string &bytes) {
         const auto response = JsonObject::Parse(winrt::to_hstring(bytes));
         const auto id = static_cast<std::uint64_t>(response.GetNamedNumber(L"id", 0));
         const auto operation = response.GetNamedString(L"op", L"");
+        if (operation == L"historyRemovalDiscarded") {
+            ResetHistoryRemovalUndo();
+            return;
+        }
+        if (operation == L"delete" || operation == L"undoDelete") {
+            if (!id || id != g_historyRemovalRequest) return;
+            g_historyRemovalRequest = 0;
+            if (response.HasKey(L"error")) {
+                UpdateHistoryRemovalUndo();
+                ShowFeedback(response.GetNamedString(L"error"), true);
+                return;
+            }
+            const auto data = response.GetNamedObject(L"data");
+            g_removalStateAfter = g_requestId;
+            ReadHistoryRemovalState(data);
+            if (operation == L"delete") {
+                const std::wstring hash{data.GetNamedString(L"removedHash", L"")};
+                RetireHistoryQuery();
+                if (!hash.empty() && g_historyView.visibleQuery == CurrentHistoryQuery())
+                    g_historyRemovalMotion = HistoryRemovalMotion{hash, g_historyView.visibleQuery};
+                if (g_queueSelectionMode) {
+                    std::erase(g_queueSelectedHashes, hash);
+                    UpdateQueueSelectionControls();
+                }
+                ShowFeedback(Text(L"记录已删除", L"Record deleted"));
+                RequestHistory();
+            } else if (data.GetNamedBoolean(L"restored", false)) {
+                RetireHistoryQuery();
+                ShowFeedback(Text(L"记录已恢复", L"Record restored"));
+                RequestHistory();
+            }
+            return;
+        }
         if (operation == L"nativeTrayShow") {
             const auto data = response.GetNamedObject(L"data");
             if (g_panel.trayWindow) {
@@ -3105,6 +3237,8 @@ void ApplyResponse(const std::string &bytes) {
             return;
         }
         if (operation == L"historyReset") {
+            ResetHistoryRemovalUndo();
+            RetireHistoryQuery();
             CancelHoverPreview();
             if (g_panel.imageExport) g_panel.imageExport->Cancel();
             for (auto const &row : g_panel.rows)
@@ -3432,15 +3566,6 @@ void ApplyResponse(const std::string &bytes) {
             }
             return;
         }
-        if (operation == L"queueExitRequested") {
-            if (g_queueViewActive && g_panel.queueWindow && IsWindowVisible(g_panel.queueWindow->Handle())) {
-                if (response.HasKey(L"error"))
-                    g_panel.queueView->SetError(std::wstring{response.GetNamedString(L"error")});
-                else
-                    g_panel.queueView->ConfirmExit(response.GetNamedObject(L"data"));
-            }
-            return;
-        }
         if (IsQueueOperation(operation)) {
             const bool queueHandled = g_panel.queueView && g_panel.queueView->Receive(response);
             const bool selectionAdd = operation == L"queueAdd" && id == g_queueSelectionAddRequest && g_queueSelectionAdding;
@@ -3452,7 +3577,7 @@ void ApplyResponse(const std::string &bytes) {
             if (selectionAdd) g_queueSelectionAdding = false;
             if (response.HasKey(L"error")) {
                 const auto message = response.GetNamedString(L"error");
-                if (!queueHandled && (selectionAdd || operation == L"queueClose" || operation == L"queueConfirmExit") && g_panel.queueView) {
+                if (!queueHandled && (selectionAdd || operation == L"queueClose") && g_panel.queueView) {
                     g_panel.queueView->SetError(std::wstring(message));
                 }
                 if (g_panel.status) g_panel.status.Text(message);
@@ -3462,8 +3587,7 @@ void ApplyResponse(const std::string &bytes) {
                 if (selectionAdd) ShowFeedback(message, true);
                 return;
             }
-            if (!queueHandled && g_panel.queueView && operation != L"queueOpen" && operation != L"queueClose" &&
-                operation != L"queueConfirmExit") {
+            if (!queueHandled && g_panel.queueView && operation != L"queueOpen" && operation != L"queueClose") {
                 g_panel.queueView->SetState(response.GetNamedObject(L"data"));
             }
             if (operation == L"queueStateUpdate") {
@@ -3518,6 +3642,7 @@ void ApplyResponse(const std::string &bytes) {
                 ShowFeedback(g_panel.status.Text(), true);
             }
             if (operation == L"query") {
+                CancelHistoryRemovalMotion();
                 FailHistoryQuery(g_panel.status.Text());
             } else if (operation == L"queryMore") {
                 g_historyView.pageFailed = true;
@@ -3739,38 +3864,25 @@ void ApplyResponse(const std::string &bytes) {
             } else if (operation == L"favorite") {
                 g_panel.status.Text(Text(L"收藏状态已更新", L"Favorite updated"));
                 RequestHistory();
-            } else if (operation == L"delete") {
-                const auto deletedHash = std::wstring(data.GetNamedString(L"hash", L""));
-                if (g_queueSelectionMode && !deletedHash.empty()) {
-                    g_updatingHistorySelection = true;
-                    const auto found = std::find(g_hashes.begin(), g_hashes.end(), deletedHash);
-                    if (found != g_hashes.end()) {
-                        const auto item = g_panel.history.Items().GetAt(static_cast<std::uint32_t>(
-                            std::distance(g_hashes.begin(), found)));
-                        std::uint32_t selectedIndex = 0;
-                        if (g_panel.history.SelectedItems().IndexOf(item, selectedIndex)) {
-                            g_panel.history.SelectedItems().RemoveAt(selectedIndex);
-                        }
-                    }
-                    g_queueSelectedHashes.erase(std::remove(
-                        g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(), deletedHash),
-                        g_queueSelectedHashes.end());
-                    g_updatingHistorySelection = false;
-                    UpdateQueueSelectionControls();
-                    ApplyRowTheme();
-                }
-                g_panel.status.Text(Text(L"记录已删除", L"Record deleted"));
-                RequestHistory();
             } else {
                 g_panel.status.Text(data.GetNamedString(
                     L"message", Text(L"操作已完成", L"Action completed")));
             }
-            if (operation == L"copy" || operation == L"favorite" || operation == L"delete" ||
+            if (operation == L"copy" || operation == L"favorite" ||
                 operation == L"copyPlain" || operation == L"copyFolder" || operation == L"copyColor" ||
                 operation == L"openFolder") ShowFeedback(g_panel.status.Text());
             return;
         }
 
+        const auto items = data.GetNamedArray(L"items");
+        bool animateReflow = false;
+        if (operation == L"query") {
+            if (id > g_removalStateAfter && data.HasKey(L"removalUndo")) ReadHistoryRemovalState(data);
+            if (DeferHistoryRemovalReply(bytes, items)) return;
+            // The fade completed. Leave the departing frame transparent until it is detached.
+            animateReflow = g_historyRemovalMotion && g_historyRemovalMotion->fade;
+            g_historyRemovalMotion.reset();
+        }
         const auto previousHighlightTerms = g_highlightTerms;
         if (data.HasKey(L"highlightTerms") || operation == L"query") {
             g_highlightTerms.clear();
@@ -3781,7 +3893,6 @@ void ApplyResponse(const std::string &bytes) {
         }
         const bool highlightTermsChanged = previousHighlightTerms != g_highlightTerms;
         const auto viewportOffset = HistoryOffset();
-        const auto items = data.GetNamedArray(L"items");
         const bool removedTabFallback = operation == L"query" && std::exchange(g_historyView.removedTabFallback, {}).has_value();
         const bool sameQuery = g_historyView.requestedQuery == g_historyView.visibleQuery;
         const bool preserveRenderedHistory = operation == L"query" &&
@@ -3844,6 +3955,7 @@ void ApplyResponse(const std::string &bytes) {
         }
         g_historyView.renderedItems = operation == L"query" ? items.Stringify() : L"";
         std::vector<HistoryRowVisual> retainedRows;
+        std::vector<winrt::Microsoft::UI::Xaml::FrameworkElement> reflowCards;
         g_updatingHistorySelection = true;
         if (operation == L"query") {
             if (!g_queueSelectionMode && !resetSelection) {
@@ -3881,6 +3993,8 @@ void ApplyResponse(const std::string &bytes) {
                         !(highlightTermsChanged && row.richFrame.Child());
                 });
             if (retained != retainedRows.end()) {
+                if (animateReflow && std::distance(retainedRows.begin(), retained) == index + 1)
+                    reflowCards.push_back(retained->frame);
                 HighlightCard(*retained);
                 retained->shortcutHint.Child().as<winrt::Microsoft::UI::Xaml::Controls::TextBlock>().Text(
                     L"Alt+" + std::to_wstring(index + 1));
@@ -4325,6 +4439,8 @@ void ApplyResponse(const std::string &bytes) {
             }
             if (animateResults) for (std::size_t index = 0; index < g_panel.rows.size(); ++index)
                 AnimateResultBatch(g_panel.rows[index].frame, index);
+            for (const auto &frame : reflowCards) vpaste::winui::AnimateHistoryTranslation(frame,
+                static_cast<float>(kCardWidth + 16), vpaste::winui::CachedMotionTiming().durationFast, 0, true);
         }
         const auto suffix = g_hasMore ? L"+" : L"";
         const auto countText = std::to_wstring(g_hashes.size()) + suffix;
@@ -4449,7 +4565,10 @@ void RemoveTutorial() {
 void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
     // 将整个可见性切换路径纳入 try/catch，避免 noexcept 函数内任意 WinRT 异常触发 std::terminate()。
     try {
-        if (!visible) UpdateCardPreviewMotion(false);
+        if (!visible) {
+            CancelHistoryRemovalMotion();
+            UpdateCardPreviewMotion(false);
+        }
         if (g_panel.root) g_panel.root.IsHitTestVisible(visible);
         if (!visible) CancelHoverPreview();
         if (!visible && !g_panel.tagManagerViewActive) g_historyView.parkedOffset = HistoryOffset();
@@ -4463,7 +4582,6 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         }
         if (!visible && g_panel.imageExport) g_panel.imageExport->Cancel();
         if (!visible && g_panel.appActions) g_panel.appActions->Deactivate();
-        if (!visible && g_panel.queueView) g_panel.queueView->DismissExitConfirmation();
         if (!visible && g_panel.deletionDialog) g_panel.deletionDialog.Hide();
         if (!visible && g_panel.filterEditor) g_panel.filterEditor->Hide();
         if (!visible && g_panel.recordTagEditor) g_panel.recordTagEditor->Hide();
@@ -4987,6 +5105,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
             g_panel.loading, Text(L"正在读取历史", L"Loading history"));
         g_panel.queueAdd.Content(winrt::box_value(Text(L"加入队列", L"Add to queue")));
+        vpaste::winui::NameIconButton(g_panel.undoDelete, Text(L"撤销删除", L"Undo deletion"));
         vpaste::winui::NameIconButton(g_panel.queueOpen, g_queueViewActive
             ? Text(L"退出粘贴队列", L"Exit Paste Queue") : Text(L"粘贴队列", L"Paste Queue"));
         vpaste::winui::NameIconButton(g_panel.settings, Text(L"设置", L"Settings"));
@@ -5667,14 +5786,7 @@ HRESULT CreatePanel() noexcept {
                 args.Handled(true);
                 return;
             }
-            if (args.Key() == winrt::Windows::System::VirtualKey::Delete &&
-                       !args.KeyStatus().WasKeyDown &&
-                       (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
-                       (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
-                       (GetKeyState(VK_MENU) & 0x8000) == 0) {
-                DeleteCard(g_selectedHash);
-                args.Handled(true);
-            } else if (args.Key() == winrt::Windows::System::VirtualKey::F2 &&
+            if (args.Key() == winrt::Windows::System::VirtualKey::F2 &&
                        !args.KeyStatus().WasKeyDown &&
                        (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
                        (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
@@ -5825,6 +5937,10 @@ HRESULT CreatePanel() noexcept {
         g_panel.selectionBar.Visibility(Visibility::Collapsed);
         Grid::SetRow(g_panel.selectionBar, 1);
         root.Children().Append(g_panel.selectionBar);
+        g_panel.undoDelete = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Undo}, Text(L"撤销删除", L"Undo deletion"));
+        Automation::AutomationProperties::SetAutomationId(g_panel.undoDelete, L"history-undo-delete");
+        g_panel.undoDelete.Click([](auto const &, auto const &) { UndoHistoryRemoval(); });
+        UpdateHistoryRemovalUndo();
         // 光学微调队列图标，使其三条横线与对勾居中对齐并拥有均衡视觉重心。
         g_panel.queueOpen = vpaste::winui::NamedIconButton(
             vpaste::winui::HeaderIcon(vpaste::winui::HeaderArtwork::PlaylistAddCheckRounded,
@@ -5855,13 +5971,14 @@ HRESULT CreatePanel() noexcept {
             winrt::Microsoft::UI::Xaml::Input::PointerEventHandler{[](auto const &, auto const &) { CancelHoverPreview(); }}), true);
         g_panel.commands.Children().Append(g_panel.appActions->DeveloperGroup());
         g_panel.commands.Children().Append(g_panel.appActions->ToolsButton());
+        g_panel.commands.Children().Append(g_panel.undoDelete);
         g_panel.commands.Children().Append(g_panel.queueOpen);
         g_panel.settings = vpaste::winui::NamedIconButton(
             vpaste::winui::HeaderIcon(vpaste::winui::HeaderArtwork::SettingsOutlined), Text(L"设置", L"Settings"));
         g_panel.settings.Click([](auto const &, auto const &) { (void)SendRequest(L"settings"); });
         g_panel.commands.Children().Append(g_panel.settings);
         g_panel.commands.Children().Append(g_panel.appActions->UpdateButton());
-        for (const auto &action : {g_panel.queueOpen, g_panel.settings}) {
+        for (const auto &action : {g_panel.undoDelete, g_panel.queueOpen, g_panel.settings}) {
             vpaste::winui::ApplyStyle(action, L"VPaste.RoundToolbarCommand");
             // NamedIconButton also serves 32-DIP card actions. Let this
             // header's 28-DIP style own the actual hit target.
@@ -5920,17 +6037,28 @@ HRESULT CreatePanel() noexcept {
             if (IsHistorySearching() && !g_hashes.empty()) SetLoadingIndicatorVisible(true);
             else SetLoadingIndicatorVisible(false);
         });
+        g_historyRemovalTimer = g_dispatcher.DispatcherQueue().CreateTimer();
+        g_historyRemovalTimer.IsRepeating(false);
+        g_historyRemovalTimer.Tick([](auto const &, auto const &) {
+            g_historyRemovalTimer.Stop();
+            if (g_historyRemovalMotion && !g_historyRemovalMotion->pendingReply.empty()) {
+                const auto reply = std::exchange(g_historyRemovalMotion->pendingReply, {});
+                ApplyResponse(reply);
+            }
+        });
 
         g_panel.queueView = std::make_unique<vpaste::winui::QueueView>(
             [](const std::wstring &operation, const std::wstring &hash,
-               const std::vector<std::wstring> &hashes) {
+               const std::vector<std::wstring> &hashes, std::uint64_t removalUndo) {
+                if (removalUndo) {
+                    using namespace winrt::Windows::Data::Json;
+                    JsonObject payload;
+                    payload.Insert(L"removalUndo", JsonValue::CreateNumberValue(static_cast<double>(removalUndo)));
+                    return SendEditorRequest(operation, payload);
+                }
                 return SendRequest(operation.c_str(), hash, false, 0, hashes);
             },
-            [](std::optional<std::uint64_t> revision) {
-                if (revision) (void)SendRequest(L"queueConfirmExit", {}, false, 0, {}, {}, 0, std::to_wstring(*revision));
-                else (void)SendRequest(L"queueClose");
-            },
-            [](bool active) { return g_panel.queueWindow && g_panel.queueWindow->SetExitConfirmationFocus(active); });
+            [] { (void)SendRequest(L"queueClose"); });
         g_panel.queueView->SetLanguage(g_english);
         g_panel.queueView->SetTheme(root.RequestedTheme());
         g_panel.cardDrag = std::make_unique<vpaste::winui::CardDragSource>(
@@ -6072,6 +6200,9 @@ void RunUiThread() noexcept {
     }
     g_panel.historyScroll = nullptr;
     g_historyView = {};
+    CancelHistoryRemovalMotion();
+    g_historyRemovalTimer = nullptr;
+    g_historyRemovalRequest = g_removalUndo = g_removalStateAfter = 0;
     g_panel.imageExport.reset();
     g_panel.reader.reset();
     g_panel.textEditor.reset();
@@ -6138,6 +6269,7 @@ void RunUiThread() noexcept {
     g_panel.staleHistory = nullptr;
     g_panel.queueAdd = nullptr;
     g_panel.queueOpen = nullptr;
+    g_panel.undoDelete = nullptr;
     g_panel.settings = nullptr;
     g_panel.more = nullptr;
     g_panel.topBorder = nullptr;
@@ -6993,9 +7125,10 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 queueRoot.RowDefinitions().GetAt(1).Height().GridUnitType == GridUnitType::Star &&
                 queueRoot.RowDefinitions().GetAt(3).Height().GridUnitType == GridUnitType::Auto ? S_OK : E_FAIL);
             const auto queueCommands = queueRoot.Children().GetAt(0).as<Grid>().Children().GetAt(2).as<StackPanel>().Children();
-            winrt::check_hresult(queueCommands.Size() == 2 &&
-                Automation::AutomationProperties::GetAutomationId(queueCommands.GetAt(0)) == L"queue-reverse" &&
-                Automation::AutomationProperties::GetAutomationId(queueCommands.GetAt(1)) == L"queue-clear" ? S_OK : E_FAIL);
+            winrt::check_hresult(queueCommands.Size() == 3 &&
+                queueCommands.GetAt(0).Visibility() == Visibility::Collapsed &&
+                Automation::AutomationProperties::GetAutomationId(queueCommands.GetAt(1)) == L"queue-reverse" &&
+                Automation::AutomationProperties::GetAutomationId(queueCommands.GetAt(2)) == L"queue-clear" ? S_OK : E_FAIL);
             g_panel.queueView->SetState(winrt::Windows::Data::Json::JsonObject::Parse(
                 LR"({"revision":20,"busy":false,"capacity":100,"items":[{"hash":"layout-row","itemType":"Text","previewContent":"Long queue text should stay inside one surface","appSource":"Test"}],"undoHash":null})"));
             const auto queueCard = rows.Children().GetAt(0).as<Border>();
@@ -8642,7 +8775,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 for (int frame = 0; frame < 30 && menu.IsOpen(); ++frame) co_await NextNativeFrame();
                 winrt::check_hresult(!menu.IsOpen() ? S_OK : E_FAIL);
                 const auto clear = queueRoot.Children().GetAt(0).as<Grid>().Children().GetAt(2)
-                    .as<StackPanel>().Children().GetAt(1).as<Button>();
+                    .as<StackPanel>().Children().GetAt(2).as<Button>();
                 winrt::check_hresult(Automation::AutomationProperties::GetAutomationId(clear) == L"queue-clear" ? S_OK : E_FAIL);
                 const auto beforeClear = previewRequests.size();
                 Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(clear)
@@ -9226,7 +9359,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 vpaste::winui::RecordNativeResources("queue-before");
                 winrt::weak_ref<FrameworkElement> released;
                 {
-                    vpaste::winui::QueueView queue{[](auto const &, auto const &, auto const &) { return std::uint64_t{1}; }, [](auto) {}};
+                    vpaste::winui::QueueView queue{[](auto const &, auto const &, auto const &, auto) { return std::uint64_t{1}; }, [] {}};
                     const auto root = queue.Root().as<Controls::Grid>();
                     released = winrt::make_weak(queue.Root());
                     g_panel.xamlSource.Content(root); ResizeIsland();
@@ -10236,6 +10369,13 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
         {"hash":"menu-text-file","itemType":"TextFile","previewText":"Long text"}
     ]}})");
     reply(response);
+    const auto finishDelete = [](const wchar_t *failure) {
+        JsonObject response;
+        response.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_historyRemovalRequest)));
+        response.Insert(L"op", JsonValue::CreateStringValue(L"delete"));
+        response.Insert(L"error", JsonValue::CreateStringValue(failure));
+        ApplyResponse(winrt::to_string(response.Stringify()));
+    };
     const auto primaryButton = [&](auto const &self, DependencyObject const &element) -> Button {
         if (const auto button = element.try_as<Button>(); button && button.Name() == L"PrimaryButton") return button;
         for (int i = 0; i < Media::VisualTreeHelper::GetChildrenCount(element); ++i)
@@ -10432,22 +10572,18 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
         co_await show();
         before = requests.size();
         invoke(find(menu.Items(), L"Delete record")); co_await NextNativeFrame();
-        winrt::check_hresult(!sent(before, L"delete", L"menu-text") && g_deleteConfirmationOpen && g_panel.deletionDialog ? S_OK : E_FAIL);
-        co_await AwaitNativeLoaded(g_panel.deletionDialog);
-        g_panel.deletionDialog.Hide();
-        while (g_deleteConfirmationOpen) co_await NextNativeFrame();
-        winrt::check_hresult(!sent(before, L"delete", L"menu-text") && g_selectedHash == L"menu-text" ? S_OK : E_FAIL);
+        winrt::check_hresult(sent(before, L"delete", L"menu-text") == 1 && !g_deleteConfirmationOpen && !g_panel.deletionDialog ? S_OK : E_FAIL);
+        finishDelete(L"Synthetic delete failure");
+        winrt::check_hresult(g_panel.feedback.Message() == L"Synthetic delete failure" && g_selectedHash == L"menu-text" ? S_OK : E_FAIL);
         co_await closeMenu(menu);
         stage = 275;
         before = requests.size();
         g_panel.history.SelectedIndex(1);
-        DeleteCard(g_selectedHash);
-        const auto confirmation = g_panel.deletionDialog;
+        HandleMainKey({.key=VK_DELETE, .repeated=true});
+        winrt::check_hresult(!sent(before, L"delete", L"menu-image") ? S_OK : E_FAIL);
+        HandleMainKey({.key=VK_DELETE});
         DeleteCard(L"menu-text");
-        winrt::check_hresult(confirmation && confirmation == g_panel.deletionDialog && !sent(before, L"delete", L"menu-image") ? S_OK : E_FAIL);
-        co_await AwaitNativeLoaded(confirmation);
-        invoke(primaryButton(primaryButton, confirmation));
-        while (g_deleteConfirmationOpen) co_await NextNativeFrame();
+        finishDelete(L"Synthetic delete failure");
         DeleteCard(L"missing-row");
         winrt::check_hresult(sent(before, L"delete", L"menu-image") == 1 && !sent(before, L"delete", L"menu-text") &&
             !g_deleteConfirmationOpen ? S_OK : E_FAIL);
@@ -10598,26 +10734,10 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
 
     stage = 2763;
     before = requests.size();
-    DeleteCard(L"menu-image");
-    const auto refreshConfirmation = g_panel.deletionDialog;
-    co_await AwaitNativeLoaded(refreshConfirmation);
     RequestHistory(true);
-    invoke(primaryButton(primaryButton, refreshConfirmation));
-    while (g_deleteConfirmationOpen) co_await NextNativeFrame();
-    winrt::check_hresult(!sent(before, L"delete", L"menu-image") &&
-        g_panel.feedback.Message() == L"History is refreshing. Try deleting again after it loads." ? S_OK : E_FAIL);
+    DeleteCard(L"menu-image");
+    winrt::check_hresult(!sent(before, L"delete", L"menu-image") && !g_panel.deletionDialog ? S_OK : E_FAIL);
     reply(response);
-    DeleteCard(L"menu-image");
-    const auto changedConfirmation = g_panel.deletionDialog;
-    co_await AwaitNativeLoaded(changedConfirmation);
-    RequestHistory(true);
-    auto changedRows = JsonObject::Parse(response.Stringify());
-    changedRows.GetNamedObject(L"data").GetNamedArray(L"items").GetObjectAt(1).Insert(L"id", JsonValue::CreateNumberValue(202));
-    reply(changedRows);
-    invoke(primaryButton(primaryButton, changedConfirmation));
-    while (g_deleteConfirmationOpen) co_await NextNativeFrame();
-    winrt::check_hresult(!sent(before, L"delete", L"menu-image") &&
-        g_panel.feedback.Message() == L"History changed. Select the record again to delete it." ? S_OK : E_FAIL);
 
     stage = 2764;
     SetQueueViewActive(true);
@@ -11137,7 +11257,93 @@ winrt::Windows::Foundation::IAsyncAction CheckSearchSendFailure(const std::vecto
     SetQueueViewActive(false);
 }
 
-winrt::Windows::Foundation::IAsyncAction CheckQueueExitConfirmation(
+winrt::Windows::Foundation::IAsyncAction CheckHistoryRemoval(
+    std::vector<std::string> const &requests, std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Windows::Data::Json;
+    const auto apply = [](JsonObject const &reply, std::uint64_t id) {
+        reply.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(id)));
+        ApplyResponse(winrt::to_string(reply.Stringify()));
+    };
+    const auto query = [&](const wchar_t *reply) {
+        RequestHistory();
+        apply(JsonObject::Parse(reply), g_latestQueryId);
+    };
+    const auto mutation = [&](const wchar_t *reply) {
+        winrt::check_hresult(g_historyRemovalRequest ? S_OK : E_FAIL);
+        apply(JsonObject::Parse(reply), g_historyRemovalRequest);
+    };
+    const auto full = LR"({"op":"query","data":{"removalUndo":null,"removedHash":null,"items":[
+        {"id":34,"hash":"before"},{"id":33,"hash":"removed","itemType":"Image","hasOcrText":true},
+        {"id":32,"hash":"after"}]}})";
+    const auto reduced = LR"({"op":"query","data":{"removalUndo":67,"removedHash":"removed",
+        "items":[{"id":34,"hash":"before"},{"id":32,"hash":"after"}]}})";
+    const auto deleteReply = LR"({"op":"delete","data":{"removalUndo":67,"removedHash":"removed"}})";
+    WindowProc(g_panel.window, kSetLanguage, true, 0);
+    query(full);
+    stage = 3400;
+    const auto surviving = FindCard(L"after")->frame;
+    co_await AwaitNativeLoaded(surviving);
+    g_panel.history.SelectedIndex(1);
+    g_testHistoryRemovalAnimations = true;
+    HandleMainKey({.key=VK_DELETE});
+    winrt::check_hresult(!g_panel.deletionDialog ? S_OK : E_FAIL);
+    mutation(deleteReply);
+    winrt::check_hresult(g_panel.undoDelete.Visibility() == Visibility::Visible &&
+        Automation::AutomationProperties::GetName(g_panel.undoDelete) == L"Undo deletion" ? S_OK : E_FAIL);
+    query(reduced);
+    winrt::check_hresult(FindCard(L"removed") && g_historyRemovalMotion &&
+        g_historyRemovalMotion->fade && g_historyRemovalTimer.IsRunning() ? S_OK : E_FAIL);
+    for (int frame = 0; frame < 60 && g_historyRemovalMotion; ++frame) co_await NextNativeFrame();
+    stage = 3401;
+    winrt::check_hresult(!g_historyRemovalMotion && !FindCard(L"removed") &&
+        g_panel.history.SelectedIndex() == 1 && g_selectedHash == L"after" &&
+        FindCard(L"after")->frame == surviving &&
+        surviving.Resources().HasKey(winrt::box_value(L"VPaste.ResultAnimation")) ? S_OK : E_FAIL);
+
+    stage = 3402;
+    const auto beforeKeys = requests.size();
+    using vpaste::winui::InputArea;
+    HandleMainKey({.key='Z', .control=true, .shift=true});
+    HandleMainKey({.key='Z', .control=true, .alt=true});
+    HandleMainKey({.key='Z', .control=true, .meta=true});
+    HandleMainKey({.key='Z', .control=true, .repeated=true});
+    HandleMainKey({.key='Z', .control=true, .area=InputArea::Search});
+    HandleMainKey({.key='Z', .control=true, .blocked=true});
+    winrt::check_hresult(requests.size() == beforeKeys ? S_OK : E_FAIL);
+    ToggleQueueSelectionMode(false);
+    const auto beforeUndo = requests.size();
+    HandleMainKey({.key='Z', .control=true});
+    winrt::check_hresult(requests.size() == beforeUndo + 1 &&
+        JsonObject::Parse(winrt::to_hstring(requests.back())).GetNamedNumber(L"removalUndo") == 67 ? S_OK : E_FAIL);
+    mutation(LR"({"op":"undoDelete","error":"Record already exists"})");
+    ToggleQueueSelectionMode(false);
+    winrt::check_hresult(g_panel.undoDelete.IsEnabled() &&
+        g_panel.feedback.Message() == L"Record already exists" ? S_OK : E_FAIL);
+    Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(g_panel.undoDelete)
+        .GetPattern(Automation::Peers::PatternInterface::Invoke).as<Automation::Provider::IInvokeProvider>().Invoke();
+    co_await NextNativeFrame();
+    mutation(LR"({"op":"undoDelete","data":{"restored":true,"removalUndo":null,"removedHash":null}})");
+    query(full);
+    winrt::check_hresult(g_hashes == std::vector<std::wstring>{L"before", L"removed", L"after"} &&
+        FindCard(L"removed")->recordId == 33 && g_panel.undoDelete.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+    stage = 3403;
+    g_testHistoryRemovalAnimations = false;
+    g_panel.history.SelectedIndex(1);
+    HandleMainKey({.key=VK_DELETE});
+    mutation(deleteReply);
+    query(reduced);
+    winrt::check_hresult(!g_historyRemovalMotion && !FindCard(L"removed") &&
+        g_selectedHash == L"after" && g_panel.undoDelete.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+    RequestHistory();
+    ApplyResponse(R"({"op":"historyRemovalDiscarded","data":{}})");
+    apply(JsonObject::Parse(reduced), g_latestQueryId);
+    winrt::check_hresult(g_panel.undoDelete.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+    g_testHistoryRemovalAnimations.reset();
+}
+
+winrt::Windows::Foundation::IAsyncAction CheckQueueDirectExit(
     std::vector<std::string> const &requests, std::uint32_t &stage) {
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
@@ -11152,10 +11358,19 @@ winrt::Windows::Foundation::IAsyncAction CheckQueueExitConfirmation(
             return JsonObject::Parse(winrt::to_hstring(request)).GetNamedString(L"op") == operation;
         });
     };
-    // Use revisions newer than the queue geometry fixture in the full shell.
-    const auto nonempty = R"({"op":"queueExitRequested","data":{"active":true,"revision":2000,
-        "items":[{"hash":"exit-first"},{"hash":"exit-second"}]}})";
-    const auto show = [&] { ApplyResponse(nonempty); };
+    const auto reply = [&](const wchar_t *operation, JsonObject const &data) {
+        for (auto it = requests.rbegin(); it != requests.rend(); ++it) {
+            auto envelope = JsonObject::Parse(winrt::to_hstring(*it));
+            if (envelope.GetNamedString(L"op") != operation) continue;
+            JsonObject response;
+            response.Insert(L"id", envelope.GetNamedValue(L"id"));
+            response.Insert(L"op", envelope.GetNamedValue(L"op"));
+            response.Insert(L"data", data);
+            ApplyResponse(winrt::to_string(response.Stringify()));
+            return envelope;
+        }
+        winrt::throw_hresult(E_FAIL);
+    };
     const auto previousLanguage = g_english;
     WindowProc(g_panel.window, kSetLanguage, true, 0);
     SetVisible(true, false, false);
@@ -11163,89 +11378,104 @@ winrt::Windows::Foundation::IAsyncAction CheckQueueExitConfirmation(
     const auto root = g_panel.queueView->Root().as<Grid>();
     co_await AwaitNativeLoaded(root);
     const auto handle = g_panel.queueWindow->Handle();
+    const auto header = root.Children().GetAt(0).as<Grid>();
+    const auto closeBtn = header.Children().GetAt(1).as<Button>();
+    const auto toolbar = header.Children().GetAt(2).as<StackPanel>();
+    const auto clearBtn = toolbar.Children().GetAt(toolbar.Children().Size() - 1).as<Button>();
+    const auto feedback = root.Children().GetAt(3).as<InfoBar>();
     const auto bar = root.Children().GetAt(root.Children().Size() - 1).as<Border>();
     const auto layout = bar.Child().as<Grid>();
-    const auto warning = layout.Children().GetAt(0).as<TextBlock>();
     const auto actions = layout.Children().GetAt(1).as<StackPanel>();
     const auto keep = actions.Children().GetAt(0).as<Button>();
-    const auto exit = actions.Children().GetAt(1).as<Button>();
+    const auto clearConfirm = actions.Children().GetAt(1).as<Button>();
     const auto rows = root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
     const auto asked = countRequests(L"queueClose");
-    const auto confirmed = countRequests(L"queueConfirmExit");
+    const auto cleared = countRequests(L"queueClear");
 
+    // 非空队列点击顶栏队列按钮、浮窗关闭按钮与系统关闭，均直接发送 queueClose 且不弹退出确认条。
     stage = 3299;
+    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":true,"revision":2000,"items":[{"hash":"exit-first"},{"hash":"exit-second"}]}})");
+    co_await NextNativeFrame();
     invoke(g_panel.queueOpen);
-    co_await NextNativeFrame();
-    winrt::check_hresult(countRequests(L"queueClose") == asked + 1 ? S_OK : E_FAIL);
-    stage = 3300;
-    show(); co_await NextNativeFrame();
-    winrt::check_hresult(IsWindowVisible(handle) && (GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_NOACTIVATE) &&
-        bar.Visibility() == Visibility::Visible && warning.Text() == L"Exit and remove all items from the paste queue?" &&
-        winrt::unbox_value<winrt::hstring>(keep.Content()) == L"Keep" &&
-        winrt::unbox_value<winrt::hstring>(exit.Content()) == L"Exit Paste Queue" &&
-        rows.Children().Size() == 2 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
-
-    stage = 3301;
-    invoke(keep); co_await NextNativeFrame();
-    winrt::check_hresult(g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
-        rows.Children().Size() == 2 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
-    invoke(root.Children().GetAt(0).as<Grid>().Children().GetAt(1).as<Button>());
-    co_await NextNativeFrame();
+    invoke(closeBtn);
     SendMessageW(handle, WM_CLOSE, 0, 0);
-    winrt::check_hresult(countRequests(L"queueClose") == asked + 3 ? S_OK : E_FAIL);
-    show(); show(); co_await NextNativeFrame();
-    SendMessageW(handle, WM_KEYDOWN, VK_ESCAPE, 0);
-    winrt::check_hresult(g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
-        rows.Children().Size() == 2 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
+    co_await NextNativeFrame();
+    winrt::check_hresult(IsWindowVisible(handle) && (GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_NOACTIVATE) &&
+        bar.Visibility() == Visibility::Collapsed && rows.Children().Size() == 2 &&
+        countRequests(L"queueClose") == asked + 3 ? S_OK : E_FAIL);
 
-    stage = 3302;
-    show();
-    WindowProc(g_panel.window, kSetLanguage, false, 0);
-    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
-    show();
-    winrt::check_hresult(warning.Text() == L"退出会清空全部待粘贴项目。确定退出吗？" &&
-        winrt::unbox_value<winrt::hstring>(exit.Content()) == L"退出粘贴队列" &&
-        winrt::unbox_value<winrt::hstring>(keep.Content()) == L"保留" ? S_OK : E_FAIL);
-    SetVisible(false, false, false);
+    // 粘贴中（busy）拒绝退出时，在队列窗展示错误且完整保留队列项。
+    stage = 3300;
+    ApplyResponse(R"({"id":9991,"op":"queueClose","error":"正在粘贴，请稍后再操作"})");
+    co_await NextNativeFrame();
     winrt::check_hresult(g_queueViewActive && IsWindowVisible(handle) &&
-        bar.Visibility() == Visibility::Collapsed && rows.Children().Size() == 2 ? S_OK : E_FAIL);
-    show();
-    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":true,"revision":2001,"items":[]}})");
-    winrt::check_hresult(g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
-        rows.Children().Size() == 0 && countRequests(L"queueConfirmExit") == confirmed ? S_OK : E_FAIL);
-    show(); // A delayed exit request for the consumed contents must stay dismissed.
-    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        feedback.IsOpen() && feedback.Message() == L"正在粘贴，请稍后再操作" &&
+        rows.Children().Size() == 2 ? S_OK : E_FAIL);
+
+    // Clear Queue 内联二次确认条保持完整可用（保留取消与确认清空）。
+    stage = 3301;
+    invoke(clearBtn);
+    co_await NextNativeFrame();
+    winrt::check_hresult(bar.Visibility() == Visibility::Visible &&
+        winrt::unbox_value<winrt::hstring>(keep.Content()) == L"Keep" &&
+        winrt::unbox_value<winrt::hstring>(clearConfirm.Content()) == L"Clear queue" ? S_OK : E_FAIL);
+    invoke(keep);
+    co_await NextNativeFrame();
+    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed &&
+        countRequests(L"queueClear") == cleared && rows.Children().Size() == 2 ? S_OK : E_FAIL);
+    invoke(clearBtn);
+    co_await NextNativeFrame();
+    invoke(clearConfirm);
+    co_await NextNativeFrame();
+    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed &&
+        countRequests(L"queueClear") == cleared + 1 ? S_OK : E_FAIL);
+
+    // 直接退出收到 active:false 后关闭浮窗并清空临时行。
+    stage = 3302;
+    // Complete the Clear Queue request before starting a new queue session.
+    reply(L"queueClear", JsonObject::Parse(LR"({"active":true,"revision":2001,"items":[]})"));
+    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":false,"revision":2001,"items":[]}})");
+    co_await NextNativeFrame();
+    winrt::check_hresult(!g_queueViewActive && !IsWindowVisible(handle) &&
+        bar.Visibility() == Visibility::Collapsed && rows.Children().Size() == 0 ? S_OK : E_FAIL);
 
     stage = 3303;
-    ApplyResponse(R"({"op":"queueExitRequested","data":{"active":true,"revision":2002,"items":[{"hash":"new-item"}]}})");
+    SetQueueViewActive(true);
+    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":true,"revision":2002,
+        "items":[{"hash":"a"},{"hash":"b"},{"hash":"c"}]}})");
     co_await NextNativeFrame();
-    invoke(exit); co_await NextNativeFrame();
-    const auto submitted = std::find_if(requests.rbegin(), requests.rend(), [](auto const &request) {
-        return JsonObject::Parse(winrt::to_hstring(request)).GetNamedString(L"op") == L"queueConfirmExit";
-    });
-    winrt::check_hresult(countRequests(L"queueConfirmExit") == confirmed + 1 && g_queueViewActive &&
-        submitted != requests.rend() &&
-        JsonObject::Parse(winrt::to_hstring(*submitted)).GetNamedString(L"argument") == L"2002" ? S_OK : E_FAIL);
-    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":false,"revision":2003,"items":[]}})");
-    winrt::check_hresult(!g_queueViewActive && !IsWindowVisible(handle) && rows.Children().Size() == 0 ? S_OK : E_FAIL);
-
+    const auto undoRemoval = toolbar.Children().GetAt(0).as<Button>();
+    const auto pasteUndo = root.Children().GetAt(4).as<Border>();
+    winrt::check_hresult(undoRemoval.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+    const auto foreground = GetForegroundWindow();
+    const auto countRemoved = countRequests(L"queueRemove");
+    const auto rowActions = rows.Children().GetAt(1).as<Border>().Child().as<Grid>().Children().GetAt(1).as<StackPanel>();
+    invoke(rowActions.Children().GetAt(0).as<Button>());
+    co_await NextNativeFrame();
+    auto removed = JsonObject::Parse(LR"({"active":true,"revision":2003,"removalUndo":2003,
+        "undoHash":"pasted","items":[{"hash":"a"},{"hash":"c"}]})");
+    removed.Insert(L"undoExpiresAt", JsonValue::CreateNumberValue(static_cast<double>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count() + 60'000)));
+    winrt::check_hresult(countRequests(L"queueRemove") == countRemoved + 1 &&
+        reply(L"queueRemove", removed).GetNamedString(L"hash") == L"b" ? S_OK : E_FAIL);
+    co_await NextNativeFrame();
     stage = 3304;
-    SetQueueViewActive(true);
-    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":true,"revision":2004,"items":[]}})");
-    SendMessageW(handle, WM_CLOSE, 0, 0);
-    ApplyResponse(R"({"op":"queueStateUpdate","data":{"active":false,"revision":2005,"items":[]}})");
-    winrt::check_hresult(!g_queueViewActive && bar.Visibility() == Visibility::Collapsed &&
-        countRequests(L"queueClose") == asked + 4 && countRequests(L"queueConfirmExit") == confirmed + 1 ? S_OK : E_FAIL);
-
+    winrt::check_hresult(rows.Children().Size() == 2 && undoRemoval.IsEnabled() &&
+        undoRemoval.Visibility() == Visibility::Visible && pasteUndo.Visibility() == Visibility::Visible &&
+        Automation::AutomationProperties::GetName(undoRemoval) == L"Restore to queue" &&
+        header.ColumnDefinitions().GetAt(0).ActualWidth() == header.ColumnDefinitions().GetAt(2).ActualWidth() &&
+        GetForegroundWindow() == foreground && (GetWindowLongPtrW(handle, GWL_EXSTYLE) & WS_EX_NOACTIVATE) ? S_OK : E_FAIL);
+    invoke(undoRemoval);
+    co_await NextNativeFrame();
+    auto restored = JsonObject::Parse(removed.Stringify());
+    restored.Insert(L"revision", JsonValue::CreateNumberValue(2004));
+    restored.Insert(L"removalUndo", JsonValue::CreateNullValue());
+    restored.Insert(L"items", JsonArray::Parse(LR"([{"hash":"a"},{"hash":"b"},{"hash":"c"}])"));
     stage = 3305;
-    SetQueueViewActive(true);
-    ApplyResponse(R"({"op":"queueExitRequested","data":{"active":true,"revision":2006,"items":[{"hash":"keyboard"}]}})");
-    SendMessageW(handle, WM_KEYDOWN, VK_RETURN, LPARAM{1} << 30);
-    winrt::check_hresult(bar.Visibility() == Visibility::Visible &&
-        countRequests(L"queueConfirmExit") == confirmed + 1 ? S_OK : E_FAIL);
-    SendMessageW(handle, WM_KEYDOWN, VK_RETURN, 0);
-    winrt::check_hresult(bar.Visibility() == Visibility::Collapsed &&
-        countRequests(L"queueConfirmExit") == confirmed + 2 ? S_OK : E_FAIL);
+    winrt::check_hresult(reply(L"queueUndoRemove", restored).GetNamedNumber(L"removalUndo") == 2003 &&
+        rows.Children().Size() == 3 && undoRemoval.Visibility() == Visibility::Collapsed &&
+        winrt::unbox_value<winrt::hstring>(rows.Children().GetAt(1).as<Border>().Tag()) == L"b" &&
+        pasteUndo.Visibility() == Visibility::Visible && GetForegroundWindow() == foreground ? S_OK : E_FAIL);
     SetQueueViewActive(false);
     WindowProc(g_panel.window, kSetLanguage, previousLanguage, 0);
 }
@@ -11288,6 +11518,10 @@ winrt::fire_and_forget RunNativeShellRegression(
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_CARD_MENU_CHECK", nullptr, 0)) {
             co_await CheckCardContextMenu(requests, stage);
+            completion->set_value({S_OK, stage}); co_return;
+        }
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_HISTORY_REMOVAL_CHECK", nullptr, 0)) {
+            co_await CheckHistoryRemoval(requests, stage);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_EDITOR_OPEN_CHECK", nullptr, 0)) {
@@ -11487,7 +11721,7 @@ winrt::fire_and_forget RunNativeShellRegression(
             co_await vpaste::winui::TestQueueUndoExpiryControls(fixture, stage);
             co_await vpaste::winui::TestQueueFocusContinuityControls(fixture, stage);
             SetTagManagerActive(false);
-            co_await CheckQueueExitConfirmation(requests, stage);
+            co_await CheckQueueDirectExit(requests, stage);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_CARD_PREVIEW_CHECK", nullptr, 0)) {
@@ -11736,10 +11970,11 @@ winrt::fire_and_forget RunNativeShellRegression(
             JsonObject::Parse(winrt::to_hstring(requests.back())).GetNamedString(L"op") == L"panelBlur" ? S_OK : E_FAIL);
         stage = 4;
         const auto commands = g_panel.commands.Children();
-        winrt::check_hresult(commands.Size() == 6 && commands.GetAt(0) == g_panel.appActions->DeveloperGroup() &&
+        winrt::check_hresult(commands.Size() == 7 && commands.GetAt(0) == g_panel.appActions->DeveloperGroup() &&
             commands.GetAt(1) == g_panel.appActions->ToolsButton() &&
-            commands.GetAt(2) == g_panel.queueOpen && commands.GetAt(3) == g_panel.settings &&
-            commands.GetAt(4) == g_panel.appActions->UpdateButton() &&
+            commands.GetAt(2) == g_panel.undoDelete && g_panel.undoDelete.Visibility() == Visibility::Collapsed &&
+            commands.GetAt(3) == g_panel.queueOpen && commands.GetAt(4) == g_panel.settings &&
+            commands.GetAt(5) == g_panel.appActions->UpdateButton() &&
             g_panel.filterStrip.Children().GetAt(g_panel.filterStrip.Children().Size() - 1) == g_panel.addTag ? S_OK : E_FAIL);
         stage = 5;
         PanelLayout previewOriginalLayout{};
@@ -12148,10 +12383,12 @@ winrt::fire_and_forget RunNativeShellRegression(
         const auto queueToolbar = queueHeader.Children().GetAt(2).as<StackPanel>();
         stage = 211;
         const auto queueBackground = queueRoot.Background().try_as<Media::SolidColorBrush>();
-        winrt::check_hresult(queueToolbar.Children().Size() == 2 && queueBackground &&
+        winrt::check_hresult(queueToolbar.Children().Size() == 3 &&
+            queueToolbar.Children().GetAt(0).Visibility() == Visibility::Collapsed && queueBackground &&
             queueBackground.Color().A == 255 ? S_OK : E_FAIL);
         for (const auto &command : queueToolbar.Children()) {
             const auto button = command.as<Button>();
+            if (button.Visibility() == Visibility::Collapsed) continue;
             const auto area = button.TransformToVisual(queueHeader).TransformBounds({0, 0,
                 static_cast<float>(button.ActualWidth()), static_cast<float>(button.ActualHeight())});
             std::fprintf(stderr, "WinUI queue command: bounds=(%.1f,%.1f %.1fx%.1f) header=%.1f\n",
@@ -12795,7 +13032,7 @@ winrt::fire_and_forget RunNativeShellRegression(
         ApplyResponse(R"({"op":"nativeTutorialClose","data":{"session":106}})");
         }
         co_await vpaste::winui::TestCardPreviewControls(g_panel.root, stage);
-        co_await CheckQueueExitConfirmation(requests, stage);
+        co_await CheckQueueDirectExit(requests, stage);
         completion->set_value({S_OK, stage});
     } catch (...) { completion->set_value({winrt::to_hresult(), stage}); }
 }

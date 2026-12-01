@@ -755,15 +755,6 @@ pub(crate) fn set_queue_view(active: bool) -> Result<(), String> {
     })
 }
 
-pub(crate) fn request_queue_exit(state: serde_json::Value) -> Result<(), String> {
-    let bytes = response_bytes(0, "queueExitRequested", Ok(state))
-        .ok_or_else(|| "Failed to encode the paste queue exit request".to_string())?;
-    let panel = api()?;
-    // SAFETY: the native export copies these bytes before it returns.
-    unsafe { (panel.receive)(bytes.as_ptr(), bytes.len()) };
-    Ok(())
-}
-
 pub(crate) fn show_size_preview(
     source: &tauri::WebviewWindow,
     panel_scale: f64,
@@ -957,6 +948,10 @@ fn send_response(id: u64, op: &str, result: Result<serde_json::Value, String>) {
     }
 }
 
+pub(crate) fn history_removal_discarded() {
+    send_response(0, "historyRemovalDiscarded", Ok(json!({})));
+}
+
 unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
     if input.is_null() || length == 0 || length > bridge::MAX_DOCUMENT_BYTES {
         return;
@@ -1102,19 +1097,6 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
             "queueClose" => crate::set_paste_queue_active_impl(&app, false)
                 .await
                 .map(|_| json!({})),
-            "queueConfirmExit" => {
-                let app = app.clone();
-                crate::auxiliary_windows::on_main_thread(app.clone(), move || {
-                    let revision = request
-                        .argument
-                        .parse()
-                        .map_err(|_| "Invalid paste queue confirmation revision".to_string())?;
-                    let _activation = crate::PASTE_QUEUE_ACTIVATION.lock().unwrap();
-                    crate::apply_winui_paste_queue_exit(&app, Some(revision))
-                })
-                .await
-                .map(|_| json!({}))
-            }
             "queueAdd" => {
                 async {
                     if !crate::paste_queue::is_active() {
@@ -1190,7 +1172,8 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 actions::dispatch(app.clone(), op.clone(), request.hash, request.argument).await
             }
             "favorite" => update_favorite(app.clone(), request.hash, request.favorite).await,
-            "delete" => delete_history_item(app.clone(), request.hash).await,
+            "delete" => delete_history_item(request.hash).await,
+            "undoDelete" => undo_history_removal(request.removal_undo).await,
             "edit" => editor::open(app.clone(), request.hash).await,
             "nativeEditorSave" => editor::save(app.clone(), payload).await,
             "nativeEditorClose" => editor::close(&request.argument).await,
@@ -1231,8 +1214,15 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         }
         let query_current = !matches!(op.as_str(), "query" | "queryMore")
             || is_query_generation_current(query_generation);
+        let history_changed = result
+            .as_ref()
+            .is_ok_and(|data| op == "delete" || (op == "undoDelete" && data["restored"] == true));
         if preview_request.is_none_or(preview::current) && query_current {
             send_response(id, &op, result);
+        }
+        if history_changed {
+            crate::paste_queue::emit_state(&app);
+            let _ = app.emit("listen_new_clipboard", ());
         }
     });
 }
@@ -1319,14 +1309,18 @@ async fn query_history(
     .await
     .map_err(|error| error.to_string())??;
     let page = page.ok_or_else(|| "Clipboard history query was cancelled".to_string())?;
-    Ok(pack_history_query_page(
+    let mut payload = pack_history_query_page(
         page.list,
         page.has_more,
         page.next_id,
         page.next_time,
         highlight_terms,
         MAX_QUERY_PAYLOAD_BYTES,
-    ))
+    );
+    if last_id == 0 {
+        set_history_removal_state(&mut payload);
+    }
+    Ok(payload)
 }
 
 const MAX_QUERY_PAYLOAD_BYTES: usize = 3 * 1024 * 1024 + 512 * 1024;
@@ -1475,18 +1469,34 @@ async fn update_item_tag(
     Ok(json!({ "tagId": tag_id, "assigned": assign }))
 }
 
-async fn delete_history_item(app: AppHandle, hash: String) -> Result<serde_json::Value, String> {
-    let delete_hash = hash.clone();
-    let affected = tauri::async_runtime::spawn_blocking(move || {
-        crate::clipboard::delete_by_hash(&delete_hash).map_err(|error| error.to_string())
+fn set_history_removal_state(payload: &mut serde_json::Value) {
+    let pending = crate::clipboard::native_removal::pending();
+    payload["removalUndo"] = json!(pending.as_ref().map(|entry| entry.0));
+    payload["removedHash"] = json!(pending.map(|entry| entry.1));
+}
+
+async fn delete_history_item(hash: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        // The shared mutation holds storage and snapshot guards for its transaction.
+        let token = crate::clipboard::native_removal::remove(&hash)?;
+        Ok(json!({ "removalUndo": token, "removedHash": hash }))
     })
     .await
-    .map_err(|error| error.to_string())??;
-    if affected == 0 {
-        return Err("Clipboard item was not found".to_string());
-    }
-    crate::paste_queue::emit_state(&app);
-    Ok(json!({ "deleted": true, "hash": hash }))
+    .map_err(|error| error.to_string())?
+}
+
+async fn undo_history_removal(token: Option<u64>) -> Result<serde_json::Value, String> {
+    let token = token
+        .filter(|&token| token > 0)
+        .ok_or("Invalid history undo token")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let restored = crate::clipboard::native_removal::restore(token)?;
+        let mut payload = json!({ "restored": restored });
+        set_history_removal_state(&mut payload);
+        Ok(payload)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 struct LinkCardFields {

@@ -13,7 +13,8 @@ describe("WinUI complete native presentation", () => {
         contains(panel, "sourceIcon.Width(54)");
         contains(panel, "titleBlock.Children().Append(timeText)");
         contains(panel, 'ApplyStyle(row.type, contrast ? L"VPaste.ContrastCardTitle" : L"VPaste.CardTitle")');
-        contains(panel, 'ApplyStyle(g_panel.searchButton, L"VPaste.RoundToolbarButton")');
+        contains(panel, '<Button x:Name="SearchTrigger" Style="{StaticResource VPaste.SearchTrigger}"');
+        contains(native("WinUiAppearance.h"), 'Value="{ThemeResource CircleElevationBorderBrush}"');
         contains(panel, "tagChip.Margin(Thickness{10, 38, 10, 0})");
     });
     it("keeps only the shipping header and the two tag-creation entries", () => {

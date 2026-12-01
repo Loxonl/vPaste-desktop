@@ -82,8 +82,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         badge.Margin({7, 0, 5, 0});
         developerBadge = badge;
         developerActions.Children().Append(badge);
-        ApplyStyle(tools, L"VPaste.RoundToolbarCommand");
-        // 光学居中及收敛宽度，使眼睛图标在 28x28 圆中与队列/设置保持协调。
+        ApplyHeaderButton(tools);
         tools.Content(HeaderIcon(HeaderArtwork::VisibilityOutlined, HeaderIconMetrics{CompactIconSize, 0.97, 0.0, 0.45}));
         tools.Click([weak](auto const &, auto const &) {
             if (const auto self = weak.lock(); self && self->developer) {
@@ -93,7 +92,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         for (const auto name : {L"tutorial-windows", L"tutorial-mac", L"language", L"theme",
                                L"testRoom", L"memory", L"uiLab"}) {
             Button button;
-            ApplyStyle(button, L"VPaste.DeveloperToolbarButton");
+            ApplyHeaderButton(button);
             button.Tag(winrt::box_value(winrt::hstring{name}));
             button.Click([weak, name = std::wstring{name}](auto const &, auto const &) {
                 if (const auto self = weak.lock()) self->OpenTool(name);
@@ -110,7 +109,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         }
         // 更新箭头适当留白，保证在 100% 和 150% DPI 下上下尖角均不贴边裁剪。
         update.Content(HeaderIcon(HeaderArtwork::SyncRounded, HeaderIconMetrics{CompactIconSize, 0.98, 0.0, 0.0}));
-        ApplyStyle(update, L"VPaste.RoundToolbarUpdate");
+        ApplyHeaderButton(update, L"VPaste.HeaderUpdateButton");
         update.Click([weak](auto const &, auto const &) { if (const auto self = weak.lock()) self->Confirm(); });
         Localize();
     }
@@ -123,7 +122,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         if (developerBadge) developerBadge.Visibility(compact ? Visibility::Collapsed : Visibility::Visible);
         for (std::size_t i = 0; i < guideCaptions.size(); ++i) {
             guideCaptions[i].Visibility(compact ? Visibility::Collapsed : Visibility::Visible);
-            if (i < developerButtons.size()) developerButtons[i].Width(compact ? 30 : 42);
+            if (i < developerButtons.size()) developerButtons[i].Width(compact ? HeaderButtonWidth : 42);
         }
         for (const auto &button : developerButtons) {
             button.Visibility(developer && toolsVisible ? Visibility::Visible : Visibility::Collapsed);
@@ -159,7 +158,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
                 text.VerticalAlignment(VerticalAlignment::Center);
                 content.Children().Append(text);
                 guideCaptions.push_back(text);
-                button.Width(compact ? 30 : 42);
+                button.Width(compact ? HeaderButtonWidth : 42);
                 button.Content(content);
             } else if (path) button.Content(DeveloperIcon(path));
             else {
@@ -358,7 +357,7 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
         if (!row || row.Orientation() != Orientation::Horizontal || row.Children().Size() != 2) return false;
         const auto icon = row.Children().GetAt(0).try_as<Viewbox>();
         const auto caption = row.Children().GetAt(1).try_as<TextBlock>();
-        return button.ActualWidth() >= 42 && button.ActualHeight() == 26 && icon && caption &&
+        return button.ActualWidth() >= 42 && button.ActualHeight() == HeaderButtonHeight && icon && caption &&
             caption.Text() == label && row.Spacing() >= 3 && icon.ActualWidth() == DeveloperIconSize &&
             caption.TransformToVisual(row).TransformPoint({0, 0}).X >= icon.ActualWidth() + 2;
     };
@@ -377,10 +376,14 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
         winrt::Windows::Storage::Streams::DataReader::FromBuffer(buffer).ReadBytes(pixels);
         winrt::check_hresult(bitmap.PixelWidth() == 24 && bitmap.PixelHeight() == 24 ? S_OK : E_FAIL);
         const auto alpha = [&](int x, int y) { return pixels[(y * 24 + x) * 4 + 3]; };
-        for (const auto y : {7, 17}) {
-            winrt::check_hresult(alpha(7, y) > 100 && alpha(17, y) > 100 && alpha(12, y) < 16 ? S_OK : E_FAIL);
+        // The 13-DIP mark is resampled to 24 pixels. Compare each gap to the
+        // neighboring panes so edge antialiasing can carry a small alpha.
+        for (const auto axis : {7, 17}) {
+            const auto horizontalPanes = std::min(alpha(7, axis), alpha(17, axis));
+            const auto verticalPanes = std::min(alpha(axis, 7), alpha(axis, 17));
+            winrt::check_hresult(horizontalPanes > 100 && verticalPanes > 100 &&
+                2 * alpha(12, axis) < horizontalPanes && 2 * alpha(axis, 12) < verticalPanes ? S_OK : E_FAIL);
         }
-        winrt::check_hresult(alpha(7, 12) < 16 && alpha(17, 12) < 16 ? S_OK : E_FAIL);
         const auto memory = tools[5].Content().as<Viewbox>();
         winrt::check_hresult(memory.ActualWidth() == DeveloperIconSize ? S_OK : E_FAIL);
         co_await bitmap.RenderAsync(memory, 24, 24);

@@ -7,8 +7,13 @@ const nativeFile = (name: string) => readFileSync(resolve("src-tauri/native-demo
 describe("WinUI window material ownership", () => {
     it("uses one system Acrylic backdrop on the existing XAML host", () => {
         const panel = nativeFile("WinUiPanel.cpp");
-        expect(panel.includes("DesktopAcrylicController::IsSupported()")).toBe(true);
-        expect(panel.includes("g_panel.xamlSource.SystemBackdrop(DesktopAcrylicBackdrop{});")).toBe(true);
+        const backdrop = nativeFile("WinUiBackdrop.h");
+        expect(panel).toContain("ConfigureIslandAcrylic(");
+        expect(panel).toContain("g_panel.xamlSource, g_panel.window, enabled, g_panel.acrylicBackdrop");
+        expect(backdrop).toContain("DesktopAcrylicController::IsSupported()");
+        expect(backdrop).toContain("source.SystemBackdrop(material.as<SystemBackdrop>())");
+        expect(backdrop).toContain("acrylic.AddSystemBackdropTarget(target)");
+        expect(backdrop).toContain("acrylic.SetSystemBackdropConfiguration(configuration)");
     });
 
     it("shares the Acrylic canvas only within the dock and gives the separate queue a themed canvas", () => {
@@ -27,11 +32,13 @@ describe("WinUI window material ownership", () => {
         expect(panel.includes("ConfigureAcrylicBackdrop(false)")).toBe(true);
     });
 
-    it("tracks the shared appearance header in both native and Cargo builds", () => {
+    it("tracks the shared appearance and backdrop headers in both native and Cargo builds", () => {
         const project = nativeFile("WinUiPanel.vcxproj");
         const build = readFileSync(resolve("src-tauri/build.rs"), "utf8");
-        expect(project.includes('ClInclude Include="WinUiAppearance.h"')).toBe(true);
-        expect(build.includes('"native-demo/windows/winui/WinUiAppearance.h"')).toBe(true);
+        for (const header of ["WinUiAppearance.h", "WinUiBackdrop.h"]) {
+            expect(project).toContain(`ClInclude Include="${header}"`);
+            expect(build).toContain(`native-demo/windows/winui/${header}"`);
+        }
     });
 
     it("detaches the backdrop before destroying its native host", () => {

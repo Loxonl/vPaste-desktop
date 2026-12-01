@@ -22,6 +22,8 @@ inline constexpr double TagContentHeight = 420;
 inline constexpr double ManagementMinHeight = 320;
 inline constexpr double CompactActionSize = 32;
 inline constexpr double CompactIconSize = 16;
+inline constexpr double HeaderButtonWidth = 32;
+inline constexpr double HeaderButtonHeight = 30;
 inline constexpr double AuxiliaryInset = 16;
 inline constexpr double AuxiliaryGap = 8;
 inline constexpr double AuxiliaryActionHeight = 36;
@@ -33,7 +35,6 @@ inline constexpr double DragSourceOpacity = 0.65;
 inline constexpr float CardElevation = 4;
 inline constexpr float HoveredCardElevation = 8;
 inline constexpr float HeaderElevation = 4;
-inline constexpr float ControlElevation = 2;
 
 inline bool HighContrastEnabled() {
     HIGHCONTRASTW settings{sizeof(HIGHCONTRASTW)};
@@ -97,92 +98,26 @@ inline void InstallAppearanceResources() {
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
               <SolidColorBrush x:Key="SelectorBarItemForegroundSelected" Color="{ThemeResource SystemAccentColorDark1}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForeground" Color="#D9202624"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundHover" Color="#FF111615"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundPressed" Color="#BA111615"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundDisabled" Color="#61202624"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurface" Color="#E0FFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfaceHover" Color="#FFFFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfacePressed" Color="#CCF0F3F6"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfaceDisabled" Color="#8FFFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStroke" Color="#241C2321"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStrokeHover" Color="#381C2321"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStrokeDisabled" Color="#141C2321"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveForeground" Color="#FF155EC4"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveForegroundHover" Color="#FF0D4EA8"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurface" Color="#241976D2"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurfaceHover" Color="#361976D2"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurfacePressed" Color="#4A1976D2"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveStroke" Color="#7A1976D2"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveStrokeHover" Color="#A31976D2"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarForeground" Color="#BD202624"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarForegroundHover" Color="#FF111615"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#A3FFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1C1C2321"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#E01864D2"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarDivider" Color="#241C2321"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarButtonHover" Color="#DBFFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarButtonPressed" Color="#B8E6EAEF"/>
             </ResourceDictionary>)";
     xaml += LR"(
             <ResourceDictionary x:Key="Dark">
               <SolidColorBrush x:Key="SelectorBarItemForegroundSelected" Color="{ThemeResource SystemAccentColorLight2}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForeground" Color="#FFE4E9F1"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundHover" Color="#FFFFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundPressed" Color="#CCFFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundDisabled" Color="#66E4E9F1"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurface" Color="#B829303A"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfaceHover" Color="#D9353D49"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfacePressed" Color="#9E20262F"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfaceDisabled" Color="#6629303A"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStroke" Color="#26FFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStrokeHover" Color="#3DFFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStrokeDisabled" Color="#12FFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveForeground" Color="#FF7AC8FF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveForegroundHover" Color="#FFA3DAFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurface" Color="#2E4AA8FF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurfaceHover" Color="#424AA8FF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurfacePressed" Color="#574AA8FF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveStroke" Color="#8F60CDFF"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveStrokeHover" Color="#B860CDFF"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarForeground" Color="#CFDDE2EB"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarForegroundHover" Color="#FFFFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#9E1A1F26"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1EFFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#EB70A6FF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarDivider" Color="#33FFFFFF"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarButtonHover" Color="#CC373F4A"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarButtonPressed" Color="#99262C34"/>
             </ResourceDictionary>)";
     xaml += LR"(
             <ResourceDictionary x:Key="HighContrast">
               <SolidColorBrush x:Key="SelectorBarItemForegroundSelected" Color="{ThemeResource SystemColorButtonTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundHover" Color="{ThemeResource SystemColorHighlightTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarForegroundDisabled" Color="{ThemeResource SystemColorGrayTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurface" Color="{ThemeResource SystemColorButtonFaceColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfaceHover" Color="{ThemeResource SystemColorHighlightColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfacePressed" Color="{ThemeResource SystemColorHighlightColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarSurfaceDisabled" Color="{ThemeResource SystemColorButtonFaceColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStrokeHover" Color="{ThemeResource SystemColorHighlightTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarStrokeDisabled" Color="{ThemeResource SystemColorGrayTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveForeground" Color="{ThemeResource SystemColorHighlightTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveForegroundHover" Color="{ThemeResource SystemColorHighlightTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurface" Color="{ThemeResource SystemColorHighlightColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurfaceHover" Color="{ThemeResource SystemColorHighlightColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveSurfacePressed" Color="{ThemeResource SystemColorHighlightColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.ToolbarActiveStrokeHover" Color="{ThemeResource SystemColorHighlightTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarForegroundHover" Color="{ThemeResource SystemColorHighlightTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="{ThemeResource SystemColorButtonFaceColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarDivider" Color="{ThemeResource SystemColorButtonTextColor}"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarButtonHover" Color="{ThemeResource SystemColorHighlightColor}"/>
-              <SolidColorBrush x:Key="VPaste.DeveloperToolbarButtonPressed" Color="{ThemeResource SystemColorHighlightColor}"/>
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>)";
     xaml += LR"(
@@ -261,10 +196,10 @@ inline void InstallAppearanceResources() {
             <Setter Property="Background" Value="{ThemeResource ApplicationPageBackgroundThemeBrush}"/>
           </Style>
           <Style x:Key="VPaste.AuxiliaryReadingSurface" TargetType="Grid">
-            <Setter Property="Background" Value="{ThemeResource LayerFillColorDefaultBrush}"/>
+            <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
             <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="12"/>
+            <Setter Property="CornerRadius" Value="8"/>
           </Style>
           <Style x:Key="VPaste.AuxiliaryGroup" TargetType="Border">
             <Setter Property="Background" Value="{ThemeResource LayerFillColorDefaultBrush}"/>
@@ -281,6 +216,9 @@ inline void InstallAppearanceResources() {
           <Style x:Key="VPaste.AuxiliaryCaption" TargetType="Grid">
             <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}"/>
             <Setter Property="BorderThickness" Value="0,0,0,1"/>
+          </Style>
+          <Style x:Key="VPaste.ReaderCaption" TargetType="Grid" BasedOn="{StaticResource VPaste.AuxiliaryCaption}">
+            <Setter Property="BorderBrush" Value="{ThemeResource SystemControlTransparentBrush}"/>
           </Style>
           <Style x:Key="VPaste.AuxiliaryTitle" TargetType="TextBlock" BasedOn="{StaticResource VPaste.CompactTitle}">
             <Setter Property="FontSize" Value="16"/>
@@ -332,261 +270,86 @@ inline void InstallAppearanceResources() {
             <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
           </Style>)";
     xaml += LR"(
-          <Style x:Key="VPaste.RoundToolbarCommand" TargetType="Button" BasedOn="{StaticResource VPaste.RoundToolbarButton}">
-            <Setter Property="VerticalAlignment" Value="Center"/>
+          <Style x:Key="VPaste.HeaderButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+            <Setter Property="Background" Value="{ThemeResource SystemControlTransparentBrush}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource SystemControlTransparentBrush}"/>
+          </Style>
+          <Style x:Key="VPaste.HeaderUpdateButton" TargetType="Button" BasedOn="{StaticResource VPaste.HeaderButton}">
+            <Setter Property="Foreground" Value="{ThemeResource HyperlinkForeground}"/>
+          </Style>
+          <Style x:Key="VPaste.SearchTrigger" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+            <Setter Property="Width" Value="34"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="CornerRadius" Value="16"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Background" Value="{ThemeResource ControlFillColorDefaultBrush}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource CircleElevationBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="UseSystemFocusVisuals" Value="True"/>
-            <Setter Property="FocusVisualMargin" Value="-2"/>
-            <Setter Property="FocusVisualPrimaryThickness" Value="2"/>
-            <Setter Property="FocusVisualSecondaryThickness" Value="1"/>
-            <Setter Property="Foreground" Value="{ThemeResource VPaste.ToolbarForeground}"/>
-            <Setter Property="Background" Value="{ThemeResource VPaste.ToolbarSurface}"/>
-            <Setter Property="BorderBrush" Value="{ThemeResource VPaste.ToolbarStroke}"/>
             <Setter Property="Template">
               <Setter.Value>
                 <ControlTemplate TargetType="Button">
-                  <Grid x:Name="RootGrid" Background="Transparent" RenderTransformOrigin="0.5,0.5">
-                    <Grid.RenderTransform>
-                      <ScaleTransform x:Name="PressScale" ScaleX="1" ScaleY="1"/>
-                    </Grid.RenderTransform>
+                  <ContentPresenter x:Name="Surface" AutomationProperties.AccessibilityView="Raw"
+                                    Background="{TemplateBinding Background}" BackgroundSizing="{TemplateBinding BackgroundSizing}"
+                                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="{TemplateBinding CornerRadius}" Content="{TemplateBinding Content}"
+                                    Foreground="{TemplateBinding Foreground}" Padding="{TemplateBinding Padding}"
+                                    HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}">
+                    <ContentPresenter.BackgroundTransition>
+                      <BrushTransition Duration="0:0:0.083"/>
+                    </ContentPresenter.BackgroundTransition>
+                    <!-- Keep the theme's circle stroke through hover and press. -->
                     <VisualStateManager.VisualStateGroups>
                       <VisualStateGroup x:Name="CommonStates">
-                        <VisualState x:Name="Normal">
-                          <Storyboard>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
-                        </VisualState>
+                        <VisualState x:Name="Normal"/>
                         <VisualState x:Name="PointerOver">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarSurfaceHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarStrokeHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarForegroundHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Background" Value="{ThemeResource ButtonBackgroundPointerOver}"/>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource ButtonForegroundPointerOver}"/>
+                          </VisualState.Setters>
                         </VisualState>
                         <VisualState x:Name="Pressed">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarSurfacePressed}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarStrokeHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarForegroundPressed}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="0.95" Duration="0:0:0.05"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="0.95" Duration="0:0:0.05"/>
-                          </Storyboard>
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Background" Value="{ThemeResource ButtonBackgroundPressed}"/>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource ButtonForegroundPressed}"/>
+                          </VisualState.Setters>
                         </VisualState>
                         <VisualState x:Name="Disabled">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarSurfaceDisabled}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarStrokeDisabled}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarForegroundDisabled}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                          </Storyboard>
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Background" Value="{ThemeResource ButtonBackgroundDisabled}"/>
+                            <Setter Target="Surface.BorderBrush" Value="{ThemeResource ButtonBorderBrushDisabled}"/>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource ButtonForegroundDisabled}"/>
+                          </VisualState.Setters>
                         </VisualState>
                       </VisualStateGroup>
                     </VisualStateManager.VisualStateGroups>
-                    <Border x:Name="SurfaceBorder"
-                            Background="{TemplateBinding Background}"
-                            BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="{TemplateBinding CornerRadius}"/>
-                    <ContentPresenter x:Name="ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      ContentTransitions="{TemplateBinding ContentTransitions}"
-                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                      Padding="{TemplateBinding Padding}"
-                                      Foreground="{TemplateBinding Foreground}"/>
-                  </Grid>
+                  </ContentPresenter>
                 </ControlTemplate>
               </Setter.Value>
             </Setter>
-          </Style>)";
-    xaml += LR"(
-          <Style x:Key="VPaste.RoundToolbarUpdate" TargetType="Button" BasedOn="{StaticResource VPaste.RoundToolbarCommand}">
-            <Setter Property="Background" Value="{ThemeResource AccentFillColorDefaultBrush}"/>
-            <Setter Property="BorderBrush" Value="{ThemeResource AccentFillColorDefaultBrush}"/>
-            <Setter Property="Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
-            <Setter Property="Template">
-              <Setter.Value>
-                <ControlTemplate TargetType="Button">
-                  <Grid x:Name="RootGrid" Background="Transparent" RenderTransformOrigin="0.5,0.5">
-                    <Grid.RenderTransform>
-                      <ScaleTransform x:Name="PressScale" ScaleX="1" ScaleY="1"/>
-                    </Grid.RenderTransform>
-                    <VisualStateManager.VisualStateGroups>
-                      <VisualStateGroup x:Name="CommonStates">
-                        <VisualState x:Name="Normal">
-                          <Storyboard>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="PointerOver">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorSecondaryBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorSecondaryBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="Pressed">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorTertiaryBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorTertiaryBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="0.95" Duration="0:0:0.05"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="0.95" Duration="0:0:0.05"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="Disabled">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorDisabledBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorDisabledBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextOnAccentFillColorDisabledBrush}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                          </Storyboard>
-                        </VisualState>
-                      </VisualStateGroup>
-                    </VisualStateManager.VisualStateGroups>
-                    <Border x:Name="SurfaceBorder"
-                            Background="{TemplateBinding Background}"
-                            BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="{TemplateBinding CornerRadius}"/>
-                    <ContentPresenter x:Name="ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      ContentTransitions="{TemplateBinding ContentTransitions}"
-                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                      Padding="{TemplateBinding Padding}"
-                                      Foreground="{TemplateBinding Foreground}"/>
-                  </Grid>
-                </ControlTemplate>
-              </Setter.Value>
-            </Setter>
-          </Style>)";
-    xaml += LR"(
-          <Style x:Key="VPaste.ActiveToolbarCommand" TargetType="Button" BasedOn="{StaticResource VPaste.RoundToolbarCommand}">
-            <Setter Property="Background" Value="{ThemeResource VPaste.ToolbarActiveSurface}"/>
-            <Setter Property="BorderBrush" Value="{ThemeResource VPaste.ToolbarActiveStroke}"/>
-            <Setter Property="Foreground" Value="{ThemeResource VPaste.ToolbarActiveForeground}"/>
-            <Setter Property="Template">
-              <Setter.Value>
-                <ControlTemplate TargetType="Button">
-                  <Grid x:Name="RootGrid" Background="Transparent" RenderTransformOrigin="0.5,0.5">
-                    <Grid.RenderTransform>
-                      <ScaleTransform x:Name="PressScale" ScaleX="1" ScaleY="1"/>
-                    </Grid.RenderTransform>
-                    <VisualStateManager.VisualStateGroups>
-                      <VisualStateGroup x:Name="CommonStates">
-                        <VisualState x:Name="Normal">
-                          <Storyboard>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="PointerOver">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarActiveSurfaceHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarActiveStrokeHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarActiveForegroundHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="Pressed">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarActiveSurfacePressed}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarActiveStrokeHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarActiveForegroundHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="0.95" Duration="0:0:0.05"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="0.95" Duration="0:0:0.05"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="Disabled">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarSurfaceDisabled}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="BorderBrush">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarStrokeDisabled}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarForegroundDisabled}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                          </Storyboard>
-                        </VisualState>
-                      </VisualStateGroup>
-                    </VisualStateManager.VisualStateGroups>
-                    <Border x:Name="SurfaceBorder"
-                            Background="{TemplateBinding Background}"
-                            BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="{TemplateBinding CornerRadius}"/>
-                    <ContentPresenter x:Name="ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      ContentTransitions="{TemplateBinding ContentTransitions}"
-                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                      Padding="{TemplateBinding Padding}"
-                                      Foreground="{TemplateBinding Foreground}"/>
-                  </Grid>
-                </ControlTemplate>
-              </Setter.Value>
-            </Setter>
-          </Style>)";
-    xaml += LR"(
+          </Style>
+          <Style x:Key="VPaste.SearchField" TargetType="Grid">
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="CornerRadius" Value="16"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="BackgroundSizing" Value="InnerBorderEdge"/>
+            <Setter Property="Background" Value="{ThemeResource ControlFillColorDefaultBrush}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource CircleElevationBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="3,1,5,1"/>
+          </Style>
+          <Style x:Key="VPaste.SearchFieldPointerOver" TargetType="Grid" BasedOn="{StaticResource VPaste.SearchField}">
+            <Setter Property="Background" Value="{ThemeResource TextControlBackgroundPointerOver}"/>
+          </Style>
+          <Style x:Key="VPaste.SearchFieldFocused" TargetType="Grid" BasedOn="{StaticResource VPaste.SearchField}">
+            <Setter Property="Background" Value="{ThemeResource TextControlBackgroundFocused}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource AccentButtonBackground}"/>
+            <Setter Property="BorderThickness" Value="2"/>
+            <!-- Keep the text and prefix at the same inset as the 1-DIP state. -->
+            <Setter Property="Padding" Value="2,0,4,0"/>
+          </Style>
           <Style x:Key="VPaste.DeveloperGroupSurface" TargetType="Border">
             <Setter Property="Background" Value="{ThemeResource VPaste.DeveloperToolbarSurface}"/>
             <Setter Property="BorderBrush" Value="{ThemeResource VPaste.DeveloperToolbarStroke}"/>
@@ -606,88 +369,14 @@ inline void InstallAppearanceResources() {
             <Setter Property="Height" Value="14"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
           </Style>
-          <Style x:Key="VPaste.DeveloperToolbarButton" TargetType="Button" BasedOn="{StaticResource VPaste.RoundToolbarCommand}">
-            <Setter Property="Width" Value="30"/>
-            <Setter Property="Height" Value="26"/>
-            <Setter Property="CornerRadius" Value="13"/>
-            <Setter Property="BorderThickness" Value="0"/>
-            <Setter Property="Background" Value="Transparent"/>
-            <Setter Property="BorderBrush" Value="Transparent"/>
-            <Setter Property="Foreground" Value="{ThemeResource VPaste.DeveloperToolbarForeground}"/>
-            <Setter Property="Template">
-              <Setter.Value>
-                <ControlTemplate TargetType="Button">
-                  <Grid x:Name="RootGrid" Background="Transparent" RenderTransformOrigin="0.5,0.5">
-                    <Grid.RenderTransform>
-                      <ScaleTransform x:Name="PressScale" ScaleX="1" ScaleY="1"/>
-                    </Grid.RenderTransform>
-                    <VisualStateManager.VisualStateGroups>
-                      <VisualStateGroup x:Name="CommonStates">
-                        <VisualState x:Name="Normal">
-                          <Storyboard>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="PointerOver">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.DeveloperToolbarButtonHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.DeveloperToolbarForegroundHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.08"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.08"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="Pressed">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="SurfaceBorder" Storyboard.TargetProperty="Background">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.DeveloperToolbarButtonPressed}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.DeveloperToolbarForegroundHover}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleX" To="0.96" Duration="0:0:0.05"/>
-                            <DoubleAnimation Storyboard.TargetName="PressScale" Storyboard.TargetProperty="ScaleY" To="0.96" Duration="0:0:0.05"/>
-                          </Storyboard>
-                        </VisualState>
-                        <VisualState x:Name="Disabled">
-                          <Storyboard>
-                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Foreground">
-                              <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource VPaste.ToolbarForegroundDisabled}"/>
-                            </ObjectAnimationUsingKeyFrames>
-                          </Storyboard>
-                        </VisualState>
-                      </VisualStateGroup>
-                    </VisualStateManager.VisualStateGroups>
-                    <Border x:Name="SurfaceBorder"
-                            Background="{TemplateBinding Background}"
-                            BorderBrush="{TemplateBinding BorderBrush}"
-                            BorderThickness="{TemplateBinding BorderThickness}"
-                            CornerRadius="{TemplateBinding CornerRadius}"/>
-                    <ContentPresenter x:Name="ContentPresenter"
-                                      Content="{TemplateBinding Content}"
-                                      ContentTemplate="{TemplateBinding ContentTemplate}"
-                                      ContentTransitions="{TemplateBinding ContentTransitions}"
-                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                      VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                      Padding="{TemplateBinding Padding}"
-                                      Foreground="{TemplateBinding Foreground}"/>
-                  </Grid>
-                </ControlTemplate>
-              </Setter.Value>
-            </Setter>
-          </Style>
           <Style x:Key="VPaste.SelectionBar" TargetType="Border" BasedOn="{StaticResource VPaste.Surface}">
             <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorSecondaryBrush}"/>
             <Setter Property="CornerRadius" Value="10"/>
             <Setter Property="Padding" Value="12,8"/>
           </Style>
           <Style x:Key="VPaste.ClipboardHeader" TargetType="Grid">
-            <Setter Property="Background" Value="{ThemeResource LayerFillColorDefaultBrush}"/>
-            <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
+            <Setter Property="Background" Value="{ThemeResource SystemControlTransparentBrush}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource SystemControlTransparentBrush}"/>
             <Setter Property="BorderThickness" Value="0,0,0,1"/>
           </Style>
         </ResourceDictionary>)";
@@ -699,6 +388,31 @@ inline void ApplyStyle(const winrt::Microsoft::UI::Xaml::FrameworkElement &eleme
                        const wchar_t *key) {
     element.Style(winrt::Microsoft::UI::Xaml::Application::Current().Resources()
         .Lookup(winrt::box_value(key)).as<winrt::Microsoft::UI::Xaml::Style>());
+}
+
+inline void ApplyHeaderButton(const winrt::Microsoft::UI::Xaml::Controls::Button &button,
+                              const wchar_t *styleKey = L"VPaste.HeaderButton") {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    ApplyStyle(button, styleKey);
+    button.Width(HeaderButtonWidth);
+    button.Height(HeaderButtonHeight);
+    button.Padding(UniformThickness(0));
+    button.BorderThickness(UniformThickness(1));
+    button.BackgroundSizing(BackgroundSizing::InnerBorderEdge);
+    button.VerticalAlignment(VerticalAlignment::Center);
+    button.HorizontalContentAlignment(HorizontalAlignment::Center);
+    button.VerticalContentAlignment(VerticalAlignment::Center);
+    button.UseSystemFocusVisuals(true);
+    // Keep the native Disabled foreground and scope transparent chrome to this button.
+    const auto resources = button.Resources();
+    const auto transparent = button.Background();
+    for (auto key : {L"ButtonBackgroundDisabled", L"ButtonBorderBrushDisabled",
+                     L"AccentButtonBackgroundDisabled", L"AccentButtonBorderBrushDisabled"}) {
+        resources.Insert(winrt::box_value(key), transparent);
+    }
+    // FontIcons created by NamedIconButton must inherit the template's state foreground.
+    if (const auto icon = button.Content().try_as<FontIcon>()) icon.ClearValue(FrameworkElement::StyleProperty());
 }
 
 inline winrt::hstring TypeLabel(const winrt::hstring &type, bool english) {

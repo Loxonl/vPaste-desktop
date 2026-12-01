@@ -36,6 +36,16 @@ physical acceptance; it does not authorize further product changes.
 An implemented row is not an unconditional desktop pass. The last column names
 the remaining acceptance boundary. No physical-desktop row was auto-approved.
 
+## 2026-12-01 WinUI acrylic reveal and toolbar search
+
+| Evidence | Acrylic, toolbar and Omnibar (#453) |
+| --- | --- |
+| **S** | Panel and auxiliary acrylic follow native window activation. The cold reveal waits for composition with an 80 ms fallback and cancels superseded shows. The transparent header keeps the tab underline and direct 14 DIP history cards. Toolbar commands and the search capsule use themed WinUI brushes. |
+| **U** | The rebased Windows checkout passed 963 frontend tests and 108 focused WinUI Rust tests. Full local Rust testing passed 569 tests. Seven clipboard station fixtures received Windows error 5 before their assertions, and six tests were ignored. The required Windows CI job runs the full suite. |
+| **X** | Nine loaded XAML probes passed, including acrylic and first-frame cancellation, toolbar states, search focus and its narrow layout, tray and reader, direct queue exit and removal undo, and overall shell behavior. |
+| **A** | The rebased Debug App ran with isolated synthetic profiles in light and dark themes. UI Automation opened search and verified that the leading accent button preserves the editor's logical focus. |
+| **M** | The maintainer accepted the fourth preview's visual behavior on a physical Windows desktop. Physical high contrast, IME candidate positioning, mixed DPI, and foreground delivery into external apps remain separate checks. |
+
 ## 2026-11-23 Windows native search S01–S08
 
 Base `a453767`. Native checks use a Debug x64 panel on a separate Windows desktop with synthetic rows and a recording bridge. The search probe runs through the shell parity export with `VPASTE_WINUI_SEARCH_CHECK=1`.

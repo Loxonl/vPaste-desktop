@@ -28,7 +28,7 @@ winrt::Windows::Foundation::IAsyncAction CaptureNativeView(
     winrt::Windows::Storage::StorageFolder folder, winrt::hstring name);
 #endif
 #include <winrt/Microsoft.UI.Content.h>
-#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
+#include "WinUiBackdrop.h"
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -114,6 +114,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     bool const editorWindow;
     HWND window = nullptr, handoffWindow = nullptr;
     Hosting::DesktopWindowXamlSource source{nullptr};
+    winrt::com_ptr<ActiveAcrylicBackdrop> acrylicBackdrop;
     Grid root{nullptr}, body{nullptr};
     ContentControl contentFocus{nullptr};
     FrameworkElement pending{nullptr}, displayed{nullptr}, outgoing{nullptr};
@@ -163,7 +164,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         StopMovement();
         if (loadTimeout) loadTimeout.Stop();
         if (!editorWindow) publishedWindow.store(nullptr, std::memory_order_release);
-        if (source) { source.Content(nullptr); source.Close(); }
+        if (source) { source.SystemBackdrop(nullptr); source.Content(nullptr); source.Close(); }
         if (window) { SetWindowLongPtrW(window, GWLP_USERDATA, 0); DestroyWindow(window); }
     }
 
@@ -246,6 +247,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 else if (!self->editorWindow) self->Send(L"nativeReaderClose");
                 return 0;
             case WM_ACTIVATE:
+                if (self->acrylicBackdrop) self->acrylicBackdrop->OnWindowActivation(wparam);
                 if (LOWORD(wparam) == WA_INACTIVE) self->EndCaptionDrag();
                 if (self->editorWindow && self->committed && !self->retired)
                     self->Send(LOWORD(wparam) == WA_INACTIVE ? L"nativeEditorFocusOut" : L"nativeEditorFocusIn");
@@ -406,15 +408,9 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         // equivalent DWM material in the browser host, one per surface.
         DWORD systemBackdrop{};
         const bool material = !HighContrastEnabled() &&
-            SUCCEEDED(DwmGetWindowAttribute(window, ReaderBackdropAttribute, &systemBackdrop, sizeof(systemBackdrop))) &&
-            winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController::IsSupported();
-        if (material && !source.SystemBackdrop()) {
-            try { source.SystemBackdrop(DesktopAcrylicBackdrop{}); }
-            catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
-        } else if (!material && source.SystemBackdrop()) {
-            source.SystemBackdrop(nullptr);
-        }
-        if (source.SystemBackdrop()) root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
+            SUCCEEDED(DwmGetWindowAttribute(window, ReaderBackdropAttribute, &systemBackdrop, sizeof(systemBackdrop)));
+        if (ConfigureIslandAcrylic(source, window, material, acrylicBackdrop))
+            root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
         else root.ClearValue(Controls::Panel::BackgroundProperty());
         const auto title = editorWindow ? Text(L"编辑文本", L"Edit text")
             : form ? Text(L"查看图片文字", L"View image text") : Text(L"预览", L"Preview");
@@ -427,6 +423,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         // The window owns the material. A form's fields and groups provide
         // their own boundaries; only a reader without fields needs a surface.
         const bool isForm = editorWindow || form.has_value();
+        ApplyStyle(captionBar, isForm ? L"VPaste.AuxiliaryCaption" : L"VPaste.ReaderCaption");
         body.Margin(isForm ? Thickness{AuxiliaryInset, FormHeadingInset, AuxiliaryInset, AuxiliaryInset}
             : UniformThickness(AuxiliaryGap));
         if (isForm) body.Style(nullptr);
@@ -1334,7 +1331,8 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         events.size() == count ? S_OK : E_FAIL);
     stage = 1181;
     const auto caption = state->root.Children().GetAt(0).try_as<Grid>();
-    winrt::check_hresult(caption && caption.BorderThickness().Bottom == 1 && caption.BorderBrush() ? S_OK : E_FAIL);
+    winrt::check_hresult(caption && caption.BorderThickness().Bottom == 1 &&
+        caption.BorderBrush().as<SolidColorBrush>().Color().A == 0 ? S_OK : E_FAIL);
     stage = 11811;
     state->root.UpdateLayout();
     const auto textScroll = state->displayed.as<Grid>().Children().GetAt(0).as<ScrollViewer>();
@@ -1403,7 +1401,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     const bool supported = SUCCEEDED(DwmGetWindowAttribute(handle, ReaderBackdropAttribute, &systemBackdrop, sizeof(systemBackdrop))) &&
         winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController::IsSupported();
     winrt::check_hresult(systemBackdrop == 0 && (supported && !contrast
-            ? dark.A == 0 && light.A == 0 && state->source.SystemBackdrop().try_as<DesktopAcrylicBackdrop>()
+            ? dark.A == 0 && light.A == 0 && state->source.SystemBackdrop()
             : dark.A == 255 && light.A == 255 && (contrast || dark.R < light.R)) ? S_OK : E_FAIL);
     if (state->systemCorners) {
         RECT frame{}; POINT origin{};
@@ -1411,7 +1409,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         winrt::check_hresult(origin.x == frame.left + 1 && origin.y == frame.top + 1 ? S_OK : E_FAIL);
     }
     winrt::check_hresult(state->body.Background() && state->body.BorderThickness() == UniformThickness(1) &&
-        state->body.CornerRadius() == UniformRadius(12) && state->root.Padding() == UniformThickness(0) ? S_OK : E_FAIL);
+        state->body.CornerRadius() == UniformRadius(8) && state->root.Padding() == UniformThickness(0) ? S_OK : E_FAIL);
     state->target = {120, 110, 720, 510}; state->durationMs = 240;
     state->MoveToTarget(false);
     RECT actual{}; winrt::check_bool(GetWindowRect(handle, &actual));

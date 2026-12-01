@@ -76,6 +76,7 @@ winrt::Windows::Foundation::IAsyncAction NextNativeFrame() {
 #include "WinUiFilterEditor.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiAppearance.h"
+#include "WinUiBackdrop.h"
 #include "WinUiMenuFocus.h"
 #include "WinUiRichContent.h"
 #include "WinUiDrag.h"
@@ -176,6 +177,7 @@ constexpr UINT kSyncHistoryViewport = WM_APP + 17;
 constexpr UINT kGetLayout = WM_APP + 18;
 constexpr UINT kSetPreviewLayout = WM_APP + 19;
 constexpr UINT kSetSizePreview = WM_APP + 20;
+constexpr UINT kDockRevealReady = WM_APP + 21;
 
 struct PanelLayout {
     std::int32_t x, y, width, height;
@@ -255,13 +257,21 @@ struct Panel {
     winrt::Microsoft::UI::Xaml::Hosting::WindowsXamlManager xamlManager{nullptr};
     winrt::Microsoft::UI::Xaml::Hosting::DesktopWindowXamlSource xamlSource{nullptr};
     winrt::Microsoft::UI::Xaml::Media::SolidColorBrush windowCanvas{nullptr};
-    bool hasSystemBackdrop = false;
+    winrt::com_ptr<vpaste::winui::ActiveAcrylicBackdrop> acrylicBackdrop;
+    UINT_PTR dockRevealTimer = 0;
+    winrt::Microsoft::UI::Xaml::Media::CompositionTarget::Rendered_revoker dockRendered;
+    std::uint64_t dockRevealGeneration = 0;
+    bool dockFramePresented = false;
+    bool dockRevealAnimate = false;
+    bool refreshHistoryOnReveal = false, refreshTagsOnReveal = false;
     winrt::Microsoft::UI::Xaml::Controls::TextBox search{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Grid searchField{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::TextBox::TextChanging_revoker searchChanging;
     winrt::Microsoft::UI::Xaml::Controls::TextBox::TextCompositionStarted_revoker searchCompositionStarted;
     winrt::Microsoft::UI::Xaml::Controls::TextBox::TextCompositionEnded_revoker searchCompositionEnded;
     winrt::Microsoft::UI::Xaml::Controls::Button searchButton{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Button searchLead{nullptr};
+    bool searchPointerOver = false;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel commands{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::SelectorBar filter{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer filterScroll{nullptr};
@@ -370,7 +380,7 @@ void LogWinUiError(
             static_cast<unsigned>(code),
             PanelVisible() ? 1 : 0,
             g_panel.tagManagerViewActive ? 1 : 0,
-            g_panel.hasSystemBackdrop ? 1 : 0,
+            g_panel.acrylicBackdrop ? 1 : 0,
             static_cast<unsigned long long>(snapshot.suspendCount),
             static_cast<unsigned long long>(snapshot.resumeCount),
             snapshot.pendingFirstShow ? 1 : 0,
@@ -395,7 +405,7 @@ void LogPowerResumeFirstShow(vpaste::winui::PowerResumeContext const &context, b
             context.userResume ? "user" : "automatic",
             freshShow ? 1 : 0,
             g_panel.tagManagerViewActive ? 1 : 0,
-            g_panel.hasSystemBackdrop ? 1 : 0);
+            g_panel.acrylicBackdrop ? 1 : 0);
         if (len > 0) {
             LogWinUiDiagnostic("power_resume_first_show", std::string_view(buffer, static_cast<std::size_t>(len)));
         }
@@ -835,7 +845,7 @@ void ApplyWindowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
     const bool dark = IsDarkTheme();
     g_panel.windowCanvas.Color(contrast
         ? winrt::Windows::UI::ViewManagement::UISettings().GetColorValue(winrt::Windows::UI::ViewManagement::UIColorType::Background)
-        : g_panel.hasSystemBackdrop
+        : g_panel.acrylicBackdrop
         ? winrt::Windows::UI::Color{0, 0, 0, 0}
         : dark ? Rgb(23, 27, 34) : Rgb(246, 247, 249));
     if (g_panel.window) {
@@ -848,22 +858,10 @@ void ApplyWindowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
 }
 
 bool ConfigureAcrylicBackdrop(bool enabled) {
-    using winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController;
-    using winrt::Microsoft::UI::Xaml::Media::DesktopAcrylicBackdrop;
-    g_panel.xamlSource.SystemBackdrop(nullptr);
-    g_panel.hasSystemBackdrop = false;
-    if (enabled && DesktopAcrylicController::IsSupported()) {
-        try {
-            // The SDK owns activation, transparency, battery and contrast policy.
-            g_panel.xamlSource.SystemBackdrop(DesktopAcrylicBackdrop{});
-            g_panel.hasSystemBackdrop = true;
-        } catch (const winrt::hresult_error &error) {
-            OutputDebugStringW(L"vPaste: Acrylic initialization failed; using an opaque canvas. ");
-            OutputDebugStringW(error.message().c_str());
-        }
-    }
+    const bool material = vpaste::winui::ConfigureIslandAcrylic(
+        g_panel.xamlSource, g_panel.window, enabled, g_panel.acrylicBackdrop);
     ApplyWindowTheme();
-    return g_panel.hasSystemBackdrop;
+    return material;
 }
 
 void SetFormatBadge(winrt::Microsoft::UI::Xaml::Controls::Border const &frame, bool visible) {
@@ -944,14 +942,6 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
     ApplyWindowTheme(contrast);
     SyncTabIndicator();
     vpaste::winui::ApplyElevation(g_panel.header, vpaste::winui::HeaderElevation, contrast, g_panel.shadowReceiver);
-    for (const auto &button : {g_panel.searchButton, g_panel.addTag})
-        vpaste::winui::ApplyElevation(button, vpaste::winui::ControlElevation, contrast, g_panel.shadowReceiver);
-    for (const auto &command : {g_panel.undoDelete, g_panel.queueOpen, g_panel.settings})
-        vpaste::winui::ApplyElevation(command, vpaste::winui::ControlElevation, contrast, g_panel.shadowReceiver);
-    if (g_panel.appActions) {
-        vpaste::winui::ApplyElevation(g_panel.appActions->ToolsButton(), vpaste::winui::ControlElevation, contrast, g_panel.shadowReceiver);
-        vpaste::winui::ApplyElevation(g_panel.appActions->UpdateButton(), vpaste::winui::ControlElevation, contrast, g_panel.shadowReceiver);
-    }
     vpaste::winui::ApplyElevation(g_panel.selectionBar, vpaste::winui::HoveredCardElevation, contrast, g_panel.shadowReceiver);
     if (g_panel.deletionDialog) g_panel.deletionDialog.RequestedTheme(EffectivePanelTheme(g_panel.root.RequestedTheme()));
     if (g_panel.history) g_panel.history.Background(nullptr);
@@ -2648,6 +2638,24 @@ vpaste::winui::InputArea MainInputArea(winrt::Windows::Foundation::IInspectable 
     return vpaste::winui::InputArea::Other;
 }
 
+bool IsSearchFocus(winrt::Windows::Foundation::IInspectable const &focused) {
+    return (g_panel.searchLead && focused == g_panel.searchLead) ||
+        MainInputArea(focused) == vpaste::winui::InputArea::Search;
+}
+
+void UpdateSearchSurface(bool focused) {
+    if (!g_panel.searchField) return;
+    vpaste::winui::ApplyStyle(g_panel.searchField, focused ? L"VPaste.SearchFieldFocused"
+        : g_panel.searchPointerOver ? L"VPaste.SearchFieldPointerOver" : L"VPaste.SearchField");
+}
+
+void SetSearchPointerOver(bool over) {
+    g_panel.searchPointerOver = over;
+    if (!g_panel.searchField || g_panel.searchField.Visibility() != winrt::Microsoft::UI::Xaml::Visibility::Visible) return;
+    const auto focused = winrt::Microsoft::UI::Xaml::Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot());
+    if (!IsSearchFocus(focused)) UpdateSearchSurface(false);
+}
+
 bool NativeControlOwnsKeys(winrt::Windows::Foundation::IInspectable const &source) {
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     auto element = source.try_as<winrt::Microsoft::UI::Xaml::DependencyObject>();
@@ -2735,7 +2743,7 @@ void UpdateQueueSelectionControls() {
         ? winrt::Microsoft::UI::Xaml::Visibility::Visible
         : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
     if (g_panel.queueOpen) {
-        const auto targetStyleKey = g_queueViewActive ? L"VPaste.ActiveToolbarCommand" : L"VPaste.RoundToolbarCommand";
+        const auto targetStyleKey = g_queueViewActive ? L"AccentButtonStyle" : L"VPaste.HeaderButton";
         vpaste::winui::NameIconButton(g_panel.queueOpen, g_queueViewActive
             ? Text(L"退出粘贴队列", L"Exit Paste Queue") : Text(L"粘贴队列", L"Paste Queue"));
         const auto expected = winrt::Microsoft::UI::Xaml::Application::Current().Resources()
@@ -4562,9 +4570,110 @@ void RemoveTutorial() {
     }
 }
 
+void ApplyDockVisibility(bool visible, bool entering, bool animate) {
+    try { g_panel.dockMotion->SetVisible(visible, animate && !g_panel.tagManagerViewActive); }
+    catch (winrt::hresult_error const &error) {
+        std::fprintf(stderr, "WinUI visibility failed: 0x%08X\n", static_cast<unsigned>(error.code()));
+        LogWinUiError("dock_motion_set_visible", error.code(), winrt::to_string(error.message()));
+        ShowWindow(g_panel.window, visible ? SW_SHOW : SW_HIDE);
+    }
+    if (visible) {
+        const bool activated = vpaste::winui::ActivateWindowFromBackground(g_panel.window);
+        if (!activated && g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(false);
+        if (g_panel.onboarding) g_panel.onboarding->Shown();
+        if (entering && !g_panel.tagManagerViewActive)
+            ShowAltHints((GetAsyncKeyState(VK_MENU) & 0x8000) != 0 &&
+                ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) == 0);
+        if (entering && !g_panel.onboarding) ScheduleHistoryFocus();
+        if (entering && g_refreshLinksOnShow) {
+            g_refreshLinksOnShow = false;
+            // 若在隐藏态重新开启链接自动预览，面板再次可见时对仍无缩略图的已加载链接补刷一次，触发后台解析。
+            if (g_behavior.linkAutoPreview && g_request != nullptr) {
+                for (std::size_t index = 0; index < g_panel.rows.size() && index < g_hashes.size(); ++index) {
+                    auto &row = g_panel.rows[index];
+                    const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) ||
+                        row.cardRequestId != 0;
+                    if (row.itemType == L"Link" && requested && !row.image.Source() &&
+                        row.detailState != CardDetailState::Loading) {
+                        RequestCardDetails(g_hashes[index], true, true);
+                    }
+                }
+            }
+        }
+        UpdateCardPreviewMotion();
+    }
+}
+
+void CancelDockReveal() {
+    g_panel.dockRendered.revoke();
+    if (const auto timer = std::exchange(g_panel.dockRevealTimer, 0)) KillTimer(g_panel.window, timer);
+    g_panel.refreshHistoryOnReveal = false;
+    g_panel.refreshTagsOnReveal = false;
+}
+
+void FinishDockReveal(std::uint64_t generation, [[maybe_unused]] bool rendered) noexcept {
+    if (!g_panel.dockRevealTimer || g_panel.dockRevealGeneration != generation) return;
+    const bool refreshHistory = g_panel.refreshHistoryOnReveal;
+    const bool refreshTags = g_panel.refreshTagsOnReveal;
+    try {
+        CancelDockReveal();
+        g_panel.dockFramePresented = true;
+#ifdef _DEBUG
+        std::fprintf(stderr, "WinUI first dock frame: rendered=%d\n", rendered);
+#endif
+        ApplyDockVisibility(true, true, g_panel.dockRevealAnimate);
+    } catch (...) {
+        LogWinUiError("dock_first_frame_reveal", winrt::to_hresult());
+        ShowWindow(g_panel.window, SW_SHOW);
+    }
+    if (refreshHistory) PostMessageW(g_panel.window, kRefreshHistory, 0, 0);
+    if (refreshTags) PostMessageW(g_panel.window, kRefreshTags, 0, 0);
+}
+
+constexpr std::chrono::milliseconds kDockRevealTimeout{80};
+
+bool PrepareDockReveal(bool animate) {
+    using winrt::Microsoft::UI::Xaml::Media::CompositionTarget;
+    using winrt::Windows::Foundation::AsyncStatus;
+    if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(true);
+    try {
+        const auto compositor = CompositionTarget::GetCompositorForCurrentThread();
+        if (!compositor) return false;
+        const auto commit = compositor.RequestCommitAsync();
+        // Established windows already retain a rendered frame. Commit updated
+        // state without adding a render wait to the usual show/reversal path.
+        if (g_panel.dockFramePresented || IsWindowVisible(g_panel.window) || g_sizePreviewActive) return false;
+        const auto generation = ++g_panel.dockRevealGeneration;
+        const auto window = g_panel.window;
+        g_panel.dockRendered = CompositionTarget::Rendered(winrt::auto_revoke,
+            [commit, window, generation](auto const &, auto const &) noexcept {
+                try {
+                    const auto content = g_panel.xamlSource.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>();
+                    if (commit.Status() == AsyncStatus::Completed && content && content.IsLoaded()) {
+                        // Leave the render callback before mapping/activating the HWND.
+                        PostMessageW(window, kDockRevealReady, generation, 0);
+                    }
+                } catch (...) { LogWinUiError("dock_first_frame_render", winrt::to_hresult()); }
+            });
+        g_panel.dockRevealAnimate = animate;
+        g_panel.dockRevealTimer = SetTimer(window, generation, static_cast<UINT>(kDockRevealTimeout.count()), nullptr);
+        winrt::check_bool(g_panel.dockRevealTimer != 0);
+        return true;
+    } catch (...) {
+        CancelDockReveal();
+        LogWinUiError("dock_first_frame_prepare", winrt::to_hresult());
+        return false;
+    }
+}
+
 void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
     // 将整个可见性切换路径纳入 try/catch，避免 noexcept 函数内任意 WinRT 异常触发 std::terminate()。
     try {
+        if (g_panel.dockRevealTimer) {
+            if (visible) return;
+            CancelDockReveal();
+            if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(false);
+        }
         if (!visible) {
             CancelHistoryRemovalMotion();
             UpdateCardPreviewMotion(false);
@@ -4609,35 +4718,11 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
             }
             if (entering && freshShow && !g_panel.tagManagerViewActive && !g_panel.onboarding) PrepareMainShow();
             if (entering) g_panel.root.UpdateLayout();
-            try { g_panel.dockMotion->SetVisible(visible, animate && !g_panel.tagManagerViewActive); }
-            catch (winrt::hresult_error const &error) {
-                std::fprintf(stderr, "WinUI visibility failed: 0x%08X\n", static_cast<unsigned>(error.code()));
-                LogWinUiError("dock_motion_set_visible", error.code(), winrt::to_string(error.message()));
-                ShowWindow(g_panel.window, visible ? SW_SHOW : SW_HIDE);
-            }
-            if (visible) {
-                (void)vpaste::winui::ActivateWindowFromBackground(g_panel.window);
-                if (g_panel.onboarding) g_panel.onboarding->Shown();
-                if (entering && !g_panel.tagManagerViewActive)
-                    ShowAltHints((GetAsyncKeyState(VK_MENU) & 0x8000) != 0 &&
-                        ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) == 0);
-                if (entering && !g_panel.onboarding) ScheduleHistoryFocus();
-                if (entering && g_refreshLinksOnShow) {
-                    g_refreshLinksOnShow = false;
-                    // 若在隐藏态重新开启链接自动预览，面板再次可见时对仍无缩略图的已加载链接补刷一次，触发后台解析。
-                    if (g_behavior.linkAutoPreview && g_request != nullptr) {
-                        for (std::size_t index = 0; index < g_panel.rows.size() && index < g_hashes.size(); ++index) {
-                            auto &row = g_panel.rows[index];
-                            const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) ||
-                                row.cardRequestId != 0;
-                            if (row.itemType == L"Link" && requested && !row.image.Source() &&
-                                row.detailState != CardDetailState::Loading) {
-                                RequestCardDetails(g_hashes[index], true, true);
-                            }
-                        }
-                    }
-                }
-                UpdateCardPreviewMotion();
+            // Publish logical visibility immediately, as during the dock slide.
+            // The cold render callback owns only physical reveal and activation.
+            if (!entering || !PrepareDockReveal(animate)) {
+                if (visible) g_panel.dockFramePresented = true;
+                ApplyDockVisibility(visible, entering, animate);
             }
         }
     } catch (winrt::hresult_error const &error) {
@@ -4664,6 +4749,8 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
 int32_t SetSizePreviewWindow(bool visible, bool restoreVisible) noexcept {
     if (!g_panel.window || !g_panel.root || !IsWindow(g_panel.window)) return E_UNEXPECTED;
     try {
+        // Apply the accepted show before the size preview takes HWND ownership.
+        FinishDockReveal(g_panel.dockRevealGeneration, false);
         if (visible) {
             if (!g_sizePreviewActive) {
                 g_sizePreviewRestoreHitTestVisible = g_panel.root.IsHitTestVisible();
@@ -4850,6 +4937,15 @@ void ApplyActiveLayout() {
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) try {
     switch (message) {
+    case kDockRevealReady:
+        FinishDockReveal(wparam, true);
+        return 0;
+    case WM_TIMER:
+        if (g_panel.dockRevealTimer && wparam == g_panel.dockRevealTimer) {
+            FinishDockReveal(wparam, false);
+            return 0;
+        }
+        return DefWindowProcW(window, message, wparam, lparam);
     case vpaste::winui::DockFrameMessage:
         if (g_panel.dockMotion) g_panel.dockMotion->Frame();
         return 0;
@@ -4906,7 +5002,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return S_OK;
     case kToggleWindow:
         try {
-            const bool show = !g_panel.dockMotion->Visible() || IsIconic(window);
+            const bool show = (!g_panel.dockMotion->Visible() && !g_panel.dockRevealTimer) || IsIconic(window);
             if (!show && g_panel.reader && g_panel.reader->HasOcrDraft()) {
                 g_searchSubmitRequestId = 0;
                 g_panel.reader->CloseOcrDraft([] { SetVisible(false); });
@@ -4916,6 +5012,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             return winrt::to_hresult();
         }
     case kStopWindow:
+        CancelDockReveal();
         HideLoadingIndicator();
         if (g_panel.dockMotion) g_panel.dockMotion->Suspend();
         g_panel.tabIndicator.reset();
@@ -4934,12 +5031,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return 0;
     }
     case kRefreshHistory:
-        RequestHistory(true);
+        // Keep the first-page work after physical show, as on a warm summon.
+        if (g_panel.dockRevealTimer) g_panel.refreshHistoryOnReveal = true;
+        else RequestHistory(true);
         return 0;
     case kSyncHistoryViewport:
         SyncHistoryViewport(); return S_OK;
     case kRefreshTags:
-        RefreshTags();
+        if (g_panel.dockRevealTimer) g_panel.refreshTagsOnReveal = true;
+        else RefreshTags();
         return 0;
     case kSetQueueView:
         try { SetQueueViewActive(wparam != 0); return S_OK; }
@@ -4959,8 +5059,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             // Only an explicit keyboard handoff may take that focus away.
             if (!wparam && island && (focusedWindow == island || IsChild(island, focusedWindow))) {
                 const auto focused = winrt::Microsoft::UI::Xaml::Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot());
-                if (MainInputArea(focused) == vpaste::winui::InputArea::Search)
-                    return S_OK;
+                if (IsSearchFocus(focused)) return S_OK;
             }
             if (GetForegroundWindow() != window) (void)vpaste::winui::ActivateWindowFromBackground(window);
             SetFocus(island);
@@ -5059,6 +5158,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         if (!g_panel.tagManagerViewActive) return HTCLIENT;
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_ACTIVATE:
+        if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->OnWindowActivation(wparam);
         if (LOWORD(wparam) == WA_INACTIVE) {
             g_searchSubmitRequestId = 0;
             if (g_panel.hoverPreview) g_panel.hoverPreview->Leave();
@@ -5079,6 +5179,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             g_panel.searchButton, Text(L"搜索", L"Search"));
         winrt::Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(g_panel.searchButton,
             winrt::box_value(Text(L"搜索 (Ctrl+F)", L"Search (Ctrl+F)")));
+        vpaste::winui::NameIconButton(g_panel.searchLead, Text(L"聚焦搜索框", L"Focus search field"));
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
             g_panel.search, Text(L"搜索剪贴板历史", L"Search clipboard history"));
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
@@ -5217,6 +5318,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         SetVisible(false);
         return 0;
     case WM_DESTROY:
+        CancelDockReveal();
         {
             std::lock_guard lock(g_stateMutex);
             if (window == g_panel.window) {
@@ -5290,7 +5392,7 @@ HRESULT CreatePanel() noexcept {
                         static_cast<unsigned>(args.Exception().value),
                         PanelVisible() ? 1 : 0,
                         g_panel.tagManagerViewActive ? 1 : 0,
-                        g_panel.hasSystemBackdrop ? 1 : 0,
+                        g_panel.acrylicBackdrop ? 1 : 0,
                         snapshot.suspended ? 1 : 0,
                         static_cast<unsigned long long>(snapshot.suspendCount),
                         static_cast<unsigned long long>(snapshot.resumeCount),
@@ -5416,27 +5518,50 @@ HRESULT CreatePanel() noexcept {
         g_panel.commands.HorizontalAlignment(HorizontalAlignment::Right);
         g_panel.commands.VerticalAlignment(VerticalAlignment::Center);
         Grid::SetColumn(g_panel.commands, 2);
-        Grid searchGroup;
-        searchGroup.VerticalAlignment(VerticalAlignment::Center);
-        g_panel.searchButton = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Find}, Text(L"搜索", L"Search"));
-        vpaste::winui::ApplyStyle(g_panel.searchButton, L"VPaste.RoundToolbarButton");
-        g_panel.searchButton.Width(28);
-        g_panel.searchButton.Height(28);
+        const auto searchGroup = Markup::XamlReader::Load(LR"(
+          <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" VerticalAlignment="Center">
+            <Button x:Name="SearchTrigger" Style="{StaticResource VPaste.SearchTrigger}"/>
+            <Grid x:Name="SearchField" Style="{StaticResource VPaste.SearchField}" Width="276" Visibility="Collapsed">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <Button x:Name="SearchLead" Style="{StaticResource AccentButtonStyle}"
+                      Width="28" Height="24" CornerRadius="12" Padding="0"
+                      VerticalAlignment="Center" HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                      IsTabStop="False" AllowFocusOnInteraction="False"/>
+              <TextBox x:Name="SearchEditor" Grid.Column="1" FontSize="13" MinHeight="0" Padding="6,5,0,5"
+                       CornerRadius="12" BorderThickness="0" UseSystemFocusVisuals="False" Visibility="Collapsed"
+                       Background="{ThemeResource SystemControlTransparentBrush}"
+                       BorderBrush="{ThemeResource SystemControlTransparentBrush}">
+                <TextBox.Resources>
+                  <StaticResource x:Key="TextControlBackgroundPointerOver" ResourceKey="SystemControlTransparentBrush"/>
+                  <StaticResource x:Key="TextControlBackgroundFocused" ResourceKey="SystemControlTransparentBrush"/>
+                  <StaticResource x:Key="TextControlBackgroundDisabled" ResourceKey="SystemControlTransparentBrush"/>
+                  <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="SystemControlTransparentBrush"/>
+                  <StaticResource x:Key="TextControlBorderBrushFocused" ResourceKey="SystemControlTransparentBrush"/>
+                  <StaticResource x:Key="TextControlBorderBrushDisabled" ResourceKey="SystemControlTransparentBrush"/>
+                  <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                </TextBox.Resources>
+              </TextBox>
+            </Grid>
+          </Grid>)").as<Grid>();
+        g_panel.searchButton = searchGroup.FindName(L"SearchTrigger").as<Button>();
+        g_panel.searchLead = searchGroup.FindName(L"SearchLead").as<Button>();
+        g_panel.searchField = searchGroup.FindName(L"SearchField").as<Grid>();
+        g_panel.search = searchGroup.FindName(L"SearchEditor").as<TextBox>();
+        for (const auto &button : {g_panel.searchButton, g_panel.searchLead}) {
+            const auto icon = vpaste::winui::CompactSymbol(Symbol::Find);
+            icon.ClearValue(FrameworkElement::StyleProperty());
+            button.Content(icon);
+        }
         Automation::AutomationProperties::SetName(g_panel.searchButton, Text(L"搜索", L"Search"));
         ToolTipService::SetToolTip(g_panel.searchButton, winrt::box_value(Text(L"搜索 (Ctrl+F)", L"Search (Ctrl+F)")));
-        g_panel.searchButton.Click([](auto const &, auto const &) {
-            ShowSearch();
-        });
-        searchGroup.Children().Append(g_panel.searchButton);
-        g_panel.search = TextBox();
-        g_panel.searchField = Grid();
-        g_panel.searchField.VerticalAlignment(VerticalAlignment::Center);
-        g_panel.searchField.Visibility(Visibility::Collapsed);
-        g_panel.searchField.Width(276);
-        g_panel.search.FontSize(13);
+        g_panel.searchButton.Click([](auto const &, auto const &) { ShowSearch(); });
+        vpaste::winui::NameIconButton(g_panel.searchLead, Text(L"聚焦搜索框", L"Focus search field"));
+        g_panel.searchLead.Click([](auto const &, auto const &) { g_panel.search.Focus(FocusState::Programmatic); });
         g_panel.search.PlaceholderText(Text(L"搜索剪贴板历史", L"Search clipboard history"));
-        g_panel.search.MinHeight(32);
-        g_panel.search.Visibility(Visibility::Collapsed);
         g_panel.search.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(),
             [](auto const &sender, auto const &) {
                 if (sender != g_panel.search) return;
@@ -5445,23 +5570,26 @@ HRESULT CreatePanel() noexcept {
                 g_panel.searchButton.Visibility(visibility == Visibility::Visible
                     ? Visibility::Collapsed : Visibility::Visible);
                 if (visibility == Visibility::Collapsed) {
+                    g_panel.searchPointerOver = false;
+                    UpdateSearchSurface(false);
                     g_searchSubmitRequestId = 0;
                     g_searchComposing = false;
                     vpaste::winui::ResetFeedbackOpacity(g_panel.search);
                     if (PanelVisible()) vpaste::winui::FadeFeedback(g_panel.searchButton);
                 }
             });
-        g_panel.search.VerticalAlignment(VerticalAlignment::Center);
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
             g_panel.search, Text(L"搜索剪贴板历史", L"Search clipboard history"));
-        g_panel.searchField.Children().Append(g_panel.search);
-        searchGroup.Children().Append(g_panel.searchField);
         header.Children().Append(searchGroup);
         root.SizeChanged([](auto const &, auto const &) { UpdateSearchWidth(); });
-        g_panel.search.LostFocus([](auto const &, auto const &) {
+        g_panel.searchField.PointerEntered([](auto const &, auto const &) { SetSearchPointerOver(true); });
+        g_panel.searchField.PointerExited([](auto const &, auto const &) { SetSearchPointerOver(false); });
+        g_panel.searchField.GotFocus([](auto const &, auto const &) { UpdateSearchSurface(true); });
+        g_panel.searchField.LostFocus([](auto const &, auto const &) {
             if (!g_panel.root || !g_panel.search || !g_panel.search.IsLoaded()) return;
             const auto focused = Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot());
-            if (MainInputArea(focused) != vpaste::winui::InputArea::Search) {
+            if (!IsSearchFocus(focused)) {
+                UpdateSearchSurface(false);
                 g_searchSubmitRequestId = 0;
                 if (SearchText().empty()) g_panel.search.Visibility(Visibility::Collapsed);
             }
@@ -5584,10 +5712,7 @@ HRESULT CreatePanel() noexcept {
         });
         g_panel.filterStrip.Children().Append(g_panel.customTabs);
         g_panel.addTag = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Add}, Text(L"添加标签", L"Add tab"));
-        g_panel.addTag.Width(36);
-        g_panel.addTag.Height(kHeaderHeight);
-        g_panel.addTag.Content().as<FontIcon>().FontSize(18);
-        g_panel.addTag.VerticalAlignment(VerticalAlignment::Center);
+        vpaste::winui::ApplyHeaderButton(g_panel.addTag);
         MenuFlyout addMenu;
         addMenu.Opened([](auto const &, auto const &) { g_searchSubmitRequestId = 0; CancelHoverPreview(); });
         addMenu.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
@@ -5979,11 +6104,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.commands.Children().Append(g_panel.settings);
         g_panel.commands.Children().Append(g_panel.appActions->UpdateButton());
         for (const auto &action : {g_panel.undoDelete, g_panel.queueOpen, g_panel.settings}) {
-            vpaste::winui::ApplyStyle(action, L"VPaste.RoundToolbarCommand");
-            // NamedIconButton also serves 32-DIP card actions. Let this
-            // header's 28-DIP style own the actual hit target.
-            action.ClearValue(FrameworkElement::WidthProperty());
-            action.ClearValue(FrameworkElement::HeightProperty());
+            vpaste::winui::ApplyHeaderButton(action);
         }
         g_panel.more = Button();
         g_panel.more.Content(winrt::box_value(Text(L"加载更多", L"Load more")));
@@ -6240,6 +6361,8 @@ void RunUiThread() noexcept {
     g_panel.searchCompositionStarted.revoke(); g_panel.searchCompositionEnded.revoke();
     g_panel.search = nullptr;
     g_panel.searchField = nullptr;
+    g_panel.searchLead = nullptr;
+    g_panel.searchPointerOver = false;
     g_searchText = L"";
     g_searchComposing = false;
     g_panel.searchButton = nullptr;
@@ -6290,7 +6413,8 @@ void RunUiThread() noexcept {
             winrt::box_value(vpaste::winui::WindowCanvasResource));
         g_panel.windowCanvas = nullptr;
     }
-    g_panel.hasSystemBackdrop = false;
+    g_panel.acrylicBackdrop = nullptr;
+    g_panel.dockFramePresented = false;
     g_hashes.clear();
     g_favorites.clear();
     g_queueSelectionAddRequest = 0;
@@ -6563,6 +6687,17 @@ extern "C" __declspec(dllexport) void vpaste_winui_shutdown() noexcept {
 }
 
 #ifdef _DEBUG
+winrt::Windows::Foundation::IAsyncAction AwaitDockRevealForTest() {
+    if (!g_panel.dockRevealTimer) co_return;
+    const winrt::apartment_context ui;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (g_panel.dockRevealTimer && std::chrono::steady_clock::now() < deadline) {
+        co_await winrt::resume_after(std::chrono::milliseconds(16));
+        co_await ui;
+    }
+    winrt::check_hresult(g_panel.dockRevealTimer ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : S_OK);
+}
+
 // Optional local render artifacts use synthetic content only. RenderTargetBitmap
 // captures XAML, not the desktop compositor's Acrylic or the native frame/shadow.
 bool OwnsNativePointer(winrt::Microsoft::UI::Xaml::FrameworkElement const &target, bool edges = false,
@@ -6707,6 +6842,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
     std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion, std::string fileFixtures) {
         std::uint32_t currentStage = 1;
         try {
+            co_await AwaitDockRevealForTest();
             ApplyResponse(R"({"id":100,"op":"query","data":{"items":[{"hash":"test-a","itemType":"Text","previewText":"Synthetic history","tags":[]}],"hasMore":false}})");
             winrt::check_hresult(g_panel.history.Items().Size() == 1 ? S_OK : E_FAIL);
             currentStage = 2;
@@ -6965,8 +7101,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
             }
             const bool supported = winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController::IsSupported();
             winrt::check_hresult(ConfigureAcrylicBackdrop(true) == supported ? S_OK : E_FAIL);
-            winrt::check_hresult(static_cast<bool>(g_panel.xamlSource.SystemBackdrop()
-                .try_as<winrt::Microsoft::UI::Xaml::Media::DesktopAcrylicBackdrop>()) == supported ? S_OK : E_FAIL);
+            winrt::check_hresult(static_cast<bool>(g_panel.xamlSource.SystemBackdrop()) == supported ? S_OK : E_FAIL);
             for (const auto &view : dockViews) {
                 winrt::check_hresult(canvasColor(view).A == (supported ? 0 : 255) ? S_OK : E_FAIL);
             }
@@ -10096,22 +10231,11 @@ winrt::Windows::Foundation::IAsyncAction CheckDesktopFollowup(std::uint32_t &sta
         const auto icon = bounds(button.Content().as<PathIcon>(), button);
         std::fprintf(stderr, "WinUI toolbar hit target: %.1fx%.1f icon=(%.1f,%.1f) %.1fx%.1f\n",
             button.ActualWidth(), button.ActualHeight(), icon.X, icon.Y, icon.Width, icon.Height);
-        winrt::check_hresult(withinDip(button.ActualWidth(), 28) && withinDip(button.ActualHeight(), 28) &&
-            withinDip(icon.Width, 16) && withinDip(icon.Height, 16) && withinDip(icon.X, 6) && withinDip(icon.Y, 6) ? S_OK : E_FAIL);
-    }
-    if (!vpaste::winui::HighContrastEnabled()) {
-        const auto originalTheme = g_panel.root.RequestedTheme();
-        for (const auto theme : {ElementTheme::Light, ElementTheme::Dark}) {
-            g_panel.root.RequestedTheme(theme);
-            co_await NextNativeFrame();
-            const bool dark = theme == ElementTheme::Dark;
-            const auto ink = g_panel.settings.Foreground().as<Media::SolidColorBrush>().Color();
-            const auto edge = g_panel.settings.BorderBrush().as<Media::SolidColorBrush>().Color();
-            const auto expectedInk = dark ? winrt::Windows::UI::Color{255, 228, 233, 241}
-                                          : winrt::Windows::UI::Color{217, 32, 38, 36};
-            winrt::check_hresult(ink == expectedInk && edge.A == (dark ? 0x26 : 0x24) ? S_OK : E_FAIL);
-        }
-        g_panel.root.RequestedTheme(originalTheme);
+        winrt::check_hresult(withinDip(button.ActualWidth(), vpaste::winui::HeaderButtonWidth) &&
+            withinDip(button.ActualHeight(), vpaste::winui::HeaderButtonHeight) &&
+            withinDip(icon.Width, 16) && withinDip(icon.Height, 16) &&
+            withinDip(icon.X + icon.Width / 2, button.ActualWidth() / 2) &&
+            withinDip(icon.Y + icon.Height / 2, button.ActualHeight() / 2) ? S_OK : E_FAIL);
     }
     stage = 263;
     ShowSearch();
@@ -11047,7 +11171,8 @@ winrt::Windows::Foundation::IAsyncAction CheckSearchSendFailure(const std::vecto
     };
     ShowSearch();
     winrt::check_hresult(g_panel.searchButton.Visibility() == Visibility::Collapsed &&
-        g_panel.searchField.Children().Size() == 1 && g_panel.search.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+        g_panel.searchField.Children().Size() == 2 && g_panel.searchField.Children().GetAt(1) == g_panel.search &&
+        g_panel.search.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
     stage = 301;
     SetSearchText(L"phase-one A"); RequestHistory();
     result(LR"({"op":"query","data":{"items":[{"hash":"synthetic-A","itemType":"Text"}]}})");
@@ -11480,6 +11605,334 @@ winrt::Windows::Foundation::IAsyncAction CheckQueueDirectExit(
     WindowProc(g_panel.window, kSetLanguage, previousLanguage, 0);
 }
 
+winrt::Windows::Foundation::IAsyncAction TestSearchOmnibar(std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    using winrt::Windows::Storage::StorageFolder;
+    const auto trigger = g_panel.searchButton;
+    const auto field = g_panel.searchField;
+    const auto lead = g_panel.searchLead;
+    const auto editor = g_panel.search;
+    const auto invisible = [](const Media::Brush &brush) {
+        const auto solid = brush.try_as<Media::SolidColorBrush>();
+        return solid && solid.Color().A == 0;
+    };
+    const auto invoke = [](const Button &button) {
+        using namespace Automation;
+        Peers::FrameworkElementAutomationPeer::CreatePeerForElement(button)
+            .GetPattern(Peers::PatternInterface::Invoke).as<Provider::IInvokeProvider>().Invoke();
+    };
+    const auto bounds = [](const FrameworkElement &element, const UIElement &relativeTo) {
+        return element.TransformToVisual(relativeTo).TransformBounds(
+            {0, 0, static_cast<float>(element.ActualWidth()), static_cast<float>(element.ActualHeight())});
+    };
+    const auto centered = [&](const Button &button) {
+        const auto glyph = bounds(button.Content().as<FontIcon>(), button);
+        return std::abs(glyph.X + glyph.Width / 2 - button.ActualWidth() / 2) < 0.5 &&
+            std::abs(glyph.Y + glyph.Height / 2 - button.ActualHeight() / 2) < 0.5;
+    };
+    const auto resources = Markup::XamlReader::Load(LR"(
+      <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Opacity="0" IsHitTestVisible="False">
+        <Border x:Name="Rest" Background="{ThemeResource ControlFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CircleElevationBorderBrush}"/>
+        <Border x:Name="TriggerHover" Background="{ThemeResource ButtonBackgroundPointerOver}"/>
+        <Border x:Name="Hover" Background="{ThemeResource TextControlBackgroundPointerOver}"/>
+        <Border x:Name="Focused" Background="{ThemeResource TextControlBackgroundFocused}"
+                BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"/>
+      </Grid>)").as<Grid>();
+    g_panel.root.Children().Append(resources);
+    const auto rest = resources.FindName(L"Rest").as<Border>();
+    const auto triggerHover = resources.FindName(L"TriggerHover").as<Border>();
+    const auto hover = resources.FindName(L"Hover").as<Border>();
+    const auto focused = resources.FindName(L"Focused").as<Border>();
+    StorageFolder artifacts{nullptr};
+    wchar_t directory[MAX_PATH]{};
+    const auto length = GetEnvironmentVariableW(L"VPASTE_WINUI_ARTIFACT_DIR", directory, MAX_PATH);
+    if (length) {
+        winrt::check_hresult(length < MAX_PATH ? S_OK : E_INVALIDARG);
+        artifacts = co_await StorageFolder::GetFolderFromPathAsync(directory);
+    }
+    const bool contrast = vpaste::winui::HighContrastEnabled();
+    const auto originalTheme = g_themeMode;
+    for (auto mode : {1, 2}) {
+        stage = 3600;
+        WindowProc(g_panel.window, kSetTheme, mode, 0);
+        co_await NextNativeFrame();
+        const auto triggerBounds = bounds(trigger, g_panel.header);
+        winrt::check_hresult(trigger.Visibility() == Visibility::Visible && field.Visibility() == Visibility::Collapsed &&
+            trigger.ActualWidth() == 34 && trigger.ActualHeight() == 32 && centered(trigger) &&
+            std::abs(triggerBounds.Y + triggerBounds.Height / 2 - g_panel.header.ActualHeight() / 2) < 0.5 &&
+            trigger.CornerRadius() == vpaste::winui::UniformRadius(16) &&
+            trigger.BorderThickness() == vpaste::winui::UniformThickness(1) && trigger.UseSystemFocusVisuals() &&
+            trigger.Background() == rest.Background() && !invisible(trigger.Background()) &&
+            trigger.BorderBrush() == rest.BorderBrush() ? S_OK : E_FAIL);
+        stage = 3601;
+        winrt::check_hresult(VisualStateManager::GoToState(trigger, L"PointerOver", false) ? S_OK : E_FAIL);
+        co_await NextNativeFrame();
+        const auto buttonSurface = Media::VisualTreeHelper::GetChild(trigger, 0).as<ContentPresenter>();
+        winrt::check_hresult(buttonSurface.Background() == triggerHover.Background() &&
+            buttonSurface.BorderBrush() == rest.BorderBrush() ? S_OK : E_FAIL);
+        VisualStateManager::GoToState(trigger, L"Normal", false);
+        if (artifacts) co_await CaptureNativeView(g_panel.header, artifacts,
+            mode == 1 ? L"omnibar-collapsed-light-xaml.png" : L"omnibar-collapsed-dark-xaml.png");
+
+        stage = 3602;
+        if (mode == 1) invoke(trigger);
+        else winrt::check_hresult(HandleMainKey({.key='F', .control=true}) ? S_OK : E_FAIL);
+        co_await NextNativeFrame();
+        const auto leadRect = bounds(lead, field);
+        const auto editRect = bounds(editor, field);
+        winrt::check_hresult(trigger.Visibility() == Visibility::Collapsed && field.Visibility() == Visibility::Visible &&
+            field.ActualHeight() == 32 && field.CornerRadius() == vpaste::winui::UniformRadius(16) &&
+            field.BorderThickness() == vpaste::winui::UniformThickness(2) && field.Background() == focused.Background() &&
+            editor.FocusState() != FocusState::Unfocused && lead.ActualWidth() == 28 && lead.ActualHeight() == 24 &&
+            lead.CornerRadius() == vpaste::winui::UniformRadius(12) && centered(lead) && !lead.IsTabStop() &&
+            !lead.AllowFocusOnInteraction() && MainInputArea(lead) == vpaste::winui::InputArea::Other &&
+            leadRect.X == 4 && leadRect.Y == 4 && leadRect.X + leadRect.Width == editRect.X &&
+            std::abs(editRect.Y + editRect.Height / 2 - field.ActualHeight() / 2) < 0.5 &&
+            field.BorderBrush().as<Media::SolidColorBrush>().Color() ==
+                (contrast ? lead.Background() : focused.BorderBrush()).as<Media::SolidColorBrush>().Color() &&
+            !invisible(lead.Background()) ? S_OK : E_FAIL);
+
+        stage = 3603;
+        co_await NextNativeFrame();
+        const auto templateRoot = Media::VisualTreeHelper::GetChild(editor, 0).as<FrameworkElement>();
+        const auto chrome = templateRoot.FindName(L"BorderElement").as<Border>();
+        const auto placeholder = templateRoot.FindName(L"PlaceholderTextContentPresenter").as<TextBlock>();
+        const auto nativeStroke = chrome.BorderThickness();
+        const auto placeholderRect = bounds(placeholder, editor);
+        const auto textRoom = placeholder.ActualHeight() - placeholder.Padding().Top - placeholder.Padding().Bottom;
+        TextBlock sampleLine;
+        sampleLine.Text(placeholder.Text());
+        sampleLine.FontFamily(placeholder.FontFamily());
+        sampleLine.FontSize(placeholder.FontSize());
+        sampleLine.Measure({1000, 1000});
+        const auto lineHeight = sampleLine.DesiredSize().Height;
+        const bool nativeEditorFits = invisible(chrome.Background()) && invisible(chrome.BorderBrush()) &&
+            nativeStroke == vpaste::winui::UniformThickness(0) && textRoom + 1 >= lineHeight &&
+            std::abs(placeholderRect.Y + placeholderRect.Height / 2 - editor.ActualHeight() / 2) < 1 &&
+            !editor.PlaceholderText().empty() && editor.ContextFlyout() && !NativeControlOwnsKeys(editor);
+        if (!nativeEditorFits) std::fprintf(stderr,
+            "WinUI Omnibar editor: transparent=%d/%d stroke=%.0f,%.0f,%.0f,%.0f text=%.1f/%.1f placeholder=%.1f+%.1f in %.1f context=%d\n",
+            invisible(chrome.Background()), invisible(chrome.BorderBrush()), nativeStroke.Left, nativeStroke.Top,
+            nativeStroke.Right, nativeStroke.Bottom, lineHeight, textRoom, placeholderRect.Y, placeholderRect.Height,
+            editor.ActualHeight(), static_cast<bool>(editor.ContextFlyout()));
+        if (artifacts) co_await CaptureNativeView(g_panel.header, artifacts,
+            mode == 1 ? L"omnibar-expanded-light-xaml.png" : L"omnibar-expanded-dark-xaml.png");
+        winrt::check_hresult(nativeEditorFits ? S_OK : E_FAIL);
+
+        stage = 3604;
+        SetSearchText(L"fixture");
+        g_searchTimer.Stop();
+        winrt::check_hresult(g_panel.settings.Focus(FocusState::Programmatic) ? S_OK : E_FAIL);
+        co_await NextNativeFrame();
+        winrt::check_hresult(field.Visibility() == Visibility::Visible && field.Background() == rest.Background() &&
+            field.BorderBrush() == rest.BorderBrush() && field.BorderThickness() == vpaste::winui::UniformThickness(1) &&
+            bounds(lead, field) == leadRect && bounds(editor, field) == editRect ? S_OK : E_FAIL);
+        stage = 3614;
+        SetSearchPointerOver(true);
+        winrt::check_hresult(field.Background() == hover.Background() &&
+            field.BorderBrush() == rest.BorderBrush() ? S_OK : E_FAIL);
+        const auto query = g_latestQueryId;
+        invoke(lead);
+        co_await NextNativeFrame();
+        stage = 3615;
+        winrt::check_hresult(SearchText() == L"fixture" && g_latestQueryId == query && !g_searchSubmitRequestId &&
+            editor.FocusState() != FocusState::Unfocused && field.BorderThickness() == vpaste::winui::UniformThickness(2) &&
+            bounds(lead, field) == leadRect && bounds(editor, field) == editRect ? S_OK : E_FAIL);
+        SetSearchText(L"");
+        g_searchTimer.Stop();
+        winrt::check_hresult(HandleMainKey({.key=VK_ESCAPE}) ? S_OK : E_FAIL);
+        co_await NextNativeFrame();
+        winrt::check_hresult(field.Visibility() == Visibility::Collapsed && trigger.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+    }
+    stage = 3605;
+    const auto originalWidth = g_panel.root.Width();
+    g_panel.root.Width(520);
+    ShowSearch();
+    co_await NextNativeFrame();
+    winrt::check_hresult(field.ActualWidth() == 120 && editor.ActualWidth() >= 64 && editor.ActualHeight() >= 28 &&
+        bounds(lead, field).X + lead.ActualWidth() <= bounds(editor, field).X ? S_OK : E_FAIL);
+    editor.Visibility(Visibility::Collapsed);
+    g_panel.root.Width(originalWidth);
+    UpdateSearchWidth();
+    WindowProc(g_panel.window, kSetTheme, originalTheme, 0);
+    std::uint32_t index = 0;
+    if (g_panel.root.Children().IndexOf(resources, index)) g_panel.root.Children().RemoveAt(index);
+    std::fprintf(stderr, "WinUI Omnibar: collapse, Ctrl+F, refocus, native editor, narrow layout, OS high contrast=%d\n", contrast);
+}
+
+winrt::Windows::Foundation::IAsyncAction TestHeaderToolbar(std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    using namespace winrt::Windows::Data::Json;
+    using namespace winrt::Windows::Storage;
+    using vpaste::winui::HeaderButtonHeight;
+    using vpaste::winui::HeaderButtonWidth;
+    const auto &actions = *g_panel.appActions;
+    const auto update = actions.UpdateButton();
+    const auto settings = g_panel.settings;
+    const auto queue = g_panel.queueOpen;
+    const auto add = g_panel.addTag;
+    const auto presenter = [](const Button &button) {
+        return Media::VisualTreeHelper::GetChild(button, 0).as<ContentPresenter>();
+    };
+    const auto color = [](const Media::Brush &brush) { return brush.as<Media::SolidColorBrush>().Color(); };
+    const auto goTo = [](const Button &button, const wchar_t *state) {
+        winrt::check_hresult(VisualStateManager::GoToState(button, state, false) ? S_OK : E_FAIL);
+    };
+    const auto close = [](double value, double expected) { return std::abs(value - expected) < 1; };
+    const auto layout = [&](const Button &button, double width) {
+        const auto surface = presenter(button);
+        const auto icon = button.Content().as<FrameworkElement>();
+        const auto offset = icon.TransformToVisual(button).TransformPoint({0, 0});
+        const auto position = button.TransformToVisual(g_panel.header).TransformPoint({0, 0});
+        winrt::check_hresult(close(button.ActualWidth(), width) && close(button.ActualHeight(), HeaderButtonHeight) &&
+            close(position.Y + button.ActualHeight() / 2, g_panel.header.ActualHeight() / 2) &&
+            close(offset.X + icon.ActualWidth() / 2, button.ActualWidth() / 2) &&
+            close(offset.Y + icon.ActualHeight() / 2, button.ActualHeight() / 2) &&
+            surface.CornerRadius() == vpaste::winui::UniformRadius(4) &&
+            surface.Padding() == vpaste::winui::UniformThickness(0) &&
+            surface.BorderThickness() == vpaste::winui::UniformThickness(1) &&
+            surface.BackgroundSizing() == BackgroundSizing::InnerBorderEdge && button.UseSystemFocusVisuals() &&
+            !button.Shadow() ? S_OK : E_FAIL);
+    };
+
+    stage = 3500;
+    co_await NextNativeFrame();
+    layout(add, HeaderButtonWidth);
+    winrt::check_hresult(add.Flyout().as<MenuFlyout>().Items().Size() == 2 &&
+        !update.IsEnabled() && update.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+    ApplyResponse(R"({"op":"appState","data":{"developerMode":true,"update":{"revision":1,"status":"ready",
+        "portable":false,"source":"direct","availableVersion":"1.7.1"}}})");
+    co_await NextNativeFrame();
+    winrt::check_hresult(update.Visibility() == Visibility::Visible && update.IsEnabled() ? S_OK : E_FAIL);
+
+    Button stock;
+    vpaste::winui::ApplyStyle(stock, L"DefaultButtonStyle");
+    stock.IsHitTestVisible(false);
+    stock.IsTabStop(false);
+    stock.Opacity(0);
+    g_panel.root.Children().Append(stock);
+    struct RemoveReference {
+        Grid root;
+        Button button;
+        ~RemoveReference() {
+            std::uint32_t index = 0;
+            if (root.Children().IndexOf(button, index)) root.Children().RemoveAt(index);
+        }
+    } remove{g_panel.root, stock};
+    StorageFolder artifacts{nullptr};
+    wchar_t directory[MAX_PATH]{};
+    const auto length = GetEnvironmentVariableW(L"VPASTE_WINUI_ARTIFACT_DIR", directory, MAX_PATH);
+    if (length) {
+        winrt::check_hresult(length < MAX_PATH ? S_OK : E_INVALIDARG);
+        artifacts = co_await StorageFolder::GetFolderFromPathAsync(directory);
+    }
+    const auto tools = actions.DeveloperButtons();
+    std::vector<Button> buttons{add, queue, settings, update, actions.ToolsButton()};
+    buttons.insert(buttons.end(), tools.begin(), tools.end());
+    const bool contrast = vpaste::winui::HighContrastEnabled();
+    const auto originalTheme = g_themeMode;
+    winrt::Windows::UI::Color lightInk{};
+    for (auto mode : {1, 2}) {
+        stage = 3501;
+        WindowProc(g_panel.window, kSetTheme, mode, 0);
+        co_await NextNativeFrame();
+        for (const auto &button : buttons) {
+            const bool guide = button == tools[0] || button == tools[1];
+            layout(button, guide ? button.Width() : HeaderButtonWidth);
+            goTo(button, L"Normal");
+            const auto surface = presenter(button);
+            winrt::check_hresult(color(surface.Background()).A == 0 && color(surface.BorderBrush()).A == 0 &&
+                !Automation::AutomationProperties::GetName(button).empty() && ToolTipService::GetToolTip(button) ? S_OK : E_FAIL);
+        }
+        const auto normalInk = color(presenter(settings).Foreground());
+        const auto updateInk = color(presenter(update).Foreground());
+        winrt::check_hresult(color(update.Content().as<PathIcon>().Foreground()) == updateInk &&
+            (contrast || normalInk != updateInk) ? S_OK : E_FAIL);
+        if (mode == 1) lightInk = normalInk;
+        else winrt::check_hresult(contrast || lightInk != normalInk ? S_OK : E_FAIL);
+        if (artifacts) {
+            goTo(add, L"PointerOver");
+            co_await CaptureNativeView(g_panel.header, artifacts, mode == 1 ? L"header-hover-light.png" : L"header-hover-dark.png");
+        }
+        stage = 3502;
+        for (auto state : {L"PointerOver", L"Pressed"}) {
+            goTo(stock, state);
+            for (const auto &button : buttons) goTo(button, state);
+            co_await NextNativeFrame();
+            const auto reference = presenter(stock);
+            winrt::check_hresult(contrast || state != std::wstring_view{L"PointerOver"} ||
+                reference.BorderBrush().try_as<Media::LinearGradientBrush>() ? S_OK : E_FAIL);
+            for (const auto &button : buttons) {
+                const auto surface = presenter(button);
+                winrt::check_hresult(surface.Background() == reference.Background() &&
+                    surface.BorderBrush() == reference.BorderBrush() && surface.BackgroundTransition() ? S_OK : E_FAIL);
+            }
+        }
+
+        stage = 3503;
+        stock.IsEnabled(false);
+        for (const auto &button : buttons) button.IsEnabled(false);
+        co_await NextNativeFrame();
+        const auto disabledInk = color(presenter(stock).Foreground());
+        for (const auto &button : buttons) {
+            const auto surface = presenter(button);
+            winrt::check_hresult(color(surface.Background()).A == 0 && color(surface.BorderBrush()).A == 0 &&
+                color(surface.Foreground()) == disabledInk ? S_OK : E_FAIL);
+            if (const auto icon = button.Content().try_as<IconElement>())
+                winrt::check_hresult(color(icon.Foreground()) == disabledInk ? S_OK : E_FAIL);
+            button.IsEnabled(true);
+        }
+        stock.IsEnabled(true);
+
+        stage = 3504;
+        SetQueueViewActive(true);
+        co_await NextNativeFrame();
+        layout(queue, HeaderButtonWidth);
+        goTo(queue, L"Normal");
+        winrt::check_hresult(queue.Style() == Application::Current().Resources().Lookup(winrt::box_value(L"AccentButtonStyle")).as<Style>() &&
+            color(presenter(queue).Background()).A > 0 &&
+            color(queue.Content().as<PathIcon>().Foreground()) == color(presenter(queue).Foreground()) ? S_OK : E_FAIL);
+        if (artifacts) co_await CaptureNativeView(g_panel.header, artifacts,
+            mode == 1 ? L"header-active-light.png" : L"header-active-dark.png");
+        vpaste::winui::ApplyStyle(stock, L"AccentButtonStyle");
+        co_await NextNativeFrame();
+        for (auto state : {L"PointerOver", L"Pressed"}) {
+            goTo(stock, state);
+            goTo(queue, state);
+            co_await NextNativeFrame();
+            winrt::check_hresult(presenter(queue).Background() == presenter(stock).Background() &&
+                presenter(queue).BorderBrush() == presenter(stock).BorderBrush() ? S_OK : E_FAIL);
+        }
+        stock.IsEnabled(false);
+        queue.IsEnabled(false);
+        co_await NextNativeFrame();
+        winrt::check_hresult(color(presenter(queue).Background()).A == 0 && color(presenter(queue).BorderBrush()).A == 0 &&
+            color(presenter(queue).Foreground()) == color(presenter(stock).Foreground()) ? S_OK : E_FAIL);
+        stock.IsEnabled(true);
+        queue.IsEnabled(true);
+        vpaste::winui::ApplyStyle(stock, L"DefaultButtonStyle");
+        SetQueueViewActive(false);
+        co_await NextNativeFrame();
+        goTo(queue, L"Normal");
+        winrt::check_hresult(color(presenter(queue).Background()).A == 0 && color(presenter(queue).BorderBrush()).A == 0 &&
+            color(queue.Content().as<PathIcon>().Foreground()) == normalInk ? S_OK : E_FAIL);
+    }
+    stage = 3505;
+    ApplyResponse(R"({"op":"updateStateChanged","data":{"revision":2,"status":"installing",
+        "portable":false,"source":"direct","availableVersion":"1.7.1"}})");
+    co_await NextNativeFrame();
+    const auto installing = presenter(update);
+    winrt::check_hresult(update.Visibility() == Visibility::Visible && !update.IsEnabled() &&
+        color(installing.Background()).A == 0 && color(installing.BorderBrush()).A == 0 ? S_OK : E_FAIL);
+    ApplyResponse(R"({"op":"appState","data":{"developerMode":false,"update":{"revision":3,"status":"disabled","portable":false}}})");
+    WindowProc(g_panel.window, kSetTheme, originalTheme, 0);
+    std::fprintf(stderr, "WinUI header: 32x30, native states in light/dark, OS high contrast=%d\n", contrast);
+}
+
 winrt::fire_and_forget RunNativeShellRegression(
     std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) {
     std::uint32_t stage = 1;
@@ -11488,6 +11941,7 @@ winrt::fire_and_forget RunNativeShellRegression(
         using namespace winrt::Microsoft::UI::Xaml;
         using namespace winrt::Microsoft::UI::Xaml::Controls;
         using namespace winrt::Windows::Data::Json;
+        co_await AwaitDockRevealForTest();
         struct RestoreRequest {
             PanelRequest previous = g_request;
             ~RestoreRequest() { g_request = previous; }
@@ -11497,6 +11951,113 @@ winrt::fire_and_forget RunNativeShellRegression(
         g_request = +[](const std::uint8_t *data, std::size_t length) {
             requests.emplace_back(reinterpret_cast<const char *>(data), length);
         };
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_OMNIBAR_CHECK", nullptr, 0)) {
+            co_await TestSearchOmnibar(stage);
+            completion->set_value({S_OK, stage});
+            co_return;
+        }
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_HEADER_CHECK", nullptr, 0)) {
+            co_await TestHeaderToolbar(stage);
+            co_await vpaste::winui::TestAppActionsControls(g_panel.root, stage);
+            stage = 3506;
+            completion->set_value({S_OK, stage});
+            co_return;
+        }
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_BACKDROP_CHECK", nullptr, 0)) {
+            stage = 3400;
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_panel.header.Background().as<Media::SolidColorBrush>().Color().A == 0 &&
+                g_panel.header.BorderBrush().as<Media::SolidColorBrush>().Color().A == 0 &&
+                g_panel.header.BorderThickness().Bottom == 1 ? S_OK : E_FAIL);
+            stage = 3401;
+            if (winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController::IsSupported()) {
+                winrt::check_hresult(g_panel.acrylicBackdrop ? S_OK : E_FAIL);
+                WindowProc(g_panel.window, WM_ACTIVATE, WA_ACTIVE, 0);
+                winrt::check_hresult(g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
+                co_await NextNativeFrame();
+                stage = 3411;
+                winrt::check_hresult(g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
+                WindowProc(g_panel.window, WM_ACTIVATE, WA_INACTIVE, 0);
+                winrt::check_hresult(!g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
+                WindowProc(g_panel.window, WM_ACTIVATE, WA_CLICKACTIVE, 0);
+                winrt::check_hresult(g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
+            }
+            stage = 3402;
+            SetVisible(false, false, false);
+            g_panel.dockFramePresented = false;
+            SetVisible(true, false, false);
+            winrt::check_hresult(g_panel.dockRevealTimer && !IsWindowVisible(g_panel.window) ? S_OK : E_FAIL);
+            WindowProc(g_panel.window, kRefreshHistory, 0, 0);
+            WindowProc(g_panel.window, kRefreshTags, 0, 0);
+            winrt::check_hresult(g_panel.refreshHistoryOnReveal && g_panel.refreshTagsOnReveal ? S_OK : E_FAIL);
+            const auto canceled = g_panel.dockRevealGeneration;
+            WindowProc(g_panel.window, kToggleWindow, 0, 0);
+            winrt::check_hresult(!g_panel.dockRevealTimer && !IsWindowVisible(g_panel.window) &&
+                !g_panel.refreshHistoryOnReveal && !g_panel.refreshTagsOnReveal ? S_OK : E_FAIL);
+            SetVisible(true, false, false);
+            WindowProc(g_panel.window, kDockRevealReady, canceled, 0);
+            winrt::check_hresult(g_panel.dockRevealTimer && !IsWindowVisible(g_panel.window) ? S_OK : E_FAIL);
+
+            stage = 3412;
+            // Deliver the compositor completion message for the current show.
+            WindowProc(g_panel.window, kDockRevealReady, g_panel.dockRevealGeneration, 0);
+            winrt::check_hresult(PanelVisible() && g_panel.dockFramePresented && !g_panel.dockRevealTimer ? S_OK : E_FAIL);
+            SetVisible(false, false, false);
+            g_panel.dockFramePresented = false;
+            SetVisible(true, false, false);
+            winrt::check_hresult(g_panel.dockRevealTimer && !IsWindowVisible(g_panel.window) ? S_OK : E_FAIL);
+
+            stage = 3403;
+            // Simulate an island whose compositor does not report a hidden frame.
+            g_panel.dockRendered.revoke();
+            const winrt::apartment_context ui;
+            co_await winrt::resume_after(std::chrono::milliseconds(160));
+            co_await ui;
+            winrt::check_hresult(IsWindowVisible(g_panel.window) && !g_panel.dockRevealTimer ? S_OK : E_FAIL);
+            SetVisible(false, false, false);
+            SetVisible(true, false, false);
+            winrt::check_hresult(IsWindowVisible(g_panel.window) && !g_panel.dockRevealTimer ? S_OK : E_FAIL);
+
+            stage = 3404;
+            co_await NextNativeFrame();
+            const auto brushColor = [](const auto &brush) { return brush.template as<Media::SolidColorBrush>().Color(); };
+            const auto selected = g_panel.filter.SelectedItem();
+            const auto tabRoot = Media::VisualTreeHelper::GetChild(selected, 0).as<Grid>();
+            const auto underline = g_panel.tabIndicator->TestGeometry();
+            const auto selectedBounds = g_panel.tabIndicator->Target();
+            const auto tabChildren = tabRoot.Children();
+            winrt::check_hresult(selected.IsSelected() && brushColor(tabRoot.Background()).A == 0 &&
+                std::none_of(tabChildren.begin(), tabChildren.end(), [](auto const &child) {
+                    return child.template as<FrameworkElement>().Name() == L"VPasteFilterSelectionSurface";
+                }) && tabRoot.FindName(L"PART_SelectionVisual").as<UIElement>().Visibility() == Visibility::Collapsed &&
+                underline && underline.Size().y == 3 && std::abs(selectedBounds.Width - selected.ActualWidth()) < 0.5 &&
+                g_panel.filterStrip.Spacing() == 8 ? S_OK : E_FAIL);
+
+            stage = 3405;
+            ApplyResponse(R"({"id":3404,"op":"query","data":{"items":[{"hash":"backdrop","previewText":"Surface fixture"}]}})");
+            ShowSearch();
+            co_await NextNativeFrame();
+            const auto card = g_panel.rows.at(0).surface;
+            const auto cardStyle = Application::Current().Resources().Lookup(winrt::box_value(L"VPaste.Surface")).as<Style>();
+            winrt::check_hresult(Media::VisualTreeHelper::GetParent(g_panel.history) == g_panel.root &&
+                g_panel.shadowReceiver.Children().Size() == 0 && !g_panel.history.Background() &&
+                g_panel.history.Padding() == Thickness{16, 8, 16, 8} && card.Style() == cardStyle &&
+                card.CornerRadius() == vpaste::winui::UniformRadius(14) && card.Margin() == Thickness{8, 4, 8, 4} &&
+                card.BorderThickness() == vpaste::winui::UniformThickness(1) && brushColor(card.Background()).A == 255
+                ? S_OK : E_FAIL);
+
+            stage = 3406;
+            WindowProc(g_panel.window, kSetTheme, 1, 0);
+            co_await NextNativeFrame();
+            const auto light = brushColor(card.Background());
+            const auto lightSearch = brushColor(g_panel.searchField.Background());
+            WindowProc(g_panel.window, kSetTheme, 2, 0);
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_panel.rows.at(0).surface == card &&
+                (vpaste::winui::HighContrastEnabled() || (light != brushColor(card.Background()) &&
+                 lightSearch != brushColor(g_panel.searchField.Background()))) ? S_OK : E_FAIL);
+            completion->set_value({S_OK, stage}); co_return;
+        }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_SEARCH_CHECK", nullptr, 0)) {
             co_await CheckSearchSendFailure(requests, stage);
             completion->set_value({S_OK, stage}); co_return;
@@ -11830,7 +12391,8 @@ winrt::fire_and_forget RunNativeShellRegression(
             completion->set_value({S_OK, stage}); co_return;
         }
         const auto search = g_panel.search;
-        winrt::check_hresult(search && g_panel.searchField.Children().Size() == 1 ? S_OK : E_FAIL);
+        winrt::check_hresult(search && g_panel.searchField.Children().Size() == 2 &&
+            g_panel.searchField.Children().GetAt(1) == search ? S_OK : E_FAIL);
         ShowSearch();
         std::fprintf(stderr, "WinUI shell: search shown, awaiting frame\n");
         co_await NextNativeFrame();
@@ -12006,7 +12568,7 @@ winrt::fire_and_forget RunNativeShellRegression(
         winrt::check_bool(GetWindowRect(g_panel.window, &outer) && GetClientRect(g_panel.window, &client));
         winrt::check_hresult((GetWindowLongPtrW(g_panel.window, GWL_STYLE) & WS_THICKFRAME) &&
             outer.right - outer.left == client.right && outer.bottom - outer.top == client.bottom &&
-            g_panel.header.Shadow() && g_panel.searchButton.Shadow() && !g_panel.rows[0].tagChip.IsHitTestVisible() ? S_OK : E_FAIL);
+            g_panel.header.Shadow() && !g_panel.searchButton.Shadow() && !g_panel.rows[0].tagChip.IsHitTestVisible() ? S_OK : E_FAIL);
         {
             // 校验停靠态去 DWM 四边灰线 + 未缩放顶边 1 DIP 主题分隔线，以及标签管理态与高对比度态恢复系统边框。
             const bool contrast = vpaste::winui::HighContrastEnabled();

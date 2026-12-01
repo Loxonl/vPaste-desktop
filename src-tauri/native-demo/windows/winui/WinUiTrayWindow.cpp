@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <utility>
-#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
+#include "WinUiBackdrop.h"
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include <winrt/Microsoft.UI.Text.h>
@@ -87,6 +87,7 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     Request request;
     HWND window = nullptr;
     Hosting::DesktopWindowXamlSource source{nullptr};
+    winrt::com_ptr<ActiveAcrylicBackdrop> acrylicBackdrop;
     Grid root{nullptr};
     Viewbox viewport{nullptr};
     StackPanel list{nullptr};
@@ -132,6 +133,7 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
             case WM_DPICHANGED:
             case WM_SIZE: self->ResizeIsland(); return 0;
             case WM_ACTIVATE:
+                if (self->acrylicBackdrop) self->acrylicBackdrop->OnWindowActivation(wparam);
                 if (LOWORD(wparam) == WA_INACTIVE) self->Hide();
                 break;
             case WM_CLOSE: self->Hide(); return 0;
@@ -247,12 +249,8 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         const bool contrast = HighContrastEnabled();
         const BOOL dark = ResolveDarkTheme(theme, root.ActualTheme());
         (void)DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-        const bool acrylic = !contrast && winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController::IsSupported();
-        if (acrylic && !source.SystemBackdrop()) {
-            try { source.SystemBackdrop(DesktopAcrylicBackdrop{}); }
-            catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
-        } else if (!acrylic && source.SystemBackdrop()) source.SystemBackdrop(nullptr);
-        if (source.SystemBackdrop()) root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
+        if (ConfigureIslandAcrylic(source, window, !contrast, acrylicBackdrop))
+            root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
         else root.ClearValue(Panel::BackgroundProperty());
 
         if (contrast) {

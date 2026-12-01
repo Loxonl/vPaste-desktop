@@ -19,7 +19,9 @@ it("centers the A/F hint with the shipping bounds and reserved tab padding", () 
 });
 
 it("uses one live WinUI editor for search text rather than a deferred suggestion wrapper", () => {
-    expect(panel).toContain("g_panel.search = TextBox()");
+    expect(panel.match(/<TextBox x:Name="SearchEditor"/g)).toHaveLength(1);
+    expect(panel).toContain('g_panel.search = searchGroup.FindName(L"SearchEditor").as<TextBox>()');
+    expect(panel).toContain("g_panel.searchLead.Click");
     expect(panel).toContain("g_panel.search.TextChanging(");
     expect(panel).not.toContain("AutoSuggestBox::TextProperty()");
     expect(panel).toContain("g_panel.search.TextCompositionEnded(");

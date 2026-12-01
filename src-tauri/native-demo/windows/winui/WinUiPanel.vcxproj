@@ -99,6 +99,7 @@
     <ResourceCompile Include="WinUiOnboarding.rc" />
     <ResourceCompile Include="$(VPasteFileIconResources)" Condition="'$(VPasteFileIconResources)' != ''" />
     <ClInclude Include="WinUiMotion.h" />
+    <ClInclude Include="WinUiBackdrop.h" />
     <ClInclude Include="WinUiDockMotion.h" />
     <ClInclude Include="WinUiTabIndicator.h" />
     <ClInclude Include="WinUiGeometry.h" />

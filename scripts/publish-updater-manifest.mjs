@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Publishes a verified updater manifest to the website repository as
-// download/<channel>/latest.json. Every check runs before the single write:
+// Publishes the verified updater manifest and bilingual changelog in a single
+// website commit. The public branch only advances after all checks pass:
 //
 // 1. the manifest matches the channel, and every referenced package matches
 //    the staged asset and signature byte for byte;
@@ -8,8 +8,8 @@
 //    staged size and SHA-256;
 // 3. the remote manifest is not newer, and the same version is only accepted
 //    when it is identical (idempotent re-runs, no silent package swaps);
-// 4. the write is conditional on the remote blob that was compared, so a
-//    concurrent publication fails instead of being overwritten.
+// 4. the commit can only fast-forward the branch from the history we read,
+//    so concurrent publications cannot overwrite each other.
 //
 // The website token is read from VPASTE_WEBSITE_RELEASE_TOKEN and is only sent
 // to api.github.com.
@@ -17,9 +17,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { assertChannelVersion, compareReleaseVersions, mergeChangelog, releaseFromGitHub } from "./release-changelog.mjs";
+
+export { compareReleaseVersions } from "./release-changelog.mjs";
 
 const GITHUB_API = "https://api.github.com";
-const CHANNELS = new Set(["stable", "rc"]);
 
 export class PublishError extends Error {}
 
@@ -40,39 +43,6 @@ function required(args, key) {
   const value = args.get(key);
   if (!value) throw new PublishError(`Missing required argument --${key}`);
   return value;
-}
-
-export function parseReleaseVersion(version) {
-  const match = /^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/.exec(String(version));
-  if (!match) throw new PublishError(`Unsupported release version: ${version}`);
-  return {
-    core: match.slice(1, 4).map(Number),
-    rc: match[4] === undefined ? null : Number(match[4]),
-  };
-}
-
-/** Semantic version order for the release tag formats this project uses. */
-export function compareReleaseVersions(left, right) {
-  const a = parseReleaseVersion(left);
-  const b = parseReleaseVersion(right);
-  for (let index = 0; index < 3; index += 1) {
-    if (a.core[index] !== b.core[index]) return a.core[index] < b.core[index] ? -1 : 1;
-  }
-  if (a.rc === b.rc) return 0;
-  if (a.rc === null) return 1;
-  if (b.rc === null) return -1;
-  return a.rc < b.rc ? -1 : 1;
-}
-
-export function assertChannelVersion(channel, version) {
-  if (!CHANNELS.has(channel)) throw new PublishError(`Unsupported update channel: ${channel}`);
-  const { rc } = parseReleaseVersion(version);
-  if (channel === "stable" && rc !== null) {
-    throw new PublishError(`Stable channel cannot publish prerelease ${version}`);
-  }
-  if (channel === "rc" && rc === null) {
-    throw new PublishError(`RC channel only publishes -rc versions, got ${version}`);
-  }
 }
 
 function platformEntries(manifest) {
@@ -190,64 +160,93 @@ function contentsUrl(repo, filePath) {
   return `${GITHUB_API}/repos/${repo}/contents/${filePath.split("/").map(encodeURIComponent).join("/")}`;
 }
 
-export async function readPublishedManifest({ repo, branch, filePath, token, fetchImpl = fetch }) {
-  const url = `${contentsUrl(repo, filePath)}?ref=${encodeURIComponent(branch)}`;
-  const response = await fetchImpl(url, { headers: githubHeaders(token) });
-  if (response.status === 404) return { manifest: null, sha: null };
+async function readWebsiteJson({ repo, head, filePath, token, fetchImpl }) {
+  const url = `${contentsUrl(repo, filePath)}?ref=${encodeURIComponent(head)}`;
+  const response = await fetchImpl(url, { headers: githubHeaders(token), redirect: "error" });
+  if (response.status === 404) return null;
   if (!response.ok) throw new PublishError(`Reading ${repo}/${filePath} failed with HTTP ${response.status}`);
-  const body = await response.json();
-  const text = Buffer.from(String(body.content ?? ""), "base64").toString("utf8");
-  let manifest;
   try {
-    manifest = JSON.parse(text);
+    const body = await response.json();
+    const value = JSON.parse(Buffer.from(body.content, "base64").toString("utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected a JSON object");
+    return value;
   } catch {
-    manifest = undefined;
+    throw new PublishError(`${repo}/${filePath} is not a valid JSON object; fix it manually first`);
   }
-  return { manifest, sha: body.sha };
 }
 
-export async function writePublishedManifest({ repo, branch, filePath, token, manifest, sha, fetchImpl = fetch }) {
-  const response = await fetchImpl(contentsUrl(repo, filePath), {
-    method: "PUT",
-    headers: { ...githubHeaders(token), "Content-Type": "application/json" },
-    body: JSON.stringify({
-      message: `Publish vPaste ${manifest.version} updater manifest`,
-      content: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8").toString("base64"),
-      branch,
-      ...(sha ? { sha } : {}),
-    }),
+function websiteGitApi(repo, token, fetchImpl) {
+  return async (endpoint, method = "GET", body) => {
+    const response = await fetchImpl(`${GITHUB_API}/repos/${repo}/git/${endpoint}`, {
+      method,
+      redirect: "error",
+      headers: { ...githubHeaders(token), "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (method === "PATCH" && (response.status === 409 || response.status === 422)) {
+      throw new PublishError(`${repo} changed while publishing (HTTP ${response.status}); re-check the website branch and retry`);
+    }
+    if (!response.ok) throw new PublishError(`${method} ${repo}/git/${endpoint} failed with HTTP ${response.status}`);
+    return response.json();
+  };
+}
+
+async function publishFiles(git, branchRef, head, files, version) {
+  const base = await git(`commits/${head}`);
+  if (!base.tree?.sha) throw new PublishError("The website branch commit has no tree");
+  const tree = await git("trees", "POST", {
+    base_tree: base.tree.sha,
+    tree: files.map(([filePath, data]) => ({
+      path: filePath,
+      mode: "100644",
+      type: "blob",
+      content: `${JSON.stringify(data, null, 2)}\n`,
+    })),
   });
-  if (response.status === 409 || response.status === 422) {
-    throw new PublishError(`${repo}/${filePath} changed while publishing (HTTP ${response.status}); re-check the remote manifest and retry`);
-  }
-  if (!response.ok) throw new PublishError(`Writing ${repo}/${filePath} failed with HTTP ${response.status}`);
+  if (!tree.sha) throw new PublishError("The website tree was not created");
+  const commit = await git("commits", "POST", {
+    message: `Publish vPaste ${version} update feed`,
+    tree: tree.sha,
+    parents: [head],
+  });
+  if (!commit.sha) throw new PublishError("The website commit was not created");
+  // A concurrent branch advance diverges from this commit's only parent.
+  await git(`refs/${branchRef}`, "PATCH", { sha: commit.sha, force: false });
 }
 
-export async function waitForPublicManifest({ url, manifest, attempts = 30, delayMs = 20_000, fetchImpl = fetch, sleep }) {
+async function waitForPublicFiles({ files, version, attempts = 30, delayMs = 20_000, fetchImpl, sleep }) {
   const wait = sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      const response = await fetchImpl(`${url}?verify=${Date.now()}`, { credentials: "omit", cache: "no-store" });
-      if (response.ok && sameRelease(await response.json(), manifest)) {
-        console.log(`Public manifest ${url} serves ${manifest.version}`);
-        return;
+    const checks = await Promise.all(files.map(async ({ url, matches }) => {
+      try {
+        const response = await fetchImpl(`${url}?verify=${Date.now()}`, { credentials: "omit", cache: "no-store" });
+        return response.ok && matches(await response.json());
+      } catch {
+        return false;
       }
-    } catch {
-      // Not deployed yet or not valid JSON; retry.
+    }));
+    if (checks.every(Boolean)) {
+      for (const { url } of files) console.log(`Public feed ${url} serves ${version}`);
+      return;
     }
-    if (attempt < attempts) await wait(delayMs);
+    if (attempt === attempts) {
+      const missing = files.filter((_, index) => !checks[index]).map(({ url }) => url);
+      throw new PublishError(`Public feed ${missing.join(", ")} did not serve ${version} in time; check the website deployment`);
+    }
+    await wait(delayMs);
   }
-  throw new PublishError(`Public manifest ${url} did not serve ${manifest.version} in time; check the website deployment`);
 }
 
 export async function publishUpdaterManifest({
   manifest,
+  release,
   channel,
   assetsDir,
   repo,
   branch,
   token,
   publicUrl,
+  publicChangelogUrl = publicUrl && new URL("changelog.json", publicUrl).href,
   fetchImpl = fetch,
   publicAttempts,
   publicDelayMs,
@@ -255,22 +254,41 @@ export async function publishUpdaterManifest({
 }) {
   if (!token) throw new PublishError("VPASTE_WEBSITE_RELEASE_TOKEN is not configured");
   assertChannelVersion(channel, manifest.version);
+  if (release?.version !== manifest.version) throw new PublishError("Release notes must match the updater manifest version");
   const digests = stagedPackageDigests(manifest, assetsDir);
   await verifyAnonymousDownloads(digests, fetchImpl);
 
-  const filePath = `download/${channel}/latest.json`;
-  const published = await readPublishedManifest({ repo, branch, filePath, token, fetchImpl });
-  const decision = decidePublication(published.manifest, manifest);
-  if (decision === "unchanged") {
-    console.log(`${repo}/${filePath} already publishes ${manifest.version}; nothing to write`);
-  } else {
-    await writePublishedManifest({ repo, branch, filePath, token, manifest, sha: published.sha, fetchImpl });
-    console.log(`Wrote ${manifest.version} to ${repo}/${filePath} (${decision})`);
+  const manifestPath = `download/${channel}/latest.json`;
+  const changelogPath = `download/${channel}/changelog.json`;
+  const branchRef = `heads/${branch.split("/").map(encodeURIComponent).join("/")}`;
+  const git = websiteGitApi(repo, token, fetchImpl);
+  const { object } = await git(`ref/${branchRef}`);
+  const head = object?.sha;
+  if (!head || object.type !== "commit") throw new PublishError(`No commit found at ${repo}/${branch}`);
+  const [published, existingChangelog] = await Promise.all([manifestPath, changelogPath].map(filePath =>
+    readWebsiteJson({ repo, head, filePath, token, fetchImpl })));
+  const decision = decidePublication(published, manifest);
+  if (existingChangelog?.releases?.[0]?.version && compareReleaseVersions(existingChangelog.releases[0].version, manifest.version) > 0) {
+    throw new PublishError(`The published changelog already contains a newer release; refusing to publish ${manifest.version}`);
   }
-  if (publicUrl) {
-    await waitForPublicManifest({
-      url: publicUrl,
-      manifest,
+  const changelog = mergeChangelog(existingChangelog, release, channel);
+  const files = [];
+  if (decision !== "unchanged") files.push([manifestPath, manifest]);
+  if (!isDeepStrictEqual(existingChangelog, changelog)) files.push([changelogPath, changelog]);
+  if (files.length) {
+    await publishFiles(git, branchRef, head, files, manifest.version);
+    console.log(`Published ${manifest.version} to ${repo}/${branch}: ${files.map(([name]) => name).join(", ")}`);
+  } else {
+    console.log(`${repo}/${branch} already publishes ${manifest.version}; nothing to write`);
+  }
+
+  const publicFiles = [];
+  if (publicUrl) publicFiles.push({ url: publicUrl, matches: value => sameRelease(value, manifest) });
+  if (publicChangelogUrl) publicFiles.push({ url: publicChangelogUrl, matches: value => isDeepStrictEqual(value, changelog) });
+  if (publicFiles.length) {
+    await waitForPublicFiles({
+      files: publicFiles,
+      version: manifest.version,
       attempts: publicAttempts,
       delayMs: publicDelayMs,
       fetchImpl,
@@ -287,14 +305,18 @@ async function main() {
   if (tag !== `v${manifest.version}`) {
     throw new PublishError(`Manifest version ${manifest.version} does not match tag ${tag}`);
   }
+  const channel = required(args, "channel");
+  const release = releaseFromGitHub(JSON.parse(fs.readFileSync(required(args, "release"), "utf8")), channel, tag);
   await publishUpdaterManifest({
     manifest,
-    channel: required(args, "channel"),
+    release,
+    channel,
     assetsDir: required(args, "assets-dir"),
     repo: required(args, "website-repo"),
     branch: args.get("branch") ?? "main",
     token: process.env.VPASTE_WEBSITE_RELEASE_TOKEN ?? "",
     publicUrl: args.get("public-url"),
+    publicChangelogUrl: args.get("public-changelog-url"),
   });
 }
 

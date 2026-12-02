@@ -94,7 +94,6 @@ export function installThemeSync() {
     if (themeSyncInstalled) return;
     themeSyncInstalled = true;
     applyStoredThemeMode();
-    void loadAndApplyTheme();
 
     mediaQuery?.addEventListener("change", () => {
         if (currentMode === "system") {
@@ -102,6 +101,11 @@ export function installThemeSync() {
         }
     });
 
+    if (!("__TAURI_INTERNALS__" in window)) {
+        renderTheme();
+        return;
+    }
+    void loadAndApplyTheme();
     listen<ThemeMode>("theme-changed", event => {
         applyThemeMode(normalizeThemeMode(event.payload));
     }).catch(e => error(`Failed to listen theme change: ${e}`));

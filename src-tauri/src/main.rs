@@ -88,6 +88,7 @@ mod panel_animation;
 mod panel_size;
 mod paste_queue;
 mod preview_behavior;
+mod release_changelog;
 #[cfg(test)]
 mod resource_budget_tests;
 #[cfg(all(target_os = "windows", feature = "winui"))]
@@ -3460,10 +3461,8 @@ mod window_icon_tests {
 }
 
 fn mark_onboarding_completed(app: &tauri::AppHandle) {
-    let mut config = config::get();
-    if !config.onboarding_completed {
-        config.onboarding_completed = true;
-        config::save(config);
+    if !config::get().onboarding_completed {
+        config::update(|current| current.onboarding_completed = true);
         let _ = app.emit("onboarding-completed", ());
     }
 }
@@ -9727,15 +9726,14 @@ fn get_config(app: tauri::AppHandle, skip_autostart_refresh: Option<bool>) -> St
 }
 
 fn refresh_stored_autostart_from_system(app: &tauri::AppHandle) -> Result<bool, String> {
-    let mut current = config::get();
+    let current = config::get();
     let actual_startup = check_autostart_enabled(app)?;
     if current.startup != actual_startup {
         info!(
             "Updating stored autostart preference from {} to actual status {}",
             current.startup, actual_startup
         );
-        current.startup = actual_startup;
-        config::save(current.clone());
+        config::update(|config| config.startup = actual_startup);
     }
     Ok(actual_startup)
 }
@@ -10638,6 +10636,7 @@ fn persist_settings_config(mut next: Config) -> Result<Config, String> {
             language_changed = current.multilingual != next.multilingual;
         }
         next.last_update_check_at = current.last_update_check_at.clone();
+        next.last_seen_changelog_version = current.last_seen_changelog_version.clone();
         // Panel sizing can change after the Settings form took its snapshot.
         next.clipboard_panel_size = current.clipboard_panel_size;
         *current = next;
@@ -14746,6 +14745,27 @@ fn build_auxiliary_window(
         WindowKind::ClipboardPreview => return build_preview_window(handle),
         WindowKind::PasteQueue => return build_paste_queue_window(handle),
         WindowKind::Config => return build_config_window(handle),
+        WindowKind::Changelog => {
+            let url = App("changelog".into());
+            #[cfg(debug_assertions)]
+            let url = if memory_profile_active() {
+                memory_profile::webview_url("changelog")
+            } else {
+                url
+            };
+            WebviewWindowBuilder::new(handle, kind.label(), url)
+                .title("vPaste Release Notes")
+                .visible(false)
+                .focused(false)
+                .decorations(false)
+                .transparent(true)
+                .background_color(tauri::window::Color(0, 0, 0, 0))
+                .resizable(false)
+                .minimizable(false)
+                .maximizable(false)
+                .shadow(false)
+                .inner_size(520.0 * text_scale, 600.0 * text_scale)
+        }
         WindowKind::TextEditor => return build_text_editor_window(handle),
         WindowKind::PasteFallbackNotice => return build_paste_fallback_notice_window(handle),
         WindowKind::TestRoom => return build_test_room_window(handle),
@@ -14855,7 +14875,10 @@ fn build_auxiliary_window(
                 101
             },
         );
-        if matches!(kind, WindowKind::OnboardingPermission) {
+        if matches!(
+            kind,
+            WindowKind::OnboardingPermission | WindowKind::Changelog
+        ) {
             configure_macos_transparent_window(&window);
         }
     }
@@ -15681,6 +15704,7 @@ fn main() {
     info!("running vPaste");
     let builder = tauri::Builder::default()
         .manage(auxiliary_windows::Readiness::default())
+        .manage(release_changelog::ChangelogWindow::default())
         .manage(background_resources::BackgroundResources::default());
     #[cfg(target_os = "windows")]
     let builder = builder.plugin(ui_text_scale::plugin());
@@ -15816,6 +15840,13 @@ fn main() {
                 }
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == auxiliary_windows::WindowKind::Changelog.label() {
+                    api.prevent_close();
+                    if let Err(error) = release_changelog::close_requested(window) {
+                        log::warn!("Could not close release notes: {error}");
+                    }
+                    return;
+                }
                 #[cfg(target_os = "windows")]
                 if window.label() == "trayMenu" {
                     api.prevent_close();
@@ -16004,6 +16035,9 @@ fn main() {
                     eprintln!("Isolated App setup failed: {error}");
                     io::Error::other(error)
                 })?;
+                if std::env::args().any(|argument| argument == "--changelog-preview") {
+                    release_changelog::start(app.handle().clone());
+                }
                 #[cfg(target_os = "macos")]
                 panel_size::layout_check::start(app.handle().clone());
                 panel_animation::probe::start(app.handle().clone());
@@ -16192,6 +16226,7 @@ fn main() {
                     }
                 }
                 if !local_acceptance_no_capture() {
+                    release_changelog::start(handle.clone());
                     auto_cleanup::start(handle.clone());
                     std::thread::spawn(|| {
                         cleanup_runtime_caches();
@@ -16283,6 +16318,9 @@ fn main() {
             app_updater::prepare_app_update,
             app_updater::restart_and_install_app_update,
             app_updater::open_app_store_update,
+            release_changelog::open_changelog_window,
+            release_changelog::get_changelog,
+            release_changelog::close_changelog_window,
             get_app_version,
             begin_main_shortcut_recording,
             end_main_shortcut_recording,

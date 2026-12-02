@@ -16,6 +16,7 @@ const NativeOnboardingWindow = React.lazy(() => import("./clipboard/NativeOnboar
 const PasteFallbackNotice = React.lazy(() => import("./clipboard/PasteFallbackNotice.tsx"));
 const PasteQueue = React.lazy(() => import("./clipboard/PasteQueue.tsx"));
 const Config = React.lazy(() => import("./config/Config.tsx"));
+const ChangelogWindow = React.lazy(() => import("./changelog/ChangelogWindow.tsx"));
 const TrayMenu = React.lazy(() => import("./tray/TrayMenu.tsx"));
 
 const UiLab = import.meta.env.DEV
@@ -23,6 +24,9 @@ const UiLab = import.meta.env.DEV
     : null;
 const SettingsPreview = import.meta.env.DEV
     ? React.lazy(() => import("./config/SettingsPreview.tsx"))
+    : null;
+const ChangelogPreview = import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)
+    ? React.lazy(() => import("./changelog/ChangelogPreview.tsx"))
     : null;
 // Only the native experiment's explicit build mode embeds these on-demand tools.
 // Normal production builds still exclude them; UI Lab remains Vite-only.
@@ -60,6 +64,7 @@ root.render(
                         <Route path="/paste-failure-notice" element={<PasteFallbackNotice showSettingsAction={false} />} />
                         <Route path="/paste-queue" element={<PasteQueue />} />
                         <Route path="/config" element={<Config />} />
+                        <Route path="/changelog" element={ChangelogPreview ? <ChangelogPreview /> : <ChangelogWindow />} />
                         <Route path="/tray-menu" element={<TrayMenu />} />
                         {UiLab ? <Route path="/__ui-lab" element={<UiLab />} /> : null}
                         {SettingsPreview ? <Route path="/__settings-preview" element={<SettingsPreview />} /> : null}

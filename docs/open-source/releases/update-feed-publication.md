@@ -1,20 +1,19 @@
 # Update Feed Publication and Client Update Behavior
 
-This page covers how a published Release reaches the public updater manifest
-and how the desktop client prepares and installs updates.
+This page covers how a published Release reaches the website and how the
+desktop client installs updates and displays release notes.
 
 ## Channels
 
-| Tag | Channel | Website file | Public URL |
+| Tag | Channel | Updater manifest | Release notes feed |
 | --- | --- | --- | --- |
-| `vX.Y.Z` | Stable | `download/stable/latest.json` | `https://vpaste.app/download/stable/latest.json` |
-| `vX.Y.Z-rc.N` | RC (testing) | `download/rc/latest.json` | `https://vpaste.app/download/rc/latest.json` |
+| `vX.Y.Z` | Stable | [stable/latest.json](https://vpaste.app/download/stable/latest.json) | [stable/changelog.json](https://vpaste.app/download/stable/changelog.json) |
+| `vX.Y.Z-rc.N` | RC (testing) | [rc/latest.json](https://vpaste.app/download/rc/latest.json) | [rc/changelog.json](https://vpaste.app/download/rc/changelog.json) |
 
 The channel comes from the tag, and the client built from that tag checks the
 same channel (`VPASTE_UPDATE_CHANNEL`). A successful published-release workflow
-updates that channel's manifest after building, uploading and verifying the
-packages; there is no separate promotion switch. The Release page existing does
-not mean its downloads or update feed are ready yet. Users have no channel setting.
+updates both files under `download/<channel>/` after building, uploading and
+verifying the packages. The Release page can appear before the workflow finishes.
 
 `VPASTE_PUBLIC_UPDATE_FEED=1` is a compile-time env set by `tag-release.yml`
 for published Releases so the built client checks the public feed. Private
@@ -39,21 +38,58 @@ an upgrade.
    append or refresh the English-first table-only download block at the end of
    the Release notes, following the [shared format](release-notes-template.md).
    Existing handwritten content is preserved.
-3. `scripts/publish-updater-manifest.mjs`:
+3. Read the current published Release body and its publication date. The
+   website script uses the bilingual Markdown structure described below.
+4. `scripts/publish-updater-manifest.mjs` runs these checks before publication.
    - rejects channel mismatches (Stable never publishes `-rc` versions, RC only
      publishes `-rc` versions);
    - compares each manifest entry with the staged package and its `.sig`;
    - downloads every referenced package **without credentials** and requires
      the exact staged size and SHA-256 (a 200 or HEAD response is not enough);
-   - reads `download/<channel>/latest.json` from `Loxonl/vPaste-website@main`:
-     a newer remote version fails the run, an identical re-run is a no-op, and
-     the same version with different packages or signatures fails;
-   - writes only that file, conditional on the remote blob it compared, so a
-     concurrent publication fails with a conflict instead of being overwritten;
-   - polls `https://vpaste.app/download/<channel>/latest.json` until the
-     public site serves the new release (about 10 minutes), and fails otherwise.
+   - reads both channel files from the same commit of `Loxonl/vPaste-website@main`;
+     rejects a newer remote version or a same-version package or signature swap;
+   - creates one commit with the changed files and advances the branch by
+     fast-forward only, so a concurrent publication fails with a conflict;
+   - polls both public URLs anonymously for about 10 minutes, comparing the
+     updater's version, URLs and signatures and the full structured changelog.
 
-Any failing step stops the job before the website manifest changes.
+An identical rerun skips the commit and verifies both public files. An existing
+manifest can receive its missing changelog or corrected notes in a changelog-only
+commit. Validation failures and branch conflicts leave the branch unchanged.
+A public verification timeout after a successful branch update leaves the commit
+in place for a deployment check and rerun.
+
+## Changelog format
+
+`scripts/release-changelog.mjs` reads the English and Chinese sections of the
+[release notes template](release-notes-template.md), discards the managed download
+table, collapsed references, and footer links, and emits plain text items. Each
+channel keeps up to 20 versions, deduplicated and sorted newest first. The feed
+starts with the first publication using this workflow and grows with subsequent
+releases. Each language needs at least one structured item per release.
+
+```json
+{
+  "schemaVersion": 1,
+  "channel": "stable",
+  "releases": [
+    {
+      "version": "2.0.0",
+      "publishedAt": "2026-12-01T00:00:00Z",
+      "notes": {
+        "en": [{ "type": "feature", "title": "Release notes", "text": "Read recent changes in vPaste" }],
+        "zh": [{ "type": "feature", "title": "更新日志", "text": "在 vPaste 内查看近期版本变更" }]
+      }
+    }
+  ]
+}
+```
+
+Item types are `note`, `feature`, `improvement`, and `fix`. The optional
+`platform` value is `windows`, `macos`, or `linux`. A clearly scoped label
+such as `Windows signature` or `Windows 签名` produces a Windows-only item.
+Published Windows and macOS builds also embed a snapshot of their own version
+from the Release event for offline use.
 
 ## One-time setup
 
@@ -90,9 +126,9 @@ before publishing a Stable Release.
   published version.
 - **"changed while publishing":** another publication won the race. Re-run
   after checking what the remote manifest now contains.
-- **Public manifest did not update in time:** the commit succeeded but the
-  site did not deploy. Check the website deployment, then re-run; the write
-  step is idempotent and only the public check repeats.
+- **Public files did not update in time:** check website deployment and rerun.
+- **Invalid changelog or missing bilingual entries:** correct the structured
+  Release body or repair the existing website feed before retrying.
 
 ## Client behavior
 
@@ -131,3 +167,26 @@ before publishing a Stable Release.
 - Windows shows its existing "update ready" notification at most once per
   version, including across restarts. macOS adds no notification.
 - Portable builds only report the new version and link to the Release page.
+
+## Release notes in the client
+
+- A profile without `last_seen_changelog_version` in `config.json` records its
+  running version silently. On a later launch with a newer semantic version,
+  vPaste prepares the notes asynchronously and opens a separate centered window.
+  Dismissing it records the version and destroys the webview. Downgrades keep
+  the newest acknowledged version.
+- Settings → About → Release notes opens recent releases up to the running
+  version. Startup shows the versions after the saved version through the
+  running version. Both views start with the newest three, put Notes first,
+  and hide other platforms' items. Mac App Store builds hide GitHub release links.
+- The client requests the channel changelog only with
+  `VPASTE_PUBLIC_UPDATE_FEED=1` or a Debug endpoint. The request times out after
+  five seconds. A validated response is cached in the local runtime data under
+  `changelog/<channel>/changelog.json`. On failure, vPaste can use its cache and
+  the embedded current-version snapshot. An empty history shows a local message
+  and, where available, the Releases link.
+- Debug builds accept `VPASTE_DEBUG_CHANGELOG_ENDPOINT` and can also use
+  `changelog.json` beside `VPASTE_DEBUG_UPDATE_ENDPOINT`. With neither set,
+  ordinary local builds make no changelog request. `npm run dev` exposes the
+  synthetic scenarios through the Changelog card in `/__ui-lab` and at
+  `/changelog` for standalone browser preview.

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import Button from "@mui/material/Button";
 import Checkbox from "@mui/material/Checkbox";
 import CircularProgress from "@mui/material/CircularProgress";
@@ -16,6 +17,8 @@ import FileUploadOutlinedIcon from "@mui/icons-material/FileUploadOutlined";
 import LaunchOutlinedIcon from "@mui/icons-material/LaunchOutlined";
 import SettingsOutlinedIcon from "@mui/icons-material/SettingsOutlined";
 import { setThemePreview, type ResolvedTheme } from "../theme";
+import { ChangelogSample } from "../changelog/ChangelogPreview";
+import { previewScenarios, type PreviewScenario } from "../changelog/previewData";
 import ActionCard from "./ActionCard";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { InlineMenuItem, InlineMenuSurface } from "./InlineMenu";
@@ -36,6 +39,10 @@ import styles from "./UiLab.module.css";
 type LabLanguage = "zh" | "en";
 
 const longMenuItems = Array.from({ length: 18 }, (_, index) => index + 1);
+const changelogCases: Record<LabLanguage, Record<PreviewScenario, string>> = {
+    zh: { upgrade: "跨版本折叠", expanded: "展开更早版本", single: "单版本", offline: "无网兜底", history: "设置回看", "mac-store": "Mac App Store" },
+    en: { upgrade: "Multiple releases", expanded: "Earlier releases expanded", single: "Single release", offline: "Offline fallback", history: "Settings history", "mac-store": "Mac App Store" },
+};
 const motionPresetNames: MotionPresetName[] = [
     "fade",
     "popover",
@@ -225,12 +232,20 @@ export default function UiLab() {
     const [tabValue, setTabValue] = useState(0);
     const [dialogOpen, setDialogOpen] = useState(false);
     const [motionReplayKey, setMotionReplayKey] = useState(0);
+    const [changelogScenario, setChangelogScenario] = useState<PreviewScenario>("upgrade");
+    const [searchParams, setSearchParams] = useSearchParams();
+    const showChangelog = searchParams.get("preview") === "changelog";
+    const changelogHeading = useRef<HTMLHeadingElement>(null);
     const text = copy[language];
 
     useEffect(() => {
         setThemePreview(theme);
         return () => setThemePreview(null);
     }, [theme]);
+
+    useEffect(() => {
+        if (showChangelog) changelogHeading.current?.focus();
+    }, [showChangelog]);
 
     return (
         <main className={styles.page} data-testid="ui-lab">
@@ -268,6 +283,34 @@ export default function UiLab() {
             </header>
 
             <div className={styles.grid}>
+                {showChangelog && <Surface padded className={`${styles.changelogPanel} ${styles.widePanel}`}>
+                    <h2 ref={changelogHeading} tabIndex={-1}>{text.changelogTitle}</h2>
+                    <div className={styles.row}>
+                        {previewScenarios.map(scenario => (
+                            <Button
+                                key={scenario}
+                                size="small"
+                                variant={changelogScenario === scenario ? "contained" : "outlined"}
+                                aria-pressed={changelogScenario === scenario}
+                                onClick={() => setChangelogScenario(scenario)}
+                            >
+                                {changelogCases[language][scenario]}
+                            </Button>
+                        ))}
+                        <Button
+                            size="small"
+                            href={`/changelog?scenario=${changelogScenario}&lang=${language}&theme=${theme}`}
+                            target="_blank"
+                            rel="noopener"
+                            endIcon={<LaunchOutlinedIcon />}
+                        >
+                            {language === "zh" ? "独立预览" : "Standalone preview"}
+                        </Button>
+                    </div>
+                    <div className={styles.changelogPreview}>
+                        <ChangelogSample key={changelogScenario} scenario={changelogScenario} language={language} />
+                    </div>
+                </Surface>}
                 <Surface padded className={styles.panel}>
                     <h2>{text.actions}</h2>
                     <div className={styles.stateMatrix}>
@@ -552,7 +595,10 @@ export default function UiLab() {
                             title={text.changelogTitle}
                             description={text.changelogDescription}
                             endAdornment={<LaunchOutlinedIcon fontSize="small" />}
-                            onClick={() => undefined}
+                            onClick={() => {
+                                if (showChangelog) changelogHeading.current?.focus();
+                                else setSearchParams({ preview: "changelog" });
+                            }}
                         />
                         <ActionCard
                             layout="vertical"

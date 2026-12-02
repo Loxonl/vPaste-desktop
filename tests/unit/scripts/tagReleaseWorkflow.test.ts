@@ -34,19 +34,38 @@ describe("tag release signing workflow", () => {
     expect(contents).not.toMatch(/^\s+cache: npm$/m);
   });
 
-  it("publishes the channel updater manifest for every published release after asset verification", () => {
+  it("publishes both channel files from the current Release after asset verification and table refresh", () => {
+    const readNotesStep = releaseWorkflow.indexOf("- name: Read current published release notes");
     const publishStep = releaseWorkflow.indexOf("- name: Publish website updater manifest");
+    expect(readNotesStep).toBeGreaterThan(releaseWorkflow.indexOf("- name: Append release download table"));
+    expect(publishStep).toBeGreaterThan(readNotesStep);
     expect(publishStep).toBeGreaterThan(releaseWorkflow.indexOf("- name: Verify release assets referenced by manifest"));
     expect(publishStep).toBeGreaterThan(releaseWorkflow.indexOf("scripts/upload-published-release-assets.sh"));
-    const step = releaseWorkflow.slice(publishStep, releaseWorkflow.indexOf("- name:", publishStep + 1));
+    const notesStep = releaseWorkflow.slice(readNotesStep, publishStep);
+    const step = releaseWorkflow.slice(publishStep);
+    expect(notesStep).toContain('gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"');
+    expect(notesStep).toContain("--json tagName,body,publishedAt,isDraft,isPrerelease");
+    expect(notesStep).not.toContain("VPASTE_WEBSITE_RELEASE_TOKEN");
     expect(step).not.toContain("if:");
     expect(step).toContain("UPDATE_CHANNEL: ${{ needs.validate.outputs.channel }}");
     expect(step).toContain('--public-url "https://vpaste.app/download/${UPDATE_CHANNEL}/latest.json"');
+    expect(step).toContain('--public-changelog-url "https://vpaste.app/download/${UPDATE_CHANNEL}/changelog.json"');
+    expect(step).toContain('--release "$RUNNER_TEMP/release-notes.json"');
     expect(step).toContain("VPASTE_WEBSITE_RELEASE_TOKEN: ${{ secrets.VPASTE_WEBSITE_RELEASE_TOKEN }}");
     expect(step).not.toContain("GH_TOKEN");
     expect(step).toContain("scripts/publish-updater-manifest.mjs");
     expect(releaseWorkflow.match(/secrets\.VPASTE_WEBSITE_RELEASE_TOKEN/g)).toHaveLength(1);
     expect(releaseWorkflow).not.toContain("Commit updater manifest to website");
+  });
+
+  it("embeds the published Release body on Windows and macOS without shipping the debug fixtures", () => {
+    expect(releaseWorkflow.match(/VPASTE_CHANGELOG_SNAPSHOT: \$\{\{ github\.workspace \}\}\/src-tauri\/target\/changelog-snapshot\.json/g)).toHaveLength(2);
+    expect(releaseWorkflow.indexOf("node scripts/release-changelog.mjs $env:GITHUB_EVENT_PATH $env:VPASTE_CHANGELOG_SNAPSHOT"))
+      .toBeLessThan(releaseWorkflow.indexOf("- name: Build Windows application binary"));
+    expect(releaseWorkflow.indexOf('node scripts/release-changelog.mjs "$GITHUB_EVENT_PATH" "$VPASTE_CHANGELOG_SNAPSHOT"'))
+      .toBeLessThan(releaseWorkflow.indexOf("- name: Build signed and notarized macOS packages"));
+    expect(releaseWorkflow.match(/scripts\/release-changelog\.mjs/g)).toHaveLength(2);
+    expect(draftReleaseWorkflow).not.toContain("VPASTE_CHANGELOG_SNAPSHOT");
   });
 
   it("compacts metadata after signature verification and adds downloads only after upload", () => {

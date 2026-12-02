@@ -1262,3 +1262,19 @@ queue discards its temporary entries and undo.
 
 Undo is held for the running session. Force-quitting can leave an unreferenced
 attachment on disk if the process exits before cleanup.
+
+### Native history card drag-out
+
+The 60% drag preview keeps the original grab point under the pointer, including
+after horizontal scrolling. The main panel hides as soon as the drag leaves its
+window frame. The AppKit session keeps the source and payload alive until drop
+or cancellation. A drag completed inside the panel leaves it visible. After a
+drag-out, the next ordinary invocation opens the panel again.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | Traced the AppKit source callbacks, React drag reference, and shared Rust payload route. The boundary behavior applies to AppKit history cards. |
+| U | Failing-first Swift regressions cover grab-point geometry at four corners and the center, scrolling, and deferred dismissal after a boundary crossing. |
+| X | Windows XAML is outside this change. |
+| A | Isolated AppKit sessions with synthetic history verified preview and payload retention after hiding, cancellation, and reopening. Internal and independent targets read the payload through controlled callbacks. |
+| M | A manual macOS drag-out successfully dropped after the panel hid. Mixed DPI and other drop targets remain unverified. |

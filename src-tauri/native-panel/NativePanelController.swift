@@ -289,6 +289,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var queueButtonPressed = false
   private var blurAfterQueuePress = false
   private var hiding = false
+  private var hiddenForCardDrag = false
   private var viewportScheduled = false
   private var lastViewport = ""
   private var busyAction = false
@@ -730,6 +731,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
   }
   private func focus() {
+    guard !hiddenForCardDrag else { return }
     // Non-activating ordering keeps the active Space intact (including native
     // fullscreen Spaces) while still granting key focus for keyboard & IME input.
     window.orderFrontRegardless()
@@ -742,6 +744,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     synchronizeHistoryIfNeeded()
   }
   func activate(toggle: Bool) -> Bool {
+    // Claim the wake so its caller cannot replace the retained drag source.
+    if hiddenForCardDrag { return true }
     guard !closed, !hiding, !config.sizePreview else { return false }
     if toggle { dismiss() }
     else if let tabEditor { tabEditor.activate() }
@@ -785,7 +789,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
   }
   func dismiss(animated: Bool = true) {
-    guard !closed else { return }
+    guard !closed, !hiddenForCardDrag else { return }
     searchEnter = nil
     closeTabEditor()
     toolbar.cancelInteraction()
@@ -1485,11 +1489,25 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         }
       }
     }
+    view.dragMoved = { [weak self] in self?.hideForCardDrag(at: $0) }
     view.dragEnded = { [weak self] in self?.finishDragging() }
+  }
+  private func hideForCardDrag(at screenPoint: NSPoint) {
+    guard !closed, !hiding, window.isVisible, !window.frame.contains(screenPoint) else { return }
+    hiddenForCardDrag = true
+    hiding = true
+    // Closing now would release the source view while AppKit is still dragging it.
+    window.orderOut(nil)
+    bridge.setKey(false)
   }
   private func finishDragging() {
     dragging = false
     heldHash = nil
+    if hiddenForCardDrag {
+      hiddenForCardDrag = false
+      dismiss(animated: false)
+      return
+    }
     scheduleViewport()
     synchronizeHistoryIfNeeded()
   }

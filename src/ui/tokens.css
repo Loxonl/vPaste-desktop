@@ -2,6 +2,7 @@
   color-scheme: light;
   --ui-accent: #1e92ee;
   --ui-accent-strong: #0b73d7;
+  --ui-action-accent-text: #ffffff;
   --ui-accent-soft: rgba(30, 146, 238, 0.12);
   --ui-danger: #d93025;
   --ui-danger-soft: rgba(217, 48, 37, 0.10);
@@ -445,6 +446,7 @@
   color-scheme: dark;
   --ui-accent: #4aa8ff;
   --ui-accent-strong: #7cbcff;
+  --ui-action-accent-text: #0f1012;
   --ui-accent-soft: rgba(74, 168, 255, 0.16);
   --ui-danger: #ff7168;
   --ui-danger-soft: rgba(255, 113, 104, 0.14);

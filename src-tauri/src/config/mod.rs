@@ -79,6 +79,8 @@ pub struct Config {
     #[serde(default)]
     pub ignored_update_version: String,
     #[serde(default)]
+    pub last_seen_changelog_version: Option<String>,
+    #[serde(default)]
     pub ignored_app_sources: Vec<String>,
     pub shortcut_keys: Shortcutkey,
 }
@@ -107,6 +109,7 @@ impl Default for Config {
             update_check_enabled: true,
             last_update_check_at: String::new(),
             ignored_update_version: String::new(),
+            last_seen_changelog_version: None,
             ignored_app_sources: Vec::new(),
             shortcut_keys: Shortcutkey::default(),
         }

@@ -1,0 +1,210 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const MAX_RELEASES = 20;
+const MAX_BYTES = 512 * 1024;
+const VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.(0|[1-9]\d*))?$/;
+const CATEGORIES = {
+  en: new Map([["Notes", "note"], ["New features", "feature"], ["Improvements", "improvement"], ["Fixes", "fix"]]),
+  zh: new Map([["注意事项", "note"], ["新功能", "feature"], ["优化", "improvement"], ["修复", "fix"]]),
+};
+const TYPES = new Set(CATEGORIES.en.values());
+const PLATFORMS = new Set(["windows", "macos", "linux"]);
+
+function parseVersion(version) {
+  const match = typeof version === "string" && VERSION_PATTERN.exec(version);
+  if (!match) throw new Error(`Unsupported release version: ${version}`);
+  return { core: match.slice(1, 4).map(BigInt), rc: match[4] === undefined ? null : BigInt(match[4]) };
+}
+
+export function compareReleaseVersions(left, right) {
+  const a = parseVersion(left);
+  const b = parseVersion(right);
+  for (let index = 0; index < a.core.length; index += 1) {
+    if (a.core[index] !== b.core[index]) return a.core[index] < b.core[index] ? -1 : 1;
+  }
+  if (a.rc === b.rc) return 0;
+  if (a.rc === null) return 1;
+  if (b.rc === null) return -1;
+  return a.rc < b.rc ? -1 : 1;
+}
+
+export function assertChannelVersion(channel, version) {
+  if (channel !== "stable" && channel !== "rc") throw new Error(`Unsupported update channel: ${channel}`);
+  const { rc } = parseVersion(version);
+  if (channel === "stable" && rc !== null) throw new Error(`Stable channel cannot publish prerelease ${version}`);
+  if (channel === "rc" && rc === null) throw new Error(`RC channel only publishes -rc versions, got ${version}`);
+}
+
+function stripReleaseExtras(markdown) {
+  let fence;
+  const body = markdown.replace(/\r\n?/g, "\n").split("\n").map(line => {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!fence && marker) {
+      fence = marker[1];
+      return "";
+    }
+    if (!fence) return line;
+    if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+      fence = undefined;
+    }
+    return "";
+  }).join("\n");
+  const markers = /<!--\s*vpaste-downloads:start\s*-->[\s\S]*?(?:<!--\s*vpaste-downloads:end\s*-->|$)|<!--[\s\S]*?-->|<\/?details\b[^>]*>/gi;
+  let text = "";
+  let depth = 0;
+  let end = 0;
+  for (const match of body.matchAll(markers)) {
+    const openingDetails = /^<details\b/i.test(match[0]);
+    const closingDetails = /^<\/details\b/i.test(match[0]);
+    if (depth === 0) {
+      const lineStart = body.lastIndexOf("\n", match.index - 1) + 1;
+      if (closingDetails || (openingDetails && body.slice(lineStart, match.index).trim())) continue;
+      text += body.slice(end, match.index);
+    }
+    end = match.index + match[0].length;
+    if (openingDetails) depth += 1;
+    if (closingDetails) depth -= 1;
+  }
+  if (depth === 0) text += body.slice(end);
+  return text.replace(/^[ \t]*\[Source \/ 源码\]\(.*\)\s*·\s*\[Full changelog \/ 完整变更\]\(.*\)[ \t]*$/gim, "");
+}
+
+function plainText(value) {
+  return value
+    .replace(/!?\[([^\]]+)\]\((?:[^()\s]|\([^()]*\))+(?:\s+"[^"]*")?\)/g, "$1")
+    .replace(/<\/?[a-z][a-z\d-]*(?:\s[^<>]*?)?\s*\/?>|<https?:\/\/[^>]+>/gi, "")
+    .replace(/`+([^`]+)`+|\*\*([^*]+)\*\*|__([^_]+)__/g, "$1$2$3")
+    .replace(/\\([\\`*_{}\[\]()#+.!-])/g, "$1")
+    .trim();
+}
+
+function itemPlatform(title) {
+  // Shared notes can mention operating systems; only classify clearly scoped labels.
+  const platformsInTitle = [/\b(?:Windows|WinUI)\b/i, /\b(?:macOS|AppKit)\b/i, /\bLinux\b/i];
+  if (platformsInTitle.filter(pattern => pattern.test(title)).length > 1) return undefined;
+  if (/^(?:Windows\s*(?:signature\b|code signing\b|app runtime\b|installer\b|packages?\b|only\b|签名|安装包|安装程序|专属)|WinUI\b)/i.test(title)) return "windows";
+  if (/^(?:macOS\s*(?:only\b|专属)|AppKit\b)/i.test(title)) return "macos";
+  if (/^Linux\s*(?:only\b|专属)/i.test(title)) return "linux";
+  return undefined;
+}
+
+export function parseReleaseNotes(markdown) {
+  if (typeof markdown !== "string") throw new Error("Release notes have no Markdown body");
+  const notes = { en: [], zh: [] };
+  let language;
+  let type;
+  let item;
+  const finishItem = () => {
+    if (!item) return;
+    const title = plainText(item.title);
+    const text = plainText(item.text);
+    if (title && text) {
+      const platform = itemPlatform(title);
+      notes[item.language].push({ type: item.type, title, text, ...(platform ? { platform } : {}) });
+    }
+    item = undefined;
+  };
+  for (const line of stripReleaseExtras(markdown).split("\n")) {
+    const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      finishItem();
+      const [, level, label] = heading;
+      if (level.length <= 2) {
+        language = level === "##" && label === "English" ? "en" : level === "##" && label === "中文" ? "zh" : undefined;
+      }
+      type = language && level === "###" ? CATEGORIES[language].get(label.replace(/^(?:⚠|✨|⚙|🐛)\uFE0F?\s*/, "")) : undefined;
+      continue;
+    }
+    const bullet = /^\s*[-+*]\s+\*\*(.+?)\*\*\s*[:：]\s*(.*)$/.exec(line);
+    if (language && type && bullet) {
+      finishItem();
+      item = { language, type, title: bullet[1], text: bullet[2] };
+    } else if (item && /^ {2,}\S/.test(line) && !/^\s*[-+*]\s/.test(line)) {
+      item.text += ` ${line.trim()}`;
+    } else {
+      finishItem();
+    }
+  }
+  finishItem();
+  for (const entries of Object.values(notes)) entries.sort((a, b) => Number(b.type === "note") - Number(a.type === "note"));
+  return notes;
+}
+
+function validateRelease(release, channel) {
+  assertChannelVersion(channel, release?.version);
+  if (typeof release.publishedAt !== "string"
+      || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(release.publishedAt)
+      || !Number.isFinite(Date.parse(release.publishedAt))) {
+    throw new Error(`Invalid publication date for v${release.version}`);
+  }
+  for (const language of ["en", "zh"]) {
+    const entries = release.notes?.[language];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw new Error(`Release v${release.version} has no structured ${language} notes; use the bilingual release template`);
+    }
+    for (const entry of entries) {
+      if (!TYPES.has(entry?.type) || typeof entry.title !== "string" || !entry.title.trim()
+          || typeof entry.text !== "string" || !entry.text.trim()
+          || (entry.platform !== undefined && !PLATFORMS.has(entry.platform))) {
+        throw new Error(`Invalid ${language} changelog item for v${release.version}`);
+      }
+    }
+  }
+}
+
+export function releaseFromGitHub(payload, channel, expectedTag) {
+  const source = payload?.release ?? payload;
+  const tag = source?.tag_name ?? source?.tagName;
+  const draft = source?.draft ?? source?.isDraft;
+  const prerelease = source?.prerelease ?? source?.isPrerelease;
+  if (tag !== expectedTag || draft !== false || prerelease !== (channel === "rc")) {
+    throw new Error(`GitHub Release must be published as ${expectedTag} on the ${channel} channel`);
+  }
+  const release = {
+    version: tag.slice(1),
+    publishedAt: source.published_at ?? source.publishedAt,
+    notes: parseReleaseNotes(source.body),
+  };
+  validateRelease(release, channel);
+  return release;
+}
+
+export function validateChangelog(feed, channel) {
+  if (feed?.schemaVersion !== 1 || feed.channel !== channel || !Array.isArray(feed.releases)
+      || feed.releases.length === 0 || feed.releases.length > MAX_RELEASES
+      || Buffer.byteLength(JSON.stringify(feed, null, 2)) + 1 > MAX_BYTES) {
+    throw new Error(`Invalid ${channel} changelog feed`);
+  }
+  for (let index = 0; index < feed.releases.length; index += 1) {
+    const release = feed.releases[index];
+    validateRelease(release, channel);
+    if (index > 0 && compareReleaseVersions(feed.releases[index - 1].version, release.version) <= 0) {
+      throw new Error(`The ${channel} changelog must contain unique versions in descending order`);
+    }
+  }
+  return feed;
+}
+
+export function mergeChangelog(existing, release, channel) {
+  if (existing !== null) validateChangelog(existing, channel);
+  validateRelease(release, channel);
+  const releases = (existing?.releases ?? []).filter(item => item.version !== release.version);
+  releases.push(release);
+  releases.sort((a, b) => compareReleaseVersions(b.version, a.version));
+  return validateChangelog({ schemaVersion: 1, channel, releases: releases.slice(0, MAX_RELEASES) }, channel);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  try {
+    const [, , releaseFile, outputFile, channel, tag] = process.argv;
+    const release = releaseFromGitHub(JSON.parse(fs.readFileSync(releaseFile, "utf8")), channel, tag);
+    fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+    fs.writeFileSync(outputFile, `${JSON.stringify(mergeChangelog(null, release, channel), null, 2)}\n`);
+  } catch (error) {
+    console.error(`Generating release changelog failed: ${error.message}`);
+    process.exitCode = 1;
+  }
+}

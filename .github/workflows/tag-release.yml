@@ -66,6 +66,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.validate.outputs.release-version }}
       VPASTE_PUBLIC_UPDATE_FEED: "1"
       VPASTE_UPDATE_CHANNEL: ${{ needs.validate.outputs.channel }}
+      VPASTE_CHANGELOG_SNAPSHOT: ${{ github.workspace }}/src-tauri/target/changelog-snapshot.json
     steps:
       - name: Check out tagged source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -83,6 +84,7 @@ jobs:
         run: |
           node scripts/set-release-version.mjs $env:RELEASE_VERSION
           node scripts/check-release-version.mjs $env:RELEASE_TAG
+          node scripts/release-changelog.mjs $env:GITHUB_EVENT_PATH $env:VPASTE_CHANGELOG_SNAPSHOT $env:VPASTE_UPDATE_CHANNEL $env:RELEASE_TAG
 
       - name: Set up Rust and Inno Setup
         shell: pwsh
@@ -218,6 +220,7 @@ jobs:
       RELEASE_VERSION: ${{ needs.validate.outputs.release-version }}
       VPASTE_PUBLIC_UPDATE_FEED: "1"
       VPASTE_UPDATE_CHANNEL: ${{ needs.validate.outputs.channel }}
+      VPASTE_CHANGELOG_SNAPSHOT: ${{ github.workspace }}/src-tauri/target/changelog-snapshot.json
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
@@ -242,6 +245,7 @@ jobs:
         run: |
           node scripts/set-release-version.mjs "$RELEASE_VERSION"
           node scripts/check-release-version.mjs "$RELEASE_TAG"
+          node scripts/release-changelog.mjs "$GITHUB_EVENT_PATH" "$VPASTE_CHANGELOG_SNAPSHOT" "$VPASTE_UPDATE_CHANNEL" "$RELEASE_TAG"
 
       - name: Set up Rust target
         shell: bash
@@ -562,9 +566,15 @@ jobs:
           node scripts/update-release-downloads.mjs \
             --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --require-universal --publish
 
-      # Stable tags (vX.Y.Z) publish download/stable/latest.json and RC tags
-      # (vX.Y.Z-rc.N) publish download/rc/latest.json. The script verifies
-      # every package anonymously before writing the channel manifest.
+      - name: Read current published release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,body,publishedAt,isDraft,isPrerelease > "$RUNNER_TEMP/release-notes.json"
+
+      # Publish both files to the selected channel after anonymous package verification.
       - name: Publish website updater manifest
         env:
           UPDATE_CHANNEL: ${{ needs.validate.outputs.channel }}
@@ -573,9 +583,11 @@ jobs:
         run: |
           node scripts/publish-updater-manifest.mjs \
             --manifest merged/latest.json \
+            --release "$RUNNER_TEMP/release-notes.json" \
             --tag "$RELEASE_TAG" \
             --channel "$UPDATE_CHANNEL" \
             --assets-dir release-assets \
             --website-repo Loxonl/vPaste-website \
             --branch main \
-            --public-url "https://vpaste.app/download/${UPDATE_CHANNEL}/latest.json"
+            --public-url "https://vpaste.app/download/${UPDATE_CHANNEL}/latest.json" \
+            --public-changelog-url "https://vpaste.app/download/${UPDATE_CHANNEL}/changelog.json"

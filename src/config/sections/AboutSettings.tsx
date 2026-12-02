@@ -18,7 +18,6 @@ import styles from "../Config.module.css";
 
 const APP_WEBSITE_URL = "https://vpaste.app/";
 const APP_REPOSITORY_URL = "https://github.com/Loxonl/vPaste-desktop";
-const APP_CHANGELOG_URL = `${APP_REPOSITORY_URL}/releases`;
 const STAR_PROMPT_DISMISSED_KEY = "vpaste.about.githubStarPromptDismissed";
 
 function readStarPromptDismissed(): boolean {
@@ -180,9 +179,14 @@ export default function AboutSettings({ bridge, t, dialogBackdropClassName }: Se
     };
 
     const links = [
-        { key: "website", url: APP_WEBSITE_URL, icon: <LanguageRoundedIcon fontSize="small" />, label: t("settings.about.website") },
-        { key: "github", url: APP_REPOSITORY_URL, icon: <GitHubIcon fontSize="small" />, label: t("settings.about.github") },
-        { key: "changelog", url: APP_CHANGELOG_URL, icon: <HistoryRoundedIcon fontSize="small" />, label: t("settings.about.changelog") },
+        { key: "website", action: () => openExternal(APP_WEBSITE_URL), icon: <LanguageRoundedIcon fontSize="small" />, label: t("settings.about.website") },
+        { key: "github", action: () => openExternal(APP_REPOSITORY_URL), icon: <GitHubIcon fontSize="small" />, label: t("settings.about.github") },
+        {
+            key: "changelog",
+            action: () => void bridge.invoke("open_changelog_window").catch(e => error(`Failed to open release notes: ${e}`)),
+            icon: <HistoryRoundedIcon fontSize="small" />,
+            label: t("settings.about.changelog"),
+        },
     ];
 
     return (
@@ -275,7 +279,7 @@ export default function AboutSettings({ bridge, t, dialogBackdropClassName }: Se
                             variant="outlined"
                             startIcon={link.icon}
                             className={classes(styles, "about-link-button")}
-                            onClick={() => openExternal(link.url)}
+                            onClick={link.action}
                         >
                             {link.label}
                         </Button>

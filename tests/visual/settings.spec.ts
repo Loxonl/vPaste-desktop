@@ -72,7 +72,7 @@ test.describe("settings preview", () => {
         await expect(page.getByText("版本 1.6.0")).toBeVisible();
         await expect(page.getByText("版本与更新")).toHaveCount(0);
         await expect(page.getByRole("note")).toBeVisible();
-        for (const name of ["官方网站", "GitHub 主页", "更新记录"]) {
+        for (const name of ["官方网站", "GitHub 主页", "更新日志"]) {
             await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
         }
         await expect(page).toHaveScreenshot("settings-about-switch.png");

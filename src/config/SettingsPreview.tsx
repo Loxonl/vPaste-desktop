@@ -132,6 +132,10 @@ function createPreviewBridge(): SettingsBridge {
             case "restart_and_install_app_update":
                 result = null;
                 break;
+            case "open_changelog_window":
+                window.open(`/changelog?scenario=history&lang=${config.multilingual === "Chinese" ? "zh" : "en"}`, "_blank", "noopener");
+                result = null;
+                break;
             default:
                 result = null;
         }

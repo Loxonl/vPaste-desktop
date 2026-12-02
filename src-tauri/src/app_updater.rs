@@ -83,7 +83,7 @@ pub enum UpdateSource {
     MacAppStore,
 }
 
-fn update_source() -> UpdateSource {
+pub(crate) fn update_source() -> UpdateSource {
     if cfg!(all(target_os = "macos", feature = "mac-app-store")) {
         UpdateSource::MacAppStore
     } else {
@@ -260,11 +260,11 @@ pub fn start_background_checks(app: AppHandle) {
     });
 }
 
-fn public_update_feed_enabled() -> bool {
+pub(crate) fn public_update_feed_enabled() -> bool {
     !WINDOWS_WINUI_RC && option_env!("VPASTE_PUBLIC_UPDATE_FEED") == Some("1")
 }
 
-fn debug_update_endpoint() -> Option<String> {
+pub(crate) fn debug_update_endpoint() -> Option<String> {
     if !cfg!(debug_assertions) {
         return None;
     }

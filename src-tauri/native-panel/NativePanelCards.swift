@@ -174,7 +174,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   private var tracking: NSTrackingArea?
   private var hoverTimer: Timer?
   private let gif = PanelGIF()
-  private var down: NSEvent?
+  private var down: (event: NSEvent, grab: NSPoint)?
   private var dragging = false
   private var tint = NSColor.systemGreen
   private var scale: CGFloat = 1
@@ -189,6 +189,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   // Point in this view's (flipped) coordinates where the menu should open.
   var requestMenu: ((NSPoint) -> Void)?
   var prepareDrag: ((@escaping ([String: Any]) -> Void) -> Void)?
+  var dragMoved: ((NSPoint) -> Void)?
   var dragEnded: (() -> Void)?
   var singleClick = false
   var queueSelectionMode = false {
@@ -894,7 +895,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     textScroll.contentView.scroll(to: .zero)
   }
   override func mouseDown(with event: NSEvent) {
-    down = event
+    down = (event, convert(event.locationInWindow, from: nil))
     dragging = false
     select?()
   }
@@ -924,11 +925,18 @@ final class PanelCardView: NSView, NSDraggingSource {
     image.addRepresentation(rep)
     return image
   }
+  func dragPreviewFrame(size: NSSize, grab: NSPoint, at pointer: NSPoint) -> NSRect {
+    let location = convert(pointer, from: nil)
+    return NSRect(
+      x: location.x - (grab.x - bounds.minX) / bounds.width * size.width,
+      y: location.y - (grab.y - bounds.minY) / bounds.height * size.height,
+      width: size.width, height: size.height)
+  }
   override func mouseDragged(with event: NSEvent) {
     guard !dragging, let down,
       hypot(
-        event.locationInWindow.x - down.locationInWindow.x,
-        event.locationInWindow.y - down.locationInWindow.y) > 5
+        event.locationInWindow.x - down.event.locationInWindow.x,
+        event.locationInWindow.y - down.event.locationInWindow.y) > 5
     else { return }
     dragging = true
     if queueSelectionMode { return }
@@ -936,7 +944,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     NSCursor.closedHand.set()
     prepareDrag? { [weak self] payload in
       guard let self else { return }
-      guard self.window != nil, NSEvent.pressedMouseButtons & 1 != 0 else {
+      guard let window = self.window, NSEvent.pressedMouseButtons & 1 != 0 else {
         self.dragging = false
         self.restoreDragCursor()
         self.dragEnded?()
@@ -958,13 +966,16 @@ final class PanelCardView: NSView, NSDraggingSource {
         items.append(NSDraggingItem(pasteboardWriter: item))
       }
       let preview = self.dragPreviewImage()
-      let origin = self.convert(down.locationInWindow, from: nil)
+      // AppKit uses the initiating event's location even if the pointer moved while preparing the payload.
+      let start = NSEvent.mouseEvent(
+        with: .leftMouseDown, location: window.mouseLocationOutsideOfEventStream,
+        modifierFlags: down.event.modifierFlags, timestamp: down.event.timestamp,
+        windowNumber: down.event.windowNumber, context: nil, eventNumber: down.event.eventNumber,
+        clickCount: down.event.clickCount, pressure: down.event.pressure) ?? down.event
       for (index, item) in items.enumerated() {
         if index == 0, let preview {
           item.setDraggingFrame(
-            NSRect(
-              x: origin.x + 18 * self.scale, y: origin.y + 18 * self.scale,
-              width: preview.size.width, height: preview.size.height),
+            self.dragPreviewFrame(size: preview.size, grab: down.grab, at: start.locationInWindow),
             contents: preview)
         } else {
           // One card thumbnail represents the whole drag, as in the WebView.
@@ -973,12 +984,18 @@ final class PanelCardView: NSView, NSDraggingSource {
             contents: NSImage(size: NSSize(width: 1, height: 1)))
         }
       }
-      self.beginDraggingSession(with: items, event: down, source: self)
+      self.beginDraggingSession(with: items, event: start, source: self)
     }
   }
   func draggingSession(
     _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
   ) -> NSDragOperation { .copy }
+  func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+    dragMoved?(screenPoint)
+  }
+  func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+    dragMoved?(screenPoint)
+  }
   func draggingSession(
     _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
   ) {

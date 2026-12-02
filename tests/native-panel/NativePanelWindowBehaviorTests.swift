@@ -2,6 +2,8 @@ import AppKit
 import QuartzCore
 import XCTest
 
+@MainActor private var dragHistoryRequest: UInt64?
+
 // Compile alongside the native-panel sources. These cases do not use a WebView
 // or the user's clipboard/database. Window focus requires a foreground XCTest host.
 @MainActor
@@ -80,6 +82,97 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     XCTAssertEqual(preview.size.width, 132, accuracy: 0.01)
     XCTAssertEqual(preview.size.height, 138, accuracy: 0.01)
     window.orderOut(nil)
+  }
+
+  func testDragPreviewKeepsTheGrabPointUnderThePointerAfterMovingAndScrolling() {
+    _ = NSApplication.shared
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+      styleMask: [.titled], backing: .buffered, defer: false)
+    let scroll = NSScrollView(frame: window.contentView!.bounds)
+    let document = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 300))
+    let view = PanelCardView(frame: NSRect(x: 150, y: 30, width: 220, height: 230))
+    window.contentView?.addSubview(scroll)
+    scroll.documentView = document
+    document.addSubview(view)
+
+    let size = NSSize(width: 132, height: 138)
+    let firstPointerX = view.convert(NSPoint.zero, to: nil).x
+    let grabs = [(12, 14), (208, 14), (12, 216), (208, 216), (110, 115)]
+    for offset in [0.0, 130.0] {
+      scroll.contentView.scroll(to: NSPoint(x: offset, y: 0))
+      XCTAssertEqual(view.convert(NSPoint.zero, to: nil).x, firstPointerX - offset)
+      for (x, y) in grabs {
+        let grab = NSPoint(x: x, y: y)
+        let down = view.convert(grab, to: nil)
+        let pointer = NSPoint(x: down.x + 22, y: down.y - 14)
+        let frame = view.dragPreviewFrame(size: size, grab: grab, at: pointer)
+        let windowFrame = view.convert(frame, to: nil)
+        XCTAssertEqual(pointer.x - windowFrame.minX, grab.x * 0.6, accuracy: 0.001)
+        XCTAssertEqual(windowFrame.maxY - pointer.y, grab.y * 0.6, accuracy: 0.001)
+        XCTAssertEqual(frame.size, size)
+      }
+    }
+  }
+
+  func testCardDragHidesThePanelOnlyAfterLeavingAndDefersClosingUntilItEnds() throws {
+    _ = NSApplication.shared
+    let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+      {"session":1,"sizePreview":false,"language":"English","theme":"light","scale":1,
+       "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
+       "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
+       "showCurve":[],"hideCurve":[],"developerReconfigure":true}
+      """.utf8))
+    dragHistoryRequest = nil
+    let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
+      guard let bytes, let request = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))
+        as? [String: Any], request["op"] as? String == "history-resume" else { return }
+      MainActor.assumeIsolated { dragHistoryRequest = request["id"] as? UInt64 }
+    }, set_key: { _ in })
+    let controller = NativePanelController(callbacks: callbacks, config: config)
+    defer { controller.dismiss(animated: false) }
+    controller.present()
+    controller.bridge.receive(["session": 1, "id": try XCTUnwrap(dragHistoryRequest), "data": [
+      "tabs": [], "tabId": "all", "keywords": "", "label": "", "delta": [
+        "token": ["viewId": "drag-fixture", "revision": 1], "baseRevision": 0, "full": true,
+        "pages": [["pageIndex": 0, "hashes": ["fixture"]]], "refs": [
+          ["hash": "fixture", "itemType": "Text", "time": 1, "label": 0, "appSource": "", "titleColor": ""],
+        ], "knownCount": 1, "hasMore": false, "anchorIndex": 0, "selectedIndex": 0, "offset": 0,
+        "viewportRevision": 0, "invalidated": [], "resourcesChanged": false,
+      ],
+    ]])
+    let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
+    let root = try XCTUnwrap(window.contentView)
+    let list = try XCTUnwrap(descendants(of: root).compactMap { $0 as? PanelList }.first)
+    let item = try XCTUnwrap(controller.collectionView(list, itemForRepresentedObjectAt:
+      IndexPath(item: 0, section: 0)) as? PanelCardItem)
+    let card = item.cardView
+    defer { card.dragEnded?() }
+
+    let frame = window.frame
+    let inside = NSPoint(x: frame.midX, y: frame.maxY - 1)
+    let outside = NSPoint(x: frame.midX, y: frame.maxY + 1)
+    card.dragMoved?(inside)
+    XCTAssertTrue(window.isVisible)
+    card.dragEnded?()
+    XCTAssertTrue(window.isVisible, "A drag completed inside the window must leave it open")
+    XCTAssertFalse(controller.bridge.closed)
+
+    card.dragMoved?(outside)
+    XCTAssertFalse(window.isVisible)
+    XCTAssertTrue(window.contentView === root)
+    XCTAssertFalse(controller.bridge.closed)
+    card.dragMoved?(inside)
+    XCTAssertTrue(controller.activate(toggle: false))
+    XCTAssertTrue(controller.activate(toggle: true))
+    controller.dismiss()
+    XCTAssertFalse(window.isVisible)
+    XCTAssertFalse(window.isKeyWindow)
+    XCTAssertFalse(controller.bridge.closed, "Focus loss must not dispose of the drag source")
+
+    card.dragEnded?()
+    XCTAssertTrue(controller.bridge.closed)
+    XCTAssertFalse(window.isVisible)
+    XCTAssertFalse(controller.activate(toggle: false), "The next wake should create a fresh panel")
   }
 
   func testCardSurfaceKeepsTextReadableOverVariableGlass() {

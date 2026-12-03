@@ -17,6 +17,11 @@ using namespace winrt::Windows::ApplicationModel::DataTransfer;
 using namespace winrt::Windows::Data::Json;
 using namespace winrt::Windows::Storage;
 
+bool IsCursorOutsidePanelRect(RECT const &panelRect, POINT const &cursorPt) noexcept {
+    if (panelRect.right <= panelRect.left || panelRect.bottom <= panelRect.top) return false;
+    return !PtInRect(&panelRect, cursorPt);
+}
+
 void DeclareDragFormats(DataPackage const &package, std::wstring const &type, bool rich,
     DataProviderHandler const &provider) {
     package.RequestedOperation(DataPackageOperation::Copy);
@@ -87,13 +92,60 @@ struct CardDragSource::Impl : std::enable_shared_from_this<CardDragSource::Impl>
         DataPackage prepared;
         winrt::handle ready{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
         bool populated = false;
+#ifdef _DEBUG
+        bool testDeferralPending = false;
+#endif
         std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     };
     Request request;
     Completed completed;
+    PollBoundary pollBoundary;
     std::shared_ptr<Session> current;
 
-    Impl(Request callback, Completed done) : request(std::move(callback)), completed(std::move(done)) {}
+    Impl(Request callback, Completed done, PollBoundary boundary)
+        : request(std::move(callback)), completed(std::move(done)), pollBoundary(std::move(boundary)) {}
+
+    bool SessionReady(Session const &session) const noexcept {
+        return !session.ended.load() && !session.deferral
+#ifdef _DEBUG
+            && !session.testDeferralPending
+#endif
+            && session.populated;
+    }
+
+    void StartBoundaryPollingAfterReady(std::shared_ptr<Session> const &session) {
+        if (!session || current != session || !SessionReady(*session)) return;
+        if (session->timer) session->timer.Stop();
+        if (!pollBoundary) return;
+        // 若 deferral 期间鼠标已越界，就绪瞬间立即隐藏，不再启动无谓轮询。
+        if (pollBoundary()) return;
+        if (current != session || session->ended.load() || !session->timer) return;
+        session->timer.Interval(std::chrono::milliseconds(33));
+        session->timer.Start();
+    }
+
+    void AttachSessionTimer(std::shared_ptr<Session> const &session) {
+        session->timer = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread().CreateTimer();
+        session->timer.Interval(std::chrono::milliseconds(50)); // Pending-input check, not animation.
+        session->timer.IsRepeating(true);
+        session->timer.Tick([weak = std::weak_ptr<Impl>{shared_from_this()}](auto const &, auto const &) {
+            const auto self = weak.lock();
+            if (!self || !self->current) return;
+            const auto active = self->current;
+            if (active->deferral) {
+                if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) self->Reset();
+                else if (std::chrono::steady_clock::now() - active->started >= std::chrono::seconds(10))
+                    self->Reset(false, L"Drag preparation timed out / 拖拽准备超时");
+                return;
+            }
+            // deferral 完成后的兜底越界轮询：绝不可因左键抬起调用 Cancel()/Reset()，
+            // 避免截断目标应用仍在读取 DataPackage / IDataObject 的异步 Provide 回调。
+            if (self->SessionReady(*active) && self->pollBoundary) {
+                if (self->pollBoundary() && active->timer) active->timer.Stop();
+            }
+        });
+        session->timer.Start();
+    }
 
     void Reset(bool accepted = false, const winrt::hstring &error = {}) {
         auto session = std::exchange(current, nullptr);
@@ -154,6 +206,8 @@ struct CardDragSource::Impl : std::enable_shared_from_this<CardDragSource::Impl>
             session->args = nullptr;
             session->timer.Stop();
             deferral.Complete();
+            // deferral 已完成后再开启首次越界检测与 33ms 兜底轮询。
+            owner->StartBoundaryPollingAfterReady(session);
         } catch (const winrt::hresult_error &error) {
             // Shutdown clears every XAML owner before closing its STA. A late
             // storage completion must never touch those released UI objects.
@@ -162,8 +216,8 @@ struct CardDragSource::Impl : std::enable_shared_from_this<CardDragSource::Impl>
     }
 };
 
-CardDragSource::CardDragSource(Request request, Completed completed)
-    : m_impl(std::make_shared<Impl>(std::move(request), std::move(completed))) {}
+CardDragSource::CardDragSource(Request request, Completed completed, PollBoundary pollBoundary)
+    : m_impl(std::make_shared<Impl>(std::move(request), std::move(completed), std::move(pollBoundary))) {}
 CardDragSource::~CardDragSource() { Cancel(); }
 
 void CardDragSource::Start(const UIElement &source, const DragStartingEventArgs &args,
@@ -189,17 +243,7 @@ void CardDragSource::Start(const UIElement &source, const DragStartingEventArgs 
         source.Opacity(DragSourceOpacity);
         m_impl->request(L"dragBegin", hash);
         session->id = m_impl->request(L"dragPrepare", hash);
-        session->timer = winrt::Microsoft::UI::Dispatching::DispatcherQueue::GetForCurrentThread().CreateTimer();
-        session->timer.Interval(std::chrono::milliseconds(50)); // Pending-input check, not animation.
-        session->timer.IsRepeating(true);
-        session->timer.Tick([weak = std::weak_ptr<Impl>{m_impl}](auto const &, auto const &) {
-            if (const auto self = weak.lock(); self && self->current && self->current->deferral) {
-                if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) self->Reset();
-                else if (std::chrono::steady_clock::now() - self->current->started >= std::chrono::seconds(10))
-                    self->Reset(false, L"Drag preparation timed out / 拖拽准备超时");
-            }
-        });
-        session->timer.Start();
+        m_impl->AttachSessionTimer(session);
     } catch (const winrt::hresult_error &error) {
         args.Cancel(true);
         m_impl->Reset(false, error.message());
@@ -232,9 +276,50 @@ void CardDragSource::Finish(const UIElement &source, DataPackageOperation result
     if (m_impl->current && m_impl->current->source == source) m_impl->Reset(result != DataPackageOperation::None);
 }
 void CardDragSource::Cancel() { if (m_impl) m_impl->Reset(); }
+void CardDragSource::StopBoundaryPolling() {
+    if (m_impl && m_impl->current && m_impl->current->timer) {
+        try { m_impl->current->timer.Stop(); }
+        catch (const winrt::hresult_error &error) { OutputDebugStringW(error.message().c_str()); }
+    }
+}
 bool CardDragSource::Active() const { return m_impl && m_impl->current != nullptr; }
+bool CardDragSource::Ready() const {
+    return m_impl && m_impl->current && m_impl->SessionReady(*m_impl->current);
+}
 
 #ifdef _DEBUG
+void CardDragSource::StartForTest(const UIElement &source, const std::wstring &hash, bool withDeferral) {
+    Cancel();
+    auto session = std::make_shared<Impl::Session>();
+    session->source = source;
+    session->testDeferralPending = withDeferral;
+    m_impl->current = session;
+    winrt::check_bool(static_cast<bool>(session->ready));
+    if (source) source.Opacity(DragSourceOpacity);
+    if (m_impl->request) {
+        m_impl->request(L"dragBegin", hash);
+        session->id = m_impl->request(L"dragPrepare", hash);
+    }
+    m_impl->AttachSessionTimer(session);
+}
+
+void CardDragSource::CompletePreparedForTest(DataPackage prepared) {
+    const auto session = m_impl ? m_impl->current : nullptr;
+    if (!session || session->ended.load()) return;
+    session->prepared = std::move(prepared);
+    session->populated = true;
+    session->testDeferralPending = false;
+    SetEvent(session->ready.get());
+    m_impl->StartBoundaryPollingAfterReady(session);
+}
+
+bool CardDragSource::PollingBoundaryForTest() const {
+    return m_impl && m_impl->current && m_impl->current->timer && m_impl->current->timer.IsRunning();
+}
+
+DataPackage CardDragSource::PreparedPackageForTest() const {
+    return (m_impl && m_impl->current) ? m_impl->current->prepared : DataPackage{nullptr};
+}
 winrt::Windows::Foundation::IAsyncAction CardDragSource::TestDataProviders(
     DataPackage prepared, std::wstring type, bool rich) {
     auto session = std::make_shared<Impl::Session>();

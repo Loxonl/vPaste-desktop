@@ -840,7 +840,19 @@ fn is_query_generation_current(generation: u64) -> bool {
     LATEST_QUERY_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
 }
 
+/// 历史卡片拖出主面板自动隐藏期间（拖拽仍活跃且主面板已隐藏），
+/// 吞掉全局 show/toggle 呼出命令，避免覆盖前景应用快照、重排布局或打断拖拽会话。
+fn should_ignore_visibility_command_during_hidden_drag(dragging: bool, visible: bool) -> bool {
+    dragging && !visible
+}
+
 fn show_on_ui_thread() -> Result<(), String> {
+    if should_ignore_visibility_command_during_hidden_drag(
+        dragging(),
+        crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst),
+    ) {
+        return Ok(());
+    }
     let panel = api()?;
     if let Some(app) = APP.get() {
         layout::before_show(app)?;
@@ -866,6 +878,12 @@ pub(crate) fn current_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
 }
 
 fn toggle_on_ui_thread() -> Result<(), String> {
+    if should_ignore_visibility_command_during_hidden_drag(
+        dragging(),
+        crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst),
+    ) {
+        return Ok(());
+    }
     let panel = api()?;
     apply_behavior()?;
     apply_theme()?;
@@ -2200,6 +2218,19 @@ mod tests {
         assert!(!super::should_reopen_panel_after_action_error("quickPaste"));
         assert!(!super::should_refresh_after_toggle(false));
         assert!(super::should_refresh_after_toggle(true));
+        // 拖拽且面板已因拖出自动隐藏时，忽略中途 show/toggle；其余状态均正常放行。
+        assert!(super::should_ignore_visibility_command_during_hidden_drag(
+            true, false
+        ));
+        assert!(!super::should_ignore_visibility_command_during_hidden_drag(
+            true, true
+        ));
+        assert!(!super::should_ignore_visibility_command_during_hidden_drag(
+            false, false
+        ));
+        assert!(!super::should_ignore_visibility_command_during_hidden_drag(
+            false, true
+        ));
         assert_eq!(
             super::winui_paste_permission_flow(false),
             super::WinUiPastePermissionFlow::FallbackCopyWithNotice

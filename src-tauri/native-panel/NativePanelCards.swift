@@ -481,7 +481,8 @@ final class PanelCardView: NSView, NSDraggingSource {
     textFade.startPoint = CGPoint(x: 0.5, y: textScroll.isFlipped ? 0 : 1)
     textFade.endPoint = CGPoint(x: 0.5, y: textScroll.isFlipped ? 1 : 0)
     if textHeight > 0 {
-      textFade.locations = [NSNumber(value: max(0, 1 - 18 * scale / textHeight)), 1]
+      let fadeStart: CGFloat = max(0, 1 - 18 * scale / textHeight)
+      textFade.locations = [NSNumber(value: Double(fadeStart)), 1]
     }
     updateTextFade()
     CATransaction.commit()

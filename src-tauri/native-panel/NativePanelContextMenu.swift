@@ -115,10 +115,8 @@ enum PanelContextMenu {
   }
 
   static func symbolImage(_ name: String, fallback: String? = nil, description: String) -> NSImage? {
-    let image = NSImage(systemSymbolName: name, accessibilityDescription: description)
-      ?? fallback.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: description) }
-    guard let configured = image?.withSymbolConfiguration(
-      .init(pointSize: 13, weight: .light, scale: .small)) else { return nil }
+    guard let configured = PanelSymbol.image(name, fallback: fallback, pointSize: 13,
+      weight: .light, scale: .small) else { return nil }
     // AppKit applies its own weight to menu symbols; draw the lighter glyph into a template.
     let template = NSImage(size: configured.size, flipped: false) { rect in
       configured.draw(in: rect)
@@ -146,7 +144,7 @@ enum PanelContextMenu {
       }
     case nil: return
     }
-    if #available(macOS 27.0, *) {
+    if #available(macOS 27.0, *), item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
       // NSMenuItem.ImageVisibility.visible, including builds with pre-27 SDKs.
       item.setValue(1, forKey: "preferredImageVisibility")
     }
@@ -326,7 +324,7 @@ enum PanelContextMenu {
       if plainText.modifiers.isEmpty, ["\r", "\u{3}", " ", "\u{8}", "\u{f728}"].contains(plainText.key) {
         return nil
       }
-      if plainText.command, ["c", "f", "r", "z"].contains(plainText.key) { return nil }
+      if plainText.modifiers == .command, ["c", "f", "r", "z"].contains(plainText.key) { return nil }
       return plainText
     default: return nil
     }
@@ -345,10 +343,10 @@ final class PanelMenuHandler: NSObject, NSMenuDelegate {
   init(_ chosen: @escaping (PanelMenuAction) -> Void) { self.chosen = chosen }
   func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
     // Return should activate the highlighted row, including inside a submenu.
-    guard let item, let paste = menu.items.first(where: {
+    guard let paste = menu.items.first(where: {
       ($0.representedObject as? PanelMenuActionBox)?.action == .copyAndPaste
-    }) else { return }
-    let key = item === paste ? "\r" : ""
+    }), paste.isEnabled else { return }
+    let key = item == nil || item === paste ? "\r" : ""
     if paste.keyEquivalent != key { paste.keyEquivalent = key }
   }
 

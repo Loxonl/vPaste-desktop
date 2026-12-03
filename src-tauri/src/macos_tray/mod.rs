@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 use tauri::AppHandle;
 
@@ -35,6 +35,32 @@ enum Action {
 impl Serialize for Action {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_i32(*self as i32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum UpdateAction {
+    Restart,
+    AppStore,
+}
+
+impl UpdateAction {
+    pub(crate) fn from_state(state: &app_updater::UpdateState) -> Option<Self> {
+        if state.tray_restart_ready() {
+            Some(Self::Restart)
+        } else if state.tray_store_update_available() {
+            Some(Self::AppStore)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) async fn perform(self, app: AppHandle, version: Option<&str>) -> Result<(), String> {
+        match self {
+            Self::Restart => app_updater::install_confirmed_update(app, version).await,
+            Self::AppStore => app_updater::open_app_store_update(),
+        }
     }
 }
 
@@ -215,13 +241,10 @@ fn current_menu(update: Option<Action>) -> Menu {
 
 fn show(tray: &TrayIcon) -> Result<Option<(Action, u32)>, String> {
     let state = app_updater::get_update_state(tray.app_handle().clone());
-    let update = if state.tray_restart_ready() {
-        Some(Action::Restart)
-    } else if state.tray_store_update_available() {
-        Some(Action::AppStore)
-    } else {
-        None
-    };
+    let update = UpdateAction::from_state(&state).map(|action| match action {
+        UpdateAction::Restart => Action::Restart,
+        UpdateAction::AppStore => Action::AppStore,
+    });
     let menu = current_menu(update);
     let data = serde_json::to_vec(&menu).map_err(|error| error.to_string())?;
     let (id, display_id) = tray
@@ -249,8 +272,8 @@ fn show(tray: &TrayIcon) -> Result<Option<(Action, u32)>, String> {
 async fn dispatch(app: AppHandle, action: Action, display_id: u32) -> Result<(), String> {
     match action {
         Action::Pause => crate::toggle_clipboard_history_paused(app).map(|_| ()),
-        Action::Restart => app_updater::restart_and_install_app_update(app).await,
-        Action::AppStore => app_updater::open_app_store_update(),
+        Action::Restart => UpdateAction::Restart.perform(app, None).await,
+        Action::AppStore => UpdateAction::AppStore.perform(app, None).await,
         Action::ShowMain => crate::show_main_panel_for_app(&app),
         Action::Settings => {
             let monitor = if display_id == 0 {

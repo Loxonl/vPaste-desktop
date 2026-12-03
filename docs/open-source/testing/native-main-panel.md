@@ -1295,3 +1295,22 @@ continue to use the three-format converter.
 | X | AppKit XCTest covers card types, paste queue, section boundaries, labels, template icons and fallbacks, key equivalents, native submenu navigation, and color swatch pixels. |
 | A | Isolated synthetic histories exercise regular and upward menus, menu focus, search marked text, color copy through a named pasteboard, and light and dark rendering at 2×. |
 | M | Older macOS, 1× displays, physical mouse and keyboard, an active IME, and system-wide higher contrast and reduced transparency remain unverified. |
+
+### macOS native panel review follow-up for PR #466
+
+The updater appears to the right of Settings when an action is available.
+Update and restart uses an AppKit confirmation sheet and checks the update
+revision again on confirmation. The App Store link can be reopened after its
+request completes. Both toolbars coordinate the search icon with the capsule
+transition. The tab strip uses a translucent selection capsule on its
+shared glass surface and tints fixed tab icons with the label color. Text cards
+validate the TextKit range before applying the fade, update the mask without
+implicit animation, and use a stronger outline in increased contrast. The card
+menu preserves modified custom shortcuts and restores Return when highlighting
+clears.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | The revision was prepared on Windows. All 9 review items were traced against the WebView reference, AppKit/SwiftUI toolbars, and shared Rust updater guard. |
+| U | Local Windows checks (`cargo fmt --check`, `cargo check --locked --all-targets`, `npm run check:styles`, and `tests/unit/scripts/nativePanelBuild.test.ts`) and GitHub Actions `Rust checks (macOS)` Swift 5 / macOS 11.0 deployment-target production build passed. A temporary `macos-15` CI XCTest run verified the revised native panel tests (updater confirmation/retry, search collapse transition, card fade/high-contrast border, and context-menu shortcut/highlight behavior) and exposed two fixture issues (`testUpdateControlInLegacyToolbarOccupiesOneSlotRightOfSettings` width clamping and `testEmptySearchWithoutCancelButtonStillLaysOutTheFieldEditor` non-editable replacement cell / non-key window), both now fixed; the temporary CI workflow modification and script were reverted to keep the repository's original CI configuration. |
+| A/M | Re-running the two fixed XCTest fixtures locally on macOS, live updater installation, App Store launch, macOS 11 runtime behavior, and macOS 26 Liquid Glass rendering, focus, and motion require a Mac. |

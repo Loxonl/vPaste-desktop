@@ -13,15 +13,18 @@ protocol PanelToolbarContent: AnyObject {
   var onUndoHistory: (() -> Void)? { get set }
   var onPasteQueue: (() -> Void)? { get set }
   var onSettings: (() -> Void)? { get set }
+  var onUpdate: ((PanelUpdateAction) -> Void)? { get set }
   var onDiagnostics: (() -> Void)? { get set }
   var onDeveloper: ((String) -> Void)? { get set }
   func beginSearch()
   func endEmptySearch()
+  func setSearchMaterial(_ options: PanelDisplayOptions, liquidGlass: Bool)
   func setSelection(_ index: Int)
   func setTabs(_ tabs: [PanelTab])
   func setInfoVisible(_ visible: Bool)
   func setHistoryUndoAvailable(_ available: Bool)
   func setQueueActive(_ active: Bool)
+  func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool)
   func setNavigationLocked(_ locked: Bool)
   func cancelInteraction()
   func releaseContent()
@@ -42,10 +45,53 @@ final class PanelToolbar: NSView {
   var onPasteQueue: (() -> Void)?
   var onPasteQueuePress: ((Bool) -> Void)?
   var onSettings: (() -> Void)?
+  var onUpdate: ((PanelUpdateAction) -> Void)?
   var onDiagnostics: (() -> Void)?
   var onDeveloper: ((String) -> Void)?
   private var content: (NSView & PanelToolbarContent)?
   private(set) var rendererName = "unconfigured"
+
+  var usesLiquidGlass = PanelToolbarMaterial.liquidGlass {
+    didSet {
+      needsDisplay = true
+      content?.setSearchMaterial(displayOptions, liquidGlass: usesLiquidGlass)
+    }
+  }
+  var surfaceRadius: CGFloat = 0 {
+    didSet { needsDisplay = true }
+  }
+  var displayOptions = PanelDisplayOptions.system {
+    didSet {
+      guard oldValue != displayOptions else { return }
+      needsDisplay = true
+      content?.setSearchMaterial(displayOptions, liquidGlass: usesLiquidGlass)
+    }
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    guard !usesLiquidGlass || displayOptions.reducedTransparency || displayOptions.increasedContrast,
+      let context = NSGraphicsContext.current?.cgContext else { return }
+    context.saveGState()
+    defer { context.restoreGState() }
+    context.addPath(panelTopRoundedPath(bounds, radius: surfaceRadius))
+    context.clip()
+    let dark = PanelStyle.dark(self)
+    if displayOptions.reducedTransparency {
+      NSColor.windowBackgroundColor.setFill()
+      bounds.fill()
+    } else if !usesLiquidGlass {
+      NSGradient(starting: NSColor.white.withAlphaComponent(dark ? 0.06 : 0.12),
+        ending: NSColor.white.withAlphaComponent(dark ? 0 : 0.04))?.draw(in: bounds, angle: -90)
+    }
+    let divider = dark ? NSColor.white : NSColor.black
+    divider.withAlphaComponent(displayOptions.increasedContrast ? 0.40 : 0.08).setFill()
+    NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: 0.5).fill()
+  }
 
   func configure(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true) {
     guard content == nil else { return }
@@ -74,12 +120,14 @@ final class PanelToolbar: NSView {
     view.onUndoHistory = { [weak self] in self?.onUndoHistory?() }
     view.onPasteQueue = { [weak self] in self?.onPasteQueue?() }
     view.onSettings = { [weak self] in self?.onSettings?() }
+    view.onUpdate = { [weak self] action in self?.onUpdate?(action) }
     view.onDiagnostics = { [weak self] in self?.onDiagnostics?() }
     view.onDeveloper = { [weak self] in self?.onDeveloper?($0) }
     view.frame = bounds
     view.autoresizingMask = [.width, .height]
     addSubview(view)
     content = view
+    view.setSearchMaterial(displayOptions, liquidGlass: usesLiquidGlass)
   }
   func beginSearch() { content?.beginSearch() }
   func endEmptySearch() { content?.endEmptySearch() }
@@ -88,6 +136,9 @@ final class PanelToolbar: NSView {
   func setInfoVisible(_ visible: Bool) { content?.setInfoVisible(visible) }
   func setHistoryUndoAvailable(_ available: Bool) { content?.setHistoryUndoAvailable(available) }
   func setQueueActive(_ active: Bool) { content?.setQueueActive(active) }
+  func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
+    content?.setUpdateAction(action, enabled: enabled)
+  }
   func setNavigationLocked(_ locked: Bool) { content?.setNavigationLocked(locked) }
   func cancelInteraction() { content?.cancelInteraction() }
   func releaseContent() {
@@ -105,6 +156,7 @@ final class PanelToolbar: NSView {
     onPasteQueue = nil
     onPasteQueuePress = nil
     onSettings = nil
+    onUpdate = nil
     onDiagnostics = nil
     onDeveloper = nil
   }
@@ -136,6 +188,125 @@ struct PanelFilterChoice: Equatable {
   }
 }
 
+extension PanelFilterChoice {
+  @MainActor
+  func icon(scale: CGFloat, selected: Bool) -> NSImage? {
+    guard isFixed else { return nil }
+    let base = symbol == "star" ? "star" : "square.grid.3x3"
+    let name = selected ? base + ".fill" : base
+    let image = PanelSymbol.image(name, fallback: selected ? base : nil, pointSize: 12.5 * scale,
+      weight: selected ? .semibold : .medium)
+    image?.accessibilityDescription = name
+    return image
+  }
+
+  @MainActor
+  func drawLabel(in view: NSView, scale: CGFloat, selected: Bool, hovering: Bool,
+    glass: Bool, image: NSImage?) {
+    let bounds = view.bounds
+    let dark = PanelStyle.dark(view)
+    if hovering && !selected {
+      (dark ? NSColor.white : NSColor.black).withAlphaComponent(dark ? 0.08 : 0.05).setFill()
+      let hover = bounds.insetBy(dx: (glass ? 2 : 1) * scale, dy: 2 * scale)
+      let radius = glass ? hover.height / 2 : 8 * scale
+      NSBezierPath(roundedRect: hover, xRadius: radius, yRadius: radius).fill()
+    }
+    let color = glass ? NSColor.labelColor : selected ? PanelStyle.accent(view)
+      : hovering ? NSColor.labelColor
+      : dark && isFixed ? PanelStyle.rgb(0xf7f9fc, 0.78) : PanelStyle.secondary(view)
+    let font = glass ? NSFont.systemFont(ofSize: 14 * scale)
+      : PanelToolbarTypography.tabFont(scale: scale, selected: selected)
+    let text = label as NSString
+    let size = text.size(withAttributes: [.font: font])
+    let iconSize = 12.5 * scale
+    let iconSpace = image == nil ? 0 : iconSize + 5 * scale
+    let textWidth = min(ceil(size.width), max(0, bounds.width - 12 * scale - iconSpace))
+    let left = bounds.midX - (iconSpace + textWidth) / 2
+    if let image, let context = NSGraphicsContext.current?.cgContext, image.size.width > 0, image.size.height > 0 {
+      let ratio = iconSize / max(image.size.width, image.size.height)
+      let width = image.size.width * ratio
+      let height = image.size.height * ratio
+      let rect = NSRect(x: left + (iconSize - width) / 2, y: bounds.midY - height / 2,
+        width: width, height: height)
+      context.beginTransparencyLayer(auxiliaryInfo: nil)
+      image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+      color.setFill()
+      rect.fill(using: .sourceIn)
+      context.endTransparencyLayer()
+    }
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
+    text.draw(in: NSRect(x: left + iconSpace, y: bounds.midY - ceil(size.height) / 2,
+      width: textWidth, height: ceil(size.height)), withAttributes: [
+        .font: font, .foregroundColor: color, .paragraphStyle: paragraph
+      ])
+  }
+}
+
+@MainActor
+final class PanelTabUnderline: CALayer {
+  static let motionKey = "tab-selection"
+  static let duration: CFTimeInterval = 0.32
+
+  static func horizontalFrame(from start: CGRect, to end: CGRect, progress: CGFloat) -> CGRect {
+    func ease(_ t: CGFloat) -> CGFloat { 1 - pow(1 - min(1, max(0, t)), 3) }
+    let front = ease(progress / 0.66)
+    let back = ease((progress - 0.18) / 0.82)
+    let rightward = end.midX >= start.midX
+    let left = start.minX + (end.minX - start.minX) * (rightward ? back : front)
+    let right = start.maxX + (end.maxX - start.maxX) * (rightward ? front : back)
+    return CGRect(x: left, y: end.minY, width: right - left, height: end.height)
+  }
+
+  func place(under tab: NSRect, in view: NSView, scale: CGFloat, animated: Bool,
+    reducedMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) {
+    let height = 3 * scale
+    let y = view.isFlipped ? view.bounds.maxY - height : view.bounds.minY
+    let target = NSRect(x: tab.minX + 10 * scale, y: y, width: tab.width - 20 * scale, height: height)
+    let start = presentation()?.frame ?? frame
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    backgroundColor = PanelStyle.accent(view).cgColor
+    cornerRadius = height / 2
+    removeAnimation(forKey: Self.motionKey)
+    frame = target
+    CATransaction.commit()
+    guard animated, !reducedMotion, !start.isEmpty, start != target else { return }
+    let frames = (0...20).map { Self.horizontalFrame(from: start, to: target, progress: CGFloat($0) / 20) }
+    let position = CAKeyframeAnimation(keyPath: "position.x")
+    position.values = frames.map(\.midX)
+    let width = CAKeyframeAnimation(keyPath: "bounds.size.width")
+    width.values = frames.map(\.width)
+    for motion in [position, width] { motion.duration = Self.duration }
+    let motion = CAAnimationGroup()
+    motion.animations = [position, width]
+    motion.duration = Self.duration
+    add(motion, forKey: Self.motionKey)
+  }
+}
+
+#if VPASTE_LIQUID_GLASS_SDK
+  @MainActor
+  private final class PanelTabGlassSelection: NSView {
+    override init(frame: NSRect) {
+      super.init(frame: frame)
+      wantsLayer = true
+      updateFill()
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      updateFill()
+    }
+    private func updateFill() {
+      layer?.backgroundColor = (PanelStyle.dark(self) ? NSColor.white.withAlphaComponent(0.22)
+        : NSColor.black.withAlphaComponent(0.10)).cgColor
+    }
+  }
+#endif
+
 // History query label per tab: All, Favorites, then the user's dynamic tabs.
 enum PanelFilterQuery {
   static let fixed = 2
@@ -158,13 +329,19 @@ final class PanelToolbarState: ObservableObject {
   var releaseTabDrag: (() -> Void)?
   @Published var infoVisible = false
   @Published var historyUndoAvailable = false
+  @Published var updateAction: PanelUpdateAction?
+  @Published var updateEnabled = true
   @Published var queueActive = false
   @Published private(set) var navigationLocked = false
   @Published private(set) var searchOpen = false
   let scale: CGFloat
   let chinese: Bool
-  let search: NSSearchField
+  let searchCapsule: PanelSearchCapsule
+  var search: NSSearchField { searchCapsule.search }
+  @Published private(set) var searchGlass = false
+  @Published private(set) var displayOptions = PanelDisplayOptions.system
   let developer: PanelDeveloperTools
+  let liquidGlass: Bool
   @Published private(set) var choices: [PanelFilterChoice]
   private let fixedChoices: [PanelFilterChoice]
   private(set) var closed = false
@@ -179,13 +356,16 @@ final class PanelToolbarState: ObservableObject {
   var onPasteQueue: (() -> Void)?
   var onPasteQueuePress: ((Bool) -> Void)?
   var onSettings: (() -> Void)?
+  var onUpdate: ((PanelUpdateAction) -> Void)?
   var onDiagnostics: (() -> Void)?
   var onDeveloper: ((String) -> Void)?
 
-  init(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true) {
+  init(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+    compatibilityMaterial: Bool = false) {
     self.scale = scale
     self.chinese = chinese
-    self.search = search
+    searchCapsule = PanelSearchCapsule(search: search, scale: scale)
+    liquidGlass = PanelToolbarMaterial.liquidGlass && !compatibilityMaterial
     developer = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools)
     fixedChoices = [
       ("All", "全部", "", "square.grid.3x3.fill"), ("Favorites", "收藏", "", "star"),
@@ -200,9 +380,7 @@ final class PanelToolbarState: ObservableObject {
       }
     }
     search.isHidden = true
-    search.font = PanelToolbarTypography.font(size: 13 * scale, cssWeight: 450)
-    search.controlSize = .small
-    search.focusRingType = .exterior
+    setSearchMaterial(.system, liquidGlass: liquidGlass)
   }
   func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
   var interactive: Bool { !closed && !navigationLocked && draggingTabID.isEmpty }
@@ -247,13 +425,19 @@ final class PanelToolbarState: ObservableObject {
   }
   func beginSearch() {
     guard !closed, !navigationLocked else { return }
-    searchOpen = true
+    if !searchOpen { searchOpen = true }
     search.isHidden = false
   }
   func endEmptySearch() {
-    guard search.stringValue.isEmpty else { return }
+    guard searchOpen, (search.currentEditor()?.string ?? search.stringValue).isEmpty else { return }
     searchOpen = false
     search.isHidden = true
+  }
+  func setSearchMaterial(_ options: PanelDisplayOptions, liquidGlass: Bool) {
+    if displayOptions != options { displayOptions = options }
+    let glass = liquidGlass && !options.reducedTransparency
+    if searchGlass != glass { searchGlass = glass }
+    searchCapsule.setMaterial(options, glass: glass)
   }
   func close() {
     guard !closed else { return }
@@ -274,9 +458,11 @@ final class PanelToolbarState: ObservableObject {
     onPasteQueue = nil
     onPasteQueuePress = nil
     onSettings = nil
+    onUpdate = nil
     onDiagnostics = nil
     onDeveloper = nil
     searchOpen = false
+    search.isHidden = true
   }
 }
 
@@ -299,7 +485,7 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
   init(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true) {
     state = PanelToolbarState(scale: scale, chinese: chinese, search: search, developerTools: developerTools)
     super.init(rootView: PanelToolbarView(state: state, tools: state.developer))
-    rootView.onSearch = { [weak self] in self?.toggleSearch() }
+    rootView.onSearch = { [weak self] in self?.beginSearch() }
   }
   required init(rootView: PanelToolbarView) { fatalError("Use the configured initializer") }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -321,6 +507,7 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
     set { state.onPasteQueuePress = newValue }
   }
   var onSettings: (() -> Void)? { get { state.onSettings } set { state.onSettings = newValue } }
+  var onUpdate: ((PanelUpdateAction) -> Void)? { get { state.onUpdate } set { state.onUpdate = newValue } }
   var onDiagnostics: (() -> Void)? { get { state.onDiagnostics } set { state.onDiagnostics = newValue } }
   var onDeveloper: ((String) -> Void)? { get { state.onDeveloper } set { state.onDeveloper = newValue } }
   func beginSearch() {
@@ -328,26 +515,29 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
     focusRequest &+= 1
     let request = focusRequest
     DispatchQueue.main.async { [weak self] in
-      guard let self, !self.state.closed, self.state.searchOpen, self.focusRequest == request else { return }
+      guard let self, !self.state.closed, !self.state.navigationLocked,
+        self.state.searchOpen, self.focusRequest == request else { return }
       self.layoutSubtreeIfNeeded()
-      self.window?.makeFirstResponder(self.state.search)
-    }
-  }
-  private func toggleSearch() {
-    if state.searchOpen {
-      window?.makeFirstResponder(nil)
-      state.endEmptySearch()
-    } else {
-      beginSearch()
+      if let window = self.window, self.state.search.currentEditor() !== window.firstResponder {
+        window.makeFirstResponder(self.state.search)
+        (self.state.search as? PanelSearchField)?.layoutFieldEditor()
+      }
     }
   }
   func endEmptySearch() { state.endEmptySearch() }
+  func setSearchMaterial(_ options: PanelDisplayOptions, liquidGlass: Bool) {
+    state.setSearchMaterial(options, liquidGlass: liquidGlass)
+  }
   func setSelection(_ index: Int) {
     state.select(index)
   }
   func setInfoVisible(_ visible: Bool) { state.infoVisible = visible }
   func setHistoryUndoAvailable(_ available: Bool) { state.historyUndoAvailable = available }
   func setQueueActive(_ active: Bool) { state.queueActive = active }
+  func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
+    if state.updateAction != action { state.updateAction = action }
+    if state.updateEnabled != enabled { state.updateEnabled = enabled }
+  }
   func setNavigationLocked(_ locked: Bool) { state.setNavigationLocked(locked) }
   func cancelInteraction() { state.cancelInteraction() }
   func setTabs(_ tabs: [PanelTab]) { state.setTabs(tabs) }
@@ -365,76 +555,97 @@ struct PanelToolbarView: View {
   @ObservedObject var tools: PanelDeveloperTools
   @State private var filterContentWidth: CGFloat?
   @Environment(\.colorScheme) private var scheme
+  @Environment(\.accessibilityReduceMotion) private var reducedMotion
   var onSearch: (() -> Void)?
   private var dark: Bool { scheme == .dark }
   var body: some View { toolbar }
   private var toolbar: some View {
     GeometryReader { geometry in
-      let s = state.scale
-      let button = 28 * s
-      let pad = 28 * s
-      let gap = 8 * s
-      let developerWidth = tools.width(toolbarWidth: geometry.size.width, searching: state.searchOpen)
-      let settingsX = geometry.size.width - pad - button / 2
-      let queueX = settingsX - button - gap
-      let undoX = queueX - button - gap
-      let undoWidth = state.historyUndoAvailable ? button + gap : 0
-      let developerX = queueX - undoWidth - button / 2 - gap - developerWidth / 2
-      let fieldWidth = min(276 * s, max(100 * s,
-        geometry.size.width - 2 * pad - developerWidth - undoWidth - 3 * button - 4 * gap - 68 * s))
-      let left = pad + button + 15 * s + (state.searchOpen ? fieldWidth + 12 * s : 0)
-      let tabsWidth = max(50 * s, developerX - developerWidth / 2 - left - 10 * s)
-      let liquidGlass = PanelToolbarMaterial.liquidGlass
-      let viewportWidth = min(filterContentWidth ?? .greatestFiniteMagnitude, max(6 * s, tabsWidth - 44 * s))
-      ZStack(alignment: .topLeading) {
-        if !liquidGlass {
-          LinearGradient(
-            colors: [Color(PanelStyle.rgb(dark ? 0x252b33 : 0xffffff, dark ? 0.92 : 0.90)),
-              Color(PanelStyle.rgb(dark ? 0x161b22 : 0xf2f5f2, dark ? 0.86 : 0.82))],
-            startPoint: .top, endPoint: .bottom)
-          VStack(spacing: 0) {
-            (dark ? Color.white.opacity(0.08) : Color.white.opacity(0.58)).frame(height: s)
-            Spacer(minLength: 0)
-            Color(PanelStyle.rgb(dark ? 0xffffff : 0x747e7a, dark ? 0.08 : 0.14)).frame(height: s)
-          }
-        }
-        icon("magnifyingglass", state.local("Search", "搜索"), active: state.searchOpen) { onSearch?() }
+      PanelSearchExpansion(progress: state.searchOpen ? 1 : 0) { progress in
+        row(size: geometry.size, progress: progress)
+      }
+      .animation(reducedMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        ? nil : .spring(response: 0.24, dampingFraction: 0.88), value: state.searchOpen)
+    }
+  }
+  private func row(size: CGSize, progress: CGFloat) -> some View {
+    let s = state.scale
+    let button = 28 * s
+    let pad = 28 * s
+    let gap = 8 * s
+    let developerWidth = tools.width(toolbarWidth: size.width, searching: state.searchOpen)
+    let updateX = size.width - pad - button / 2
+    let updateWidth = state.updateAction == nil ? 0 : button + gap
+    let settingsX = updateX - updateWidth
+    let queueX = settingsX - button - gap
+    let undoX = queueX - button - gap
+    let undoWidth = state.historyUndoAvailable ? button + gap : 0
+    let developerX = queueX - undoWidth - button / 2 - gap - developerWidth / 2
+    let fieldWidth = min(276 * s, max(100 * s,
+      size.width - 2 * pad - developerWidth - undoWidth - updateWidth - 3 * button - 4 * gap - 68 * s))
+    let searchWidth = button + (fieldWidth - button) * progress
+    let left = pad + searchWidth + 15 * s
+    let tabsWidth = max(50 * s, developerX - developerWidth / 2 - left - 10 * s)
+    let viewportWidth = min(filterContentWidth ?? .greatestFiniteMagnitude, max(6 * s, tabsWidth - 44 * s))
+    let searchOpacity = min(1, max(0, Double(progress)))
+    return ZStack(alignment: .topLeading) {
+      if progress < 0.99 {
+        icon("magnifyingglass", state.local("Search (⌘F)", "搜索 (⌘F)")) { onSearch?() }
           .disabled(state.navigationLocked)
-          .position(x: pad + button / 2, y: geometry.size.height / 2)
-        PanelNativeSearch(search: state.search, open: state.searchOpen)
-          .frame(width: fieldWidth, height: 32 * s)
-          .opacity(state.searchOpen ? 1 : 0)
-          .allowsHitTesting(state.searchOpen && !state.navigationLocked)
-          .accessibilityHidden(!state.searchOpen)
-          .position(x: pad + button + 7 * s + fieldWidth / 2, y: geometry.size.height / 2)
-        PanelFilterViewport(state: state, width: viewportWidth, height: geometry.size.height,
-          contentWidth: $filterContentWidth)
-          .disabled(state.navigationLocked)
-          .allowsHitTesting(!state.navigationLocked)
-          .frame(width: viewportWidth, height: geometry.size.height)
-          .position(x: left + viewportWidth / 2, y: geometry.size.height / 2)
-        icon("plus", state.local("Add tab", "添加标签"), systemGlass: true) { state.addTab() }
-          .disabled(!state.interactive)
-          .position(x: left + viewportWidth + 22 * s, y: geometry.size.height / 2)
-        if tools.enabled {
-          PanelDeveloperToolsView(tools: tools, infoVisible: state.infoVisible)
-            .frame(width: developerWidth, height: 32 * s)
-            .position(x: developerX, y: geometry.size.height / 2)
+          .opacity(max(0, 1 - searchOpacity * 2))
+          .allowsHitTesting(!state.searchOpen && progress <= 0.01)
+          .accessibilityHidden(state.searchOpen || progress > 0.01)
+          .position(x: pad + button / 2, y: size.height / 2)
+          .transition(.identity)
+      }
+      PanelNativeSearch(capsule: state.searchCapsule, fieldWidth: fieldWidth)
+        .background {
+          #if VPASTE_LIQUID_GLASS_SDK
+            if #available(macOS 26.0, *), state.searchGlass {
+              Color.clear.glassEffect(.regular, in: Capsule()).transition(.identity)
+            }
+          #endif
         }
-        if state.historyUndoAvailable {
-          icon("arrow.uturn.backward", state.local("Undo history deletion", "撤销删除历史记录")) {
-            state.onUndoHistory?()
-          }
-          .disabled(state.navigationLocked)
-          .position(x: undoX, y: geometry.size.height / 2)
+        .frame(width: searchWidth, height: 30 * s)
+        .opacity(searchOpacity)
+        .allowsHitTesting(state.searchOpen && !state.navigationLocked)
+        .accessibilityHidden(!state.searchOpen)
+        .position(x: pad + searchWidth / 2, y: size.height / 2)
+      PanelFilterViewport(state: state, width: viewportWidth, height: size.height,
+        contentWidth: $filterContentWidth)
+        .disabled(state.navigationLocked)
+        .allowsHitTesting(!state.navigationLocked)
+        .frame(width: viewportWidth, height: size.height)
+        .position(x: left + viewportWidth / 2, y: size.height / 2)
+      icon("plus", state.local("Add tab", "添加标签"), systemGlass: true) { state.addTab() }
+        .disabled(!state.interactive)
+        .position(x: left + viewportWidth + 22 * s, y: size.height / 2)
+      if tools.enabled {
+        PanelDeveloperToolsView(tools: tools, infoVisible: state.infoVisible,
+          increasedContrast: state.displayOptions.increasedContrast)
+          .frame(width: developerWidth, height: 32 * s)
+          .position(x: developerX, y: size.height / 2)
+      }
+      if state.historyUndoAvailable {
+        icon("arrow.uturn.backward", state.local("Undo history deletion", "撤销删除历史记录")) {
+          state.onUndoHistory?()
         }
-        icon("list.bullet", state.queueActive
-          ? state.local("Close paste queue", "关闭粘贴队列")
-          : state.local("Open paste queue", "开启粘贴队列"), active: state.queueActive,
-          onPress: { state.onPasteQueuePress?($0) }) { state.onPasteQueue?() }
-          .position(x: queueX, y: geometry.size.height / 2)
-        icon("gearshape", state.local("Settings", "设置")) { state.onSettings?() }
-          .position(x: settingsX, y: geometry.size.height / 2)
+        .disabled(state.navigationLocked)
+        .position(x: undoX, y: size.height / 2)
+      }
+      icon(PanelToolbarIcon.queueSymbol(active: state.queueActive), state.queueActive
+        ? state.local("Close paste queue", "关闭粘贴队列")
+        : state.local("Open paste queue", "开启粘贴队列"), active: state.queueActive,
+        onPress: { state.onPasteQueuePress?($0) }) { state.onPasteQueue?() }
+        .position(x: queueX, y: size.height / 2)
+      icon("gearshape", state.local("Settings", "设置")) { state.onSettings?() }
+        .position(x: settingsX, y: size.height / 2)
+      if let update = state.updateAction {
+        icon(PanelToolbarIcon.updateSymbol, update.title(chinese: state.chinese), active: true) {
+          state.onUpdate?(update)
+        }
+        .disabled(!state.updateEnabled || state.navigationLocked)
+        .position(x: updateX, y: size.height / 2)
       }
     }
   }
@@ -442,8 +653,22 @@ struct PanelToolbarView: View {
     systemGlass: Bool = false, onPress: ((Bool) -> Void)? = nil,
     action: @escaping () -> Void) -> some View {
     PanelSwiftUIIcon(symbol: symbol, label: label, scale: state.scale,
-      dark: dark, active: active, systemGlass: systemGlass, onPress: onPress, action: action)
+      dark: dark, active: active, liquidGlass: state.liquidGlass, displayOptions: state.displayOptions,
+      systemGlass: systemGlass, onPress: onPress, action: action)
   }
+}
+
+// Drive both AppKit frames from one interpolated value so the search and tabs
+// move together even when SwiftUI gives their native hosts the final geometry.
+@available(macOS 12.0, *)
+private struct PanelSearchExpansion<Content: View>: View, Animatable {
+  var progress: CGFloat
+  let content: (CGFloat) -> Content
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+  var body: some View { content(progress).transaction { $0.animation = nil } }
 }
 
 @available(macOS 12.0, *)
@@ -463,42 +688,78 @@ private struct PanelSwiftUIIcon: View {
   let scale: CGFloat
   let dark: Bool
   let active: Bool
+  let liquidGlass: Bool
+  let displayOptions: PanelDisplayOptions
   let systemGlass: Bool
   let onPress: ((Bool) -> Void)?
   let action: () -> Void
-  private var symbolSize: CGFloat {
-    // SF Symbols have no SVG viewBox padding. Match the visible glyph size of
-    // the WebView's 16px MUI search/settings icons inside the same 28pt button.
-    switch symbol {
-    case "magnifyingglass": return 12
-    case "gearshape": return 13.5
-    default: return 16
+  @State private var activation = 0
+  @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+
+  private var reducedMotion: Bool {
+    accessibilityReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+  }
+  private var isUndo: Bool { symbol == "arrow.uturn.backward" }
+
+  @ViewBuilder private var icon: some View {
+    let image = Image(systemName: symbol).font(.system(size: PanelToolbarIcon.pointSize(scale), weight: .medium))
+    if #available(macOS 15.0, *), symbol == "gearshape" {
+      image.symbolEffect(.rotate.byLayer, value: activation)
+        .symbolEffectsRemoved(reducedMotion)
+    } else if #available(macOS 14.0, *), isUndo {
+      image.symbolEffect(.bounce, value: activation)
+        .symbolEffectsRemoved(reducedMotion)
+        .task {
+          await Task.yield()
+          if !Task.isCancelled && !reducedMotion { activation &+= 1 }
+        }
+    } else if #available(macOS 14.0, *), onPress != nil {
+      image.contentTransition(reducedMotion ? .identity : .symbolEffect(.replace))
+        .animation(reducedMotion ? nil : .default, value: symbol)
+    } else {
+      image
     }
   }
+
   private var button: some View {
-    Button(action: action) {
-      Image(systemName: symbol).font(.system(size: symbolSize * scale))
-        .frame(width: 28 * scale, height: 28 * scale)
+    Button {
+      if !reducedMotion && (isUndo || symbol == "gearshape") { activation &+= 1 }
+      action()
+    } label: {
+      icon
     }
   }
+
   var body: some View {
     Group {
       #if VPASTE_LIQUID_GLASS_SDK
-        if systemGlass, #available(macOS 26.0, *) {
-          button
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .background(PanelButtonCursor().accessibilityHidden(true))
-        } else {
-          button.buttonStyle(PanelIconStyle(scale: scale, dark: dark, active: active, onPress: onPress))
-        }
+        if #available(macOS 26.0, *), liquidGlass, systemGlass, !displayOptions.reducedTransparency {
+          Button(action: action) {
+            icon.frame(width: 28 * scale, height: 28 * scale)
+              .contentShape(Circle())
+          }
+          .buttonStyle(.glass)
+          .buttonBorderShape(.circle)
+          .overlay {
+            if displayOptions.increasedContrast {
+              Circle().strokeBorder(Color.primary.opacity(0.70), lineWidth: 1)
+                .allowsHitTesting(false).accessibilityHidden(true)
+            }
+          }
+          .background(PanelButtonCursor().accessibilityHidden(true))
+        } else { styledButton }
       #else
-        button.buttonStyle(PanelIconStyle(scale: scale, dark: dark, active: active, onPress: onPress))
+        styledButton
       #endif
     }
     .focusable(false)
     .help(label)
     .accessibilityLabel(Text(label))
+  }
+
+  private var styledButton: some View {
+    button.buttonStyle(PanelIconStyle(scale: scale, dark: dark, active: active,
+      liquidGlass: liquidGlass, displayOptions: displayOptions, reducedMotion: reducedMotion, onPress: onPress))
   }
 }
 
@@ -507,31 +768,38 @@ private struct PanelIconStyle: ButtonStyle {
   let scale: CGFloat
   let dark: Bool
   let active: Bool
+  let liquidGlass: Bool
+  let displayOptions: PanelDisplayOptions
+  let reducedMotion: Bool
   let onPress: ((Bool) -> Void)?
   @State private var hovering = false
   @Environment(\.isEnabled) private var isEnabled
+
+  private func iconScale(pressed: Bool) -> CGFloat {
+    guard !reducedMotion, isEnabled else { return 1 }
+    if pressed && !liquidGlass { return 0.92 }
+    if #available(macOS 14.0, *) { return 1 }
+    return hovering ? 1.06 : 1
+  }
   func makeBody(configuration: Configuration) -> some View {
-    let accent = Color(PanelStyle.rgb(dark ? 0x8ab7ff : 0x2466d8))
-    let color = Color(PanelStyle.rgb(dark ? 0xdde2eb : 0x2a3230, dark ? 0.68 : 0.62))
+    let accent = Color(PanelToolbarIcon.accent(dark: dark))
+    let color = displayOptions.increasedContrast ? Color.primary
+      : Color(PanelStyle.rgb(dark ? 0xdde2eb : 0x2a3230, dark ? 0.68 : 0.62))
+    let hover = isEnabled && hovering && !liquidGlass
     let fill = active ? accent.opacity(0.16)
-      : Color(PanelStyle.rgb(dark ? (hovering ? 0x2d333c : 0x21262d) : 0xffffff,
-        dark ? (hovering ? 0.82 : 0.64) : (hovering ? 0.92 : 0.72)))
-    let label = Group {
-      if onPress != nil {
-        configuration.label.contentShape(Circle().inset(by: PanelToolbarMaterial.liquidGlass ? 0 : scale / 2))
-      } else {
-        configuration.label
-      }
-    }
-    return label.foregroundColor(active ? accent : color)
-      .background(Circle().fill(PanelToolbarMaterial.liquidGlass
-        ? (active ? accent.opacity(0.16) : Color.clear) : fill).padding(scale))
-      .modifier(PanelToolbarGlass(interactive: isEnabled, enabled: PanelToolbarMaterial.liquidGlass))
-      .overlay(Circle().stroke(Color(PanelStyle.rgb(dark ? 0xdde2eb : 0x2a3230, 0.08)),
-        lineWidth: scale).padding(scale).opacity(PanelToolbarMaterial.liquidGlass ? 0 : 1))
-      .shadow(color: .black.opacity(PanelToolbarMaterial.liquidGlass ? 0 : dark ? 0.24 : 0.09),
-        radius: 3 * scale, x: 0, y: scale)
-      .opacity(configuration.isPressed ? 0.72 : 1)
+      : Color(PanelToolbarIcon.hover(dark: dark)).opacity(hover ? 1 : 0)
+    let motion = reducedMotion ? nil : Animation.easeOut(duration: PanelToolbarIcon.hoverDuration)
+    return configuration.label
+      .foregroundColor(active ? accent : color)
+      .opacity(isEnabled ? 1 : 0.42)
+      .scaleEffect(iconScale(pressed: configuration.isPressed))
+      .animation(motion, value: configuration.isPressed)
+      .animation(motion, value: hovering)
+      .frame(width: 28 * scale, height: 28 * scale)
+      .contentShape(Circle())
+      .background(Circle().fill(fill).animation(motion, value: hover).allowsHitTesting(false))
+      .modifier(PanelToolbarGlass(interactive: isEnabled, enabled: liquidGlass,
+        options: displayOptions, reducedMotion: reducedMotion))
       .background(PanelButtonCursor().accessibilityHidden(true))
       .onHover { hovering = isEnabled && $0 }
       .onChange(of: configuration.isPressed) { onPress?($0) }
@@ -541,10 +809,10 @@ private struct PanelIconStyle: ButtonStyle {
 
 @available(macOS 12.0, *)
 private struct PanelNativeSearch: NSViewRepresentable {
-  let search: NSSearchField
-  let open: Bool
-  func makeNSView(context: Context) -> NSSearchField { search }
-  func updateNSView(_ view: NSSearchField, context: Context) { view.isHidden = !open }
+  let capsule: PanelSearchCapsule
+  let fieldWidth: CGFloat
+  func makeNSView(context: Context) -> PanelSearchCapsule { capsule }
+  func updateNSView(_ view: PanelSearchCapsule, context: Context) { view.setFieldWidth(fieldWidth) }
 }
 
 // The buttons leave rendering and pointer feedback to AppKit.
@@ -552,6 +820,30 @@ private struct PanelNativeSearch: NSViewRepresentable {
 @MainActor
 final class PanelFilterButton: PanelPointerButton {
   var onContextMenu: ((NSPoint) -> Void)?
+  var choice: PanelFilterChoice?
+  var usesGlass = false
+  private var hovering = false
+  private var tracking: NSTrackingArea?
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let tracking { removeTrackingArea(tracking) }
+    let rect = visibleRect
+    guard !rect.isNull, !rect.isEmpty else { tracking = nil; hovering = false; return }
+    let area = NSTrackingArea(rect: rect, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self)
+    addTrackingArea(area)
+    tracking = area
+  }
+  override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+  override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    choice?.drawLabel(in: self, scale: 1, selected: state == .on,
+      hovering: isEnabled && hovering, glass: usesGlass, image: image)
+  }
   override var acceptsFirstResponder: Bool { false }
   override var canBecomeKeyView: Bool { false }
   override var visibleRect: NSRect {
@@ -580,6 +872,10 @@ final class PanelFilterControl: NSView {
   private weak var state: PanelToolbarState?
   private var choices: [PanelFilterChoice] = []
   private(set) var buttons: [PanelFilterButton] = []
+  let underline = PanelTabUnderline()
+  private(set) var glassSelection: NSView?
+  private var indicatedIndex: Int?
+  private var indicatorSuppressed = false
   private var revealRequest = 0
   override var acceptsFirstResponder: Bool { false }
   override var canBecomeKeyView: Bool { false }
@@ -595,9 +891,10 @@ final class PanelFilterControl: NSView {
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  func update() {
+  func update(alignImmediately: Bool = false) {
     guard let state, !state.closed else { return }
-    if choices != state.choices {
+    let rebuilt = choices != state.choices
+    if rebuilt {
       removeTabs()
       choices = state.choices
       let size = NSSize(width: buildTabs(state: state), height: PanelStyle.headerHeight)
@@ -606,13 +903,48 @@ final class PanelFilterControl: NSView {
     }
     for (index, button) in buttons.enumerated() {
       let selected = index == state.selected
-      #if VPASTE_LIQUID_GLASS_SDK
-        if #available(macOS 26.0, *) {
-          button.bezelColor = selected ? NSColor(white: 0.5, alpha: 0.4) : nil
-        }
-      #endif
-      button.state = selected ? .on : .off
+      let next: NSControl.StateValue = selected ? .on : .off
+      if rebuilt || button.state != next || (indicatedIndex != state.selected && index == state.selected) {
+        button.image = choices[index].icon(scale: 1, selected: selected)
+        button.state = next
+        button.needsDisplay = true
+      }
       button.isEnabled = !state.navigationLocked
+    }
+    let suppressed = !state.draggingTabID.isEmpty
+    if rebuilt || alignImmediately || indicatedIndex != state.selected || indicatorSuppressed != suppressed {
+      let animated = !rebuilt && !alignImmediately && indicatedIndex != state.selected
+        && !indicatorSuppressed && !suppressed && window?.isVisible == true
+      indicatedIndex = state.selected
+      indicatorSuppressed = suppressed
+      updateIndicator(animated: animated)
+    }
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    if let state, !state.liquidGlass { underline.backgroundColor = PanelStyle.accent(self).cgColor }
+  }
+
+  private func updateIndicator(animated: Bool) {
+    guard let index = indicatedIndex, buttons.indices.contains(index) else { return }
+    let button = buttons[index]
+    if let indicator = glassSelection {
+      indicator.isHidden = indicatorSuppressed
+      let target = button.frame.insetBy(dx: 2, dy: 2)
+      if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        NSAnimationContext.runAnimationGroup { context in
+          context.duration = 0.26
+          context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+          indicator.animator().frame = target
+        }
+      } else {
+        indicator.layer?.removeAllAnimations()
+        indicator.frame = target
+      }
+    } else {
+      underline.isHidden = indicatorSuppressed
+      underline.place(under: button.frame, in: self, scale: 1, animated: animated)
     }
   }
 
@@ -622,9 +954,13 @@ final class PanelFilterControl: NSView {
       button.title = choice.label
       button.toolTip = choice.title
       button.controlSize = .large
-      button.bezelStyle = .rounded
+      button.choice = choice
+      button.usesGlass = state.liquidGlass
+      button.image = choice.icon(scale: 1, selected: index == state.selected)
+      button.imagePosition = choice.isFixed ? .imageLeading : .noImage
+      button.isBordered = state.liquidGlass
       #if VPASTE_LIQUID_GLASS_SDK
-        if #available(macOS 26.0, *) {
+        if state.liquidGlass, #available(macOS 26.0, *) {
           // Accessory buttons leave unselected tabs flat without the system segment dividers.
           button.bezelStyle = .accessoryBar
           button.borderShape = .capsule
@@ -643,10 +979,14 @@ final class PanelFilterControl: NSView {
       if !choice.isFixed {
         button.onContextMenu = { [weak state] point in state?.contextMenu(id: choice.id, at: point) }
       }
-      button.sizeToFit()
+      if state.liquidGlass {
+        button.sizeToFit()
+      } else {
+        button.setFrameSize(NSSize(width: choice.width(scale: 1, selected: true), height: PanelStyle.headerHeight))
+      }
       return button
     }
-    let usesGlass = PanelToolbarMaterial.liquidGlass
+    let usesGlass = state.liquidGlass
     let row = usesGlass ? NSView() : self
     let height = usesGlass ? (buttons.map(\.frame.height).max() ?? 0) : PanelStyle.headerHeight
     let spacing: CGFloat = usesGlass ? 0 : 8
@@ -659,16 +999,25 @@ final class PanelFilterControl: NSView {
     }
     let width = x - spacing + inset
     #if VPASTE_LIQUID_GLASS_SDK
-      if #available(macOS 26.0, *) {
+      if usesGlass, #available(macOS 26.0, *) {
         let glass = NSGlassEffectView(frame: NSRect(x: 4, y: (PanelStyle.headerHeight - height) / 2,
           width: width, height: height))
         glass.style = .regular
         glass.cornerRadius = height / 2
         row.frame = glass.bounds
+        let indicator = PanelTabGlassSelection(frame: .zero)
+        indicator.layer?.cornerRadius = max(0, (height - 4) / 2)
+        indicator.setAccessibilityElement(false)
+        row.addSubview(indicator, positioned: .below, relativeTo: nil)
+        glassSelection = indicator
         glass.contentView = row
         addSubview(glass)
       }
     #endif
+    if !usesGlass {
+      wantsLayer = true
+      layer?.addSublayer(underline)
+    }
     setAccessibilityChildren(NSAccessibility.unignoredChildren(from: buttons))
     return width + (usesGlass ? 8 : 0)
   }
@@ -704,6 +1053,8 @@ final class PanelFilterControl: NSView {
   private func removeTabs() {
     buttons.forEach { $0.releaseContent() }
     buttons.removeAll()
+    underline.removeFromSuperlayer()
+    glassSelection = nil
     subviews.forEach { $0.removeFromSuperview() }
     setAccessibilityChildren([])
   }
@@ -711,6 +1062,48 @@ final class PanelFilterControl: NSView {
     revealRequest &+= 1
     removeTabs()
     state = nil
+  }
+}
+
+@MainActor
+final class PanelTabScroll: PanelScroll {
+  private let fade = CAGradientLayer()
+  private var scale: CGFloat = 1
+  private(set) var fadesLeft = false
+  private(set) var fadesRight = false
+
+  func configureFade(scale: CGFloat) {
+    self.scale = scale
+    contentView.clipsToBounds = false
+    wantsLayer = true
+    fade.startPoint = CGPoint(x: 0, y: 0.5)
+    fade.endPoint = CGPoint(x: 1, y: 0.5)
+  }
+
+  override func reflectScrolledClipView(_ clipView: NSClipView) {
+    super.reflectScrolledClipView(clipView)
+    updateFade()
+  }
+
+  func updateFade() {
+    guard let document = documentView, let layer, bounds.width > 0 else { return }
+    let visible = documentVisibleRect
+    let tolerance = 1 / (window?.backingScaleFactor ?? 1)
+    let left = visible.minX - document.bounds.minX > tolerance
+    let right = document.bounds.maxX - visible.maxX > tolerance
+    let frame = bounds.insetBy(dx: 0, dy: -bounds.height)
+    guard left != fadesLeft || right != fadesRight || frame != fade.frame else { return }
+    fadesLeft = left
+    fadesRight = right
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    let edge = Double(min(10 * scale / bounds.width, 0.5))
+    fade.frame = frame
+    fade.colors = [left ? NSColor.clear : .white, .white, .white, right ? .clear : .white].map(\.cgColor)
+    fade.locations = [0, NSNumber(value: edge), NSNumber(value: 1 - edge), 1]
+    // Keep the layer as a horizontal clip even at the ends, with fully opaque stops when there is no fade.
+    if layer.mask !== fade { layer.mask = fade }
+    CATransaction.commit()
   }
 }
 
@@ -732,19 +1125,10 @@ private struct PanelFilterViewport: NSViewRepresentable {
     var contentWidth: CGFloat = 0
   }
   func makeCoordinator() -> Coordinator { Coordinator() }
-  func makeNSView(context: Context) -> PanelScroll {
-    let scroll = PanelScroll()
+  func makeNSView(context: Context) -> PanelTabScroll {
+    let scroll = PanelTabScroll()
     scroll.drawsBackground = false
-    if PanelToolbarMaterial.liquidGlass {
-      // The clip view cuts native glass shadows into a rectangle. Fade only the horizontal edges.
-      scroll.contentView.clipsToBounds = false
-      scroll.wantsLayer = true
-      let mask = CAGradientLayer()
-      mask.colors = [NSColor.clear, .white, .white, .clear].map(\.cgColor)
-      mask.startPoint = CGPoint(x: 0, y: 0.5)
-      mask.endPoint = CGPoint(x: 1, y: 0.5)
-      scroll.layer?.mask = mask
-    }
+    scroll.configureFade(scale: state.scale)
     let control = PanelFilterControl(state: state)
     let surface = PanelTabDragSurface()
     surface.scale = state.scale
@@ -768,23 +1152,12 @@ private struct PanelFilterViewport: NSViewRepresentable {
     scroll.documentView = surface
     return scroll
   }
-  func updateNSView(_ scroll: PanelScroll, context: Context) {
+  func updateNSView(_ scroll: PanelTabScroll, context: Context) {
     guard let control = context.coordinator.control, let surface = context.coordinator.surface else { return }
     // SwiftUI applies its frame later. Reveal must use the new search viewport.
     scroll.setFrameSize(NSSize(width: width, height: height))
-    if let mask = scroll.layer?.mask as? CAGradientLayer {
-      let frame = scroll.bounds.insetBy(dx: 0, dy: -height)
-      if mask.frame != frame {
-        let edge = min(10 * state.scale / width, 0.5)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        mask.frame = frame
-        mask.locations = [0, NSNumber(value: Double(edge)), NSNumber(value: Double(1 - edge)), 1]
-        CATransaction.commit()
-      }
-    }
     surface.interactionEnabled = !state.navigationLocked && !state.closed
-    control.update()
+    control.update(alignImmediately: context.coordinator.width != width)
     let naturalWidth = control.frame.width + 4 * state.scale
     if context.coordinator.contentWidth != naturalWidth {
       context.coordinator.contentWidth = naturalWidth
@@ -798,6 +1171,7 @@ private struct PanelFilterViewport: NSViewRepresentable {
       }
     }
     surface.setFrameSize(NSSize(width: max(width, naturalWidth), height: height))
+    scroll.updateFade()
     control.setFrameOrigin(NSPoint(x: 2 * state.scale, y: (height - control.frame.height) / 2))
     if context.coordinator.selection != state.selected || context.coordinator.choices != state.choices
       || context.coordinator.width != width {
@@ -807,7 +1181,7 @@ private struct PanelFilterViewport: NSViewRepresentable {
       control.requestReveal()
     }
   }
-  static func dismantleNSView(_ scroll: PanelScroll, coordinator: Coordinator) {
+  static func dismantleNSView(_ scroll: PanelTabScroll, coordinator: Coordinator) {
     coordinator.surface?.releaseContent()
     coordinator.control?.releaseContent()
     scroll.documentView = nil
@@ -822,20 +1196,19 @@ private struct PanelFilterViewport: NSViewRepresentable {
 private struct PanelToolbarGlass: ViewModifier {
   let interactive: Bool
   let enabled: Bool
-  @Environment(\.accessibilityReduceMotion) private var reducedMotion
-  @Environment(\.accessibilityReduceTransparency) private var reducedTransparency
-  @Environment(\.colorSchemeContrast) private var contrast
+  let options: PanelDisplayOptions
+  let reducedMotion: Bool
   func body(content: Content) -> some View {
     Group {
       #if VPASTE_LIQUID_GLASS_SDK
-        if #available(macOS 26.0, *), enabled, !reducedTransparency {
+        if #available(macOS 26.0, *), enabled, !options.reducedTransparency {
           content.glassEffect(.regular.interactive(interactive && !reducedMotion), in: Capsule())
         } else { fallback(content) }
       #else
         fallback(content)
       #endif
     }
-    .overlay(Capsule().strokeBorder(Color.primary.opacity(enabled && contrast == .increased ? 0.7 : 0), lineWidth: 1)
+    .overlay(Capsule().strokeBorder(Color.primary.opacity(options.increasedContrast ? (interactive ? 0.70 : 0.35) : 0), lineWidth: 1)
       .allowsHitTesting(false).accessibilityHidden(true))
   }
   private func fallback(_ content: Content) -> some View {

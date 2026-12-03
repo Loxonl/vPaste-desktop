@@ -18,10 +18,16 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     let surface = try XCTUnwrap(view.subviews.first?.layer)
     XCTAssertEqual(surface.borderWidth, 0.4, accuracy: 0.001)
     XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.07, accuracy: 0.001)
-    view.appearance = NSAppearance(named: .darkAqua)
     view.updateDisplayOptions(increasedContrast: true, reduceMotion: false)
     view.layout()
     XCTAssertEqual(surface.borderWidth, 0.8, accuracy: 0.001)
+    XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.25, accuracy: 0.001)
+    view.appearance = NSAppearance(named: .darkAqua)
+    view.layout()
+    XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.35, accuracy: 0.001)
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
+    view.layout()
+    XCTAssertEqual(surface.borderWidth, 0.4, accuracy: 0.001)
     XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.12, accuracy: 0.001)
   }
 
@@ -114,6 +120,9 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     XCTAssertNil(scroll.layer?.mask, "The bottom of the existing hover scroll has no hidden line")
     view.mouseExited(with: event)
     XCTAssertNotNil(scroll.layer?.mask)
+    text.string = "Shortened"
+    view.layout()
+    XCTAssertNil(scroll.layer?.mask, "A stale text range must clear the mask when TextKit storage shrinks")
     view.releaseContent()
     XCTAssertNil(scroll.layer?.mask)
     XCTAssertEqual(scroll.contentView.bounds.origin, .zero)

@@ -722,7 +722,28 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   private func requestUpdate(_ action: PanelUpdateAction) {
     guard !closed, !hiding, window.isVisible, action == updateAction,
-      !updateRequestPending, requestedUpdateRevision != updateRevision else { return }
+      window.attachedSheet == nil, !updateRequestPending, requestedUpdateRevision != updateRevision
+    else { return }
+    guard action == .restart else { sendUpdate(action); return }
+    let revision = updateRevision
+    let alert = NSAlert()
+    alert.alertStyle = .informational
+    alert.messageText = local("Update and restart", "更新并重启")
+    alert.informativeText = local("An update is ready. Install it and restart vPaste now?",
+      "已准备好更新，是否立即安装并重启 vPaste？")
+    alert.addButton(withTitle: local("Update and restart", "立即更新并重启"))
+    alert.addButton(withTitle: local("Cancel", "取消")).keyEquivalent = "\u{1b}"
+    alert.beginSheetModal(for: window) { [weak self] response in
+      guard let self, !self.closed, !self.hiding, self.window.isVisible else { return }
+      if response == .alertFirstButtonReturn, self.updateAction == .restart,
+        self.updateRevision == revision {
+        self.sendUpdate(.restart)
+      } else {
+        self.focus()
+      }
+    }
+  }
+  private func sendUpdate(_ action: PanelUpdateAction) {
     updateRequestPending = true
     requestedUpdateRevision = updateRevision
     refreshUpdateButton()
@@ -736,6 +757,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
             self.showMessage(self.local("Action failed: \(error.localizedDescription)",
               "操作失败：\(error.localizedDescription)"))
           }
+        } else if action == .appStore {
+          self.requestedUpdateRevision = nil
         }
         self.refreshUpdateButton()
       }) == nil {

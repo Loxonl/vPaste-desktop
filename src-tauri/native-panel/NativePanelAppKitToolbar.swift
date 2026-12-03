@@ -271,7 +271,9 @@ final class PanelSearchField: NSSearchField {
       clip.superview === self, let cell = cell as? NSSearchFieldCell else { return }
     var rect = cell.drawingRect(forBounds: bounds)
     let clear = cell.cancelButtonRect(forBounds: bounds)
-    rect.size.width = max(0, min(rect.maxX, clear.minX) - rect.minX)
+    if !clear.isEmpty && clear.minX > rect.minX {
+      rect.size.width = min(rect.maxX, clear.minX) - rect.minX
+    }
     guard !rect.isEmpty, clip.frame != rect else { return }
     clip.frame = rect
     editor.frame = NSRect(origin: .zero, size: rect.size)
@@ -386,6 +388,7 @@ final class PanelLegacyToolbar: NSView {
   private var scale: CGFloat = 1
   private var chinese = false
   private var searchOpen = false
+  private var searchTransition = 0
   private var navigationLocked = false
   private var built = false
   override init(frame: NSRect) { super.init(frame: frame) }
@@ -458,10 +461,10 @@ final class PanelLegacyToolbar: NSView {
       #selector(undoHistory))
     undoButton.isHidden = true
     queueButton = icon(PanelToolbarIcon.queueSymbol(active: false), local("Open paste queue", "开启粘贴队列"), #selector(toggleQueue))
+    settingsButton = icon("gearshape", local("Settings", "设置"), #selector(settings))
     updateButton = icon(PanelToolbarIcon.updateSymbol, "", #selector(requestUpdate))
     updateButton.isHidden = true
     updateButton.active = true
-    settingsButton = icon("gearshape", local("Settings", "设置"), #selector(settings))
     setSelection(0)
   }
   private func addTab(_ title: String, symbol: String = "", id: String = "") {
@@ -541,10 +544,10 @@ final class PanelLegacyToolbar: NSView {
       width: searchWidth, height: 30 * scale)
     if animateSearchLayout { searchCapsule.animator().frame = capsuleFrame }
     else { searchCapsule.frame = capsuleFrame }
-    settingsButton.frame = NSRect(
+    updateButton.frame = NSRect(
       x: bounds.width - pad - button, y: center, width: button, height: button)
-    updateButton.frame = settingsButton.frame.offsetBy(dx: -button - gap, dy: 0)
-    queueButton.frame = updateButton.frame.offsetBy(dx: -updateWidth, dy: 0)
+    settingsButton.frame = updateButton.frame.offsetBy(dx: -updateWidth, dy: 0)
+    queueButton.frame = settingsButton.frame.offsetBy(dx: -button - gap, dy: 0)
     undoButton.frame = queueButton.frame.offsetBy(dx: -button - gap, dy: 0)
     developer.frame = NSRect(
       x: queueButton.frame.minX - undoWidth - gap - devWidth, y: (bounds.height - 32 * scale) / 2,
@@ -594,12 +597,15 @@ final class PanelLegacyToolbar: NSView {
   private func setSearchOpen(_ open: Bool) {
     guard searchOpen != open else { return }
     searchOpen = open
-    searchButton.isHidden = open
+    searchTransition &+= 1
+    let transition = searchTransition
+    searchButton.isHidden = true
     search?.isHidden = !open
     needsLayout = true
     if window == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       searchCapsule.alphaValue = open ? 1 : 0
       layoutSubtreeIfNeeded()
+      searchButton.isHidden = open
     } else {
       NSAnimationContext.runAnimationGroup { context in
         context.duration = 0.24
@@ -608,6 +614,9 @@ final class PanelLegacyToolbar: NSView {
         animateSearchLayout = true
         layoutSubtreeIfNeeded()
         animateSearchLayout = false
+      } completionHandler: { [weak self] in
+        guard let self, self.searchTransition == transition, !self.searchOpen else { return }
+        self.searchButton.isHidden = false
       }
     }
   }

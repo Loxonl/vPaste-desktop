@@ -5,7 +5,32 @@ import XCTest
 private var searchRequests: [[String: Any]] = []
 
 @MainActor
+private final class SearchCellWithoutCancelButton: NSSearchFieldCell {
+  override func cancelButtonRect(forBounds rect: NSRect) -> NSRect { .zero }
+}
+
+@MainActor
 final class NativePanelSearchTests: XCTestCase {
+  func testEmptySearchWithoutCancelButtonStillLaysOutTheFieldEditor() throws {
+    _ = NSApplication.shared
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let search = PanelSearchField(frame: NSRect(x: 20, y: 10, width: 240, height: 36))
+    let cell = SearchCellWithoutCancelButton(textCell: "")
+    search.cell = cell
+    window.contentView?.addSubview(search)
+    XCTAssertTrue(window.makeFirstResponder(search))
+    let editor = try XCTUnwrap(search.currentEditor() as? NSTextView)
+    let clip = try XCTUnwrap(editor.superview as? NSClipView)
+    let expected = cell.drawingRect(forBounds: search.bounds)
+    clip.frame = expected.offsetBy(dx: 0, dy: 2)
+    search.layoutFieldEditor()
+    XCTAssertEqual(clip.frame, expected)
+    XCTAssertEqual(editor.frame, NSRect(origin: .zero, size: expected.size))
+  }
+
   func testPreviewFailureSurvivesViewportRefreshUntilAnotherCardIsSelected() throws {
     try withPanel(hashes: ["A", "B"]) { controller, search, _ in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)

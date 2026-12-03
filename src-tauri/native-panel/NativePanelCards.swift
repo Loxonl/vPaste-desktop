@@ -389,14 +389,18 @@ final class PanelCardView: NSView, NSDraggingSource {
   private func updateTextFade() {
     guard plainTextEnd > 0, !textScroll.isHidden, let layout = text.layoutManager,
       let container = text.textContainer, let layer = textScroll.layer else { return }
+    let storageLength = text.textStorage?.length ?? 0
+    guard plainTextEnd <= storageLength else { layer.mask = nil; return }
     let visible = textScroll.contentView.bounds
     guard visible.width > 0, visible.height > 0 else { return }
+    layout.ensureLayout(for: container)
     let glyphs = layout.glyphRange(forBoundingRect: visible, in: container)
     let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+    let lastGlyph = layout.glyphIndexForCharacter(at: plainTextEnd - 1)
     // Keep the last readable line intact even when the text ends with blank lines.
     let overflow = NSMaxRange(characters) < plainTextEnd
-      || layout.lineFragmentUsedRect(forGlyphAt: layout.glyphIndexForCharacter(at: plainTextEnd - 1),
-        effectiveRange: nil).maxY > visible.maxY
+      || (lastGlyph < layout.numberOfGlyphs
+        && layout.lineFragmentUsedRect(forGlyphAt: lastGlyph, effectiveRange: nil).maxY > visible.maxY)
     if overflow {
       if layer.mask !== textFade { layer.mask = textFade }
     } else if layer.mask != nil {
@@ -410,8 +414,9 @@ final class PanelCardView: NSView, NSDraggingSource {
     content.frame = bounds
     content.layer?.cornerRadius = radius
     content.layer?.borderWidth = (increasedContrast ? 1 : 0.5) * scale
-    content.layer?.borderColor = (PanelStyle.dark(self) ? NSColor.white.withAlphaComponent(0.12)
-      : NSColor.black.withAlphaComponent(0.07)).cgColor
+    content.layer?.borderColor = (PanelStyle.dark(self)
+      ? NSColor.white.withAlphaComponent(increasedContrast ? 0.35 : 0.12)
+      : NSColor.black.withAlphaComponent(increasedContrast ? 0.25 : 0.07)).cgColor
     layer?.cornerRadius = radius
     // AppKit can restore outer clipping while laying out a scaled card.
     if #available(macOS 14.0, *) { clipsToBounds = false }
@@ -470,6 +475,8 @@ final class PanelCardView: NSView, NSDraggingSource {
       width: bodyRect.width - (card?.rich.isEmpty == false ? 16 * scale : 0),
       height: .greatestFiniteMagnitude)
     let textHeight = textScroll.bounds.height
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
     textFade.frame = textScroll.bounds
     textFade.startPoint = CGPoint(x: 0.5, y: textScroll.isFlipped ? 0 : 1)
     textFade.endPoint = CGPoint(x: 0.5, y: textScroll.isFlipped ? 1 : 0)
@@ -477,6 +484,7 @@ final class PanelCardView: NSView, NSDraggingSource {
       textFade.locations = [NSNumber(value: max(0, 1 - 18 * scale / textHeight)), 1]
     }
     updateTextFade()
+    CATransaction.commit()
     let dimensionWidth = min(
       bodyRect.width - 16 * scale,
       (dimensions.stringValue as NSString).size(withAttributes: [.font: dimensions.font!]).width

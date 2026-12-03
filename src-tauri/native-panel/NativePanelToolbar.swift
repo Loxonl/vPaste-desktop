@@ -207,8 +207,9 @@ extension PanelFilterChoice {
     let dark = PanelStyle.dark(view)
     if hovering && !selected {
       (dark ? NSColor.white : NSColor.black).withAlphaComponent(dark ? 0.08 : 0.05).setFill()
-      NSBezierPath(roundedRect: bounds.insetBy(dx: 1 * scale, dy: 2 * scale),
-        xRadius: 8 * scale, yRadius: 8 * scale).fill()
+      let hover = bounds.insetBy(dx: (glass ? 2 : 1) * scale, dy: 2 * scale)
+      let radius = glass ? hover.height / 2 : 8 * scale
+      NSBezierPath(roundedRect: hover, xRadius: radius, yRadius: radius).fill()
     }
     let color = glass ? NSColor.labelColor : selected ? PanelStyle.accent(view)
       : hovering ? NSColor.labelColor
@@ -229,9 +230,7 @@ extension PanelFilterChoice {
         width: width, height: height)
       context.beginTransparencyLayer(auxiliaryInfo: nil)
       image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-      let tint = !glass && !selected
-        ? PanelStyle.rgb(symbol == "star" ? 0x76716b : 0x4f82d9, 0.82) : color
-      tint.setFill()
+      color.setFill()
       rect.fill(using: .sourceIn)
       context.endTransparencyLayer()
     }
@@ -287,9 +286,24 @@ final class PanelTabUnderline: CALayer {
 }
 
 #if VPASTE_LIQUID_GLASS_SDK
-  @available(macOS 26.0, *)
-  private final class PanelTabGlassSelection: NSGlassEffectView {
+  @MainActor
+  private final class PanelTabGlassSelection: NSView {
+    override init(frame: NSRect) {
+      super.init(frame: frame)
+      wantsLayer = true
+      updateFill()
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidChangeEffectiveAppearance() {
+      super.viewDidChangeEffectiveAppearance()
+      updateFill()
+    }
+    private func updateFill() {
+      layer?.backgroundColor = (PanelStyle.dark(self) ? NSColor.white.withAlphaComponent(0.22)
+        : NSColor.black.withAlphaComponent(0.10)).cgColor
+    }
   }
 #endif
 
@@ -560,10 +574,10 @@ struct PanelToolbarView: View {
     let pad = 28 * s
     let gap = 8 * s
     let developerWidth = tools.width(toolbarWidth: size.width, searching: state.searchOpen)
-    let settingsX = size.width - pad - button / 2
-    let updateX = settingsX - button - gap
+    let updateX = size.width - pad - button / 2
     let updateWidth = state.updateAction == nil ? 0 : button + gap
-    let queueX = updateX - updateWidth
+    let settingsX = updateX - updateWidth
+    let queueX = settingsX - button - gap
     let undoX = queueX - button - gap
     let undoWidth = state.historyUndoAvailable ? button + gap : 0
     let developerX = queueX - undoWidth - button / 2 - gap - developerWidth / 2
@@ -574,9 +588,12 @@ struct PanelToolbarView: View {
     let tabsWidth = max(50 * s, developerX - developerWidth / 2 - left - 10 * s)
     let viewportWidth = min(filterContentWidth ?? .greatestFiniteMagnitude, max(6 * s, tabsWidth - 44 * s))
     return ZStack(alignment: .topLeading) {
-      if !state.searchOpen {
+      if progress < 0.99 {
         icon("magnifyingglass", state.local("Search (⌘F)", "搜索 (⌘F)")) { onSearch?() }
           .disabled(state.navigationLocked)
+          .opacity(max(0, 1 - max(0, progress) * 2))
+          .allowsHitTesting(!state.searchOpen && progress <= 0.01)
+          .accessibilityHidden(state.searchOpen || progress > 0.01)
           .position(x: pad + button / 2, y: size.height / 2)
           .transition(.identity)
       }
@@ -620,6 +637,8 @@ struct PanelToolbarView: View {
         : state.local("Open paste queue", "开启粘贴队列"), active: state.queueActive,
         onPress: { state.onPasteQueuePress?($0) }) { state.onPasteQueue?() }
         .position(x: queueX, y: size.height / 2)
+      icon("gearshape", state.local("Settings", "设置")) { state.onSettings?() }
+        .position(x: settingsX, y: size.height / 2)
       if let update = state.updateAction {
         icon(PanelToolbarIcon.updateSymbol, update.title(chinese: state.chinese), active: true) {
           state.onUpdate?(update)
@@ -627,8 +646,6 @@ struct PanelToolbarView: View {
         .disabled(!state.updateEnabled || state.navigationLocked)
         .position(x: updateX, y: size.height / 2)
       }
-      icon("gearshape", state.local("Settings", "设置")) { state.onSettings?() }
-        .position(x: settingsX, y: size.height / 2)
     }
   }
   private func icon(_ symbol: String, _ label: String, active: Bool = false,
@@ -987,10 +1004,8 @@ final class PanelFilterControl: NSView {
         glass.style = .regular
         glass.cornerRadius = height / 2
         row.frame = glass.bounds
-        let indicator = PanelTabGlassSelection()
-        indicator.style = .regular
-        indicator.tintColor = NSColor(white: 0.5, alpha: 0.4)
-        indicator.cornerRadius = max(0, (height - 4) / 2)
+        let indicator = PanelTabGlassSelection(frame: .zero)
+        indicator.layer?.cornerRadius = max(0, (height - 4) / 2)
         indicator.setAccessibilityElement(false)
         row.addSubview(indicator, positioned: .below, relativeTo: nil)
         glassSelection = indicator

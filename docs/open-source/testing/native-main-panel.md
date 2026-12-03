@@ -1295,3 +1295,22 @@ continue to use the three-format converter.
 | X | AppKit XCTest covers card types, paste queue, section boundaries, labels, template icons and fallbacks, key equivalents, native submenu navigation, and color swatch pixels. |
 | A | Isolated synthetic histories exercise regular and upward menus, menu focus, search marked text, color copy through a named pasteboard, and light and dark rendering at 2×. |
 | M | Older macOS, 1× displays, physical mouse and keyboard, an active IME, and system-wide higher contrast and reduced transparency remain unverified. |
+
+### macOS native panel review follow-up for PR #466
+
+The updater appears to the right of Settings when an action is available.
+Update and restart uses an AppKit confirmation sheet and checks the update
+revision again on confirmation. The App Store link can be reopened after its
+request completes. Both toolbars coordinate the search icon with the capsule
+transition. The tab strip uses a translucent selection capsule on its
+shared glass surface and tints fixed tab icons with the label color. Text cards
+validate the TextKit range before applying the fade, update the mask without
+implicit animation, and use a stronger outline in increased contrast. The card
+menu preserves modified custom shortcuts and restores Return when highlighting
+clears.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | The revision was prepared on Windows. The native paths were checked against the WebView reference and shared Rust updater guard. |
+| U | GitHub Actions `Rust checks (macOS)` runs the complete native panel XCTest suite on `macos-15`. The test bundle and production Swift build use Swift 5 with a macOS 11.0 deployment target. SDK detection enables the Liquid Glass build flag when supported. |
+| A/M | Live updater installation, App Store launch, macOS 11 runtime behavior, and macOS 26 Liquid Glass rendering, focus, and motion require a Mac. |

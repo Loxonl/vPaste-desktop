@@ -134,6 +134,9 @@ jobs:
         run: |
           cargo fmt --all --check --manifest-path src-tauri/Cargo.toml
           cargo fmt --check --manifest-path tools/verify-updater-manifest/Cargo.toml
+      - name: Run macOS native panel XCTest suite
+        if: matrix.platform == 'macOS'
+        run: bash tests/native-panel/run-xctest.sh
       - name: Check Rust compilation
         run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
       - name: Run Rust tests

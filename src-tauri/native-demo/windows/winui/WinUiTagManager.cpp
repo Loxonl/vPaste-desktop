@@ -2,9 +2,11 @@
 #undef GetCurrentTime
 #include "WinUiTagManager.h"
 #include "WinUiAppearance.h"
+#include "WinUiIconMotion.h"
 #include "WinUiNameEmoji.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -28,6 +30,36 @@ using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Media;
 using namespace winrt::Windows::Data::Json;
 using winrt::Windows::UI::Color;
+
+struct TagSaveVisualSource : winrt::implements<TagSaveVisualSource, IAnimatedVisualSource2, IAnimatedVisualSource> {
+    TagSaveVisualSource() {
+        // Use the checked glyph's official press segment and play it back to
+        // its resting frame on release. The SDK source is authored for CheckBox.
+        const auto markers = source_.Markers();
+        const auto normal = markers.Lookup(L"NormalOnToPressedOn_Start");
+        const auto pressed = markers.Lookup(L"NormalOnToPressedOn_End");
+        buttonMarkers_ = winrt::single_threaded_map<winrt::hstring, double>(std::map<winrt::hstring, double>{
+            {L"Normal", normal},
+            {L"NormalToPressed_Start", normal},
+            {L"NormalToPressed_End", pressed},
+            {L"PressedToNormal_Start", pressed},
+            {L"PressedToNormal_End", normal},
+        }).GetView();
+    }
+
+    auto Markers() const { return buttonMarkers_; }
+    void SetColorProperty(winrt::hstring const &name, Color const &color) {
+        source_.SetColorProperty(name, color);
+    }
+    IAnimatedVisual TryCreateAnimatedVisual(winrt::Microsoft::UI::Composition::Compositor const &compositor,
+                                           winrt::Windows::Foundation::IInspectable &diagnostics) {
+        return source_.TryCreateAnimatedVisual(compositor, diagnostics);
+    }
+
+private:
+    AnimatedVisuals::AnimatedAcceptVisualSource source_;
+    winrt::Windows::Foundation::Collections::IMapView<winrt::hstring, double> buttonMarkers_{nullptr};
+};
 
 TextBlock MakeText(const winrt::hstring &text, double size, bool bold = false) {
     TextBlock block;
@@ -131,7 +163,9 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         ApplyStyle(title, L"VPaste.AuxiliaryTitle");
         Grid::SetColumn(title, 1);
         header.Children().Append(title);
-        closeButton = NamedIconButton(SymbolIcon{Symbol::Back}, Text(L"返回剪贴板", L"Back to clipboard"));
+        closeButton = NamedIconButton(MakeAnimatedIcon(AnimatedVisuals::AnimatedBackVisualSource{}, Symbol::Back),
+            Text(L"返回剪贴板", L"Back to clipboard"));
+        BindAnimatedIcon(closeButton, AnimatedIconHover::Scale);
         auto weak = weak_from_this();
         closeButton.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) {
@@ -178,6 +212,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
             }
         });
         addEmoji = NameEmojiButton(addName, english);
+        BindIconMotion(addEmoji);
         addRow.Children().Append(addEmoji);
         Grid::SetColumn(addName, 1);
         addRow.Children().Append(addName);
@@ -378,10 +413,14 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                     }
                 });
                 editingBox = editName;
-                details.Children().Append(NameEmojiButton(editName, english));
+                const auto editEmoji = NameEmojiButton(editName, english);
+                BindIconMotion(editEmoji);
+                details.Children().Append(editEmoji);
                 Grid::SetColumn(editName, 1);
                 details.Children().Append(editName);
-                Button save = NamedIconButton(SymbolIcon{Symbol::Accept}, Text(L"保存标签名称", L"Save tag name"));
+                Button save = NamedIconButton(MakeAnimatedIcon(winrt::make<TagSaveVisualSource>(), Symbol::Accept),
+                    Text(L"保存标签名称", L"Save tag name"));
+                BindAnimatedIcon(save, AnimatedIconHover::Scale);
                 save.IsEnabled(!busy);
                 save.Click([weak, id = tag.id](auto const &, auto const &) {
                     if (auto self = weak.lock()) self->UpdateTag(id);
@@ -389,6 +428,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 Grid::SetColumn(save, 2);
                 details.Children().Append(save);
                 Button cancel = NamedIconButton(SymbolIcon{Symbol::Cancel}, Text(L"取消重命名", L"Cancel rename"));
+                BindIconMotion(cancel);
                 cancel.IsEnabled(!busy);
                 cancel.Click([weak](auto const &, auto const &) {
                     if (auto self = weak.lock()) {
@@ -406,6 +446,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 actions.Spacing(6);
                 actions.VerticalAlignment(VerticalAlignment::Center);
                 Button rename = NamedIconButton(SymbolIcon{Symbol::Edit}, Text(L"重命名标签", L"Rename tag"));
+                BindIconMotion(rename);
                 rename.IsEnabled(!busy);
                 rename.Click([weak, id = tag.id, currentName = tag.name](auto const &, auto const &) {
                     if (auto self = weak.lock()) {
@@ -423,6 +464,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 });
                 actions.Children().Append(rename);
                 Button remove = NamedIconButton(SymbolIcon{Symbol::Delete}, Text(L"删除标签", L"Delete tag"));
+                BindIconMotion(remove);
                 remove.IsEnabled(!busy);
                 remove.Click([weak, id = tag.id, name = tag.name](auto const &, auto const &) {
                     if (auto self = weak.lock()) {

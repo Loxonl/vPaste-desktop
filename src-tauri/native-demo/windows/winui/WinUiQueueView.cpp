@@ -2,6 +2,7 @@
 #undef GetCurrentTime
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
+#include "WinUiIconMotion.h"
 #include "WinUiMenuFocus.h"
 #include "WinUiRichContent.h"
 #include "WinUiMotion.h"
@@ -267,16 +268,19 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         toolbar.HorizontalAlignment(HorizontalAlignment::Right);
         toolbar.VerticalAlignment(VerticalAlignment::Center);
         undoRemoval = NamedIconButton(SymbolIcon{Symbol::Undo}, L"");
+        BindIconMotion(undoRemoval);
         undoRemoval.Visibility(Visibility::Collapsed);
         undoRemoval.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->UndoRemoval();
         });
         reverse = NamedIconButton(SymbolIcon{Symbol::Switch}, L"");
+        BindIconMotion(reverse);
         reverse.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->Send(L"queueReverse");
         });
 
         clear = NamedIconButton(SymbolIcon{Symbol::Delete}, L"");
+        BindIconMotion(clear);
         clear.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->ConfirmClear();
         });
@@ -293,10 +297,12 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         Automation::AutomationProperties::SetAutomationId(undo, L"queue-undo");
         StackPanel undoAction;
         undoAction.Orientation(Orientation::Horizontal); undoAction.Spacing(4);
-        undoAction.Children().Append(CompactSymbol(Symbol::Undo));
+        const auto undoGlyph = CompactSymbol(Symbol::Undo);
+        undoAction.Children().Append(undoGlyph);
         undoLabel = MakeText(L"", 12);
         undoAction.Children().Append(undoLabel);
         undo.Content(undoAction);
+        BindIconMotion(undo, undoGlyph);
         undo.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) {
                 self->UpdateUndo();
@@ -313,6 +319,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         undoToast.Margin(Thickness{0, 8, 0, 0});
         undoToast.Visibility(Visibility::Collapsed);
         closeButton = NamedIconButton(SymbolIcon{Symbol::Cancel}, L"");
+        BindIconMotion(closeButton);
         closeButton.HorizontalAlignment(HorizontalAlignment::Left);
         closeButton.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) {
@@ -884,6 +891,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             paste.ContextFlyout(rowMenu);
 
             Button remove = NamedIconButton(SymbolIcon{Symbol::Remove}, Text(L"从队列移除", L"Remove from queue"));
+            BindIconMotion(remove);
             remove.IsEnabled(!busy);
             Automation::AutomationProperties::SetAutomationId(remove, L"queue-remove");
             remove.Click([weak, hash = item.hash](auto const &, auto const &) {

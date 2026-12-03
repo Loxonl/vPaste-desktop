@@ -2025,23 +2025,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     var chosen: PanelMenuAction?
     let handler = PanelMenuHandler { chosen = $0 }
     let menu = PanelContextMenu.menu(PanelContextMenu.options(card: card, tags: menuTags,
-      colors: menuColors?.options, chinese: chinese, queueActive: pasteQueue.active), handler: handler)
+      colors: menuColors?.options, chinese: chinese, queueActive: pasteQueue.active), handler: handler,
+      plainTextShortcut: config.plainTextShortcut, shortcutsEnabled: !(window.firstResponder is NSTextView))
     let scale = CGFloat(config.scale)
     let location = view.convert(point ?? NSPoint(x: 14 * scale, y: 40 * scale), to: nil)
     withExtendedLifetime(handler) {
-      let screenPoint = window.convertPoint(toScreen: location)
-      let screen = NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? window.screen
-      if point != nil, let screen,
-        let origin = PanelContextMenu.upwardOrigin(at: screenPoint, menuHeight: menu.size.height,
-          screen: screen.visibleFrame) {
-        menu.items.reverse()
-        let viewOrigin = view.convert(window.convertPoint(fromScreen: origin), from: nil)
-        menu.popUp(positioning: nil, at: viewOrigin, in: view)
-      } else if let event = NSEvent.mouseEvent(with: .rightMouseDown, location: location, modifierFlags: [],
-        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-        context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
-        NSMenu.popUpContextMenu(menu, with: event, for: view)
-      }
+      PanelContextMenu.popUp(menu, for: view, location: location, fromPointer: point != nil)
     }
     guard let chosen, request == menuRequest else { return }
     performMenu(chosen, card: card, fromPointer: point != nil)

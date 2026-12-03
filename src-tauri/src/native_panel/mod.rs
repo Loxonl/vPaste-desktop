@@ -23,6 +23,74 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, Listener, Manager};
 
+// Reuse the settings validator and parser, and translate the parsed key to AppKit.
+fn plain_text_menu_shortcut(keys: &crate::config::Shortcutkey) -> Option<Value> {
+    use tauri_plugin_global_shortcut::Code;
+
+    let shortcut = keys.paste_into_plain_text.as_deref();
+    crate::validate_paste_as_text_shortcut(shortcut).ok()?;
+    let shortcut = crate::parse_optional_shortcut(shortcut, "粘贴为文本").ok()??;
+    if [&keys.main_window, &keys.paste_queue_toggle]
+        .into_iter()
+        .filter_map(|key| key.as_deref()?.trim().parse::<crate::Shortcut>().ok())
+        .any(|global| global == shortcut)
+    {
+        return None;
+    }
+
+    let code = shortcut.key.to_string();
+    let key = match shortcut.key {
+        Code::Enter => "\r",
+        Code::NumpadEnter => "\u{0003}",
+        Code::Backspace => "\u{0008}",
+        Code::Delete => "\u{f728}",
+        Code::Backquote => "`",
+        Code::Backslash => "\\",
+        Code::BracketLeft => "[",
+        Code::BracketRight => "]",
+        Code::Comma => ",",
+        Code::Equal | Code::NumpadEqual => "=",
+        Code::Minus | Code::NumpadSubtract => "-",
+        Code::Period | Code::NumpadDecimal => ".",
+        Code::Quote => "'",
+        Code::Semicolon => ";",
+        Code::Slash | Code::NumpadDivide => "/",
+        Code::NumpadAdd => "+",
+        Code::NumpadMultiply => "*",
+        _ => {
+            if let Some(digit) = code
+                .strip_prefix("Digit")
+                .or_else(|| code.strip_prefix("Numpad"))
+                .filter(|digit| digit.len() == 1)
+            {
+                digit
+            } else if let Some(letter) = code.strip_prefix("Key").filter(|letter| letter.len() == 1)
+            {
+                return Some(menu_shortcut_value(
+                    &letter.to_ascii_lowercase(),
+                    shortcut.mods,
+                ));
+            } else {
+                let number: u32 = code.strip_prefix('F')?.parse().ok()?;
+                let key = char::from_u32(0xf703 + number)?;
+                return Some(menu_shortcut_value(&key.to_string(), shortcut.mods));
+            }
+        }
+    };
+    Some(menu_shortcut_value(key, shortcut.mods))
+}
+
+fn menu_shortcut_value(key: &str, mods: tauri_plugin_global_shortcut::Modifiers) -> Value {
+    use tauri_plugin_global_shortcut::Modifiers;
+    json!({
+        "key": key,
+        "command": mods.contains(Modifiers::SUPER),
+        "control": mods.contains(Modifiers::CONTROL),
+        "option": mods.contains(Modifiers::ALT),
+        "shift": mods.contains(Modifiers::SHIFT),
+    })
+}
+
 #[repr(C)]
 struct Callbacks {
     abi_version: u32,
@@ -291,6 +359,7 @@ fn present(
                 "hoverPreviewEnabled": config.hover_preview_enabled,
                 "linkAutoPreview": config.link_auto_preview,
                 "tabQuickSelectEnabled": config.tab_quick_select_enabled,
+                "plainTextShortcut": plain_text_menu_shortcut(&config.shortcut_keys),
                 "dockedFrame": main_docked_frame(&app),
                 "panelHeight": crate::CLIPBOARD_WINDOW_HEIGHT * scale,
                 "horizontalBleed": 0.0,
@@ -906,7 +975,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
         "color-options" => {
             let options = blocking(move || {
                 let item = clipboard::history_action_item(&hash)?;
-                Ok(clipboard::color::color_variants(&item.content))
+                Ok(clipboard::color::native_color_variants(&item.content))
             })
             .await?;
             serde_json::to_value(options).map_err(|e| e.to_string())
@@ -1625,6 +1694,31 @@ fn copy_generated_text(app: &AppHandle, text: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_menu_shortcut_uses_valid_config_and_skips_global_conflicts() {
+        let mut keys = crate::config::Shortcutkey::default();
+        assert_eq!(
+            plain_text_menu_shortcut(&keys),
+            Some(
+                json!({"key": "\r", "command": false, "control": false, "option": false, "shift": true})
+            )
+        );
+
+        keys.paste_into_plain_text = Some("Command+Shift+J".into());
+        assert_eq!(
+            plain_text_menu_shortcut(&keys),
+            Some(
+                json!({"key": "j", "command": true, "control": false, "option": false, "shift": true})
+            )
+        );
+        keys.main_window = Some("Cmd+Shift+KeyJ".into());
+        assert!(plain_text_menu_shortcut(&keys).is_none());
+        for shortcut in ["", "Space", "Shift+Unidentified", "Alt+Shift+V"] {
+            keys.paste_into_plain_text = Some(shortcut.into());
+            assert!(plain_text_menu_shortcut(&keys).is_none(), "{shortcut}");
+        }
+    }
 
     #[test]
     fn queue_toolbar_event_forwards_only_live_metadata_not_queue_content() {

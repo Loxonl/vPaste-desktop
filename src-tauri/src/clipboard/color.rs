@@ -19,22 +19,50 @@ pub fn is_color(input: &str) -> bool {
 }
 
 pub fn color_variants(input: &str) -> Vec<ColorVariant> {
+    parse_color(input).map_or_else(Vec::new, |color| rgb_color_variants(&color))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native_color_variants(input: &str) -> Vec<ColorVariant> {
     let Some(color) = parse_color(input) else {
         return Vec::new();
     };
 
+    let mut variants = rgb_color_variants(&color);
+    let max = f64::from(color.r.max(color.g).max(color.b));
+    let ink = |channel| {
+        if max == 0.0 {
+            0.0
+        } else {
+            (max - f64::from(channel)) / max * 100.0
+        }
+    };
+    variants.push(ColorVariant {
+        format: "CMYK".to_string(),
+        value: format!(
+            "cmyk({}%, {}%, {}%, {}%)",
+            format_number(ink(color.r)),
+            format_number(ink(color.g)),
+            format_number(ink(color.b)),
+            format_number((255.0 - max) / 255.0 * 100.0)
+        ),
+    });
+    variants
+}
+
+fn rgb_color_variants(color: &ParsedColor) -> Vec<ColorVariant> {
     vec![
         ColorVariant {
             format: "HEX".to_string(),
-            value: format_hex(&color),
+            value: format_hex(color),
         },
         ColorVariant {
             format: "RGB".to_string(),
-            value: format_rgb(&color),
+            value: format_rgb(color),
         },
         ColorVariant {
             format: "HSL".to_string(),
-            value: format_hsl(&color),
+            value: format_hsl(color),
         },
     ]
 }
@@ -585,6 +613,7 @@ mod tests {
     #[test]
     fn returns_labeled_conversion_variants() {
         let variants = color_variants("#336699");
+        assert_eq!(variants.len(), 3);
         assert_eq!(
             variants[0],
             ColorVariant {
@@ -606,6 +635,26 @@ mod tests {
                 value: "hsl(210, 50%, 40%)".to_string()
             }
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_color_options_append_cmyk_to_the_existing_formats() {
+        for (input, expected) in [
+            ("#336699", "cmyk(66.7%, 33.3%, 0%, 40%)"),
+            ("#000000", "cmyk(0%, 0%, 0%, 100%)"),
+            ("#FFFFFF", "cmyk(0%, 0%, 0%, 0%)"),
+            ("hsla(225, 100%, 60%, 0.25)", "cmyk(80%, 60%, 0%, 0%)"),
+        ] {
+            let original = color_variants(input);
+            let native = native_color_variants(input);
+            assert_eq!(original.len(), 3);
+            assert_eq!(&native[..3], original.as_slice(), "{input}");
+            assert_eq!(native.len(), 4);
+            assert_eq!(native[3].format, "CMYK");
+            assert_eq!(native[3].value, expected, "{input}");
+        }
+        assert!(native_color_variants("not a color").is_empty());
     }
 
     #[test]

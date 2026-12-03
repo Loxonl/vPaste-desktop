@@ -1278,3 +1278,20 @@ drag-out, the next ordinary invocation opens the panel again.
 | X | Windows XAML is outside this change. |
 | A | Isolated AppKit sessions with synthetic history verified preview and payload retention after hiding, cancellation, and reopening. Internal and independent targets read the payload through controlled callbacks. |
 | M | A manual macOS drag-out successfully dropped after the panel hid. Mixed DPI and other drop targets remain unverified. |
+
+### Native history card context menus
+
+The AppKit menu groups paste, preview/editing, record actions, and deletion.
+The same contextual popup path serves regular and docked positions with
+unchanged item order. Menus use light 13 pt system-symbol templates with
+macOS 11 fallbacks. The native color submenu copies HEX, RGB, HSL, and CMYK,
+with a shared swatch across all four rows. The WebView and WinUI color menus
+continue to use the three-format converter.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | Traced the WebView reference, AppKit menu routing, and shared Rust actions. The AppKit popup keeps the existing docked anchor and uses native key equivalents. |
+| U | Rust covers configured plain-text paste shortcuts and collisions, compatible three-format conversion, and CMYK color and black/white values. |
+| X | AppKit XCTest covers card types, paste queue, section boundaries, labels, template icons and fallbacks, key equivalents, native submenu navigation, and color swatch pixels. |
+| A | Isolated synthetic histories exercise regular and upward menus, menu focus, search marked text, color copy through a named pasteboard, and light and dark rendering at 2×. |
+| M | Older macOS, 1× displays, physical mouse and keyboard, an active IME, and system-wide higher contrast and reduced transparency remain unverified. |

@@ -459,7 +459,11 @@ bool g_layoutPending = false;
 bool g_sizePreviewActive = false;
 bool g_sizePreviewRestoreHitTestVisible = true;
 bool g_historyRefreshAfterDrag = false;
+bool g_hiddenForCardDrag = false;
 bool g_suppressDragTap = false;
+#ifdef _DEBUG
+std::optional<POINT> g_testDragCursorOverride;
+#endif
 PanelLayout g_dockedLayout{0, 0, kWindowWidth, static_cast<int>(kPanelHeight), 1, 1};
 std::uint32_t g_themeMode = 0;
 std::uint64_t g_requestId = 0;
@@ -4711,6 +4715,10 @@ bool PrepareDockReveal(bool animate) {
 }
 
 void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
+    if (g_hiddenForCardDrag) {
+        // 拖拽自动隐藏期间禁止任意路径重显窗口或误杀进行中的卡片拖拽会话。
+        return;
+    }
     // 将整个可见性切换路径纳入 try/catch，避免 noexcept 函数内任意 WinRT 异常触发 std::terminate()。
     try {
         if (g_panel.dockRevealTimer) {
@@ -4746,7 +4754,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
                     if (const auto menu = DynamicTabMenu(tab)) menu.Hide();
             }
         }
-        if (!visible && g_panel.cardDrag) {
+        if (!visible && g_panel.cardDrag && !g_hiddenForCardDrag) {
             g_historyRefreshAfterDrag = false;
             g_panel.cardDrag->Cancel();
         }
@@ -4790,7 +4798,74 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
     }
 }
 
+bool CanHidePanelForCardDrag() noexcept {
+    return g_panel.cardDrag && g_panel.cardDrag->Active() && g_panel.cardDrag->Ready() &&
+        !g_hiddenForCardDrag && PanelVisible() && !g_panel.tagManagerViewActive && !g_sizePreviewActive;
+}
+
+void HidePanelForCardDrag() noexcept {
+    if (g_hiddenForCardDrag) return;
+    g_hiddenForCardDrag = true;
+    if (g_panel.cardDrag) g_panel.cardDrag->StopBoundaryPolling();
+    try {
+        if (g_panel.dockRevealTimer) CancelDockReveal();
+        CancelHistoryRemovalMotion();
+        UpdateCardPreviewMotion(false);
+        if (g_panel.root) g_panel.root.IsHitTestVisible(false);
+        CancelHoverPreview();
+        if (!g_panel.tagManagerViewActive) g_historyView.parkedOffset = HistoryOffset();
+        ShowAltHints(false);
+        g_searchSubmitRequestId = 0;
+        DismissFeedback();
+        HideLoadingIndicator();
+        // 严禁调用 g_panel.cardDrag->Cancel() 或卸载 xamlSource.Content()，确保 OLE 拖拽会话及数据存活。
+        // 隐藏动作集中封装在此处（animate = false 直接 SW_HIDE 并停回 dock.top），
+        // 若后续物理桌面需切换虚拟桌面外停靠兜底方案，仅修改此处即可。
+        if (g_panel.dockMotion) {
+            g_panel.dockMotion->SetVisible(false, false);
+        } else if (g_panel.window != nullptr) {
+            ShowWindow(g_panel.window, SW_HIDE);
+        }
+    } catch (winrt::hresult_error const &error) {
+        std::fprintf(stderr, "WinUI HidePanelForCardDrag failed: 0x%08X %s\n",
+            static_cast<unsigned>(error.code()), winrt::to_string(error.message()).c_str());
+        LogWinUiError("hide_panel_for_card_drag", error.code(), winrt::to_string(error.message()));
+        if (g_panel.window != nullptr) ShowWindow(g_panel.window, SW_HIDE);
+    } catch (...) {
+        const auto hr = winrt::to_hresult();
+        std::fprintf(stderr, "WinUI HidePanelForCardDrag failed: 0x%08X\n",
+            static_cast<unsigned>(hr.value));
+        LogWinUiError("hide_panel_for_card_drag", hr);
+        if (g_panel.window != nullptr) ShowWindow(g_panel.window, SW_HIDE);
+    }
+    if (g_visibilityChanged != nullptr) {
+        g_visibilityChanged(false);
+    }
+}
+
+bool MaybeHidePanelForCardDrag() noexcept {
+    if (g_hiddenForCardDrag) return true;
+    if (!g_panel.cardDrag || !g_panel.cardDrag->Active()) return true;
+    if (!CanHidePanelForCardDrag() || !g_panel.window) return false;
+    RECT panelRect{};
+    if (!GetWindowRect(g_panel.window, &panelRect)) return false;
+    POINT cursorPt{};
+#ifdef _DEBUG
+    if (g_testDragCursorOverride) {
+        cursorPt = *g_testDragCursorOverride;
+    } else if (!GetCursorPos(&cursorPt)) {
+        return false;
+    }
+#else
+    if (!GetCursorPos(&cursorPt)) return false;
+#endif
+    if (!vpaste::winui::IsCursorOutsidePanelRect(panelRect, cursorPt)) return false;
+    HidePanelForCardDrag();
+    return true;
+}
+
 int32_t SetSizePreviewWindow(bool visible, bool restoreVisible) noexcept {
+    if (g_hiddenForCardDrag) return S_OK;
     if (!g_panel.window || !g_panel.root || !IsWindow(g_panel.window)) return E_UNEXPECTED;
     try {
         // Apply the accepted show before the size preview takes HWND ownership.
@@ -4840,6 +4915,7 @@ void ShowQueueWithoutActivation() noexcept {
 }
 
 void SetTagManagerActive(bool active) {
+    if (active && g_hiddenForCardDrag) return;
     if (active && !g_panel.tagManagerViewActive) QueueHistoryOffset(HistoryOffset(), g_latestHistoryRequestId);
     if (active) ShowAltHints(false);
     if (active) g_searchSubmitRequestId = 0;
@@ -5036,15 +5112,19 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case kSetSizePreview:
         return SetSizePreviewWindow(wparam != 0, lparam != 0);
     case kShowWindow:
+        if (g_hiddenForCardDrag) return S_OK;
         SetVisible(true);
         return S_OK;
     case kHideWindow:
+        if (g_hiddenForCardDrag) return S_OK;
         SetVisible(false);
         return S_OK;
     case kHideForQueuePaste:
+        if (g_hiddenForCardDrag) return S_OK;
         SetVisible(false, true, false);
         return S_OK;
     case kToggleWindow:
+        if (g_hiddenForCardDrag) return S_OK;
         try {
             const bool show = (!g_panel.dockMotion->Visible() && !g_panel.dockRevealTimer) || IsIconic(window);
             if (!show && g_panel.reader && g_panel.reader->HasOcrDraft()) {
@@ -5056,6 +5136,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             return winrt::to_hresult();
         }
     case kStopWindow:
+        g_hiddenForCardDrag = false;
+        if (g_panel.cardDrag) g_panel.cardDrag->Cancel();
         CancelDockReveal();
         HideLoadingIndicator();
         if (g_panel.dockMotion) g_panel.dockMotion->Suspend();
@@ -5092,6 +5174,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         ShowQueueWithoutActivation();
         return S_OK;
     case kFocusHistory: {
+        if (g_hiddenForCardDrag) return S_OK;
         if (PanelVisible() && !g_panel.onboarding && !g_panel.textEditor && !IsIconic(window) &&
             !g_panel.tagManagerViewActive && !g_deleteConfirmationOpen &&
             !NativeEditorOpen() && g_panel.history && g_panel.history.IsLoaded() &&
@@ -5208,7 +5291,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             if (g_panel.hoverPreview) g_panel.hoverPreview->Leave();
             ShowAltHints(false);
             if (g_panel.appActions) g_panel.appActions->Deactivate();
-            if (!g_panel.tagManagerViewActive) (void)SendRequest(L"panelBlur");
+            if (!g_panel.tagManagerViewActive && !g_hiddenForCardDrag) (void)SendRequest(L"panelBlur");
         }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_SYSKEYUP:
@@ -6138,6 +6221,12 @@ HRESULT CreatePanel() noexcept {
         root.DragEnter(internalCardDrag);
         root.DragOver(internalCardDrag);
         root.Drop(internalCardDrag);
+        root.DragLeave([](auto const &, auto const &) {
+            // 仅对活跃的历史卡片拖拽生效，内部以物理屏幕坐标复核防止子控件边界抖动误触隐藏。
+            if (g_panel.cardDrag && g_panel.cardDrag->Active()) {
+                (void)MaybeHidePanelForCardDrag();
+            }
+        });
         g_panel.hoverPreview = std::make_unique<vpaste::winui::HoverPreview>(
             [](const std::wstring &op, const std::wstring &hash) { (void)SendRequest(op.c_str(), hash); },
             [] { return g_behavior.hoverPreview && PointerHistoryAllowed(); });
@@ -6236,11 +6325,23 @@ HRESULT CreatePanel() noexcept {
         g_panel.cardDrag = std::make_unique<vpaste::winui::CardDragSource>(
             [](const std::wstring &operation, const std::wstring &hash) { return SendRequest(operation.c_str(), hash); },
             [](bool accepted, const winrt::hstring &error) {
+                const bool wasHiddenForDrag = std::exchange(g_hiddenForCardDrag, false);
+                if (wasHiddenForDrag) {
+                    // 拖出自动隐藏后的结束或 Esc 取消：不在隐藏态强刷历史或弹出反馈，
+                    // 确保主面板彻底保持隐藏，待下次正常呼出时由 Rust show/toggle 自动刷新。
+                    g_historyRefreshAfterDrag = false;
+                    if (g_panel.dockMotion && (g_panel.dockMotion->Visible() || IsWindowVisible(g_panel.window))) {
+                        g_panel.dockMotion->SetVisible(false, false);
+                        if (g_visibilityChanged != nullptr) g_visibilityChanged(false);
+                    }
+                    return;
+                }
                 if (!error.empty()) ShowFeedback(error, true);
                 else if (accepted) ShowFeedback(Text(L"已交给目标应用", L"Sent to target application"));
                 if (std::exchange(g_historyRefreshAfterDrag, false)) RequestHistory();
                 PostMessageW(g_panel.window, kSyncHistoryViewport, 0, 0);
-            });
+            },
+            [] { return MaybeHidePanelForCardDrag(); });
         g_panel.imageExport = std::make_unique<vpaste::winui::ImageExport>(g_panel.window,
             [](const std::wstring &operation, const std::wstring &hash, const std::wstring &argument) {
                 return SendRequest(operation.c_str(), hash, false, 0, {}, {}, 0, argument);
@@ -6362,6 +6463,7 @@ void RunUiThread() noexcept {
     g_panel.dockMotion.reset();
     g_panel.tabIndicator.reset();
     g_panel.indicatorSelection = {};
+    g_hiddenForCardDrag = false;
     g_historyRefreshAfterDrag = false;
     g_panel.cardDrag.reset();
     g_panel.historyScrollChanged.revoke();
@@ -11813,6 +11915,248 @@ winrt::Windows::Foundation::IAsyncAction CheckHistoryRemoval(
     g_testHistoryRemovalAnimations.reset();
 }
 
+winrt::Windows::Foundation::IAsyncAction CheckCardDragOutHide(
+    std::vector<std::string> &requests, std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Windows::ApplicationModel::DataTransfer;
+    using namespace winrt::Windows::Data::Json;
+    const auto require = [](bool condition) { winrt::check_hresult(condition ? S_OK : E_FAIL); };
+    const auto countOp = [&](std::size_t from, winrt::hstring const &op) {
+        return static_cast<std::size_t>(std::count_if(requests.begin() + static_cast<std::ptrdiff_t>(from),
+            requests.end(), [&](auto const &bytes) {
+                return JsonObject::Parse(winrt::to_hstring(bytes)).GetNamedString(L"op") == op;
+            }));
+    };
+
+    // 记录并还原测试期回调/状态，确保探针结束不留脏状态。
+    static int visibilityFalseCount = 0;
+    static int visibilityTrueCount = 0;
+    static VisibilityChanged originalVisibility = nullptr;
+    visibilityFalseCount = 0;
+    visibilityTrueCount = 0;
+    originalVisibility = g_visibilityChanged;
+    struct DragOutTestGuard {
+        ~DragOutTestGuard() {
+            g_testDragCursorOverride.reset();
+            g_hiddenForCardDrag = false;
+            if (g_panel.cardDrag) g_panel.cardDrag->Cancel();
+            g_visibilityChanged = originalVisibility;
+        }
+    } guard;
+    g_visibilityChanged = +[](bool visible) {
+        if (visible) ++visibilityTrueCount;
+        else ++visibilityFalseCount;
+        if (originalVisibility) originalVisibility(visible);
+    };
+
+    // 3600: 纯物理矩形越界几何判定（四角/顶栏/四边外 1px/负坐标多屏/高 DPI 物理矩形/无效矩形）。
+    stage = 3600;
+    {
+        const RECT primary{0, 700, 1920, 1080};
+        require(!vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{0, 700}));
+        require(!vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{1919, 700}));
+        require(!vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{0, 1079}));
+        require(!vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{1919, 1079}));
+        require(!vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{640, 712}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{640, 699}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{640, 1080}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{-1, 880}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(primary, POINT{1920, 880}));
+
+        // 左侧副屏负坐标物理矩形
+        const RECT negativeMonitor{-1920, 680, 0, 1080};
+        require(!vpaste::winui::IsCursorOutsidePanelRect(negativeMonitor, POINT{-1920, 680}));
+        require(!vpaste::winui::IsCursorOutsidePanelRect(negativeMonitor, POINT{-1, 1079}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(negativeMonitor, POINT{-1921, 850}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(negativeMonitor, POINT{0, 850}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(negativeMonitor, POINT{-960, 679}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(negativeMonitor, POINT{-960, 1080}));
+
+        // 150% 高 DPI 4K 物理矩形
+        const RECT highDpi{0, 1560, 3840, 2160};
+        require(!vpaste::winui::IsCursorOutsidePanelRect(highDpi, POINT{0, 1560}));
+        require(!vpaste::winui::IsCursorOutsidePanelRect(highDpi, POINT{3839, 2159}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(highDpi, POINT{1920, 1559}));
+        require(vpaste::winui::IsCursorOutsidePanelRect(highDpi, POINT{3840, 1800}));
+
+        // 退化空矩形保护
+        require(!vpaste::winui::IsCursorOutsidePanelRect(RECT{100, 100, 100, 300}, POINT{50, 50}));
+        require(!vpaste::winui::IsCursorOutsidePanelRect(RECT{100, 300, 400, 300}, POINT{50, 50}));
+    }
+
+    // 准备合成历史卡片并确保面板处于可见态。
+    stage = 3601;
+    SetVisible(true, false, false);
+    co_await NextNativeFrame();
+    RequestHistory();
+    auto rows = JsonObject::Parse(LR"({"op":"query","data":{"items":[
+        {"id":501,"hash":"drag-card-a","itemType":"Text","previewText":"Drag out fixture A"},
+        {"id":502,"hash":"drag-card-b","itemType":"Text","previewText":"Drag out fixture B"}]}})");
+    rows.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+    ApplyResponse(winrt::to_string(rows.Stringify()));
+    co_await NextNativeFrame();
+    auto *card = FindCard(L"drag-card-a");
+    require(card != nullptr && PanelVisible() && IsWindowVisible(g_panel.window));
+    RECT panelRect{};
+    require(GetWindowRect(g_panel.window, &panelRect) != FALSE);
+    const POINT insidePt{panelRect.left + (panelRect.right - panelRect.left) / 2,
+                         panelRect.top + (panelRect.bottom - panelRect.top) / 2};
+    const POINT outsidePt{panelRect.left + (panelRect.right - panelRect.left) / 2, panelRect.top - 12};
+
+    const auto makePreparedPackage = [](winrt::hstring const &text) {
+        DataPackage pkg;
+        pkg.SetText(text);
+        pkg.RequestedOperation(DataPackageOperation::Copy);
+        return pkg;
+    };
+
+    // (a) 面板内拖拽结束保持可见、恢复透明度并执行延迟刷新。
+    stage = 3602;
+    {
+        g_testDragCursorOverride = insidePt;
+        const auto reqStart = requests.size();
+        const int prevHideCount = visibilityFalseCount;
+        g_panel.cardDrag->StartForTest(card->surface, L"drag-card-a", true);
+        require(g_panel.cardDrag->Active() && !g_panel.cardDrag->Ready());
+        g_panel.cardDrag->CompletePreparedForTest(makePreparedPackage(L"Inside payload"));
+        require(g_panel.cardDrag->Ready() && !g_hiddenForCardDrag && PanelVisible() && IsWindowVisible(g_panel.window));
+        require(!MaybeHidePanelForCardDrag());
+        g_historyRefreshAfterDrag = true;
+        g_panel.cardDrag->Finish(card->surface, DataPackageOperation::None);
+        require(!g_panel.cardDrag->Active() && !g_hiddenForCardDrag && PanelVisible() && IsWindowVisible(g_panel.window));
+        require(visibilityFalseCount == prevHideCount);
+        require(card->surface.Opacity() == 1.0);
+        require(!g_historyRefreshAfterDrag && countOp(reqStart, L"query") >= 1 && countOp(reqStart, L"dragEnd") == 1);
+    }
+
+    // (b) deferral 未完成前即使越界也不隐藏。
+    stage = 3603;
+    {
+        g_testDragCursorOverride = outsidePt;
+        const int prevHideCount = visibilityFalseCount;
+        g_panel.cardDrag->StartForTest(card->surface, L"drag-card-a", true);
+        require(g_panel.cardDrag->Active() && !g_panel.cardDrag->Ready());
+        require(!MaybeHidePanelForCardDrag());
+        require(!g_hiddenForCardDrag && PanelVisible() && IsWindowVisible(g_panel.window));
+        require(visibilityFalseCount == prevHideCount);
+    }
+
+    // (c) deferral 完成后首次越界触发 g_hiddenForCardDrag = true、绕过 Cancel()、保持 Active 与拖拽数据存活，且立刻停止轮询。
+    stage = 3604;
+    {
+        const auto reqStart = requests.size();
+        const int prevHideCount = visibilityFalseCount;
+        g_panel.cardDrag->CompletePreparedForTest(makePreparedPackage(L"Drag-out payload A"));
+        require(g_hiddenForCardDrag);
+        require(!g_panel.dockMotion->Visible() && !IsWindowVisible(g_panel.window));
+        require(!g_panel.root.IsHitTestVisible());
+        require(visibilityFalseCount == prevHideCount + 1);
+        require(g_panel.cardDrag->Active() && g_panel.cardDrag->Ready());
+        require(!g_panel.cardDrag->PollingBoundaryForTest());
+        require(countOp(reqStart, L"dragEnd") == 0);
+        const auto prepared = g_panel.cardDrag->PreparedPackageForTest();
+        require(prepared != nullptr && (co_await prepared.GetView().GetTextAsync()) == L"Drag-out payload A");
+    }
+
+    // (d) 越界隐藏后把指针拖回原面板坐标不闪回。
+    stage = 3605;
+    {
+        g_testDragCursorOverride = insidePt;
+        require(MaybeHidePanelForCardDrag());
+        require(g_hiddenForCardDrag && !PanelVisible() && !IsWindowVisible(g_panel.window));
+        require(g_panel.cardDrag->Active());
+    }
+
+    // (e) 隐藏期收到 kToggleWindow / kShowWindow / kHideWindow / kHideForQueuePaste / kFocusHistory / WM_ACTIVATE(WA_INACTIVE) / SetVisible 均不重显、不销毁拖拽源、不发 panelBlur。
+    stage = 3606;
+    {
+        const auto reqStart = requests.size();
+        const int prevShowCount = visibilityTrueCount;
+        const int prevHideCount = visibilityFalseCount;
+        require(static_cast<HRESULT>(WindowProc(g_panel.window, kToggleWindow, 0, 0)) == S_OK);
+        require(static_cast<HRESULT>(WindowProc(g_panel.window, kShowWindow, 0, 0)) == S_OK);
+        require(static_cast<HRESULT>(WindowProc(g_panel.window, kHideWindow, 0, 0)) == S_OK);
+        require(static_cast<HRESULT>(WindowProc(g_panel.window, kHideForQueuePaste, 0, 0)) == S_OK);
+        require(static_cast<HRESULT>(WindowProc(g_panel.window, kFocusHistory, 0, 0)) == S_OK);
+        WindowProc(g_panel.window, WM_ACTIVATE, WA_INACTIVE, 0);
+        SetVisible(false, false, false);
+        SetVisible(true, false, false);
+        require(g_hiddenForCardDrag && g_panel.cardDrag->Active() && g_panel.cardDrag->Ready());
+        require(!PanelVisible() && !IsWindowVisible(g_panel.window) && !g_panel.dockMotion->Visible());
+        require(visibilityTrueCount == prevShowCount && visibilityFalseCount == prevHideCount);
+        require(countOp(reqStart, L"dragEnd") == 0 && countOp(reqStart, L"panelBlur") == 0);
+    }
+
+    // (f) 拖拽结束（DropCompleted）后状态归零，不强刷不弹反馈，下一次 kToggleWindow 一次即正常显示。
+    stage = 3607;
+    {
+        g_historyRefreshAfterDrag = true;
+        DismissFeedback();
+        const auto reqStart = requests.size();
+        g_panel.cardDrag->Finish(card->surface, DataPackageOperation::Copy);
+        require(!g_hiddenForCardDrag && !g_panel.cardDrag->Active());
+        require(!g_panel.dockMotion->Visible() && !IsWindowVisible(g_panel.window));
+        require(!g_historyRefreshAfterDrag && !g_panel.feedback.IsOpen());
+        require(card->surface.Opacity() == 1.0);
+        require(countOp(reqStart, L"dragEnd") == 1 && countOp(reqStart, L"query") == 0);
+
+        const int prevShowCount = visibilityTrueCount;
+        require(static_cast<HRESULT>(WindowProc(g_panel.window, kToggleWindow, 0, 0)) == S_OK);
+        co_await AwaitDockRevealForTest();
+        if (g_panel.dockMotion) g_panel.dockMotion->Finish();
+        co_await NextNativeFrame();
+        require(PanelVisible() && IsWindowVisible(g_panel.window) && g_panel.dockMotion->Visible());
+        require(g_panel.root.IsHitTestVisible());
+        require(visibilityTrueCount == prevShowCount + 1);
+    }
+
+    // (f2) 33ms 兜底轮询在面板内起步后再移出面板时自动触发隐藏，且按 Esc 取消（DataPackageOperation::None）同样完整恢复。
+    stage = 3608;
+    {
+        RECT settledRect{};
+        require(GetWindowRect(g_panel.window, &settledRect) != FALSE);
+        const POINT settledInside{settledRect.left + (settledRect.right - settledRect.left) / 2,
+                                  settledRect.top + (settledRect.bottom - settledRect.top) / 2};
+        const POINT settledOutside{settledInside.x, settledRect.top - 12};
+        g_testDragCursorOverride = settledInside;
+        g_panel.cardDrag->StartForTest(card->surface, L"drag-card-a", true);
+        g_panel.cardDrag->CompletePreparedForTest(makePreparedPackage(L"Timer drag-out payload"));
+        stage = 36081;
+        require(!g_hiddenForCardDrag && PanelVisible() && g_panel.cardDrag->PollingBoundaryForTest());
+        g_testDragCursorOverride = settledOutside;
+        const winrt::apartment_context ui;
+        for (int attempt = 0; attempt < 15 && !g_hiddenForCardDrag; ++attempt) {
+            co_await winrt::resume_after(std::chrono::milliseconds(25));
+            co_await ui;
+        }
+        stage = 36082;
+        require(g_hiddenForCardDrag && !IsWindowVisible(g_panel.window) && !g_panel.cardDrag->PollingBoundaryForTest());
+        require(g_panel.cardDrag->Active() && g_panel.cardDrag->Ready());
+
+        const auto reqStart = requests.size();
+        g_panel.cardDrag->Finish(card->surface, DataPackageOperation::None);
+        stage = 36083;
+        require(!g_hiddenForCardDrag && !g_panel.cardDrag->Active() && !IsWindowVisible(g_panel.window));
+        require(countOp(reqStart, L"dragEnd") == 1);
+        require(static_cast<HRESULT>(WindowProc(g_panel.window, kToggleWindow, 0, 0)) == S_OK);
+        co_await AwaitDockRevealForTest();
+        if (g_panel.dockMotion) g_panel.dockMotion->Finish();
+        require(PanelVisible() && IsWindowVisible(g_panel.window));
+    }
+
+    // (范围隔离) 非历史卡片拖拽（如顶栏自定义标签重排，cardDrag 不活跃）时越界绝不触发拖出隐藏。
+    stage = 3609;
+    {
+        g_testDragCursorOverride = outsidePt;
+        require(!g_panel.cardDrag->Active());
+        require(MaybeHidePanelForCardDrag());
+        require(!g_hiddenForCardDrag && PanelVisible() && IsWindowVisible(g_panel.window));
+    }
+
+    stage = 3610;
+    std::fprintf(stderr, "WinUI card drag-out hide probe: all assertions passed (stage=%u)\n", stage);
+}
+
 winrt::Windows::Foundation::IAsyncAction CheckQueueDirectExit(
     std::vector<std::string> const &requests, std::uint32_t &stage) {
     using namespace winrt::Microsoft::UI::Xaml;
@@ -12758,6 +13102,10 @@ winrt::fire_and_forget RunNativeShellRegression(
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_HISTORY_REMOVAL_CHECK", nullptr, 0)) {
             co_await CheckHistoryRemoval(requests, stage);
+            completion->set_value({S_OK, stage}); co_return;
+        }
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_DRAG_OUT_HIDE_CHECK", nullptr, 0)) {
+            co_await CheckCardDragOutHide(requests, stage);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_EDITOR_OPEN_CHECK", nullptr, 0)) {

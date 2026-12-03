@@ -36,6 +36,16 @@ physical acceptance; it does not authorize further product changes.
 An implemented row is not an unconditional desktop pass. The last column names
 the remaining acceptance boundary. No physical-desktop row was auto-approved.
 
+## 2026-12-03 WinUI history card drag-out auto-hide
+
+| Evidence | History card drag-out auto-hide (Windows parity for #457 change B) |
+| --- | --- |
+| **S** | Traced macOS AppKit #457 (`17515a80`) change B alongside `WinUiDrag.h/.cpp`, `WinUiPanel.cpp`, `winui_panel.rs`, and `winui_panel/focus.rs`. Scope is limited to WinUI 3 history card drags (`CardDragSource`) and retains `args.DragUI().SetContentFromDataPackage()` without custom drag thumbnails/anchors or bridge protocol changes (BridgeVersion stays 11). `HidePanelForCardDrag()` hides immediately (`dockMotion->SetVisible(false, false)`) and notifies `g_visibilityChanged(false)` without calling `cardDrag->Cancel()` or detaching `xamlSource.Content()`. Dual boundary checks combine `root.DragLeave` with a 33 ms fallback poll started only after `deferral.Complete()` (without `VK_LBUTTON` cancellation). While `g_hiddenForCardDrag` is set, visibility/focus commands and `WA_INACTIVE` blur are suppressed; `DropCompleted`/Esc resets state so the next toggle reopens in one press. Custom tab reorder, queue drag, and inside-only drags remain unaffected. |
+| **U** | `npm run check:styles`, `npx tsc --noEmit`, `cargo fmt --all --check`, and 29 WinUI frontend contract test files (163 tests, including the new drag-out hide assertions in `winUiDrag.test.ts` verified fail-first) passed. `cargo test --locked --features winui --bin vPaste` passed 663 tests (10 ignored; the 7 known isolated clipboard station fixtures hit Windows error 5 and passed 0 failures when excluded by name). |
+| **X** | On an isolated Windows desktop, the new loaded XAML probe (`VPASTE_WINUI_DRAG_OUT_HIDE_CHECK=1`) passed `stage=3610` (`HRESULT=0x00000000`), covering physical-rect geometry (`IsCursorOutsidePanelRect` across corners, header, 1 px outside edges, negative-coordinate secondary monitors, high-DPI rects, and degenerate rects), inside-only drag retention, no pre-deferral hide, first post-deferral drag-out hide keeping `cardDrag->Active()` and payload readable, no flash-back on re-entry, visibility/focus/`WM_ACTIVATE` suppression while hidden, both drop and Esc recovery followed by one-shot `kToggleWindow` reopen, 33 ms fallback timer hiding, and scope isolation from non-card drags. The full WinUI shell probe also passed (`stage=3305`, `HRESULT=0x00000000`). |
+| **A** | The self-contained Debug binary (`--features winui,custom-protocol`) was built cleanly and kept closed for owner verification. |
+| **M** | Pending physical desktop acceptance by the owner: verify real OLE drag-and-drop of text, rich text, links, images, and files into external apps after the panel hides, Esc cancellation, inside-only drag cancellation, header custom-tab reorder, and multi-monitor / mixed-DPI behavior. |
+
 ## 2026-12-03 WinUI tab and toolbar motion, card menu
 
 | Evidence | Selection indicator and icons on base `4c91646` |

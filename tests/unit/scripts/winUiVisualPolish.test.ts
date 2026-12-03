@@ -53,7 +53,7 @@ describe("WinUI complete native presentation", () => {
         const card = native("WinUiCardActions.cpp");
         const shortcut = card.slice(card.indexOf("Button MakeCardShortcut("), card.indexOf("MenuFlyoutItem MakeCardShortcutRow("));
         contains(shortcut, "BindIconMotion(button)");
-        contains(panel, "button.Content(CardMenuIcon(favoriteArtwork(*favoriteIntent), true))");
+        contains(panel, "SetCardShortcutIcon(button, favoriteArtwork(*favoriteIntent));");
         const motion = native("WinUiIconMotion.h");
         contains(motion, "ContentControl::ContentProperty()");
         contains(motion, "resolveGlyph(current)) SetGlyphInteraction(glyph, interaction)");

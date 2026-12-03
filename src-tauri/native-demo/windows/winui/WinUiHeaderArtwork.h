@@ -304,14 +304,22 @@ inline std::wstring NormalizeSvgPathForXaml(std::wstring_view svgPath,
     return result;
 }
 
-inline winrt::Microsoft::UI::Xaml::Controls::PathIcon HeaderIcon(
-    const wchar_t *path, HeaderIconMetrics metrics) {
+inline winrt::Microsoft::UI::Xaml::Controls::PathIcon HeaderIconLayer(
+    const wchar_t *path, HeaderIconMetrics metrics, const wchar_t *foregroundResource = nullptr) {
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     // Preserve the source viewBox, winding rule and padding instead of sizing
     // a symbol-font glyph or fitting the tight bounds of the individual path.
     const auto normalized = NormalizeSvgPathForXaml(path, metrics.opticalScale, metrics.offsetX, metrics.offsetY);
-    const auto xaml = std::wstring{LR"(<PathIcon xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Data="F1 )"} + normalized + LR"("/>)";
+    std::wstring xaml = LR"(<PathIcon xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation")";
+    if (foregroundResource && foregroundResource[0] != L'\0') {
+        xaml += L" Foreground=\"{ThemeResource ";
+        xaml += foregroundResource;
+        xaml += L"}\"";
+    }
+    xaml += L" Data=\"F1 ";
+    xaml += normalized;
+    xaml += LR"("/>)";
     auto icon = Markup::XamlReader::Load(winrt::hstring{xaml}).as<PathIcon>();
     const double size = metrics.slotSize;
     Media::ScaleTransform scale;
@@ -319,6 +327,11 @@ inline winrt::Microsoft::UI::Xaml::Controls::PathIcon HeaderIcon(
     icon.Data().Transform(scale);
     icon.Width(size); icon.Height(size);
     return icon;
+}
+
+inline winrt::Microsoft::UI::Xaml::Controls::PathIcon HeaderIcon(
+    const wchar_t *path, HeaderIconMetrics metrics) {
+    return HeaderIconLayer(path, metrics, nullptr);
 }
 
 inline winrt::Microsoft::UI::Xaml::Controls::PathIcon HeaderIcon(const wchar_t *path, double size = CompactIconSize) {

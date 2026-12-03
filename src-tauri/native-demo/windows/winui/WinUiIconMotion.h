@@ -188,7 +188,7 @@ inline void BindIconMotion(winrt::Microsoft::UI::Xaml::Controls::Button const &b
     if (icon) {
         BindIconMotionTo(button, [weak = winrt::make_weak(icon)](Button const &) { return weak.get(); });
     } else {
-        BindIconMotionTo(button, [](Button const &current) { return current.Content().try_as<IconElement>(); });
+        BindIconMotionTo(button, [](Button const &current) { return current.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>(); });
     }
 }
 }

@@ -1713,7 +1713,7 @@ void PopulateCardTagMenu(const winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutS
         hint(Text(L"已添加全部标签", L"All tags are assigned"));
     MenuFlyoutItem createTag;
     createTag.Text(Text(L"新建并添加标签…", L"Create and assign tag…"));
-    createTag.Icon(vpaste::winui::CardMenuIcon(vpaste::winui::CardArtwork::Add));
+    vpaste::winui::SetCardMenuItemIcon(createTag, vpaste::winui::CardArtwork::Add);
     createTag.Click([createRequested, dismiss](auto const &, auto const &) {
         *createRequested = true;
         dismiss();
@@ -2993,7 +2993,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     const auto favoriteLabel = [](bool favorite) {
         return favorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite");
     };
-    const auto favoriteArtwork = [](bool favorite) {
+    const auto favoriteArtwork = [](bool favorite) -> CardArtwork::DualLayerGlyph const & {
         return favorite ? CardArtwork::RemoveFavorite : CardArtwork::Favorite;
     };
     const auto favoriteItem = MakeCardShortcut(flyout, favoriteLabel(row.favorite), favoriteArtwork(row.favorite), {},
@@ -3011,7 +3011,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
 
     MenuFlyoutSubItem tagSlot;
     tagSlot.Text(Text(L"标签", L"Tags"));
-    tagSlot.Icon(CardMenuIcon(CardArtwork::Tag));
+    SetCardMenuSubItemIcon(tagSlot, CardArtwork::Tag);
     items.Append(tagSlot);
     if (IsEditableTextItem(type)) {
         items.Append(MakeCardMenuItem(flyout, Text(L"编辑文本", L"Edit text"),
@@ -3066,7 +3066,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
             if (const auto button = favorite.get(); button && *favoriteIntent != card->favorite) {
                 *favoriteIntent = card->favorite;
                 SetCardShortcutLabel(button, favoriteLabel(*favoriteIntent));
-                button.Content(CardMenuIcon(favoriteArtwork(*favoriteIntent), true));
+                SetCardShortcutIcon(button, favoriteArtwork(*favoriteIntent));
             }
             if (const auto plain = card->menu.pastePlain)
                 SetCardShortcutLabel(plain, Automation::AutomationProperties::GetName(plain), plainShortcut());
@@ -6889,7 +6889,7 @@ winrt::Microsoft::UI::Xaml::Controls::AnimatedIcon ReadAnimatedIcon(
 
 void CheckIconScale(winrt::Microsoft::UI::Xaml::Controls::Button const &button,
                     winrt::Microsoft::UI::Xaml::UIElement const &root,
-                    winrt::Microsoft::UI::Xaml::Controls::IconElement const &glyph) {
+                    winrt::Microsoft::UI::Xaml::FrameworkElement const &glyph) {
     using winrt::Microsoft::UI::Composition::Vector3KeyFrameAnimation;
     using vpaste::winui::IconInteraction;
     const auto key = winrt::box_value(vpaste::winui::IconScaleResource);
@@ -6959,8 +6959,28 @@ winrt::Microsoft::UI::Xaml::Controls::Control FindCardMenuCommand(
     return nullptr;
 }
 
+winrt::Microsoft::UI::Xaml::Controls::Grid CardCommandIconHost(winrt::Microsoft::UI::Xaml::Controls::Control const &command) {
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    if (const auto item = command.try_as<MenuFlyoutItem>()) return item.Tag().try_as<Grid>();
+    if (const auto branch = command.try_as<MenuFlyoutSubItem>()) return branch.Tag().try_as<Grid>();
+    if (const auto button = command.try_as<Button>()) return button.Content().try_as<Grid>();
+    return nullptr;
+}
+
+winrt::Microsoft::UI::Xaml::Controls::PathIcon CardCommandIconLayer(
+    winrt::Microsoft::UI::Xaml::Controls::Control const &command, const wchar_t *layerName) {
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    if (const auto host = CardCommandIconHost(command)) {
+        for (const auto &child : host.Children()) {
+            if (const auto layer = child.try_as<PathIcon>(); layer && layer.Name() == layerName) return layer;
+        }
+    }
+    return nullptr;
+}
+
 winrt::Microsoft::UI::Xaml::Controls::IconElement CardCommandIcon(winrt::Microsoft::UI::Xaml::Controls::Control const &command) {
     using namespace winrt::Microsoft::UI::Xaml::Controls;
+    if (const auto base = CardCommandIconLayer(command, L"CardIconBase")) return base;
     if (const auto item = command.try_as<MenuFlyoutItem>()) return item.Icon();
     if (const auto branch = command.try_as<MenuFlyoutSubItem>()) return branch.Icon();
     if (const auto button = command.try_as<Button>()) return button.Content().try_as<IconElement>();
@@ -10686,22 +10706,43 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
     const auto expandTags = [](MenuFlyout const &menu) {
         ExpandCardMenuBranch(FindCardMenuCommand(menu, L"Tags"));
     };
-    const auto checkPathIcon = [](IconElement const &element, double size) {
-        const auto icon = element.try_as<PathIcon>();
-        winrt::check_hresult(icon && icon.Width() == size && icon.Height() == size && icon.Data() ? S_OK : E_FAIL);
-        winrt::check_hresult(icon.ReadLocalValue(IconElement::ForegroundProperty()) == DependencyProperty::UnsetValue() ? S_OK : E_FAIL);
-        const auto transform = icon.Data().Transform().as<Media::ScaleTransform>();
-        const auto box = icon.Data().Bounds();
-        if (box.X < -0.01 || box.Y < -0.01 || box.X + box.Width > size + 0.01 || box.Y + box.Height > size + 0.01 ||
-            std::max(box.Width, box.Height) < size * 0.68)
-            std::fprintf(stderr, "WinUI card icon outside optical bounds: size=%.0f box %.2f,%.2f %.2fx%.2f\n",
-                size, box.X, box.Y, box.Width, box.Height);
-        winrt::check_hresult(std::abs(transform.ScaleX() - size / 24) < 0.0001 &&
-            std::abs(transform.ScaleY() - size / 24) < 0.0001 && std::max(box.Width, box.Height) >= size * 0.68 &&
-            box.X >= -0.01 && box.Y >= -0.01 && box.X + box.Width <= size + 0.01 && box.Y + box.Height <= size + 0.01 ? S_OK : E_FAIL);
+    const auto checkCardIcon = [](Grid const &host, double size, bool expectAccent) {
+        winrt::check_hresult(host && host.Width() == size && host.Height() == size && !host.IsHitTestVisible() &&
+            host.Children().Size() == (expectAccent ? 2u : 1u) ? S_OK : E_FAIL);
+        const auto base = host.Children().GetAt(0).try_as<PathIcon>();
+        winrt::check_hresult(base && base.Name() == L"CardIconBase" && base.Width() == size && base.Height() == size &&
+            base.Data() && base.ReadLocalValue(IconElement::ForegroundProperty()) == DependencyProperty::UnsetValue()
+            ? S_OK : E_FAIL);
+        const auto checkLayer = [&](PathIcon const &layer, double &minX, double &minY, double &maxX, double &maxY) {
+            const auto transform = layer.Data().Transform().as<Media::ScaleTransform>();
+            const auto box = layer.Data().Bounds();
+            if (box.X < -0.01 || box.Y < -0.01 || box.X + box.Width > size + 0.01 || box.Y + box.Height > size + 0.01)
+                std::fprintf(stderr, "WinUI card icon layer outside optical bounds: size=%.0f box %.2f,%.2f %.2fx%.2f\n",
+                    size, box.X, box.Y, box.Width, box.Height);
+            winrt::check_hresult(std::abs(transform.ScaleX() - size / 24) < 0.0001 &&
+                std::abs(transform.ScaleY() - size / 24) < 0.0001 &&
+                box.X >= -0.01 && box.Y >= -0.01 && box.X + box.Width <= size + 0.01 && box.Y + box.Height <= size + 0.01
+                ? S_OK : E_FAIL);
+            minX = std::min(minX, static_cast<double>(box.X));
+            minY = std::min(minY, static_cast<double>(box.Y));
+            maxX = std::max(maxX, static_cast<double>(box.X + box.Width));
+            maxY = std::max(maxY, static_cast<double>(box.Y + box.Height));
+        };
+        double minX = size, minY = size, maxX = 0, maxY = 0;
+        checkLayer(base, minX, minY, maxX, maxY);
+        if (expectAccent) {
+            const auto accent = host.Children().GetAt(1).try_as<PathIcon>();
+            winrt::check_hresult(accent && accent.Name() == L"CardIconAccent" &&
+                accent.Width() == size && accent.Height() == size && accent.Data() ? S_OK : E_FAIL);
+            checkLayer(accent, minX, minY, maxX, maxY);
+        }
+        winrt::check_hresult(std::max(maxX - minX, maxY - minY) >= size * 0.68 ? S_OK : E_FAIL);
     };
     const auto iconColor = [](Control const &command) {
-        return CardCommandIcon(command).Foreground().as<Media::SolidColorBrush>().Color();
+        return CardCommandIconLayer(command, L"CardIconBase").Foreground().as<Media::SolidColorBrush>().Color();
+    };
+    const auto accentColor = [](Control const &command) {
+        return CardCommandIconLayer(command, L"CardIconAccent").Foreground().as<Media::SolidColorBrush>().Color();
     };
     const auto tagsReply = [](const wchar_t *payload) {
         auto response = JsonObject::Parse(payload);
@@ -10778,9 +10819,9 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
             const auto paste = buttons.GetAt(0).as<Button>();
             const auto preview = items.GetAt(items.Size() - 3).as<MenuFlyoutItem>();
             const auto deletion = buttons.GetAt(buttons.Size() - 1).as<Button>();
-            for (const auto &button : buttons) checkPathIcon(CardCommandIcon(button.as<Button>()), 18);
+            for (const auto &button : buttons) checkCardIcon(CardCommandIconHost(button.as<Button>()), 18, true);
             for (std::uint32_t index = 0; index < items.Size() - 1; ++index) {
-                if (const auto icon = CardCommandIcon(items.GetAt(index))) checkPathIcon(icon, 16);
+                if (const auto host = CardCommandIconHost(items.GetAt(index))) checkCardIcon(host, 16, true);
             }
             winrt::check_hresult(!popup.AreOpenCloseAnimationsEnabled() &&
                 Automation::AutomationProperties::GetAccessibilityView(row) == Automation::Peers::AccessibilityView::Raw &&
@@ -10797,17 +10838,19 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
         stage = 27103;
         const auto findCommand = FindCardMenuCommand;
         const auto ocr = findCommand(menuFor(1), L"Recognize text in image");
-        const auto pasteIcon = CardCommandIcon(findCommand(menuFor(0), L"Copy and paste")).as<PathIcon>().Data().as<Media::PathGeometry>();
-        const auto plainIcon = CardCommandIcon(findCommand(menuFor(0), L"Paste as plain text")).as<PathIcon>().Data().as<Media::PathGeometry>();
-        const auto folderIcon = CardCommandIcon(findCommand(menuFor(2), L"Copy containing folder")).as<PathIcon>().Data().as<Media::PathGeometry>();
-        winrt::check_hresult(findCommand(menuFor(0), L"Edit text") && ocr && CardCommandIcon(ocr).try_as<PathIcon>() &&
-            findCommand(menuFor(2), L"Open containing folder") &&
+        const auto pasteBase = CardCommandIconLayer(findCommand(menuFor(0), L"Copy and paste"), L"CardIconBase").Data().as<Media::PathGeometry>();
+        const auto pasteAccent = CardCommandIconLayer(findCommand(menuFor(0), L"Copy and paste"), L"CardIconAccent").Data().as<Media::PathGeometry>();
+        const auto plainBase = CardCommandIconLayer(findCommand(menuFor(0), L"Paste as plain text"), L"CardIconBase").Data().as<Media::PathGeometry>();
+        const auto plainAccent = CardCommandIconLayer(findCommand(menuFor(0), L"Paste as plain text"), L"CardIconAccent").Data().as<Media::PathGeometry>();
+        const auto folderBase = CardCommandIconLayer(findCommand(menuFor(2), L"Copy containing folder"), L"CardIconBase").Data().as<Media::PathGeometry>();
+        const auto favoriteAccent = CardCommandIconLayer(findCommand(menuFor(0), L"Add favorite"), L"CardIconAccent");
+        winrt::check_hresult(findCommand(menuFor(0), L"Edit text") && ocr && CardCommandIconLayer(ocr, L"CardIconAccent") &&
+            favoriteAccent && findCommand(menuFor(2), L"Open containing folder") &&
             findCommand(menuFor(3), L"Paste as plain text") && CardMenuBranch(menuFor(4), L"Copy color as") &&
             findCommand(menuFor(5), L"Edit text") &&
-            pasteIcon.Figures().GetAt(0).StartPoint() == plainIcon.Figures().GetAt(0).StartPoint() &&
-            pasteIcon.Figures().GetAt(pasteIcon.Figures().Size() - 1).StartPoint() !=
-                plainIcon.Figures().GetAt(plainIcon.Figures().Size() - 1).StartPoint() &&
-            plainIcon.Figures().GetAt(0).StartPoint() != folderIcon.Figures().GetAt(0).StartPoint() ? S_OK : E_FAIL);
+            pasteBase.Figures().GetAt(0).StartPoint() == plainBase.Figures().GetAt(0).StartPoint() &&
+            pasteAccent.Figures().GetAt(0).StartPoint() != plainAccent.Figures().GetAt(0).StartPoint() &&
+            plainBase.Figures().GetAt(0).StartPoint() != folderBase.Figures().GetAt(0).StartPoint() ? S_OK : E_FAIL);
         const auto bounds = [](FrameworkElement const &element) {
             return Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(element).GetBoundingRectangle();
         };
@@ -10880,7 +10923,7 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
                     width >= 38 && width <= 46 && std::abs(command.ActualHeight() - 38) <= 1 &&
                     std::abs(rect.Y - firstRect.Y) < 1 && rect.Y >= secondaryBottom - 1 &&
                     Automation::AutomationProperties::GetName(command) == label && iconColor(command) == primaryColor ? S_OK : E_FAIL);
-                CheckIconScale(command, presenter, command.Content().as<IconElement>());
+                CheckIconScale(command, presenter, command.Content().as<FrameworkElement>());
                 expectedCenter += actionWidth;
                 rightEdge = rect.X + rect.Width;
             }
@@ -10909,6 +10952,8 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
         }
         stage = 27101;
         const auto previousTheme = g_themeMode;
+        const bool contrastMode = vpaste::winui::HighContrastEnabled();
+        winrt::Windows::UI::Color lightBaseColor{}, darkBaseColor{}, lightAccentColor{}, darkAccentColor{};
         g_panel.history.ScrollIntoView(g_panel.history.Items().GetAt(0));
         for (const auto theme : {1u, 2u}) {
             WindowProc(g_panel.window, kSetTheme, theme, 0);
@@ -10916,26 +10961,137 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
             const auto popup = menuFor(0);
             popup.ShowAt(g_panel.rows[0].surface);
             const auto primary = findCommand(popup, L"Copy and paste");
+            const auto favoriteBtn = findCommand(popup, L"Add favorite");
             const auto secondary = findCommand(popup, L"Preview");
             co_await AwaitNativeLoaded(primary);
+            co_await AwaitNativeLoaded(favoriteBtn);
             co_await AwaitNativeLoaded(secondary);
             co_await NextNativeFrame();
             const auto normal = iconColor(primary);
+            const auto normalAccent = accentColor(primary);
+            const auto favAccent = accentColor(favoriteBtn);
+            const auto previewAccent = accentColor(secondary);
+            const auto expectedSystemAccent = Application::Current().Resources()
+                .Lookup(winrt::box_value(theme == 1 ? L"SystemAccentColorDark2" : L"SystemAccentColorLight3"))
+                .as<winrt::Windows::UI::Color>();
+            std::fwprintf(stderr,
+                L"WinUI duotone theme=%u base=(%u,%u,%u,%u) accent=(%u,%u,%u,%u) expectedAccent=(%u,%u,%u,%u)\n",
+                theme, normal.R, normal.G, normal.B, normal.A,
+                normalAccent.R, normalAccent.G, normalAccent.B, normalAccent.A,
+                expectedSystemAccent.R, expectedSystemAccent.G, expectedSystemAccent.B, expectedSystemAccent.A);
+            winrt::check_hresult(favAccent == normalAccent && previewAccent == normalAccent ? S_OK : E_FAIL);
+            if (!contrastMode) {
+                winrt::check_hresult(normalAccent != normal && normalAccent == expectedSystemAccent ? S_OK : E_FAIL);
+            } else {
+                winrt::check_hresult(normalAccent == normal ? S_OK : E_FAIL);
+            }
+            if (theme == 1) { lightBaseColor = normal; lightAccentColor = normalAccent; }
+            else { darkBaseColor = normal; darkAccentColor = normalAccent; }
             for (const auto state : {L"Normal", L"PointerOver", L"Pressed", L"Disabled"}) {
                 winrt::check_hresult(VisualStateManager::GoToState(primary, state, false) &&
                     VisualStateManager::GoToState(secondary, state, false) ? S_OK : E_FAIL);
                 co_await NextNativeFrame();
                 const auto color = iconColor(primary);
                 const auto overflowColor = iconColor(secondary);
-                std::fwprintf(stderr, L"WinUI card icon theme=%u state=%ls primary=(%u,%u,%u,%u) secondary=(%u,%u,%u,%u)\n",
+                const auto primaryAcc = accentColor(primary);
+                const auto secondaryAcc = accentColor(secondary);
+                std::fwprintf(stderr,
+                    L"WinUI card icon theme=%u state=%ls primary=(%u,%u,%u,%u) secondary=(%u,%u,%u,%u) accentP=(%u,%u,%u,%u) accentS=(%u,%u,%u,%u)\n",
                     theme, state, color.R, color.G, color.B, color.A,
-                    overflowColor.R, overflowColor.G, overflowColor.B, overflowColor.A);
-                winrt::check_hresult(color == overflowColor &&
-                    (std::wstring_view{state} != L"Disabled" || color != normal) ? S_OK : E_FAIL);
+                    overflowColor.R, overflowColor.G, overflowColor.B, overflowColor.A,
+                    primaryAcc.R, primaryAcc.G, primaryAcc.B, primaryAcc.A,
+                    secondaryAcc.R, secondaryAcc.G, secondaryAcc.B, secondaryAcc.A);
+                const bool isDisabled = std::wstring_view{state} == L"Disabled";
+                winrt::check_hresult(color == overflowColor && primaryAcc == secondaryAcc &&
+                    (!isDisabled || (color != normal && primaryAcc == color && secondaryAcc == overflowColor)) ? S_OK : E_FAIL);
+                if (!isDisabled && !contrastMode) {
+                    winrt::check_hresult(primaryAcc != color && secondaryAcc != overflowColor ? S_OK : E_FAIL);
+                }
             }
             VisualStateManager::GoToState(primary, L"Normal", false);
             VisualStateManager::GoToState(secondary, L"Normal", false);
             co_await closeMenu(popup);
+        }
+        if (!contrastMode) {
+            winrt::check_hresult(lightBaseColor != darkBaseColor && lightAccentColor != darkAccentColor ? S_OK : E_FAIL);
+        }
+        // 验证真实禁用项（Export image… 初始禁用）点睛层自动回退到与 baseLayer 相同的禁用色 RGBA，恢复可用后重获强调色。
+        stage = 27105;
+        g_panel.history.ScrollIntoView(g_panel.history.Items().GetAt(1));
+        co_await NextNativeFrame();
+        {
+            const auto imagePopup = menuFor(1);
+            const auto exportCommand = findCommand(imagePopup, L"Export image…");
+            imagePopup.ShowAt(g_panel.rows[1].surface);
+            co_await AwaitNativeLoaded(exportCommand);
+            co_await NextNativeFrame();
+            const auto disabledBase = iconColor(exportCommand);
+            const auto disabledAccent = accentColor(exportCommand);
+            std::fwprintf(stderr,
+                L"WinUI duotone disabled ExportImage: enabled=%d base=(%u,%u,%u,%u) accent=(%u,%u,%u,%u)\n",
+                exportCommand.IsEnabled() ? 1 : 0,
+                disabledBase.R, disabledBase.G, disabledBase.B, disabledBase.A,
+                disabledAccent.R, disabledAccent.G, disabledAccent.B, disabledAccent.A);
+            winrt::check_hresult(!exportCommand.IsEnabled() && disabledAccent == disabledBase ? S_OK : E_FAIL);
+            co_await closeMenu(imagePopup);
+            vpaste::winui::UpdateCardActions(imagePopup, g_panel.rows[1].menu,
+                JsonObject::Parse(LR"({"canExportImage":true})"), g_hashes[1], GuardedCardAction({g_hashes[1], g_panel.rows[1].recordId}));
+            imagePopup.ShowAt(g_panel.rows[1].surface);
+            co_await AwaitNativeLoaded(exportCommand);
+            co_await NextNativeFrame();
+            const auto enabledBase = iconColor(exportCommand);
+            const auto enabledAccent = accentColor(exportCommand);
+            winrt::check_hresult(exportCommand.IsEnabled() &&
+                (contrastMode ? enabledAccent == enabledBase : enabledAccent != enabledBase) ? S_OK : E_FAIL);
+            co_await closeMenu(imagePopup);
+            // 恢复禁用初始态，保持后续探针上下文干净。
+            exportCommand.IsEnabled(false);
+        }
+        // 当显式指定截图输出目录时，采集浅色/深色下文本(含F3收藏)、图片(含取消收藏与OCR)、文件(含CopyFolder/OpenFolder)真实菜单渲染图。
+        {
+            wchar_t cardArtifactDir[MAX_PATH]{};
+            const auto dirLen = GetEnvironmentVariableW(L"VPASTE_WINUI_CARD_MENU_ARTIFACT_DIR", cardArtifactDir, MAX_PATH);
+            if (dirLen > 0 && dirLen < MAX_PATH) {
+                const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(cardArtifactDir);
+                const auto findPresenter = [](MenuFlyout const &popup) -> MenuFlyoutPresenter {
+                    for (DependencyObject node = CardShortcutGrid(popup); node; node = Media::VisualTreeHelper::GetParent(node)) {
+                        if (const auto presenter = node.try_as<MenuFlyoutPresenter>()) return presenter;
+                    }
+                    return nullptr;
+                };
+                const bool prevImgFav = g_panel.rows[1].favorite;
+                g_panel.rows[1].favorite = true;
+                vpaste::winui::UpdateCardActions(menuFor(1), g_panel.rows[1].menu,
+                    JsonObject::Parse(LR"({"canExportImage":true})"), g_hashes[1],
+                    GuardedCardAction({g_hashes[1], g_panel.rows[1].recordId}));
+                struct CardCaptureCase { std::size_t index; const wchar_t *slug; };
+                for (const auto theme : {1u, 2u}) {
+                    WindowProc(g_panel.window, kSetTheme, theme, 0);
+                    co_await NextNativeFrame();
+                    const wchar_t *themeSlug = theme == 1 ? L"light" : L"dark";
+                    for (const auto &item : std::array<CardCaptureCase, 3>{
+                             CardCaptureCase{0, L"text"},
+                             CardCaptureCase{1, L"image"},
+                             CardCaptureCase{2, L"file"}}) {
+                        g_panel.history.ScrollIntoView(g_panel.history.Items().GetAt(item.index));
+                        co_await NextNativeFrame();
+                        const auto surface = g_panel.rows[item.index].surface;
+                        const auto popup = menuFor(item.index);
+                        co_await AwaitNativeLoaded(surface);
+                        ShowCardContextMenu(popup, surface, {winrt::Windows::Foundation::Point{
+                            static_cast<float>(surface.ActualWidth() * 0.5), static_cast<float>(surface.ActualHeight() - 16)}});
+                        co_await AwaitNativeLoaded(FindCardMenuCommand(popup, L"Preview"));
+                        co_await NextNativeFrame();
+                        if (const auto presenter = findPresenter(popup)) {
+                            const auto fileName = std::wstring{L"card-menu-"} + item.slug + L"-" + themeSlug + L".png";
+                            co_await CaptureNativeView(presenter, folder, winrt::hstring{fileName});
+                        }
+                        co_await closeMenu(popup);
+                    }
+                }
+                g_panel.rows[1].favorite = prevImgFav;
+                if (const auto exportCmd = findCommand(menuFor(1), L"Export image…")) exportCmd.IsEnabled(false);
+            }
         }
         WindowProc(g_panel.window, kSetTheme, previousTheme, 0);
         stage = 2711;
@@ -11085,7 +11241,7 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
         co_await show();
         before = requests.size();
         const auto pasteAction = findCommand(menu, L"Copy and paste");
-        const auto pasteGlyph = CardCommandIcon(pasteAction);
+        const auto pasteGlyph = CardCommandIconHost(pasteAction);
         vpaste::winui::SetGlyphInteraction(pasteGlyph, vpaste::winui::IconInteraction::PointerOver, true);
         winrt::check_hresult(pasteGlyph.Resources().HasKey(winrt::box_value(vpaste::winui::IconScaleResource)) ? S_OK : E_FAIL);
         invoke(pasteAction); co_await NextNativeFrame();
@@ -11144,7 +11300,8 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
         expandTags(menu);
         co_await NextNativeFrame();
         const auto create = find(empty.Items(), L"Create and assign tag…").as<MenuFlyoutItem>();
-        checkPathIcon(create.Icon(), 16);
+        checkCardIcon(CardCommandIconHost(create), 16, false);
+        winrt::check_hresult(!CardCommandIconLayer(create, L"CardIconAccent") ? S_OK : E_FAIL);
         winrt::check_hresult(!find(empty.Items(), L"No tags yet").as<MenuFlyoutItem>().IsEnabled() ? S_OK : E_FAIL);
         co_await AwaitNativeLoaded(create);
         g_searchSubmitRequestId = g_latestQueryId;

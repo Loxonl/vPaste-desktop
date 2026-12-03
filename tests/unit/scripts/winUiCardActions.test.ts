@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { renderWinUiCardArtworkHeader, validateManifest } from "../../../scripts/generate-winui-card-artwork.mjs";
 
 describe("WinUI card action wiring", () => {
     const native = "src-tauri/native-demo/windows/winui/";
@@ -12,6 +14,7 @@ describe("WinUI card action wiring", () => {
         expect(menu).toContain('winrt::box_value(L"VPaste.CardMenuPresenter")');
         expect(menu).toContain("flyout.Items()");
         expect(menu).not.toMatch(/CommandBarFlyout|AppBarButton|AppBarSeparator|OverflowPopup/);
+        expect(menu).not.toMatch(/\b(?:SymbolIcon|FontIcon|CommandGlyph)\b/);
         expect(menu).toContain("FlyoutPlacementMode::TopEdgeAlignedLeft");
         expect(menu).toContain("flyout.ShouldConstrainToRootBounds(false)");
         expect(menu).toMatch(/Append\(pasteItem\)[\s\S]*?AppendCardActions\([\s\S]*?Append\(favoriteItem\)[\s\S]*?Append\(deleteItem\)/);
@@ -22,14 +25,57 @@ describe("WinUI card action wiring", () => {
         expect(panel).toContain("popupCount == initialPopups + 1");
         expect(panel).toContain("std::abs(right(f2) - right(space)) <= 1");
     });
-    it("uses Fluent paths in 16 and 18 DIP slots and centers compact targets in equal columns", () => {
+    it("keeps card-icons.json valid and strictly synchronized with WinUiCardArtwork.h", () => {
+        const manifest = JSON.parse(readFileSync(`${native}icons/card-icons.json`, "utf8"));
+        expect(() => validateManifest(manifest)).not.toThrow();
+        expect(manifest.schemaVersion).toBe(1);
+        expect(manifest.license).toBe("MIT");
+        expect(manifest.viewBox).toBe(24);
+        const expectedIds = [
+            "Paste", "PastePlain", "CopyFolder", "Favorite", "RemoveFavorite", "Delete",
+            "Preview", "Edit", "ScanText", "Tag", "OpenFolder", "ExportImage", "CopyColor", "Add",
+        ];
+        expect(manifest.icons.map((icon: { id: string }) => icon.id)).toEqual(expectedIds);
+        for (const icon of manifest.icons) {
+            expect(icon.source).toContain("MIT");
+            expect(icon.base.trim().length).toBeGreaterThan(0);
+            expect(icon.base).toMatch(/^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]+$/);
+            if (icon.id === "Add") {
+                expect(icon.accentRole).toBe("none");
+                expect(icon.accent).toBe("");
+            } else {
+                expect(icon.accentRole).toBe("action-accent");
+                expect(icon.accent.trim().length).toBeGreaterThan(0);
+                expect(icon.accent).toMatch(/^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]+$/);
+            }
+        }
+        const art = readFileSync(`${native}WinUiCardArtwork.h`, "utf8").replaceAll("\r\n", "\n");
+        expect(art).toBe(renderWinUiCardArtworkHeader(manifest));
+        expect(art).toContain("struct DualLayerGlyph");
+        expect(art).toContain("ic_fluent_star_add_24_regular");
+        expect(art).toContain("Copyright (c) 2020 Microsoft Corporation");
+        const check = spawnSync(process.execPath, ["scripts/generate-winui-card-artwork.mjs", "--check"], {
+            encoding: "utf8",
+        });
+        expect(check.status, check.stderr || check.stdout).toBe(0);
+    });
+    it("uses duotone Fluent paths in 16 and 18 DIP slots with four-state and high-contrast fallback", () => {
         const actions = readFileSync(`${native}WinUiCardActions.cpp`, "utf8");
-        expect(actions).toContain("HeaderIconMetrics{shortcut ? 18.0 : 16.0");
-        expect(actions).toContain("button.Content(CardMenuIcon(artwork, true))");
-        expect(actions).toContain("item.Icon(CardMenuIcon(artwork))");
+        expect(actions).toContain("MakeCardIcon(glyph, shortcut ? 18.0 : 16.0)");
+        expect(actions).toContain("SetCardShortcutIcon(button, artwork)");
+        expect(actions).toContain("SetCardMenuItemIcon(item, artwork)");
+        expect(actions).toContain("SetCardMenuSubItemIcon(extras.colors, CardArtwork::CopyColor)");
+        expect(actions).toContain("BindCardIconAccent(");
         expect(actions).toContain("column.Width({1, GridUnitType::Star})");
         expect(actions).not.toMatch(/\b(?:SymbolIcon|FontIcon|CommandGlyph)\b/);
         const styles = readFileSync(`${native}WinUiAppearance.h`, "utf8");
+        for (const brush of [
+            'x:Key="VPaste.CardMenuIconAccent"',
+            'x:Key="VPaste.CardMenuIconAccentPointerOver"',
+            'x:Key="VPaste.CardMenuIconAccentPressed"',
+        ]) {
+            expect(styles).toContain(brush);
+        }
         const start = styles.indexOf('x:Key="VPaste.CardMenuPresenter"');
         const menuStyles = styles.slice(start, styles.indexOf("</ResourceDictionary>", start));
         for (const [name, value] of [["MinWidth", "220"], ["Width", "42"], ["Height", "38"], ["CornerRadius", "4"],
@@ -38,13 +84,17 @@ describe("WinUI card action wiring", () => {
         for (const key of ["Foreground", "ForegroundPointerOver", "ForegroundPressed", "ForegroundDisabled",
             "BackgroundPointerOver", "BackgroundPressed"])
             expect(menuStyles).toContain(`{ThemeResource MenuFlyoutItem${key}}`);
+        for (const styleKey of ['x:Key="VPaste.CardMenuItem"', 'x:Key="VPaste.CardMenuSubItem"', 'x:Name="AccentBrushHost"']) {
+            expect(menuStyles).toContain(styleKey);
+        }
+        expect(menuStyles).toContain('Target="AccentBrushHost.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"');
+        expect(menuStyles).toContain('Target="AccentBrushHost.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundDisabled}"');
         const host = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
         expect(host).toContain("rect.Y >= secondaryBottom - 1");
         expect(host).toContain("rightInset - leftInset");
-        const art = readFileSync(`${native}WinUiCardArtwork.h`, "utf8");
-        for (const icon of ["star", "star_off", "delete", "eye", "edit", "scan_text", "tag", "folder_open", "arrow_download", "color", "folder_link", "add"])
-            expect(art).toContain(`ic_fluent_${icon}_24_regular.svg`);
-        expect(art).toContain("Copyright (c) 2020 Microsoft Corporation");
+        expect(host).toContain("SetCardMenuSubItemIcon(tagSlot, CardArtwork::Tag)");
+        expect(host).toContain("SetCardMenuItemIcon(createTag, vpaste::winui::CardArtwork::Add)");
+        expect(host).toContain("SetCardShortcutIcon(button, favoriteArtwork(*favoriteIntent))");
     });
     it("dismisses commands before dispatch and describes the icon-only actions to assistive technology", () => {
         const actions = readFileSync(`${native}WinUiCardActions.cpp`, "utf8");
@@ -78,6 +128,7 @@ describe("WinUI card action wiring", () => {
             expect(project).toContain(file);
             expect(build).toContain(file);
         }
+        expect(build).toContain("icons/card-icons.json");
         const bridge = readFileSync("src-tauri/src/winui_panel.rs", "utf8");
         expect(bridge).toContain('"edit" => editor::open(');
         expect(bridge).toContain('"imageText" => ocr::open(');

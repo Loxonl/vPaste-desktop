@@ -28,6 +28,8 @@
     "build:macos-release": "bash ./scripts/build-macos-release.sh",
     "build:macos-app-store": "bash ./scripts/build-macos-app-store.sh",
     "generate:macos-dmg-background": "node ./scripts/render-macos-dmg-background.mjs",
+    "generate:winui-card-artwork": "node ./scripts/generate-winui-card-artwork.mjs",
+    "check:winui-card-artwork": "node ./scripts/generate-winui-card-artwork.mjs --check",
     "benchmark:ui": "playwright test --config playwright.benchmark.config.ts",
     "check:licenses": "node scripts/check-third-party-licenses.mjs",
     "check:release": "node scripts/check-release-version.mjs",

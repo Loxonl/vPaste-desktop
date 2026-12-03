@@ -310,6 +310,7 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardArtwork.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/icons/card-icons.json");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHistoryViewport.cpp");

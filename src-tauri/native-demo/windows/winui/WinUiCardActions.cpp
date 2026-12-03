@@ -9,6 +9,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Windows.System.h>
 #include <memory>
 #include <utility>
@@ -28,6 +29,117 @@ void DismissBeforeClick(auto const &item, MenuFlyout const &flyout, std::functio
         }
     });
 }
+
+// 在控件可视化树中查找由 ControlTemplate 驱动四态与主题语义画刷的隐藏代理节点。
+TextBlock FindAccentBrushHost(DependencyObject const &root) {
+    if (!root) return nullptr;
+    if (const auto block = root.try_as<TextBlock>(); block && block.Name() == L"AccentBrushHost") {
+        return block;
+    }
+    const int count = Media::VisualTreeHelper::GetChildrenCount(root);
+    for (int index = 0; index < count; ++index) {
+        if (const auto found = FindAccentBrushHost(Media::VisualTreeHelper::GetChild(root, index))) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+PathIcon FindAccentLayer(Grid const &icon) {
+    if (!icon) return nullptr;
+    for (const auto &child : icon.Children()) {
+        if (const auto layer = child.try_as<PathIcon>(); layer && layer.Name() == L"CardIconAccent") {
+            return layer;
+        }
+    }
+    return nullptr;
+}
+
+Grid CurrentCardIcon(Control const &owner) {
+    if (const auto button = owner.try_as<Button>()) return button.Content().try_as<Grid>();
+    if (const auto item = owner.try_as<MenuFlyoutItem>()) return item.Tag().try_as<Grid>();
+    if (const auto branch = owner.try_as<MenuFlyoutSubItem>()) return branch.Tag().try_as<Grid>();
+    return nullptr;
+}
+
+// 查找宿主模板根上的 CommonStates 状态组，使点睛层即时响应四态与禁用切换。
+VisualStateGroup FindCommonStatesGroup(Control const &owner) {
+    if (!owner || Media::VisualTreeHelper::GetChildrenCount(owner) == 0) return nullptr;
+    const auto root = Media::VisualTreeHelper::GetChild(owner, 0).try_as<FrameworkElement>();
+    if (!root) return nullptr;
+    for (const auto &group : VisualStateManager::GetVisualStateGroups(root)) {
+        if (group.Name() == L"CommonStates") return group;
+    }
+    return nullptr;
+}
+
+// 将点睛层前景色同步到宿主模板内的 AccentBrushHost（不依赖 XAML 反射元数据或 PathIcon 弱引用），
+// 并在 Loaded/Unloaded 生命周期内自动跟随四态、禁用回退与浅/深/高对比度切换。
+void BindCardIconAccent(Control const &host, Grid const &icon) {
+    if (!FindAccentLayer(icon)) return;
+    struct Subscription {
+        winrt::weak_ref<TextBlock> brushHost;
+        winrt::weak_ref<VisualStateGroup> stateGroup;
+        std::int64_t foregroundToken = 0;
+        winrt::event_token themeToken{};
+        winrt::event_token stateToken{};
+        bool attached = false;
+    };
+    const auto sub = std::make_shared<Subscription>();
+    const auto detach = [sub]() {
+        if (!sub->attached) return;
+        if (const auto bh = sub->brushHost.get()) {
+            if (sub->foregroundToken) bh.UnregisterPropertyChangedCallback(TextBlock::ForegroundProperty(), sub->foregroundToken);
+            if (sub->themeToken) bh.ActualThemeChanged(sub->themeToken);
+        }
+        if (const auto group = sub->stateGroup.get(); group && sub->stateToken) {
+            group.CurrentStateChanged(sub->stateToken);
+        }
+        sub->brushHost = nullptr;
+        sub->stateGroup = nullptr;
+        sub->foregroundToken = 0;
+        sub->themeToken = {};
+        sub->stateToken = {};
+        sub->attached = false;
+    };
+    const auto attach = [weakHost = winrt::make_weak(host), sub, detach]() {
+        const auto owner = weakHost.get();
+        if (!owner) return;
+        auto brushHost = FindAccentBrushHost(owner);
+        if (!brushHost) {
+            owner.ApplyTemplate();
+            brushHost = FindAccentBrushHost(owner);
+        }
+        if (!brushHost) return;
+        const auto sync = [weakHost, weakBh = winrt::make_weak(brushHost)]() {
+            const auto currentOwner = weakHost.get();
+            const auto bh = weakBh.get();
+            if (!currentOwner || !bh) return;
+            if (const auto acc = FindAccentLayer(CurrentCardIcon(currentOwner))) {
+                acc.Foreground(bh.Foreground());
+            }
+        };
+        if (sub->attached && sub->brushHost.get() == brushHost) {
+            sync();
+            return;
+        }
+        detach();
+        sync();
+        sub->brushHost = winrt::make_weak(brushHost);
+        sub->foregroundToken = brushHost.RegisterPropertyChangedCallback(
+            TextBlock::ForegroundProperty(), [sync](auto const &, auto const &) { sync(); });
+        sub->themeToken = brushHost.ActualThemeChanged([sync](auto const &, auto const &) { sync(); });
+        if (const auto group = FindCommonStatesGroup(owner)) {
+            sub->stateGroup = winrt::make_weak(group);
+            sub->stateToken = group.CurrentStateChanged([sync](auto const &, auto const &) { sync(); });
+        }
+        sub->attached = true;
+    };
+    if (icon.IsLoaded()) attach();
+    icon.Loaded([attach](auto const &, auto const &) { attach(); });
+    icon.Unloaded([detach](auto const &, auto const &) { detach(); });
+    host.Loaded([attach](auto const &, auto const &) { attach(); });
+}
 }
 
 void SetCardShortcutLabel(Button const &button, winrt::hstring const &label, winrt::hstring const &shortcut) {
@@ -36,17 +148,63 @@ void SetCardShortcutLabel(Button const &button, winrt::hstring const &label, win
     ToolTipService::SetToolTip(button, winrt::box_value(tip));
 }
 
-PathIcon CardMenuIcon(const wchar_t *artwork, bool shortcut) {
-    // Keep the link badge and the open folder's right edge inside the viewBox.
-    return HeaderIcon(artwork, HeaderIconMetrics{shortcut ? 18.0 : 16.0,
-        artwork == CardArtwork::CopyFolder ? 1.08 : 1.12, artwork == CardArtwork::OpenFolder ? -0.4 : 0, 0});
+Grid MakeCardIcon(CardArtwork::DualLayerGlyph const &glyph, double size) {
+    const HeaderIconMetrics metrics{size, glyph.opticalScale, glyph.offsetX, glyph.offsetY};
+    Grid container;
+    container.Width(size);
+    container.Height(size);
+    container.HorizontalAlignment(HorizontalAlignment::Center);
+    container.VerticalAlignment(VerticalAlignment::Center);
+    container.IsHitTestVisible(false);
+
+    // 基础层不设局部 Foreground，完整沿用原生按钮/菜单项的四态与高对比度前景色。
+    auto baseLayer = HeaderIconLayer(glyph.base, metrics, nullptr);
+    baseLayer.Name(L"CardIconBase");
+    baseLayer.IsHitTestVisible(false);
+    container.Children().Append(baseLayer);
+
+    // 点睛层仅在存在 accent 路径时叠加；单色图标（如 Add）保持严格单层。
+    if (glyph.accent && glyph.accent[0] != L'\0') {
+        auto accentLayer = HeaderIconLayer(glyph.accent, metrics, L"VPaste.CardMenuIconAccent");
+        accentLayer.Name(L"CardIconAccent");
+        accentLayer.IsHitTestVisible(false);
+        container.Children().Append(accentLayer);
+    }
+    return container;
+}
+
+Grid CardMenuIcon(CardArtwork::DualLayerGlyph const &glyph, bool shortcut) {
+    return MakeCardIcon(glyph, shortcut ? 18.0 : 16.0);
+}
+
+void SetCardShortcutIcon(Button const &button, CardArtwork::DualLayerGlyph const &glyph) {
+    const auto icon = CardMenuIcon(glyph, true);
+    button.Content(icon);
+    BindCardIconAccent(button, icon);
+}
+
+void SetCardMenuItemIcon(MenuFlyoutItem const &item, CardArtwork::DualLayerGlyph const &glyph) {
+    ApplyStyle(item, L"VPaste.CardMenuItem");
+    // 保留空 PathIcon 以触发 WinUI 原生 IconPlaceholder 缩进与对齐逻辑，实际双层图形由 Tag 注入 IconContent。
+    item.Icon(PathIcon{});
+    const auto icon = CardMenuIcon(glyph, false);
+    item.Tag(icon);
+    BindCardIconAccent(item, icon);
+}
+
+void SetCardMenuSubItemIcon(MenuFlyoutSubItem const &item, CardArtwork::DualLayerGlyph const &glyph) {
+    ApplyStyle(item, L"VPaste.CardMenuSubItem");
+    item.Icon(PathIcon{});
+    const auto icon = CardMenuIcon(glyph, false);
+    item.Tag(icon);
+    BindCardIconAccent(item, icon);
 }
 
 Button MakeCardShortcut(MenuFlyout const &flyout, winrt::hstring const &label,
-    const wchar_t *artwork, winrt::hstring const &shortcut, std::function<void()> action) {
+    CardArtwork::DualLayerGlyph const &artwork, winrt::hstring const &shortcut, std::function<void()> action) {
     Button button;
     ApplyStyle(button, L"VPaste.CardMenuShortcut");
-    button.Content(CardMenuIcon(artwork, true));
+    SetCardShortcutIcon(button, artwork);
     BindIconMotion(button);
     SetCardShortcutLabel(button, label, shortcut);
     DismissBeforeClick(button, flyout, std::move(action));
@@ -105,16 +263,19 @@ MenuFlyoutItem MakeCardShortcutRow(Grid const &shortcuts, MenuFlyoutItem const &
 }
 
 MenuFlyoutItem MakeCardMenuItem(MenuFlyout const &flyout, winrt::hstring const &label,
-    const wchar_t *artwork, winrt::hstring const &shortcut, std::function<void()> action) {
+    CardArtwork::DualLayerGlyph const &artwork, winrt::hstring const &shortcut, std::function<void()> action) {
     MenuFlyoutItem item;
     item.Text(label);
-    item.Icon(CardMenuIcon(artwork));
+    SetCardMenuItemIcon(item, artwork);
     item.KeyboardAcceleratorTextOverride(shortcut);
     DismissBeforeClick(item, flyout, std::move(action));
     return item;
 }
 
-PathIcon MakeImageTextIcon() { return HeaderIcon(CardArtwork::ScanText); }
+PathIcon MakeImageTextIcon() {
+    const auto combined = std::wstring{CardArtwork::ScanText.base} + CardArtwork::ScanText.accent;
+    return HeaderIcon(combined.c_str());
+}
 
 MenuFlyoutItem MakeImageTextAction(MenuFlyout const &flyout, std::wstring const &hash,
     bool english, CardActionRequest const &request) {
@@ -149,7 +310,7 @@ CardMenuExtras AppendCardActions(MenuFlyout const &flyout, Grid const &shortcuts
     if (type == L"Color") {
         extras.colors = MenuFlyoutSubItem{};
         extras.colors.Text(english ? L"Copy color as" : L"复制颜色格式");
-        extras.colors.Icon(CardMenuIcon(CardArtwork::CopyColor));
+        SetCardMenuSubItemIcon(extras.colors, CardArtwork::CopyColor);
         extras.colors.IsEnabled(false);
         items.Append(extras.colors);
     }

@@ -15,7 +15,10 @@ describe("WinUI command flyout opening focus", () => {
         expect(panel).not.toContain("surface.ContextFlyout(flyout)");
         expect(/BindMenuOpeningFocus\(rowMenu, menuInput\);\s*paste\.ContextFlyout\(rowMenu\)/.test(queue)).toBe(true);
         expect(queue.includes("handle.ContextFlyout(rowMenu)")).toBe(true);
-        expect(panel).toContain("flyout.ShowAt(row.surface, options)");
+        expect(panel).toContain("ShowCardContextMenu(flyout, row.surface)");
+        expect(panel).toContain("ShowCardContextMenu(flyout, current->surface, point)");
+        expect(panel).toContain("const auto command = g_queueSelectionMode ? preview : primary");
+        expect(panel).toContain("item.Focus(FocusState::Keyboard)");
     });
 
     it("gates native paint before Opened without replacing focus or menu key routing", () => {

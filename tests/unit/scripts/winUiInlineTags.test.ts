@@ -33,4 +33,15 @@ describe("WinUI in-place record tags", () => {
         expect(keys.includes("VK_F10")).toBe(true);
         expect(keys.includes("Action::OpenCardMenu")).toBe(true);
     });
+    it("refreshes the native tag submenu and opens the inline editor after dismissal", () => {
+        const host = read(`${directory}WinUiPanel.cpp`);
+        const start = host.lastIndexOf("MenuFlyout EnsureCardContextMenu(");
+        const menu = host.slice(start, host.indexOf("winrt::hstring ItemTypeLabel", start));
+        expect(menu).toContain("MenuFlyoutSubItem tagSlot");
+        expect(menu).toMatch(/refreshTags.*\(MenuFlyoutSubItem const &slot\)[\s\S]*?PopulateCardTagMenu\(slot, target, card->tagIds/);
+        expect(menu).toContain("tagSlot.PointerEntered");
+        expect(menu).toContain("tagSlot.GettingFocus");
+        expect(menu).toMatch(/flyout\.Opening\([\s\S]*?refreshTags\(tagSlot\)/);
+        expect(menu).toMatch(/flyout\.Closed\([\s\S]*?ShowRecordTagEditor\(0, target\.hash\)/);
+    });
 });

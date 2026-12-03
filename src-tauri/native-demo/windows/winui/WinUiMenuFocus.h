@@ -39,20 +39,25 @@ inline std::shared_ptr<MenuOpeningInput> TrackMenuOpeningInput(winrt::Microsoft:
 }
 
 struct MenuFocusCues {
-    using Item = winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutItemBase;
+    using Item = winrt::Microsoft::UI::Xaml::Controls::Control;
     struct Row { Item item; winrt::event_token key; };
     std::vector<Row> rows;
-    winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutPresenter presenter{nullptr};
+    winrt::Microsoft::UI::Xaml::FrameworkElement presenter{nullptr};
     winrt::event_token presenterKey{};
+
+    void HideItem(Item const &item, winrt::Microsoft::UI::Xaml::Media::Brush const &clear,
+                  winrt::Microsoft::UI::Xaml::Input::KeyEventHandler const &reveal) {
+        item.FocusVisualPrimaryBrush(clear);
+        item.FocusVisualSecondaryBrush(clear);
+        rows.push_back({item, item.PreviewKeyDown(reveal)});
+    }
 
     void Hide(auto const &items, winrt::Microsoft::UI::Xaml::Media::Brush const &clear,
               winrt::Microsoft::UI::Xaml::Input::KeyEventHandler const &reveal) {
         using namespace winrt::Microsoft::UI::Xaml::Controls;
         for (const auto &item : items) {
             if (item.template try_as<MenuFlyoutSeparator>()) continue;
-            item.FocusVisualPrimaryBrush(clear);
-            item.FocusVisualSecondaryBrush(clear);
-            rows.push_back({item, item.PreviewKeyDown(reveal)});
+            HideItem(item, clear, reveal);
             if (const auto child = item.template try_as<MenuFlyoutSubItem>()) Hide(child.Items(), clear, reveal);
         }
     }

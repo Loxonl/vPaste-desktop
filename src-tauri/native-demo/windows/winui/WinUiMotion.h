@@ -63,9 +63,6 @@ struct MotionTiming {
     double cardPreviewBottomPause = 0.9;
     double cardPreviewRestartPause = 1.1;
     double cardPreviewOverflowThreshold = 8.0;
-    double tabSpringStiffness = 1800.0;
-    double tabSpringDamping = 59.0;
-    double tabSpringMass = 0.65;
     std::array<float, 4> easingEnter{0.22f, 1.0f, 0.36f, 1.0f};
     std::array<float, 4> easingExit{0.4f, 0.0f, 1.0f, 1.0f};
     std::array<float, 4> easingStandard{0.4f, 0.0f, 0.2f, 1.0f};
@@ -94,7 +91,6 @@ inline MotionTiming const &CachedMotionTiming() {
         const auto stagger = tokens.GetNamedObject(L"stagger");
         const auto continuous = tokens.GetNamedObject(L"continuous");
         const auto cardPreview = tokens.GetNamedObject(L"cardPreview");
-        const auto spring = tokens.GetNamedObject(L"spring").GetNamedObject(L"tabIndicator");
         const auto easing = tokens.GetNamedObject(L"easing");
         const auto readCurve = [&](wchar_t const *name) {
             const auto curve = easing.GetNamedArray(name);
@@ -122,9 +118,6 @@ inline MotionTiming const &CachedMotionTiming() {
         timing.cardPreviewBottomPause = cardPreview.GetNamedNumber(L"bottomPause");
         timing.cardPreviewRestartPause = cardPreview.GetNamedNumber(L"restartPause");
         timing.cardPreviewOverflowThreshold = cardPreview.GetNamedNumber(L"overflowThreshold");
-        timing.tabSpringStiffness = spring.GetNamedNumber(L"stiffness");
-        timing.tabSpringDamping = spring.GetNamedNumber(L"damping");
-        timing.tabSpringMass = spring.GetNamedNumber(L"mass");
         timing.easingEnter = readCurve(L"enter");
         timing.easingExit = readCurve(L"exit");
         timing.easingStandard = readCurve(L"standard");
@@ -135,19 +128,6 @@ inline MotionTiming const &CachedMotionTiming() {
 
 inline bool NativeAnimationsEnabled() {
     return winrt::Windows::UI::ViewManagement::UISettings().AnimationsEnabled();
-}
-
-inline winrt::Microsoft::UI::Composition::SpringVector2NaturalMotionAnimation SelectionSpring(
-    winrt::Microsoft::UI::Composition::Compositor const &compositor) {
-    const auto &timing = CachedMotionTiming();
-    const auto stiffness = timing.tabSpringStiffness;
-    const auto mass = timing.tabSpringMass;
-    const auto animation = compositor.CreateSpringVector2Animation();
-    animation.DampingRatio(static_cast<float>(std::min(1.0, timing.tabSpringDamping /
-        (2 * std::sqrt(stiffness * mass)))));
-    animation.Period(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
-        std::chrono::duration<double>{2 * std::acos(-1.0) * std::sqrt(mass / stiffness)}));
-    return animation;
 }
 
 inline constexpr wchar_t FeedbackAnimationResource[] = L"VPaste.FeedbackAnimation";

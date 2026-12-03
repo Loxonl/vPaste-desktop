@@ -376,8 +376,67 @@ inline void InstallAppearanceResources() {
           </Style>
           <Style x:Key="VPaste.ClipboardHeader" TargetType="Grid">
             <Setter Property="Background" Value="{ThemeResource SystemControlTransparentBrush}"/>
-            <Setter Property="BorderBrush" Value="{ThemeResource SystemControlTransparentBrush}"/>
-            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+          </Style>)";
+    xaml += LR"(
+          <Style x:Key="VPaste.CardMenuPresenter" TargetType="MenuFlyoutPresenter">
+            <Setter Property="MinWidth" Value="220"/>
+          </Style>
+          <Style x:Key="VPaste.CardMenuSeparator" TargetType="MenuFlyoutSeparator">
+            <Setter Property="Padding" Value="12,1,12,1"/>
+            <Setter Property="Background" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+          </Style>
+          <Style x:Key="VPaste.CardMenuShortcutRow" TargetType="MenuFlyoutItem">
+            <Setter Property="UseSystemFocusVisuals" Value="False"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="MenuFlyoutItem">
+                  <ContentPresenter Content="{TemplateBinding Tag}" HorizontalContentAlignment="Stretch"/>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+          <Style x:Key="VPaste.CardMenuShortcut" TargetType="Button">
+            <Setter Property="Width" Value="42"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="CornerRadius" Value="4"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="UseSystemFocusVisuals" Value="True"/>
+            <Setter Property="Foreground" Value="{ThemeResource MenuFlyoutItemForeground}"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                  <ContentPresenter x:Name="Surface" Content="{TemplateBinding Content}"
+                                    Background="{ThemeResource SystemControlTransparentBrush}"
+                                    Foreground="{TemplateBinding Foreground}" CornerRadius="{TemplateBinding CornerRadius}"
+                                    HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                    Control.IsTemplateFocusTarget="True">
+                    <VisualStateManager.VisualStateGroups>
+                      <VisualStateGroup x:Name="CommonStates">
+                        <VisualState x:Name="Normal"/>
+                        <VisualState x:Name="PointerOver">
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Background" Value="{ThemeResource MenuFlyoutItemBackgroundPointerOver}"/>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPointerOver}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Pressed">
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Background" Value="{ThemeResource MenuFlyoutItemBackgroundPressed}"/>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPressed}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Disabled">
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                      </VisualStateGroup>
+                    </VisualStateManager.VisualStateGroups>
+                  </ContentPresenter>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
           </Style>
         </ResourceDictionary>)";
     Application::Current().Resources().MergedDictionaries().Append(

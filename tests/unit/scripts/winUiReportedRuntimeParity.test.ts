@@ -29,7 +29,8 @@ it("refreshes both format colors when card detail resolves its source accent", (
 });
 
 it("keeps the native tag check column without adding an icon column", () => {
-    const submenu = panel.slice(panel.indexOf("MenuFlyoutSubItem tagsItem;"), panel.indexOf("return tagsItem;", panel.indexOf("ToggleMenuFlyoutItem tagOption")));
+    const start = panel.indexOf("void PopulateCardTagMenu");
+    const submenu = panel.slice(start, panel.indexOf("\n}\n", start));
     expect(submenu).toContain("ToggleMenuFlyoutItem tagOption");
     expect(submenu).not.toContain("clearTags.Icon(");
 });
@@ -40,9 +41,9 @@ it("scopes the shared preview toolbar to Windows WinUI fallback windows", () => 
 });
 
 it("gives image recognition its own text scan icon without changing its command", () => {
-    expect(panel).toMatch(/else if \(type == L"Image"\) \{\s*flyout\.Items\(\)\.Append\(vpaste::winui::MakeImageTextAction/);
-    expect(cardActions).toContain("MakeImageTextIcon() { return HeaderIcon(ScanText); }");
-    expect(cardActions).toContain("item.Icon(MakeImageTextIcon());");
+    expect(panel).toMatch(/else if \(type == L"Image"\) \{\s*items\.Append\(MakeImageTextAction\(flyout,/);
+    expect(cardActions).toContain("MakeImageTextIcon() { return HeaderIcon(CardArtwork::ScanText); }");
+    expect(cardActions).toContain("CardArtwork::ScanText, {},");
     expect(cardActions).toContain('request(L"imageText", hash, {})');
 });
 

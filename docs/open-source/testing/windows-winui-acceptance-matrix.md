@@ -36,6 +36,34 @@ physical acceptance; it does not authorize further product changes.
 An implemented row is not an unconditional desktop pass. The last column names
 the remaining acceptance boundary. No physical-desktop row was auto-approved.
 
+## 2026-12-03 WinUI tab and toolbar motion, card menu
+
+| Evidence | Selection indicator and icons on base `4c91646` |
+| --- | --- |
+| **S** | Both SelectorBars share a 450 ms Composition edge animation. The leading edge lands at one third and the tail contracts to it. Scroll and layout synchronize separately. Settings, both search glyphs, and the TagManager back/save controls use Windows App SDK AnimatedVisuals. The queue uses the 16 DIP Segoe Fluent ClipboardList glyph with its existing scale motion. Both search states and the queue/settings buttons share the header's vertical center. |
+| **U** | 161 WinUI source-contract tests and 108 focused WinUI Rust tests passed. The source checks cover the shared edges, official visual sources, new queue artwork, header alignment and card menu order, spacing, focus and dismissal. |
+| **X** | `VPASTE_WINUI_GALLERY_MOTION_CHECK=1` sampled the actual composed line. Rest widths of 42 and 62 pixels stretched to 118 pixels in each direction. The probe covers the long-distance cap, interruption, scroll, Reduce Motion, animated visuals and hit targets. The toolbar and Omnibar probes check the search dimensions and alignment and match the queue and settings icon metrics and foreground. |
+| **A** | An isolated Debug App exercised the built-in and custom tabs, search and editor focus, and native queue open/close. The captured rightward transition measured 87, 201 and 128 pixels at rest, stretch and arrival. The current preview captures both search states in light and dark on the same live window. |
+| **M** | Pointer feel, refresh-rate measurements, system contrast themes, and mixed-monitor DPI remain for physical desktop acceptance. |
+
+| Evidence | Card context menu, C00–C09 |
+| --- | --- |
+| **S** | Cards lazily create one upward `MenuFlyout` with the native rounded presenter and default shadow. Native items place the shortcut labels against the right edge. The bottom row centers each 42×38 DIP button in an equal column and uses an inset native separator. Monochrome Fluent 24 Regular icons occupy 16 DIP slots in the list and 18 DIP slots in the shortcut row. |
+| **U** | The source checks cover action order, equal columns, native theme resources, automation labels, queue-only Preview and opening the tag editor after dismissal. |
+| **X** | `VPASTE_WINUI_CARD_MENU_CHECK=1` verified a single popup, native shadow settings, right-aligned shortcut edges, three- and four-button rows and matching icon foreground in four states in both themes. Apps and Shift+F10 focus, dismissal, color formats and tag actions passed. `VPASTE_WINUI_CARD_ASYNC_CHECK=1` passed deferred export metadata, retained action intent, queue-only Preview, restoration of the other commands and focus handoff. |
+| **A** | The isolated Debug App rendered text and GIF file menus in both themes in a single popup HWND. At 150% scaling, text shortcut centers are separated by 77 px. File centers are about 81 px apart. The Apps key opens on Copy and paste. Left, Right, Up and Down move through the controls, and Escape restores card focus. |
+| **M** | The native presenter enables the Windows shadow. The isolated HWND captures show the client surfaces. The screen-composited shadow, physical pointer placement, OS contrast themes and mixed DPI remain for desktop acceptance. |
+
+### Shared icon hover follow-up
+
+| Evidence | Icon-only actions in the main panel, queue, Tag Manager and card menu |
+| --- | --- |
+| **S** | Icon-only actions share a 180 ms hover pulse to 1.08×. Standard icon buttons compress to 0.92× on press. Settings, Back and Save keep `AnimatedIcon` in `Normal` during hover and use their official visual source on press. A dedicated icon-sized layer scales the artwork and preserves the SDK's mirroring transform. Both search buttons use the official Find hover and press states. The shared animation preference controls both paths. |
+| **U** | 162 WinUI source checks and 108 focused Rust tests passed. The source checks cover glyph replacement, the separate Find policy and button coverage. |
+| **X** | The Gallery probe verified scale keyframes, animated visual markers, reset with animations disabled, hit targets, and the recorded native commands for Favorite and Retry Preview. The card menu probe verified native hit targets and command dispatch while a shortcut glyph was animating. The header probe verified the 32×30 DIP settings and queue buttons and their matching native hover/press surfaces in both themes. |
+| **A** | The rebuilt Debug App opened a native panel from a separate marked profile. UI Automation opened and closed the queue and verified that Find retained the editor's focus. The isolated process exited with code 0. |
+| **M** | Physical pointer feel, OS animation preference changes during a running animation and high-contrast presentation remain for desktop acceptance. |
+
 ## 2026-12-01 WinUI acrylic reveal and toolbar search
 
 | Evidence | Acrylic, toolbar and Omnibar (#453) |

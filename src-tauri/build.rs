@@ -309,6 +309,7 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiNameEmoji.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardArtwork.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHistoryViewport.cpp");
@@ -339,6 +340,7 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMotion.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiDockMotion.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiTabIndicator.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiIconMotion.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiGeometry.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMotion.rc");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiBridge.h");

@@ -6,16 +6,22 @@ const read = (path: string) => readFileSync(resolve(path), "utf8");
 const panel = read("src-tauri/native-demo/windows/winui/WinUiPanel.cpp");
 
 describe("reviewed reference artwork and native window contracts", () => {
-    it("uses both original toolbar SVG paths rather than a different settings font glyph", () => {
-        const artwork = read("src-tauri/native-demo/windows/winui/WinUiHeaderArtwork.h");
-        for (const name of ["SettingsOutlined", "PlaylistAddCheckRounded"]) {
-            const source = read(`node_modules/@mui/icons-material/${name}.js`);
-            expect(artwork.includes(source.match(/d: "([^"]+)"/)![1])).toBe(true);
-            expect(panel.includes("HeaderArtwork::" + name)).toBe(true);
-        }
-        expect(artwork).toContain("scale.ScaleX(size / 24.0)");
-        expect(artwork).toContain("icon.Data().Transform(scale)");
-        expect(panel).not.toContain("g_panel.settings.Icon(vpaste::winui::CompactSymbol(Symbol::Setting))");
+    it("uses the Segoe Fluent ClipboardList at toolbar size and keeps the queue motion", () => {
+        const start = panel.indexOf("FontIcon queueIcon;");
+        const queue = panel.slice(start, panel.indexOf("g_panel.queueOpen.Click", start));
+        expect(queue).toContain('Media::FontFamily{L"Segoe Fluent Icons, Segoe MDL2 Assets"}');
+        expect(queue).toContain('queueIcon.Glyph(L"\\uF0E3")');
+        for (const metric of ["FontSize", "Width", "Height"])
+            expect(queue).toContain(`queueIcon.${metric}(vpaste::winui::CompactIconSize)`);
+        expect(queue).toContain("BindIconMotion(g_panel.queueOpen)");
+        expect(queue).not.toContain("queueIcon.Foreground(");
+    });
+    it("centers both search states on the same header axis as queue and settings", () => {
+        const styles = read("src-tauri/native-demo/windows/winui/WinUiAppearance.h");
+        const header = styles.slice(styles.indexOf('x:Key="VPaste.ClipboardHeader"'), styles.indexOf('x:Key="VPaste.CardMenuPresenter"'));
+        expect(header).not.toContain('Property="BorderThickness"');
+        expect(panel).toContain("alignedWithHeader(trigger)");
+        expect(panel).toContain("alignedWithHeader(field)");
     });
     it("keeps a cancellable animation object for a dragged tab instead of an unowned implicit transition", () => {
         const reset = panel.slice(panel.indexOf("void ResetTabDropOffsets()"), panel.indexOf("void BeginTabDropPreview("));

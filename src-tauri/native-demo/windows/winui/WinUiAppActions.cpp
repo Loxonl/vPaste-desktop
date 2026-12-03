@@ -3,6 +3,7 @@
 #include "WinUiAppActions.h"
 #include "WinUiAppearance.h"
 #include "WinUiHeaderArtwork.h"
+#include "WinUiIconMotion.h"
 #include <utility>
 #ifdef _DEBUG
 #include <algorithm>
@@ -84,6 +85,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         developerActions.Children().Append(badge);
         ApplyHeaderButton(tools);
         tools.Content(HeaderIcon(HeaderArtwork::VisibilityOutlined, HeaderIconMetrics{CompactIconSize, 0.97, 0.0, 0.45}));
+        BindIconMotion(tools);
         tools.Click([weak](auto const &, auto const &) {
             if (const auto self = weak.lock(); self && self->developer) {
                 self->toolsVisible = !self->toolsVisible; self->Refresh();
@@ -110,6 +112,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         // 更新箭头适当留白，保证在 100% 和 150% DPI 下上下尖角均不贴边裁剪。
         update.Content(HeaderIcon(HeaderArtwork::SyncRounded, HeaderIconMetrics{CompactIconSize, 0.98, 0.0, 0.0}));
         ApplyHeaderButton(update, L"VPaste.HeaderUpdateButton");
+        BindIconMotion(update);
         update.Click([weak](auto const &, auto const &) { if (const auto self = weak.lock()) self->Confirm(); });
         Localize();
     }
@@ -160,8 +163,17 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
                 guideCaptions.push_back(text);
                 button.Width(compact ? HeaderButtonWidth : 42);
                 button.Content(content);
-            } else if (path) button.Content(DeveloperIcon(path));
-            else {
+            } else if (path) {
+                const bool firstIcon = !button.Content();
+                button.Content(DeveloperIcon(path));
+                if (firstIcon) {
+                    BindIconMotionTo(button, [](Button const &current) -> PathIcon {
+                        if (const auto viewbox = current.Content().try_as<Viewbox>())
+                            return viewbox.Child().as<Grid>().Children().GetAt(0).as<PathIcon>();
+                        return nullptr;
+                    });
+                }
+            } else {
                 TextBlock text; text.Text(english ? L"EN" : L"中"); text.FontSize(10); text.FontWeight({720});
                 button.Content(text);
             }

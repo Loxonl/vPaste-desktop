@@ -115,10 +115,8 @@ enum PanelContextMenu {
   }
 
   static func symbolImage(_ name: String, fallback: String? = nil, description: String) -> NSImage? {
-    let image = NSImage(systemSymbolName: name, accessibilityDescription: description)
-      ?? fallback.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: description) }
-    guard let configured = image?.withSymbolConfiguration(
-      .init(pointSize: 13, weight: .light, scale: .small)) else { return nil }
+    guard let configured = PanelSymbol.image(name, fallback: fallback, pointSize: 13,
+      weight: .light, scale: .small) else { return nil }
     // AppKit applies its own weight to menu symbols; draw the lighter glyph into a template.
     let template = NSImage(size: configured.size, flipped: false) { rect in
       configured.draw(in: rect)

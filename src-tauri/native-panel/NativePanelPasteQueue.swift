@@ -270,65 +270,19 @@ private final class PasteQueueSurface: NSView {
   }
 }
 
-private enum PasteQueueGlyph {
-  case close, reverse, more, grip, remove, undo
+enum PasteQueueGlyph: String, CaseIterable {
+  case close = "xmark"
+  case reverse = "arrow.up.arrow.down"
+  case more = "ellipsis"
+  case grip = "line.3.horizontal"
+  case remove = "trash"
+  case undo = "arrow.uturn.backward"
 
-  func draw(in bounds: NSRect, flipped: Bool, color: NSColor) {
-    guard let context = NSGraphicsContext.current?.cgContext else { return }
-    context.saveGState()
-    defer { context.restoreGState() }
-    context.translateBy(x: bounds.midX - 10, y: bounds.midY + (flipped ? -11 : 11))
-    context.scaleBy(x: 20 / 24, y: flipped ? 20 / 24 : -20 / 24)
-    context.setFillColor(color.cgColor)
-    context.setStrokeColor(color.cgColor)
-    context.setLineWidth(2)
-    context.setLineCap(.round)
-    context.setLineJoin(.round)
-    switch self {
-    case .close:
-      context.move(to: CGPoint(x: 6.4, y: 6.4)); context.addLine(to: CGPoint(x: 17.6, y: 17.6))
-      context.move(to: CGPoint(x: 6.4, y: 17.6)); context.addLine(to: CGPoint(x: 17.6, y: 6.4))
-      context.strokePath()
-    case .reverse:
-      for direction in [1.0, -1.0] {
-        context.saveGState()
-        if direction < 0 {
-          context.translateBy(x: 24, y: 24)
-          context.scaleBy(x: -1, y: -1)
-        }
-        let arrow = CGMutablePath()
-        arrow.move(to: CGPoint(x: 16, y: 17))
-        arrow.addLine(to: CGPoint(x: 16, y: 11))
-        arrow.addQuadCurve(to: CGPoint(x: 14, y: 11), control: CGPoint(x: 15, y: 9))
-        for point in [CGPoint(x: 14, y: 17), CGPoint(x: 12.2, y: 17), CGPoint(x: 15, y: 20.2),
-          CGPoint(x: 17.8, y: 17)] { arrow.addLine(to: point) }
-        arrow.closeSubpath()
-        context.addPath(arrow)
-        context.setLineWidth(0.6)
-        context.drawPath(using: .fillStroke)
-        context.restoreGState()
-      }
-    case .more:
-      for x in [4, 10, 16] { context.fillEllipse(in: CGRect(x: x, y: 10, width: 4, height: 4)) }
-    case .grip:
-      for x in [7, 13] {
-        for y in [4, 10, 16] { context.fillEllipse(in: CGRect(x: x, y: y, width: 4, height: 4)) }
-      }
-    case .undo:
-      context.move(to: CGPoint(x: 8, y: 4)); context.addLine(to: CGPoint(x: 4, y: 9))
-      context.addLine(to: CGPoint(x: 8, y: 14))
-      context.move(to: CGPoint(x: 4, y: 9)); context.addLine(to: CGPoint(x: 14, y: 9))
-      context.addQuadCurve(to: CGPoint(x: 14, y: 19), control: CGPoint(x: 25, y: 14))
-      context.addLine(to: CGPoint(x: 10, y: 19))
-      context.strokePath()
-    case .remove:
-      context.addPath(CGPath(roundedRect: CGRect(x: 7, y: 8, width: 10, height: 12),
-        cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
-      context.move(to: CGPoint(x: 6, y: 5)); context.addLine(to: CGPoint(x: 18, y: 5))
-      context.move(to: CGPoint(x: 10, y: 4)); context.addLine(to: CGPoint(x: 14, y: 4))
-      context.strokePath()
-    }
-  }
+  private static let images: [Self: NSImage] = Dictionary(uniqueKeysWithValues: allCases.compactMap { glyph in
+    PanelSymbol.image(glyph.rawValue, fallback: glyph == .grip ? "line.horizontal.3" : nil,
+      pointSize: 13.5, weight: .medium).map { (glyph, $0) }
+  })
+  var image: NSImage? { Self.images[self] }
 }
 
 @MainActor
@@ -415,7 +369,15 @@ private class PasteQueueButton: PanelPointerButton {
     var color = glyph == .grip ? PasteQueueStyle.muted : PasteQueueStyle.text
     if active, glyph == .close { color = PasteQueueStyle.accent }
     if active, glyph == .close, isHighlighted { color = PasteQueueStyle.muted }
-    glyph.draw(in: bounds, flipped: isFlipped, color: isEnabled ? color : PasteQueueStyle.disabled)
+    if let image = glyph.image, let context = NSGraphicsContext.current?.cgContext {
+      let rect = NSRect(x: bounds.midX - image.size.width / 2, y: bounds.midY - image.size.height / 2,
+        width: image.size.width, height: image.size.height)
+      context.beginTransparencyLayer(auxiliaryInfo: nil)
+      image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+      (isEnabled ? color : PasteQueueStyle.disabled).setFill()
+      rect.fill(using: .sourceIn)
+      context.endTransparencyLayer()
+    }
     if focused {
       PasteQueueStyle.accent.setStroke()
       shape.lineWidth = 2

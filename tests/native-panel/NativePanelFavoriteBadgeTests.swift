@@ -35,7 +35,6 @@ final class NativePanelFavoriteBadgeTests: XCTestCase {
     XCTAssertEqual(layer.shadowOffset.height, -2)
     XCTAssertNotNil(layer.shadowPath)
     XCTAssertEqual(components(badge.starColor.cgColor), [0.482, 0.329, 0, 1])
-    XCTAssertEqual(badge.starFont.pointSize, 11)
   }
 
   func testDarkBadgeUsesDarkPillTokens() throws {
@@ -49,15 +48,35 @@ final class NativePanelFavoriteBadgeTests: XCTestCase {
     XCTAssertEqual(components(badge.starColor.cgColor), [0.969, 0.973, 0.98, 1])
   }
 
-  func testStarIsCenteredAndScalesWithPanelZoom() {
-    for scale: CGFloat in [1, 1.25] {
+  func testStarIsCenteredAndScalesWithPanelZoom() throws {
+    for scale: CGFloat in [0.8, 1, 1.25] {
       let badge = badge(.aqua, scale: scale)
-      let rect = badge.starRect
-      XCTAssertEqual(rect.midX, badge.bounds.midX, accuracy: 0.01)
-      XCTAssertEqual(rect.midY, badge.bounds.midY, accuracy: 0.01)
-      XCTAssertEqual(badge.starFont.pointSize, 11 * scale, accuracy: 0.001)
+      let star = try XCTUnwrap(badge.subviews.first as? NSImageView)
+      let image = try XCTUnwrap(star.image)
+      let expected = try XCTUnwrap(NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?
+        .withSymbolConfiguration(.init(pointSize: 9.5 * scale, weight: .semibold)))
+      XCTAssertTrue(image.isTemplate)
+      XCTAssertEqual(image.size, expected.size)
+      XCTAssertEqual(star.imageScaling, .scaleNone)
+      XCTAssertEqual(star.contentTintColor, badge.starColor)
+      XCTAssertEqual(star.frame.size, image.size)
+      XCTAssertEqual(star.frame.midX, badge.bounds.midX, accuracy: 0.01)
+      XCTAssertEqual(star.frame.midY, badge.bounds.midY, accuracy: 0.01)
+      XCTAssertTrue(badge.bounds.contains(star.frame))
+      XCTAssertNil(badge.hitTest(NSPoint(x: star.frame.midX, y: star.frame.midY)))
       XCTAssertEqual(badge.layer?.cornerRadius ?? 0, 9 * scale, accuracy: 0.001)
       XCTAssertEqual(badge.layer?.borderWidth ?? 0, scale, accuracy: 0.001)
     }
+  }
+
+  func testMissingPrimaryUsesConfiguredTemplateFallback() throws {
+    let configured = try XCTUnwrap(PanelSymbol.image("vpaste.missing", fallback: "tray",
+      pointSize: 28, weight: .light, scale: .large))
+    let expected = try XCTUnwrap(NSImage(systemSymbolName: "tray", accessibilityDescription: nil)?
+      .withSymbolConfiguration(.init(pointSize: 28, weight: .light, scale: .large)))
+    XCTAssertTrue(configured.isTemplate)
+    XCTAssertEqual(configured.size, expected.size)
+    XCTAssertEqual(configured.tiffRepresentation, expected.tiffRepresentation)
+    XCTAssertNil(PanelSymbol.image("vpaste.missing", pointSize: 28))
   }
 }

@@ -50,6 +50,43 @@ final class NativePanelSearchTests: XCTestCase {
     }
   }
 
+  func testSearchKeepsItsEditorAcrossMaterialChangesAndEscapeClearsBeforeClosing() throws {
+    try withPanel { controller, search, editor in
+      let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
+      let content = try XCTUnwrap(window.contentView)
+      let toolbar = try XCTUnwrap(allViews(content).compactMap { $0 as? PanelToolbar }.first)
+      let capsule = try XCTUnwrap(search.superview)
+      let cell = try XCTUnwrap(search.cell as? NSSearchFieldCell)
+      let editorRect = editor.convert(editor.bounds, to: search)
+      XCTAssertGreaterThanOrEqual(editorRect.minX, cell.searchButtonRect(forBounds: search.bounds).maxX - 1)
+      XCTAssertLessThanOrEqual(editorRect.maxX, cell.cancelButtonRect(forBounds: search.bounds).minX + 1)
+      editor.setMarkedText("中文", selectedRange: NSRange(location: 2, length: 0),
+        replacementRange: NSRange(location: NSNotFound, length: 0))
+      XCTAssertTrue(editor.hasMarkedText())
+      toolbar.displayOptions = PanelDisplayOptions(reducedTransparency: true, increasedContrast: true)
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+      XCTAssertTrue(search.superview === capsule)
+      XCTAssertTrue(window.firstResponder === editor)
+      XCTAssertTrue(editor.hasMarkedText())
+      XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
+      XCTAssertFalse(controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+      XCTAssertFalse(controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+      XCTAssertTrue(actions.isEmpty)
+
+      editor.unmarkText()
+      editor.string = "fixture"
+      changed(controller, search)
+      XCTAssertTrue(controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+      XCTAssertTrue(editor.string.isEmpty)
+      XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
+      XCTAssertTrue(window.firstResponder === editor)
+      XCTAssertTrue(controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+      XCTAssertTrue(search.isHiddenOrHasHiddenAncestor)
+      XCTAssertFalse(window.firstResponder === editor)
+      XCTAssertTrue(window.isVisible)
+    }
+  }
+
   func testReturnWhileDebouncingUsesNewQueryNotOldSelection() throws {
     try withPanel { controller, search, editor in
       editor.string = "bravo"
@@ -332,7 +369,7 @@ final class NativePanelSearchTests: XCTestCase {
       let center = toolbar.convert(NSPoint(x: toolbar.bounds.width - 78, y: toolbar.bounds.midY), to: nil)
       let samples: [(String, CGFloat, CGFloat, Int)] = [
         ("center", 0, 0, 1), ("top", 0, 11, 1), ("bottom", 0, -11, 1),
-        ("left", -11, 0, 1), ("right", 11, 0, 1),
+        ("left", -11, 0, 1), ("right", 11, 0, 1), ("near the visible rim", 13, 0, 1),
         ("outside", 16, 0, 0), ("corner outside the circle", 11, 11, 0),
       ]
       for (index, sample) in samples.enumerated() {
@@ -474,6 +511,57 @@ final class NativePanelSearchTests: XCTestCase {
     }
   }
 
+  func testEmptyStateUsesSceneSymbolsAndRetryPreservesTheSearchEditor() throws {
+    try withPanel(hashes: []) { controller, search, editor in
+      let window = try XCTUnwrap(search.window)
+      let views = allViews(try XCTUnwrap(window.contentView))
+      let empty = try XCTUnwrap(views.compactMap { $0 as? PanelEmptyState }.first)
+      let imageView = try XCTUnwrap(empty.subviews.compactMap { $0 as? NSImageView }.first)
+      func check(_ name: String, fallback: String? = nil, title: String) throws {
+        empty.layoutSubtreeIfNeeded()
+        let expected = try XCTUnwrap(PanelSymbol.image(name, fallback: fallback,
+          pointSize: 28, weight: .light, scale: .large))
+        let actual = try XCTUnwrap(imageView.image)
+        XCTAssertTrue(actual.isTemplate)
+        XCTAssertFalse(imageView.isHidden)
+        XCTAssertEqual(actual.tiffRepresentation, expected.tiffRepresentation)
+        XCTAssertEqual(imageView.imageScaling, .scaleNone)
+        XCTAssertEqual(imageView.frame.size, actual.size)
+        XCTAssertEqual(imageView.frame.midX, empty.bounds.midX, accuracy: 0.01)
+        XCTAssertTrue(empty.accessibilityLabel()?.hasPrefix(title) ?? false)
+      }
+      try check("clipboard", fallback: "tray", title: "No clipboard history yet")
+
+      editor.string = "bravo"
+      changed(controller, search)
+      enter(controller, search, editor)
+      XCTAssertTrue(imageView.isHidden, "Loading still uses the progress indicator")
+      let open = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "open" })
+      reply(controller, open, data: NSNull(), error: "fixture error")
+      try check("exclamationmark.triangle", title: "Could not load history")
+      let retry = try XCTUnwrap(empty.subviews.compactMap { $0 as? NSButton }.first)
+      XCTAssertEqual(retry.title, "Retry")
+      retry.performClick(nil)
+      let retryOpen = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "open" })
+      XCTAssertNotEqual(retryOpen["id"] as? UInt64, open["id"] as? UInt64)
+      reply(controller, retryOpen, data: page(nil))
+      try check("magnifyingglass", title: "No matching history")
+      XCTAssertTrue(search.currentEditor() === editor)
+      XCTAssertTrue(window.firstResponder === editor)
+      XCTAssertEqual(editor.string, "bravo")
+      XCTAssertTrue(actions.isEmpty)
+
+      editor.string = ""
+      search.stringValue = ""
+      let toolbar = try XCTUnwrap(views.compactMap { $0 as? PanelToolbar }.first)
+      toolbar.onFilter?(1)
+      let favoriteOpen = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "open" })
+      XCTAssertEqual(favoriteOpen["tabId"] as? String, "favorite")
+      reply(controller, favoriteOpen, data: page(nil))
+      try check("star", title: "No matching history")
+    }
+  }
+
   func testOversizeSearchReportsFailureWithoutPasting() throws {
     try withPanel { controller, search, editor in
       editor.string = String(repeating: "x", count: 66_000)
@@ -600,7 +688,7 @@ final class NativePanelSearchTests: XCTestCase {
     DispatchQueue.main.async { searchReady.fulfill() }
     wait(for: [searchReady], timeout: 1)
     let search = try XCTUnwrap(allViews(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSSearchField }.first)
-    _ = window.makeFirstResponder(search)
+    if search.currentEditor() !== window.firstResponder { _ = window.makeFirstResponder(search) }
     let editor = try XCTUnwrap(search.currentEditor() as? NSTextView)
     try body(controller, search, editor)
   }

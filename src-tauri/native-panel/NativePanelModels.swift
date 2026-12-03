@@ -7,9 +7,23 @@ struct PanelFrame: Decodable {
   let height: Double
   var rect: NSRect { NSRect(x: x, y: y, width: width, height: height) }
 }
+enum PanelUpdateAction: String, Decodable {
+  case restart
+  case appStore = "app-store"
+
+  func title(chinese: Bool) -> String {
+    switch self {
+    case .restart: return chinese ? "更新并重启" : "Update and restart"
+    case .appStore: return chinese ? "前往 App Store 更新" : "Update in App Store"
+    }
+  }
+}
+
 struct PanelConfiguration: Decodable {
   let session: UInt64
   let pasteQueue: PanelPasteQueueStatus?
+  var updateAction: PanelUpdateAction? = nil
+  var updateRevision: UInt64? = nil
   var developerReconfigure: Bool? = nil
   var developerTools: Bool? = nil
   var editorReturnHash: String? = nil

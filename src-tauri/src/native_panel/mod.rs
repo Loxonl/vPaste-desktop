@@ -285,8 +285,16 @@ fn present(
                 "paste-queue-state-changed",
                 "native-paste-queue-selection-changed",
                 "onboarding-permission-status-changed",
+                crate::app_updater::UPDATE_EVENT,
             ] {
                 let id = app.listen_any(name, move |event| {
+                    if name == crate::app_updater::UPDATE_EVENT {
+                        deliver(
+                            session,
+                            update_toolbar_event(&crate::app_updater::snapshot()),
+                        );
+                        return;
+                    }
                     if name == "onboarding-permission-status-changed" {
                         if let Some(state) = onboarding::snapshot() {
                             deliver(session, json!({"event":"onboarding-state", "data":state}));
@@ -344,8 +352,11 @@ fn present(
             if !preview && onboarding.is_none() {
                 LINK_PREVIEW_SESSION.store(session, Ordering::Release);
             }
+            let update = crate::app_updater::snapshot();
             let bytes = serde_json::to_vec(&json!({
                 "session": session,
+                "updateAction": crate::macos_tray::UpdateAction::from_state(&update),
+                "updateRevision": update.revision,
                 "pasteQueue": queue_selection::snapshot(),
                 "sizePreview": preview,
                 "developerReconfigure": reconfigure,
@@ -505,6 +516,14 @@ fn tab_editor_origin(
     )
 }
 
+fn update_toolbar_event(state: &crate::app_updater::UpdateState) -> Value {
+    json!({
+        "event": "update-state",
+        "updateAction": crate::macos_tray::UpdateAction::from_state(state),
+        "updateRevision": state.revision,
+    })
+}
+
 fn deliver(session: u64, mut value: Value) {
     let Some(app) = APP.get() else {
         return;
@@ -543,6 +562,7 @@ struct Request {
     id: u64,
     session: u64,
     op: String,
+    update_action: Option<crate::macos_tray::UpdateAction>,
     #[serde(default)]
     language: String,
     #[serde(default)]
@@ -649,6 +669,34 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
     match req.op.as_str() {
         "history-checkpoint" => {
             history::checkpoint(&req.view_id, req.checkpoint);
+            return;
+        }
+        "update-action" => {
+            tauri::async_runtime::spawn(async move {
+                if !current(req.session) {
+                    return;
+                }
+                let state = crate::app_updater::snapshot();
+                let action = crate::macos_tray::UpdateAction::from_state(&state);
+                let result = match action {
+                    Some(action)
+                        if Some(action) == req.update_action && state.revision == req.revision =>
+                    {
+                        action
+                            .perform(app, state.available_version.as_deref())
+                            .await
+                    }
+                    _ => {
+                        deliver(req.session, update_toolbar_event(&state));
+                        Ok(())
+                    }
+                };
+                let reply = match result {
+                    Ok(()) => json!({"id":req.id,"data":null}),
+                    Err(error) => json!({"id":req.id,"error":error}),
+                };
+                deliver(req.session, reply);
+            });
             return;
         }
         "paste-queue-toggle" => {

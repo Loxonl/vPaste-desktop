@@ -42,7 +42,9 @@ it("scopes the shared preview toolbar to Windows WinUI fallback windows", () => 
 
 it("gives image recognition its own text scan icon without changing its command", () => {
     expect(panel).toMatch(/else if \(type == L"Image"\) \{\s*items\.Append\(MakeImageTextAction\(flyout,/);
-    expect(cardActions).toContain("MakeImageTextIcon() { return HeaderIcon(CardArtwork::ScanText); }");
+    expect(cardActions).toContain("CardArtwork::ScanText.base");
+    expect(cardActions).toContain("CardArtwork::ScanText.accent");
+    expect(cardActions).toContain("HeaderIcon(combined.c_str())");
     expect(cardActions).toContain("CardArtwork::ScanText, {},");
     expect(cardActions).toContain('request(L"imageText", hash, {})');
 });

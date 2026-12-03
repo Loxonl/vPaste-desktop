@@ -75,6 +75,14 @@ Validate global shortcut behavior with macOS accessibility/security constraints.
 
 When the main panel is shown from a global shortcut or menu-bar/tray action, vPaste should activate the macOS app, make the panel the key window, and keep clipboard cards clickable with the mouse immediately after wake.
 
+### History Card Context Menus
+
+The native history card menu groups paste, preview and editing, record actions,
+and deletion. It keeps the same order when opening above a bottom-docked card.
+Menu shortcuts include Return for Copy and Paste, Space for Preview, Backspace
+for Delete Record, and the configured plain-text paste shortcut where supported.
+Color records offer HEX, RGB, HSL, and CMYK copy values with matching swatches.
+
 ### Menu Bar
 
 macOS should use a menu bar item instead of Windows tray assumptions. Menu item labels and actions should map to:

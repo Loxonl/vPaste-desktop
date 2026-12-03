@@ -13,18 +13,23 @@ private final class SearchCellWithoutCancelButton: NSSearchFieldCell {
 final class NativePanelSearchTests: XCTestCase {
   func testEmptySearchWithoutCancelButtonStillLaysOutTheFieldEditor() throws {
     _ = NSApplication.shared
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60),
-      styleMask: .borderless, backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
+    let window = NativeHistoryPanel(dockedFrame: NSRect(x: 100, y: 100, width: 300, height: 60))
     defer { window.close() }
     let search = PanelSearchField(frame: NSRect(x: 20, y: 10, width: 240, height: 36))
     let cell = SearchCellWithoutCancelButton(textCell: "")
+    cell.font = search.font
+    cell.isEditable = true
+    cell.isSelectable = true
+    cell.isScrollable = true
+    cell.usesSingleLineMode = true
     search.cell = cell
     window.contentView?.addSubview(search)
+    window.makeKeyAndOrderFront(nil)
     XCTAssertTrue(window.makeFirstResponder(search))
     let editor = try XCTUnwrap(search.currentEditor() as? NSTextView)
     let clip = try XCTUnwrap(editor.superview as? NSClipView)
     let expected = cell.drawingRect(forBounds: search.bounds)
+    XCTAssertFalse(expected.isEmpty)
     clip.frame = expected.offsetBy(dx: 0, dy: 2)
     search.layoutFieldEditor()
     XCTAssertEqual(clip.frame, expected)

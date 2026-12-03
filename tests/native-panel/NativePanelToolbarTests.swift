@@ -352,7 +352,8 @@ final class NativePanelToolbarTests: XCTestCase {
   }
 
   func testUpdateControlInLegacyToolbarOccupiesOneSlotRightOfSettings() throws {
-    let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 500, height: 48))
+    let width: CGFloat = 560
+    let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: width, height: 48))
     let search = NSSearchField()
     toolbar.configure(scale: 1, chinese: true, search: search)
     toolbar.setHistoryUndoAvailable(true)
@@ -368,7 +369,7 @@ final class NativePanelToolbarTests: XCTestCase {
     let originalUndo = undo.frame
     let originalDeveloper = developer.frame
     let originalSearchWidth = search.frame.width
-    XCTAssertEqual(originalSettings.maxX, 500 - 28)
+    XCTAssertEqual(originalSettings.maxX, width - 28)
     XCTAssertEqual(originalQueue.maxX + 8, originalSettings.minX)
     XCTAssertEqual(originalUndo.maxX + 8, originalQueue.minX)
     XCTAssertEqual(originalDeveloper.maxX + 8, originalUndo.minX)

@@ -41,12 +41,17 @@ describe("WinUI main panel presentation", () => {
     });
 
     it("receives settings/import resets and resources addressed to the absent clipboard WebView", () => {
-        expect(/app\.listen_any\(event, move \|_\| refresh\(\)\)/.test(host)).toBe(true);
+        expect(host).toContain('app.listen_any("clipboard-resources-updated", |_| refresh())');
         expect(host.includes('app.listen("history-reset"')).toBe(true);
         expect(host.includes('app.listen_any("custom-tabs-changed"')).toBe(true);
         expect(host.includes('send_response(0, "historyReset"')).toBe(true);
         expect(panel.includes('operation == L"historyReset"')).toBe(true);
         expect(panel.includes('operation == L"filtersChanged"')).toBe(true);
+    });
+
+    it("publishes WinUI removals without refreshing itself a second time", () => {
+        expect(host).toMatch(/app\.listen_any\("listen_new_clipboard",[\s\S]*?!= Some\(WINUI_HISTORY_REMOVAL\) \{\s*refresh\(\)/);
+        expect(host).toContain('app.emit("listen_new_clipboard", WINUI_HISTORY_REMOVAL)');
     });
 
     it("connects visible native cards to the existing cancellable resource service", () => {

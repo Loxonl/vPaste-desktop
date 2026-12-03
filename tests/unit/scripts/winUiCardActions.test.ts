@@ -129,6 +129,14 @@ describe("WinUI card action wiring", () => {
         expect(panel).toContain("g_panel.historyRemovalNotice.IsHitTestVisible(false)");
         expect(panel).toContain('SendEditorRequest(L"delete", payload)');
     });
+    it("removes the selected card before sending its mutation and reconciles after the burst", () => {
+        const panel = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
+        const enqueue = panel.slice(panel.indexOf("bool QueueHistoryRemoval("), panel.indexOf("void DeleteCard(std::wstring const &hash) {"));
+        expect(enqueue).toMatch(/g_historyRemovalQueue.push_back\(target\);\s*RemoveHistoryRow\([^;]+;\s*SendNextHistoryRemoval\(\);/);
+        const reply = panel.slice(panel.indexOf('if (operation == L"delete" || operation == L"undoDelete")'), panel.indexOf('if (operation == L"nativeTrayShow")'));
+        expect(reply).not.toContain("RequestHistory(");
+        expect(panel).not.toContain("DeferHistoryRemovalReply");
+    });
     it("builds the native menu/picker and preserves native auxiliary actions and rich editing", () => {
         const project = readFileSync(`${native}WinUiPanel.vcxproj`, "utf8");
         const build = readFileSync("src-tauri/build.rs", "utf8");

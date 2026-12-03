@@ -101,6 +101,7 @@ pub(crate) fn remove(hash: &str, expected_id: Option<i64>) -> Result<u64, String
             hash,
             content.as_deref().unwrap_or(""),
             source.as_deref().unwrap_or(""),
+            None,
         )
         .into_iter()
         .collect();
@@ -285,6 +286,72 @@ mod tests {
         discard();
         assert!(!asset.exists());
         assert!(!restore(id).unwrap());
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn successive_removals_preserve_shared_rich_assets_and_restore_only_the_last_record() {
+        let _test = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().display().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().display().to_string(),
+            ..Default::default()
+        });
+        db::init();
+        let html = root.path().join("shared.html");
+        fs::write(&html, "<p>shared</p>").unwrap();
+        let html_path = html.to_str().unwrap();
+        let directory = crate::rich_card_assets::directory(html_path);
+        fs::create_dir_all(&directory).unwrap();
+        let asset = directory.join("image.png");
+        fs::write(&asset, b"synthetic rich attachment").unwrap();
+        let rich = format!(
+            "{RICH_META_PREFIX}{}",
+            serde_json::json!({"version": 1, "html_path": html_path, "rtf_path": "", "png_path": ""})
+        );
+        let conn = db();
+        for (id, hash, source) in [
+            (11, "first", rich.as_str()),
+            (12, "second", ""),
+            (13, "third", rich.as_str()),
+            (14, "fourth", ""),
+            (15, "fifth", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, source, search_index, title_color, label)
+                VALUES (?1, ?2, ?1, 'rolling native removal', 'rolling native removal', 'Text', ?3, 1, '', 0)",
+                params![id, hash, source],
+            ).unwrap();
+        }
+        rebuild_search_index().unwrap();
+        let first = remove("first", Some(11)).unwrap();
+        remove("second", Some(12)).unwrap();
+        assert!(html.is_file() && asset.is_file());
+        remove("third", Some(13)).unwrap();
+        assert!(asset.is_file());
+        remove("fourth", Some(14)).unwrap();
+        assert!(!html.exists() && !asset.exists());
+        let last = remove("fifth", Some(15)).unwrap();
+        assert!(engine::search_page("rolling native removal", 0, 10)
+            .unwrap()
+            .hashes
+            .is_empty());
+        assert!(!restore(first).unwrap());
+        assert!(restore(last).unwrap());
+        assert_eq!(
+            engine::search_page("rolling native removal", 0, 10)
+                .unwrap()
+                .hashes,
+            vec!["fifth"]
+        );
+        assert_eq!(
+            conn.query_row("SELECT id FROM clipboard", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            15
+        );
+        engine::shutdown_runtime_for_tests();
         crate::config::save(crate::config::Config::default());
         *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }

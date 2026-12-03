@@ -101,6 +101,7 @@ struct NativeLibraries {
 static NATIVE_LIBRARIES: OnceLock<Result<NativeLibraries, String>> = OnceLock::new();
 static NATIVE_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 static APP: OnceLock<AppHandle> = OnceLock::new();
+const WINUI_HISTORY_REMOVAL: &str = "winui-history-removal";
 static ACTION_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -482,11 +483,15 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         return Err(error);
     }
     let _ = APP.set(app.clone());
-    for event in ["listen_new_clipboard", "clipboard-resources-updated"] {
-        // Resource notifications may explicitly target the clipboard WebView,
-        // which does not exist in this backend.
-        app.listen_any(event, move |_| refresh());
-    }
+    app.listen_any("listen_new_clipboard", |event| {
+        // The native panel reconciles its own removals after draining the FIFO.
+        if serde_json::from_str::<&str>(event.payload()).ok() != Some(WINUI_HISTORY_REMOVAL) {
+            refresh();
+        }
+    });
+    // Resource notifications may explicitly target the clipboard WebView,
+    // which does not exist in this backend.
+    app.listen_any("clipboard-resources-updated", |_| refresh());
     app.listen_any("clipboard-item-edited", move |event| {
         if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
             send_response(0, "clipboardItemEdited", Ok(payload));
@@ -1240,7 +1245,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         }
         if history_changed {
             crate::paste_queue::emit_state(&app);
-            let _ = app.emit("listen_new_clipboard", ());
+            let _ = app.emit("listen_new_clipboard", WINUI_HISTORY_REMOVAL);
         }
     });
 }

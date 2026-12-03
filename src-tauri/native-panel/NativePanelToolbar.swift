@@ -587,11 +587,12 @@ struct PanelToolbarView: View {
     let left = pad + searchWidth + 15 * s
     let tabsWidth = max(50 * s, developerX - developerWidth / 2 - left - 10 * s)
     let viewportWidth = min(filterContentWidth ?? .greatestFiniteMagnitude, max(6 * s, tabsWidth - 44 * s))
+    let searchOpacity = min(1, max(0, Double(progress)))
     return ZStack(alignment: .topLeading) {
       if progress < 0.99 {
         icon("magnifyingglass", state.local("Search (⌘F)", "搜索 (⌘F)")) { onSearch?() }
           .disabled(state.navigationLocked)
-          .opacity(max(0, 1 - max(0, progress) * 2))
+          .opacity(max(0, 1 - searchOpacity * 2))
           .allowsHitTesting(!state.searchOpen && progress <= 0.01)
           .accessibilityHidden(state.searchOpen || progress > 0.01)
           .position(x: pad + button / 2, y: size.height / 2)
@@ -606,7 +607,7 @@ struct PanelToolbarView: View {
           #endif
         }
         .frame(width: searchWidth, height: 30 * s)
-        .opacity(min(1, max(0, progress)))
+        .opacity(searchOpacity)
         .allowsHitTesting(state.searchOpen && !state.navigationLocked)
         .accessibilityHidden(!state.searchOpen)
         .position(x: pad + searchWidth / 2, y: size.height / 2)

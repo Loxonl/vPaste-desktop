@@ -946,8 +946,10 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             Ok(Value::Null)
         }
         "delete" => {
-            blocking(move || history::mutate_removal(|| clipboard::native_removal::remove(&hash)))
-                .await?;
+            blocking(move || {
+                history::mutate_removal(|| clipboard::native_removal::remove(&hash, None))
+            })
+            .await?;
             crate::paste_queue::emit_state(app);
             let _ = app.emit("listen_new_clipboard", ());
             Ok(Value::Null)

@@ -528,6 +528,7 @@ pub fn setup(app: &tauri::AppHandle) -> Result<(), String> {
                         position: tauri::PhysicalPosition::new(320.0, 240.0).into(),
                         size: tauri::PhysicalSize::new(16.0, 16.0).into(),
                     },
+                    tauri::PhysicalPosition::new(328.0, 248.0),
                 )
                 .await;
                 log::info!(

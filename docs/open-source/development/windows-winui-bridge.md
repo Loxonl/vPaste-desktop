@@ -15,7 +15,7 @@ fails. Ordinary Windows `npm run dev:debug` still defaults to WebView unless
 ## Initialization and messages
 
 Rust loads the adjacent DLL and checks `vpaste_winui_protocol_version` before
-initialization. Version 8 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
+initialization. Version 12 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
 A missing or incompatible version is a startup error with a rebuild instruction;
 an old DLL must not silently run against a new Rust host.
 
@@ -36,11 +36,19 @@ presentation. Windows-only helpers must not be moved into shared business code
 merely to reuse UI types. Keep the existing request IDs, query/reader generations
 and queue revisions authoritative over late responses.
 
+History Delete includes the visible record's `hash` and `recordId`. WinUI accepts
+additional input while a deletion is in flight and submits one mutation at a
+time. Rust verifies both identifiers in the delete transaction. The toolbar
+Undo takes the token from the latest successful deletion.
+
 The WinUI tray popup is independent of the dock HWND. Rust projects the same
 capture, update and preference state as the legacy menu using
 `nativeTrayShow`/`nativeTrayState`; `nativeTrayAction` returns to the existing
 commands. No tray WebView is prewarmed in this renderer. The popup is created
 on first use, and its outside-click timer runs only while visible.
+The show message carries the anchor, work area and monitor bounds in physical
+pixels. The popup uses a 2-DIP gap at the icon edge. Clicks outside the reported
+icon rectangle use the click coordinates to cover the overflow tray.
 The tray click enters the first row with pointer focus, not a remembered
 keyboard cue. Subsequent Tab and arrow navigation keep system focus visuals.
 

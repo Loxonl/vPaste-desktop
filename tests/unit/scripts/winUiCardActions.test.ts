@@ -108,18 +108,26 @@ describe("WinUI card action wiring", () => {
     it("deletes directly from the menu or an initial Delete keydown and still confirms tab deletion", () => {
         const panel = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
         const menu = panel.slice(panel.indexOf("const auto deleteItem = MakeCardShortcut"), panel.indexOf("shortcuts.Children().Append(deleteItem);"));
-        const keyboard = panel.slice(panel.indexOf("bool HandleMainKey("), panel.indexOf("const auto result = ResolveMainKey"));
+        const keyboard = panel.slice(panel.indexOf("bool HandleMainKey("), panel.indexOf("auto result = ResolveMainKey"));
         const deletion = panel.slice(panel.indexOf("void DeleteCard(std::wstring const &hash) {"), panel.indexOf("void EditSelectedItem()"));
         const tabDeletion = panel.slice(panel.indexOf("winrt::fire_and_forget ConfirmDeleteTab(std::wstring id) {"),
             panel.indexOf("bool HistoryRemovalAllowed()"));
         expect(menu).toContain('CardArtwork::Delete, L"Delete"');
         expect(menu).toContain("if (FindCard(target)) DeleteCard(rowHash)");
-        expect(keyboard).toContain("if (!input.repeated) DeleteCard(g_selectedHash)");
+        expect(keyboard).toContain("if (!input.repeated) DeleteSelectedHistoryCard()");
         expect(keyboard).toContain("!input.blocked && !input.composing");
         expect(keyboard).toContain("!g_queueSelectionMode && input.area == InputArea::History");
-        expect(deletion).toContain('SendRequest(L"delete", hash)');
+        expect(deletion).toContain("QueueHistoryRemoval(hash)");
         expect(deletion).not.toContain("MakeConfirmationDialog");
         expect(tabDeletion).toMatch(/co_await dialog.ShowAsync\(\)[\s\S]*ContentDialogResult::Primary/);
+    });
+    it("accepts additional history deletion gestures during a delete and uses a non-interactive notice", () => {
+        const panel = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
+        const eligibility = panel.slice(panel.indexOf("bool HistoryRemovalAllowed() {"),
+            panel.indexOf("void UpdateHistoryRemovalUndo()"));
+        expect(eligibility).not.toContain("!g_historyRemovalRequest");
+        expect(panel).toContain("g_panel.historyRemovalNotice.IsHitTestVisible(false)");
+        expect(panel).toContain('SendEditorRequest(L"delete", payload)');
     });
     it("builds the native menu/picker and preserves native auxiliary actions and rich editing", () => {
         const project = readFileSync(`${native}WinUiPanel.vcxproj`, "utf8");

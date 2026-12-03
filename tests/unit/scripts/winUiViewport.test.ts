@@ -24,4 +24,13 @@ describe("WinUI history viewport wiring", () => {
         for (const forbidden of ["SendInput", "SetWindowsHookEx", "SetCursor", "RegisterHotKey", "Transform("])
             expect(policy).not.toContain(forbidden);
     });
+    it("does not give hover selection the scroll privileges of explicit input", () => {
+        const host = readFileSync(`${directory}WinUiPanel.cpp`, "utf8");
+        const hover = host.slice(host.indexOf("void SelectHoveredHistoryCard("), host.indexOf("bool IsEditableTextItem("));
+        expect(hover).toContain("BringIntoViewOnFocusChange(false)");
+        expect(hover).toMatch(/if \(fullyVisible\) \{[\s\S]*SelectedIndex\(index\);/);
+        expect(hover).toContain("UpdateSingleHistorySelection(index)");
+        expect(hover).not.toContain("HistoryViewportInput()");
+        expect(host).toContain("BringIntoViewOnFocusChange(true)");
+    });
 });

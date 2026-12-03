@@ -99,7 +99,7 @@ describe("WinUI native drag contract", () => {
         expect(hideForDragBody).not.toContain("cardDrag->Cancel()");
         expect(hideForDragBody).not.toContain("xamlSource.Content(nullptr)");
 
-        // 隐藏期内窗口消息守卫与 Rust 侧重入保护，且不升级 BridgeVersion
+        // 隐藏期间窗口消息与 Rust 侧都保留重入保护。
         const wndProc = panel.slice(panel.indexOf("LRESULT CALLBACK WindowProc("), panel.indexOf("case kSetLanguage:"));
         for (const msg of ["case kShowWindow:", "case kHideWindow:", "case kHideForQueuePaste:", "case kToggleWindow:", "case kFocusHistory:"]) {
             const pos = wndProc.indexOf(msg);
@@ -107,6 +107,5 @@ describe("WinUI native drag contract", () => {
             expect(wndProc.slice(pos, pos + 160), msg).toContain("if (g_hiddenForCardDrag) return S_OK;");
         }
         has(rustPanel, "should_ignore_visibility_command_during_hidden_drag");
-        has(source("src-tauri/native-demo/windows/winui/WinUiBridge.h"), "BridgeVersion = 11;");
     });
 });

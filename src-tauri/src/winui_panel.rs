@@ -1190,7 +1190,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 actions::dispatch(app.clone(), op.clone(), request.hash, request.argument).await
             }
             "favorite" => update_favorite(app.clone(), request.hash, request.favorite).await,
-            "delete" => delete_history_item(request.hash).await,
+            "delete" => delete_history_item(request.hash, request.record_id).await,
             "undoDelete" => undo_history_removal(request.removal_undo).await,
             "edit" => editor::open(app.clone(), request.hash).await,
             "nativeEditorSave" => editor::save(app.clone(), payload).await,
@@ -1493,10 +1493,16 @@ fn set_history_removal_state(payload: &mut serde_json::Value) {
     payload["removedHash"] = json!(pending.map(|entry| entry.1));
 }
 
-async fn delete_history_item(hash: String) -> Result<serde_json::Value, String> {
+async fn delete_history_item(
+    hash: String,
+    record_id: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let record_id = record_id
+        .filter(|&id| id > 0)
+        .ok_or("Invalid history record ID")?;
     tauri::async_runtime::spawn_blocking(move || {
         // The shared mutation holds storage and snapshot guards for its transaction.
-        let token = crate::clipboard::native_removal::remove(&hash)?;
+        let token = crate::clipboard::native_removal::remove(&hash, Some(record_id))?;
         Ok(json!({ "removalUndo": token, "removedHash": hash }))
     })
     .await

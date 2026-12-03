@@ -36,40 +36,76 @@ using winrt::Windows::Data::Json::JsonObject;
 constexpr wchar_t TrayClass[] = L"VPasteWinUiTrayWindow";
 constexpr UINT_PTR OutsideClickTimer = 1;
 constexpr UINT OutsideClickIntervalMs = 30;
-// TrayMenu.module.css is the reference. DWM now owns the shadow; still
-// reserve its old 8-DIP fit/placement margin around the visible surface.
-constexpr double ContentWidth = 200, Inset = 5, Spacing = 2, StatusHeight = 36, RowHeight = 34, Gutter = 8;
+constexpr double ContentWidth = 200, Inset = 5, Spacing = 2, StatusHeight = 36, RowHeight = 34;
 constexpr double MenuFontSize = 13, StatusFontSize = 12.5, BadgeFontSize = 10;
-constexpr LONG CursorGap = 8;
+constexpr double IconGap = 2;
 constexpr std::array Commands{
     L"pause", L"update", L"showMain", L"settings", L"quit",
 };
 constexpr std::size_t Status = 0, UpdateRow = 1, Main = 2, Settings = 3, Quit = 4;
 
-double ContentHeight(bool update) {
+constexpr double ContentHeight(bool update) {
     return Inset * 2 + StatusHeight + (RowHeight + Spacing) * (update ? 4 : 3);
 }
 
 struct Placement {
-    POINT anchor;
+    RECT anchor;
     RECT work;
+    RECT monitor;
     double dpiScale;
-    bool cursor;
 
-    RECT ClientRect(double textScale, bool update) const {
+    constexpr RECT ClientRect(double textScale, bool update) const {
         const auto scale = dpiScale * textScale;
-        const auto pixels = [scale](double dips) { return static_cast<LONG>(std::lround(dips * scale)); };
-        const auto gutter = pixels(Gutter);
-        const auto width = pixels(ContentWidth + Gutter * 2);
-        const auto height = pixels(ContentHeight(update) + Gutter * 2);
-        const auto x = cursor ? anchor.x + CursorGap : anchor.x - width / 2;
-        const auto y = cursor ? anchor.y - height - CursorGap : anchor.y;
-        const auto box = ClampToWorkArea({x, y, x + width, y + height}, work);
-        const auto marginX = std::min(gutter, (box.right - box.left - 1) / 2);
-        const auto marginY = std::min(gutter, (box.bottom - box.top - 1) / 2);
-        return {box.left + marginX, box.top + marginY, box.right - marginX, box.bottom - marginY};
+        const auto pixels = [scale](double dips) { return static_cast<LONG>(dips * scale + 0.5); };
+        const auto width = pixels(ContentWidth);
+        const auto height = pixels(ContentHeight(update));
+        const auto gap = static_cast<LONG>(IconGap * dpiScale + 0.5);
+        const auto centerX = anchor.left + (anchor.right - anchor.left) / 2;
+        const auto centerY = anchor.top + (anchor.bottom - anchor.top) / 2;
+        auto x = centerX - width / 2;
+        auto y = anchor.top - gap - height;
+        if (centerY >= work.top && centerY < work.bottom && centerX < work.left) {
+            x = anchor.right + gap;
+            y = anchor.bottom - height;
+        } else if (centerY >= work.top && centerY < work.bottom && centerX >= work.right) {
+            x = anchor.left - gap - width;
+            y = anchor.bottom - height;
+        } else {
+            const auto below = anchor.bottom + gap;
+            if ((centerY < work.top || y < monitor.top) && below + height <= monitor.bottom) y = below;
+        }
+        // 工作区用于判定任务栏方向。裁切以屏幕为界，厚任务栏上的图标也能贴边。
+        return ClampToWorkArea({x, y, x + width, y + height}, monitor);
     }
 };
+
+#ifdef _DEBUG
+constexpr bool TrayPlacementGeometry() {
+    constexpr RECT screen{-1920, -180, 0, 900};
+    for (const double scale : {1.0, 1.25, 1.5, 2.0}) {
+        const auto gap = static_cast<LONG>(2 * scale + 0.5);
+        for (const LONG thickness : {32L, 100L, 144L}) {
+            const auto bottom = Placement{{-26, 872, -2, 896}, {-1920, -180, 0, 900 - thickness}, screen, scale}.ClientRect(1, true);
+            if (bottom.right != 0 || bottom.bottom != 872 - gap || bottom.top < screen.top ||
+                bottom.right - bottom.left != static_cast<LONG>(200 * scale + 0.5) ||
+                bottom.bottom - bottom.top != static_cast<LONG>(190 * scale + 0.5)) return false;
+            const auto top = Placement{{-500, -175, -476, -151}, {-1920, -180 + thickness, 0, 900}, screen, scale}.ClientRect(1, false);
+            if (top.top != -151 + gap || top.left + (top.right - top.left) / 2 != -488) return false;
+            const auto left = Placement{{-1919, 416, -1895, 440}, {-1920 + thickness, -180, 0, 900}, screen, scale}.ClientRect(1, false);
+            if (left.left != -1895 + gap || left.bottom != 440) return false;
+            const auto right = Placement{{-26, 416, -2, 440}, {-1920, -180, -thickness, 900}, screen, scale}.ClientRect(1, false);
+            if (right.right != -26 - gap || right.bottom != 440) return false;
+        }
+        const auto overflow = Placement{{-64, 730, -64, 730}, {-1920, -180, 0, 852}, screen, scale}.ClientRect(1.25, false);
+        if (overflow.right != 0 || overflow.bottom != 730 - gap ||
+            overflow.bottom - overflow.top != static_cast<LONG>(154 * scale * 1.25 + 0.5)) return false;
+        const auto edge = Placement{{-1916, -176, -1916, -176}, screen, screen, scale}.ClientRect(1, false);
+        if (edge.left != screen.left || edge.top != -176 + gap) return false;
+    }
+    return true;
+}
+static_assert(TrayPlacementGeometry());
+#endif
 
 SolidColorBrush Brush(std::uint32_t rgb) {
     return SolidColorBrush{winrt::Windows::UI::Color{255, static_cast<std::uint8_t>(rgb >> 16),
@@ -384,12 +420,13 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     void Show(JsonObject const &data) {
         const auto started = GetTickCount64();
         const bool cold = !window;
-        const auto anchor = data.GetNamedObject(L"anchor"), work = data.GetNamedObject(L"workArea");
-        placement = {{static_cast<LONG>(anchor.GetNamedNumber(L"x")), static_cast<LONG>(anchor.GetNamedNumber(L"y"))},
-            {static_cast<LONG>(work.GetNamedNumber(L"left")), static_cast<LONG>(work.GetNamedNumber(L"top")),
-                static_cast<LONG>(work.GetNamedNumber(L"right")), static_cast<LONG>(work.GetNamedNumber(L"bottom"))},
-            data.GetNamedNumber(L"dpiScale"), anchor.GetNamedBoolean(L"cursor")};
-        winrt::check_hresult(placement.work.right > placement.work.left && placement.work.bottom > placement.work.top &&
+        const auto readRect = [&data](const wchar_t *key) {
+            const auto array = data.GetNamedArray(key);
+            return RECT{static_cast<LONG>(array.GetNumberAt(0)), static_cast<LONG>(array.GetNumberAt(1)),
+                static_cast<LONG>(array.GetNumberAt(2)), static_cast<LONG>(array.GetNumberAt(3))};
+        };
+        placement = {readRect(L"anchor"), readRect(L"workArea"), readRect(L"monitorArea"), data.GetNamedNumber(L"dpiScale")};
+        winrt::check_hresult(placement.monitor.right > placement.monitor.left && placement.monitor.bottom > placement.monitor.top &&
             placement.dpiScale > 0 && data.GetNamedNumber(L"textScale") > 0 ? S_OK : E_INVALIDARG);
         if (cold) Build();
         // Older navigation completions must not close a newer popup.
@@ -424,7 +461,8 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
     popup.root.UpdateLayout();
     RECT bounds{};
     require(popup.Visible() && GetWindowRect(popup.window, &bounds) && !GetWindow(popup.window, GW_OWNER) &&
-        bounds.right - bounds.left == 200 && bounds.bottom - bounds.top == 154);
+        bounds.right - bounds.left == 200 && bounds.bottom - bounds.top == 154 &&
+        bounds.left == 290 && bounds.bottom == 358);
     stage = 27803;
     const auto rowFits = [&popup](std::size_t i, double height, double lastEdge) {
         const auto &button = popup.buttons[i];
@@ -452,14 +490,6 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
     require(popup.Visible() && GetWindowRect(popup.window, &withUpdate) && withUpdate.bottom - withUpdate.top == 190 &&
         rowFits(UpdateRow, 34, 77) && rowFits(Quit, 34, 185) &&
         winrt::unbox_value<winrt::hstring>(popup.buttons[UpdateRow].Content()) == L"Update and restart");
-    stage = 27806;
-    for (const auto scale : {1.0, 1.25, 1.5}) {
-        const Placement edge{{-4, 1020}, {-1920, 0, 0, 1020}, scale, true};
-        const auto rect = edge.ClientRect(1, true);
-        require(rect.left >= edge.work.left && rect.right < edge.work.right && rect.top >= edge.work.top &&
-            rect.bottom < edge.work.bottom && std::abs((rect.right - rect.left) - 200 * scale) <= 1 &&
-            std::abs((rect.bottom - rect.top) - 190 * scale) <= 1);
-    }
     stage = 27807;
     popup.ObservePress(false, {});
     popup.ObservePress(true, {withUpdate.left + 1, withUpdate.top + 1});

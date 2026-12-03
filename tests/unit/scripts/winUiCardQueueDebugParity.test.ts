@@ -71,12 +71,12 @@ describe("card, queue and developer reference parity", () => {
     });
     it("routes single-card deletion and undo while retaining tab deletion confirmation", () => {
         const panel = native("WinUiPanel.cpp");
-        expect(panel).toContain('SendRequest(L"delete", hash)');
+        expect(panel).toContain('SendEditorRequest(L"delete", payload)');
         expect(panel).toContain('SendEditorRequest(L"undoDelete", payload)');
         expect(panel).toContain("g_panel.commands.Children().Append(g_panel.undoDelete)");
         expect(panel).toContain("ConfirmDeleteTab(");
         expect(panel).not.toContain("Delete this history record?");
-        expect(rust("winui_panel.rs")).toContain("native_removal::remove(&hash)");
+        expect(rust("winui_panel.rs")).toContain("native_removal::remove(&hash, Some(record_id))");
         expect(rust("winui_panel.rs")).toContain("native_removal::restore(token)");
     });
     it("keeps queue removal undo distinct from the paste consumption undo", () => {

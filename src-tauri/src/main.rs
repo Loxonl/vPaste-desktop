@@ -14527,16 +14527,20 @@ fn toggle_clipboard_history_paused(app: tauri::AppHandle) -> Result<bool, String
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn show_vpaste_tray_menu(app: &tauri::AppHandle, rect: tauri::Rect) {
+async fn show_vpaste_tray_menu(
+    app: &tauri::AppHandle,
+    rect: tauri::Rect,
+    _click: tauri::PhysicalPosition<f64>,
+) {
     let started = Instant::now();
-    let cursor = cursor_physical_position();
     #[cfg(all(target_os = "windows", feature = "winui"))]
     if main_panel_mode::winui() {
-        if let Err(err) = winui_panel::tray::open(app, rect, cursor).await {
+        if let Err(err) = winui_panel::tray::open(app, rect, _click.cast()).await {
             error!("Failed to show the WinUI tray menu: {err}");
         }
         return;
     }
+    let cursor = cursor_physical_position();
     match auxiliary_windows::ensure(app, auxiliary_windows::WindowKind::TrayMenu).await {
         Err(err) => error!("Failed to open tray menu: {err}"),
         Ok(window) => {
@@ -14634,6 +14638,7 @@ fn install_vpaste_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let tray_builder = tray_builder.on_tray_icon_event(|tray, event| {
         if let TrayIconEvent::Click {
             rect,
+            position,
             button,
             button_state,
             ..
@@ -14644,7 +14649,7 @@ fn install_vpaste_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             {
                 let app = tray.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    show_vpaste_tray_menu(&app, rect).await;
+                    show_vpaste_tray_menu(&app, rect, position).await;
                 });
             }
         }

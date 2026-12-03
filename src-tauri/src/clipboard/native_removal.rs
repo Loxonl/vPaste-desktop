@@ -68,7 +68,7 @@ fn write_row(
     Ok(())
 }
 
-pub(crate) fn remove(hash: &str) -> Result<u64, String> {
+pub(crate) fn remove(hash: &str, expected_id: Option<i64>) -> Result<u64, String> {
     let _cleanup = crate::auto_cleanup::pause();
     let _storage = crate::image_ocr::storage_guard();
     let store = history_storage_dir();
@@ -78,10 +78,6 @@ pub(crate) fn remove(hash: &str) -> Result<u64, String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| err.to_string())?;
     let (row, id, tags, ocr, files) = (|| -> rusqlite::Result<_> {
-        let mut row =
-            read_row(&tx, "clipboard", ITEM_COLUMNS, hash)?.ok_or(Error::QueryReturnedNoRows)?;
-        // Pending index work must reflect the restored data, even after a restart.
-        row[6] = Value::Integer(0);
         let (id, item_type, content, source): (
             i64,
             Option<String>,
@@ -92,6 +88,14 @@ pub(crate) fn remove(hash: &str) -> Result<u64, String> {
             [hash],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
+        // 排队时记录的 ID 可能已被同一 hash 的新记录替代。
+        if expected_id.is_some_and(|expected| id != expected) {
+            return Err(Error::QueryReturnedNoRows);
+        }
+        let mut row =
+            read_row(&tx, "clipboard", ITEM_COLUMNS, hash)?.ok_or(Error::QueryReturnedNoRows)?;
+        // 恢复记录后，即使重启也要重新开始尚未完成的索引工作。
+        row[6] = Value::Integer(0);
         let files = internal_paths_for_cleanup(
             item_type.as_deref().unwrap_or(""),
             hash,
@@ -230,7 +234,9 @@ mod tests {
               VALUES('sample', 47, 'done', 'visible text', 1, 1);",
         )
         .unwrap();
-        let id = remove("sample").unwrap();
+        assert!(remove("sample", Some(46)).is_err());
+        assert_eq!(count_by_hash(&"sample".to_string()), 1);
+        let id = remove("sample", Some(47)).unwrap();
         assert_eq!(count_by_hash(&"sample".to_string()), 0);
         assert!(asset.is_file());
         conn.execute(
@@ -247,7 +253,7 @@ mod tests {
         .unwrap();
         assert_eq!(cleanup_older_than(1).unwrap().items, 1);
         assert!(asset.is_file());
-        assert!(remove("missing").is_err());
+        assert!(remove("missing", None).is_err());
         conn.execute_batch(
             "CREATE TRIGGER test_reject_restore BEFORE INSERT ON clipboard
             BEGIN SELECT RAISE(ABORT, 'synthetic database failure'); END;",
@@ -270,8 +276,10 @@ mod tests {
         );
         assert_eq!(fs::read(&asset).unwrap(), b"synthetic attachment");
 
-        let id = remove("sample").unwrap();
+        let id = remove("sample", None).unwrap();
         conn.execute("INSERT INTO clipboard(hash, time, content, item_type) VALUES ('sample', 100, 'new', 'Text')", []).unwrap();
+        assert!(remove("sample", Some(47)).is_err());
+        assert_eq!(pending(), Some((id, "sample".into())));
         assert!(restore(id).is_err());
         assert_eq!(count_by_hash(&"sample".to_string()), 1);
         discard();

@@ -119,6 +119,7 @@ winrt::Windows::Foundation::IAsyncAction NextNativeFrame() {
 #include <thread>
 #include <utility>
 #include <vector>
+#include <deque>
 
 namespace {
 
@@ -302,6 +303,7 @@ struct Panel {
     winrt::Microsoft::UI::Xaml::Controls::InfoBar feedback{nullptr}, staleHistory{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button queueAdd{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button undoDelete{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Border historyRemovalNotice{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button queueOpen{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button settings{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button more{nullptr};
@@ -434,6 +436,7 @@ std::wstring g_queueReturnHash;
 struct CardTarget {
     std::wstring hash;
     std::uint64_t recordId;
+    bool operator==(const CardTarget &) const = default;
 };
 HistoryRowVisual *FindCard(const std::wstring &hash);
 std::uint64_t g_textEditorOpenRequest = 0;
@@ -468,6 +471,8 @@ PanelLayout g_dockedLayout{0, 0, kWindowWidth, static_cast<int>(kPanelHeight), 1
 std::uint32_t g_themeMode = 0;
 std::uint64_t g_requestId = 0;
 std::uint64_t g_historyRemovalRequest = 0, g_removalUndo = 0, g_removalStateAfter = 0;
+std::deque<CardTarget> g_historyRemovalQueue;
+std::vector<CardTarget> g_committedHistoryRemovals;
 struct HistoryRemovalMotion {
     std::wstring hash;
     vpaste::winui::HistoryQuery query;
@@ -1255,6 +1260,8 @@ void DismissFeedback() {
     if (g_feedbackTimer && g_feedbackTimer.IsRunning()) g_feedbackTimer.Stop();
     vpaste::winui::ResetFeedbackOpacity(g_panel.feedback);
     if (g_panel.feedback) g_panel.feedback.IsOpen(false);
+    if (g_panel.historyRemovalNotice)
+        g_panel.historyRemovalNotice.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
 }
 
 void ShowFeedback(const winrt::hstring &message, winrt::Microsoft::UI::Xaml::Controls::InfoBarSeverity severity) {
@@ -1267,12 +1274,33 @@ void ShowFeedback(const winrt::hstring &message, winrt::Microsoft::UI::Xaml::Con
     g_panel.feedback.IsOpen(true);
     vpaste::winui::FadeFeedback(g_panel.feedback);
     // This is notification dwell time, not an app-authored animation duration.
-    if (severity == InfoBarSeverity::Success && g_feedbackTimer) g_feedbackTimer.Start();
+    if (severity == InfoBarSeverity::Success && g_feedbackTimer) {
+        g_feedbackTimer.Interval(std::chrono::seconds(3));
+        g_feedbackTimer.Start();
+    }
 }
 
 void ShowFeedback(const winrt::hstring &message, bool error = false) {
     using winrt::Microsoft::UI::Xaml::Controls::InfoBarSeverity;
     ShowFeedback(message, error ? InfoBarSeverity::Error : InfoBarSeverity::Success);
+}
+
+void ShowHistoryRemovalNotice(const winrt::hstring &message) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    if (!g_panel.historyRemovalNotice || g_panel.tagManagerViewActive || !PanelVisible()) return;
+    DismissFeedback();
+    const auto label = g_panel.historyRemovalNotice.Child().as<Controls::TextBlock>();
+    label.Text(message);
+    g_panel.historyRemovalNotice.Visibility(Visibility::Visible);
+    using namespace Automation::Peers;
+    if (AutomationPeer::ListenerExists(AutomationEvents::LiveRegionChanged)) {
+        if (const auto peer = FrameworkElementAutomationPeer::CreatePeerForElement(label))
+            peer.RaiseAutomationEvent(AutomationEvents::LiveRegionChanged);
+    }
+    if (g_feedbackTimer) {
+        g_feedbackTimer.Interval(std::chrono::milliseconds(1500));
+        g_feedbackTimer.Start();
+    }
 }
 
 std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {},
@@ -2503,6 +2531,20 @@ void RequestSelectedPreview(const wchar_t *operation, int direction = 0) {
     (void)SendRequest(operation, g_selectedHash, false, 0, {}, {}, direction);
 }
 
+int SelectedHistoryIndex() {
+    const auto selected = std::find(g_hashes.begin(), g_hashes.end(), g_selectedHash);
+    return selected == g_hashes.end() ? -1 : static_cast<int>(std::distance(g_hashes.begin(), selected));
+}
+
+void UpdateSingleHistorySelection(int index) {
+    const auto previous = SelectedHistoryIndex();
+    g_searchSubmitRequestId = 0;
+    g_selectedHash = index >= 0 && static_cast<std::size_t>(index) < g_hashes.size()
+        ? g_hashes[static_cast<std::size_t>(index)] : std::wstring{};
+    const auto direction = previous < 0 ? 0 : (index > previous ? 1 : -1);
+    RequestSelectedPreview(L"previewSelect", direction);
+}
+
 void NavigatePreview(int direction, bool category = false) {
     if (NativeEditorOpen()) return;
     if (!g_panel.history || (g_queueSelectionMode && !category) ||
@@ -2523,7 +2565,8 @@ void NavigatePreview(int direction, bool category = false) {
     }
     if (g_hashes.empty()) return;
     HistoryViewportInput();
-    const auto current = g_panel.history.SelectedIndex();
+    const auto active = SelectedHistoryIndex();
+    const auto current = active >= 0 ? active : g_panel.history.SelectedIndex();
     const auto next = std::clamp(current < 0 ? 0 : current + direction, 0,
                                   static_cast<int>(g_hashes.size()) - 1);
     g_panel.history.SelectedIndex(next);
@@ -2568,7 +2611,7 @@ void SelectBuiltinCategory(std::uint32_t index, bool refresh = true) {
     }
 }
 
-void DeleteCard(std::wstring const &hash);
+void DeleteSelectedHistoryCard();
 void UndoHistoryRemoval();
 
 bool HandleMainKey(vpaste::winui::MainKeyInput input,
@@ -2585,7 +2628,7 @@ bool HandleMainKey(vpaste::winui::MainKeyInput input,
         }
         if (!g_queueSelectionMode && input.area == InputArea::History && input.key == VK_DELETE &&
             !input.control && !input.shift && !input.alt && !input.meta) {
-            if (!input.repeated) DeleteCard(g_selectedHash);
+            if (!input.repeated) DeleteSelectedHistoryCard();
             return true;
         }
     }
@@ -2594,7 +2637,15 @@ bool HandleMainKey(vpaste::winui::MainKeyInput input,
     if (input.key == VK_ESCAPE && !input.control && !input.shift && !input.alt && !input.meta &&
         g_panel.search && g_panel.search.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible)
         input.area = InputArea::Search;
-    const auto result = ResolveMainKey(g_behavior, input);
+    auto result = ResolveMainKey(g_behavior, input);
+    if (!input.blocked && !input.composing && input.area == InputArea::History && !g_queueSelectionMode &&
+        !input.control && !input.shift && !input.alt && !input.meta && (input.key == VK_LEFT || input.key == VK_RIGHT) &&
+        HistoryRowsCurrent()) {
+        const auto active = SelectedHistoryIndex();
+        // 从悬停选中的半露卡片继续导航，原生焦点在主动操作时才跟上。
+        if (active >= 0 && active != g_panel.history.SelectedIndex())
+            result.action = input.key == VK_LEFT ? MainKeyAction::PreviousCard : MainKeyAction::NextCard;
+    }
     switch (result.action) {
     case MainKeyAction::None: return false;
     case MainKeyAction::Ignore: return true;
@@ -2712,6 +2763,31 @@ bool PointerHistoryAllowed() {
         !NativeControlOwnsKeys(winrt::Microsoft::UI::Xaml::Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot()));
 }
 
+void SelectHoveredHistoryCard(std::wstring const &hash, winrt::hstring const &type, bool interactive) {
+    const auto found = std::find(g_hashes.begin(), g_hashes.end(), hash);
+    if (found == g_hashes.end()) return;
+    const auto index = static_cast<int>(std::distance(g_hashes.begin(), found));
+    using namespace winrt::Microsoft::UI::Xaml;
+    const auto &frame = g_panel.rows[static_cast<std::size_t>(index)].frame;
+    const auto scroll = g_panel.historyScroll;
+    const auto x = scroll && frame.IsLoaded() ? frame.TransformToVisual(scroll).TransformPoint({0, 0}).X : -1;
+    const bool fullyVisible = scroll && x >= -0.5 && x + frame.ActualWidth() <= scroll.ViewportWidth() + 0.5;
+    if (g_selectedHash != hash) CancelHoverPreview();
+    if (fullyVisible) {
+        scroll.BringIntoViewOnFocusChange(false);
+        if (g_panel.history.SelectedIndex() != index) g_panel.history.SelectedIndex(index);
+        if (!interactive) g_panel.history.Focus(FocusState::Programmatic);
+    }
+    // 半露卡片只更新应用的选中态。修改 ListView 的选中项会触发其内部滚动。
+    if (g_selectedHash != hash) {
+        UpdateSingleHistorySelection(index);
+        for (std::size_t row = 0; row < g_panel.rows.size(); ++row) UpdateCardOutline(row);
+        UpdateCardPreviewMotion();
+    }
+    if (interactive) g_panel.hoverPreview->Leave();
+    else g_panel.hoverPreview->Enter(hash, std::wstring{type});
+}
+
 void HoverHistoryCard(std::wstring const &hash, winrt::hstring const &type,
     winrt::Windows::Foundation::Point point, bool interactive, bool contact) {
     if (contact || !PointerHistoryAllowed()) {
@@ -2720,18 +2796,7 @@ void HoverHistoryCard(std::wstring const &hash, winrt::hstring const &type,
     if (g_hoverPosition && g_hoverHash == hash && g_hoverPosition->X == point.X && g_hoverPosition->Y == point.Y) return;
     g_hoverPosition = point;
     g_hoverHash = hash;
-    const auto found = std::find(g_hashes.begin(), g_hashes.end(), hash);
-    if (found == g_hashes.end()) return;
-    if (g_selectedHash != hash) {
-        CancelHoverPreview();
-        HistoryViewportInput();
-        g_panel.history.SelectedIndex(static_cast<int>(std::distance(g_hashes.begin(), found)));
-    }
-    if (interactive) g_panel.hoverPreview->Leave();
-    else {
-        g_panel.history.Focus(winrt::Microsoft::UI::Xaml::FocusState::Programmatic);
-        g_panel.hoverPreview->Enter(hash, std::wstring{type});
-    }
+    SelectHoveredHistoryCard(hash, type, interactive);
 }
 
 bool IsEditableTextItem(const winrt::hstring &type) {
@@ -2902,7 +2967,7 @@ winrt::fire_and_forget ConfirmDeleteTab(std::wstring id) {
 }
 
 bool HistoryRemovalAllowed() {
-    return PanelVisible() && !g_historyRemovalRequest &&
+    return PanelVisible() &&
         !g_panel.tagManagerViewActive && !g_panel.onboarding && !g_deleteConfirmationOpen &&
         !NativeEditorOpen() && !g_panel.textEditor &&
         !(g_panel.reader && g_panel.reader->HasOcrDraft()) &&
@@ -2914,28 +2979,71 @@ void UpdateHistoryRemovalUndo() {
     using winrt::Microsoft::UI::Xaml::Visibility;
     if (!g_panel.undoDelete) return;
     g_panel.undoDelete.Visibility(g_removalUndo ? Visibility::Visible : Visibility::Collapsed);
-    g_panel.undoDelete.IsEnabled(g_removalUndo && !g_historyRemovalRequest);
+    g_panel.undoDelete.IsEnabled(g_removalUndo && !g_historyRemovalRequest && g_historyRemovalQueue.empty());
 }
 
 void ResetHistoryRemovalUndo() {
     g_historyRemovalRequest = g_removalUndo = 0;
     g_removalStateAfter = g_requestId;
+    g_historyRemovalQueue.clear();
+    g_committedHistoryRemovals.clear();
+    if (g_panel.historyRemovalNotice &&
+        g_panel.historyRemovalNotice.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible) DismissFeedback();
     UpdateHistoryRemovalUndo();
 }
 
-void DeleteCard(std::wstring const &hash) {
-    if (g_queueSelectionMode || !HistoryRemovalAllowed() || !HistoryRowsCurrent() || !FindCard(hash)) return;
-    g_searchSubmitRequestId = 0;
-    (void)SendRequest(L"previewDismiss");
-    g_historyRemovalRequest = SendRequest(L"delete", hash);
-    if (!g_historyRemovalRequest)
+void SendNextHistoryRemoval() {
+    using namespace winrt::Windows::Data::Json;
+    // 按输入顺序提交，保证撤销始终指向最后一笔成功的删除。
+    while (!g_historyRemovalRequest && !g_historyRemovalQueue.empty()) {
+        const auto &target = g_historyRemovalQueue.front();
+        (void)SendRequest(L"previewDismiss");
+        JsonObject payload;
+        payload.Insert(L"hash", JsonValue::CreateStringValue(target.hash));
+        payload.Insert(L"recordId", JsonValue::CreateNumberValue(static_cast<double>(target.recordId)));
+        g_historyRemovalRequest = SendEditorRequest(L"delete", payload);
+        if (g_historyRemovalRequest) break;
+        g_historyRemovalQueue.pop_front();
         ShowFeedback(Text(L"删除失败，请重试", L"Could not delete. Try again."), true);
+    }
     UpdateHistoryRemovalUndo();
+}
+
+bool CanDeleteHistoryCards() {
+    // 允许在本次删除刷新期间继续操作同一批结果。切换筛选和查询失败仍由原有守卫拒绝。
+    return !g_queueSelectionMode && HistoryRemovalAllowed() &&
+        (HistoryRowsCurrent() || (!g_committedHistoryRemovals.empty() && HistoryRowsMatchSearch() &&
+            g_historyView.requestedQuery == g_historyView.visibleQuery && !g_historyView.resetOnShow));
+}
+
+bool QueueHistoryRemoval(std::wstring const &hash) {
+    const auto card = FindCard(hash);
+    if (!card) return false;
+    const CardTarget target{hash, card->recordId};
+    if (std::find(g_historyRemovalQueue.begin(), g_historyRemovalQueue.end(), target) != g_historyRemovalQueue.end() ||
+        std::find(g_committedHistoryRemovals.begin(), g_committedHistoryRemovals.end(), target) != g_committedHistoryRemovals.end())
+        return false;
+    g_searchSubmitRequestId = 0;
+    g_historyRemovalQueue.push_back(target);
+    SendNextHistoryRemoval();
+    return true;
+}
+
+void DeleteCard(std::wstring const &hash) {
+    if (CanDeleteHistoryCards()) (void)QueueHistoryRemoval(hash);
+}
+
+void DeleteSelectedHistoryCard() {
+    if (!CanDeleteHistoryCards()) return;
+    const auto selected = std::find(g_hashes.cbegin(), g_hashes.cend(), g_selectedHash);
+    if (selected == g_hashes.cend()) return;
+    if (!std::any_of(selected, g_hashes.cend(), QueueHistoryRemoval))
+        (void)std::any_of(std::make_reverse_iterator(selected), g_hashes.crend(), QueueHistoryRemoval);
 }
 
 void UndoHistoryRemoval() {
     using namespace winrt::Windows::Data::Json;
-    if (!g_removalUndo || !HistoryRemovalAllowed()) return;
+    if (!g_removalUndo || g_historyRemovalRequest || !g_historyRemovalQueue.empty() || !HistoryRemovalAllowed()) return;
     g_searchSubmitRequestId = 0;
     JsonObject payload;
     payload.Insert(L"removalUndo", JsonValue::CreateNumberValue(static_cast<double>(g_removalUndo)));
@@ -3203,9 +3311,14 @@ void ApplyResponse(const std::string &bytes) {
         if (operation == L"delete" || operation == L"undoDelete") {
             if (!id || id != g_historyRemovalRequest) return;
             g_historyRemovalRequest = 0;
+            std::optional<CardTarget> removed;
+            if (operation == L"delete" && !g_historyRemovalQueue.empty()) {
+                removed = std::move(g_historyRemovalQueue.front());
+                g_historyRemovalQueue.pop_front();
+            }
             if (response.HasKey(L"error")) {
-                UpdateHistoryRemovalUndo();
                 ShowFeedback(response.GetNamedString(L"error"), true);
+                SendNextHistoryRemoval();
                 return;
             }
             const auto data = response.GetNamedObject(L"data");
@@ -3213,20 +3326,23 @@ void ApplyResponse(const std::string &bytes) {
             ReadHistoryRemovalState(data);
             if (operation == L"delete") {
                 const std::wstring hash{data.GetNamedString(L"removedHash", L"")};
-                RetireHistoryQuery();
+                if (removed) g_committedHistoryRemovals.push_back(std::move(*removed));
+                if (g_searchComposing || (g_panel.cardDrag && g_panel.cardDrag->Active())) RetireHistoryQuery();
+                else CancelHistoryRemovalMotion();
                 if (!hash.empty() && g_historyView.visibleQuery == CurrentHistoryQuery())
                     g_historyRemovalMotion = HistoryRemovalMotion{hash, g_historyView.visibleQuery};
                 if (g_queueSelectionMode) {
                     std::erase(g_queueSelectedHashes, hash);
                     UpdateQueueSelectionControls();
                 }
-                ShowFeedback(Text(L"记录已删除", L"Record deleted"));
+                ShowHistoryRemovalNotice(Text(L"记录已删除", L"Record deleted"));
                 RequestHistory();
             } else if (data.GetNamedBoolean(L"restored", false)) {
                 RetireHistoryQuery();
-                ShowFeedback(Text(L"记录已恢复", L"Record restored"));
+                ShowHistoryRemovalNotice(Text(L"记录已恢复", L"Record restored"));
                 RequestHistory();
             }
+            SendNextHistoryRemoval();
             return;
         }
         if (operation == L"nativeTrayShow") {
@@ -3938,6 +4054,7 @@ void ApplyResponse(const std::string &bytes) {
         if (operation == L"query") {
             if (id > g_removalStateAfter && data.HasKey(L"removalUndo")) ReadHistoryRemovalState(data);
             if (DeferHistoryRemovalReply(bytes, items)) return;
+            g_committedHistoryRemovals.clear();
             // The fade completed. Leave the departing frame transparent until it is detached.
             animateReflow = g_historyRemovalMotion && g_historyRemovalMotion->fade;
             g_historyRemovalMotion.reset();
@@ -4420,6 +4537,9 @@ void ApplyResponse(const std::string &bytes) {
                 if (g_suppressDragTap || IsCardAction(args.OriginalSource())) return;
                 if (!g_queueSelectionMode && g_singleClickPaste) {
                     (void)SendRequest(L"paste", rowHash);
+                } else if (const auto current = FindCard(rowHash); current && HistoryRowsCurrent()) {
+                    if (!g_queueSelectionMode) g_panel.history.SelectedIndex(static_cast<int>(current - g_panel.rows.data()));
+                    g_panel.history.ScrollIntoView(current->frame);
                 }
             });
             surface.DoubleTapped([rowHash](auto const &, auto const &args) {
@@ -5927,7 +6047,10 @@ HRESULT CreatePanel() noexcept {
         // A complete query is committed in one UI turn. Default ListView
         // entrance/reposition transitions replay on every recreated card.
         g_panel.history.ItemContainerTransitions(Media::Animation::TransitionCollection{});
-        g_panel.history.PointerPressed([](auto const &, auto const &) { HistoryViewportInput(); });
+        g_panel.history.AddHandler(UIElement::PointerPressedEvent(), winrt::box_value(
+            winrt::Microsoft::UI::Xaml::Input::PointerEventHandler{[](auto const &, auto const &) {
+                HistoryViewportInput();
+            }}), true);
         g_panel.history.BringIntoViewRequested([](auto const &, auto const &args) {
             if (g_historyView.restore || g_updatingHistorySelection) args.Handled(true);
         });
@@ -6085,15 +6208,7 @@ HRESULT CreatePanel() noexcept {
                         Text(L"条已选择", L"selected"));
                 }
             } else {
-                const auto previous = std::find(g_hashes.begin(), g_hashes.end(), g_selectedHash);
-                const auto selectedIndex = g_panel.history.SelectedIndex();
-                g_selectedHash = selectedIndex >= 0 &&
-                                     static_cast<std::size_t>(selectedIndex) < g_hashes.size()
-                    ? g_hashes[static_cast<std::size_t>(selectedIndex)]
-                    : std::wstring{};
-                const auto direction = previous == g_hashes.end() ? 0 :
-                    selectedIndex > std::distance(g_hashes.begin(), previous) ? 1 : -1;
-                RequestSelectedPreview(L"previewSelect", direction);
+                UpdateSingleHistorySelection(g_panel.history.SelectedIndex());
             }
             UpdateQueueSelectionControls();
             // Selection owns outlines only, not the cards' content or theme.
@@ -6152,6 +6267,21 @@ HRESULT CreatePanel() noexcept {
         g_panel.feedback.Margin(Thickness{24, 8, 24, 0});
         Grid::SetRow(g_panel.feedback, 1);
         root.Children().Append(g_panel.feedback);
+
+        g_panel.historyRemovalNotice = Border();
+        vpaste::winui::ApplyStyle(g_panel.historyRemovalNotice, L"VPaste.Surface");
+        g_panel.historyRemovalNotice.CornerRadius(vpaste::winui::UniformRadius(6));
+        g_panel.historyRemovalNotice.Padding(Thickness{8, 3, 8, 3});
+        g_panel.historyRemovalNotice.Margin(Thickness{0, 8, 0, 0});
+        g_panel.historyRemovalNotice.HorizontalAlignment(HorizontalAlignment::Center);
+        g_panel.historyRemovalNotice.VerticalAlignment(VerticalAlignment::Top);
+        g_panel.historyRemovalNotice.IsHitTestVisible(false);
+        g_panel.historyRemovalNotice.Visibility(Visibility::Collapsed);
+        const auto removalLabel = MakeText(L"", 12);
+        Automation::AutomationProperties::SetLiveSetting(removalLabel, Automation::Peers::AutomationLiveSetting::Polite);
+        g_panel.historyRemovalNotice.Child(removalLabel);
+        Grid::SetRow(g_panel.historyRemovalNotice, 1);
+        root.Children().Append(g_panel.historyRemovalNotice);
 
         g_panel.queueAdd = Button();
         g_panel.queueAdd.Content(winrt::box_value(Text(L"加入队列", L"Add to queue")));
@@ -6477,6 +6607,8 @@ void RunUiThread() noexcept {
     CancelHistoryRemovalMotion();
     g_historyRemovalTimer = nullptr;
     g_historyRemovalRequest = g_removalUndo = g_removalStateAfter = 0;
+    g_historyRemovalQueue.clear();
+    g_committedHistoryRemovals.clear();
     g_panel.imageExport.reset();
     g_panel.reader.reset();
     g_panel.textEditor.reset();
@@ -6498,6 +6630,7 @@ void RunUiThread() noexcept {
         g_searchTimer = nullptr;
     }
     DismissFeedback();
+    g_panel.historyRemovalNotice = nullptr;
     g_feedbackTimer = nullptr;
     HideLoadingIndicator();
     g_loadingTimer = nullptr;
@@ -6997,6 +7130,81 @@ void ExpandCardMenuBranch(winrt::Microsoft::UI::Xaml::Controls::Control const &c
     Peers::FrameworkElementAutomationPeer::CreatePeerForElement(command)
         .GetPattern(Peers::PatternInterface::ExpandCollapse)
         .as<Provider::IExpandCollapseProvider>().Expand();
+}
+
+winrt::Windows::Foundation::IAsyncAction CheckNameEmojiPalette(
+    std::vector<std::string> const &requests, std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    stage = 44;
+    using namespace vpaste::winui;
+    winrt::check_hresult(NameEmojiOptions().size() == 112 &&
+        SelectedNameEmoji(L"1️⃣   Work") == L"1️⃣" &&
+        ApplyNameEmoji(L"🖼️   Work", L"📌") == L"📌 Work" &&
+        ApplyNameEmoji(L"🖼️\u3000\uFEFF Work", L"📌") == L"📌 Work" &&
+        ApplyNameEmoji(L"👩‍💻 Notes", L"📌") == L"📌 👩‍💻 Notes" ? S_OK : E_FAIL);
+    SetTagManagerActive(true);
+    TextBox input; input.MaxLength(20); input.Text(L"1️⃣ Work");
+    auto trigger = NameEmojiButton(input, false);
+    auto popup = trigger.Flyout().as<Flyout>();
+    auto content = popup.Content().as<Grid>();
+    stage = 4401;
+    winrt::check_hresult(content.Children().Size() == 2 && content.RowDefinitions().Size() == 2 ? S_OK : E_FAIL);
+    auto options = content.Children().GetAt(0).as<GridView>();
+    winrt::check_hresult(options.ItemContainerTransitions().Size() == 0 && Grid::GetRow(options) == 0 ? S_OK : E_FAIL);
+    SetNameEmojiLanguage(trigger, true);
+    winrt::check_hresult(Automation::AutomationProperties::GetName(options) == L"Name emoji" ? S_OK : E_FAIL);
+    SetNameEmojiLanguage(trigger, false);
+    // 在隔离 XAML 岛里调用真实表情控件，并通过编辑文本移除表情。
+    popup.Content(nullptr);
+    StackPanel fixture; fixture.Spacing(8);
+    fixture.Children().Append(input); fixture.Children().Append(trigger); fixture.Children().Append(content);
+    g_panel.xamlSource.Content(fixture); ResizeIsland();
+    stage = 4402;
+    co_await AwaitNativeLoaded(input);
+    co_await AwaitNativeLoaded(options);
+    co_await NextNativeFrame();
+    winrt::check_hresult(input.IsLoaded() && options.Items().Size() == 112 &&
+        popup.Placement() == Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft &&
+        !popup.ShouldConstrainToRootBounds() ? S_OK : E_FAIL);
+    stage = 4403;
+    const auto density = options.ItemsPanelRoot().as<ItemsWrapGrid>();
+    std::fprintf(stderr, "WinUI emoji layout: width=%.1f cell=%.1fx%.1f gap=%.1f errorShown=%d\n",
+        content.Width(), density.ItemWidth(), density.ItemHeight(), content.RowSpacing(),
+        content.Children().GetAt(1).as<TextBlock>().Visibility() == Visibility::Visible);
+    winrt::check_hresult(content.Width() == 224 && density.ItemWidth() == 28 && density.ItemHeight() == 28 &&
+        content.RowSpacing() == 0 && content.Children().GetAt(1).as<TextBlock>().Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+    std::fprintf(stderr, "WinUI emoji palette: items=%u firstVisible=%d entranceTransitions=%u\n",
+        options.Items().Size(), options.ContainerFromIndex(0) != nullptr, options.ItemContainerTransitions().Size());
+    stage = 4404;
+    const auto requestCount = requests.size();
+    const auto option = options.ContainerFromIndex(3).as<FrameworkElement>();
+    winrt::check_hresult(option.ActualWidth() <= 28.5 && option.ActualHeight() <= 28.5 ? S_OK : E_FAIL);
+    const auto invokeOption = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(option)
+        .GetPattern(Automation::Peers::PatternInterface::Invoke).as<Automation::Provider::IInvokeProvider>();
+    invokeOption.Invoke(); co_await NextNativeFrame();
+    winrt::check_hresult(input.Text() == L"📌 Work" && requests.size() == requestCount ? S_OK : E_FAIL);
+    input.Text(L"Work"); co_await NextNativeFrame();
+    winrt::check_hresult(Automation::AutomationProperties::GetName(trigger) == L"选择名称表情" &&
+        requests.size() == requestCount ? S_OK : E_FAIL);
+    stage = 45;
+    const std::wstring fullName(20, L'x'); input.Text(fullName);
+    invokeOption.Invoke(); co_await NextNativeFrame();
+    winrt::check_hresult(input.Text() == fullName &&
+        content.Children().GetAt(1).as<TextBlock>().Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+    input.IsEnabled(false);
+    winrt::check_hresult(!trigger.IsEnabled() && !TryApplyNameEmoji(input, L"📌") && input.Text() == fullName ? S_OK : E_FAIL);
+    input.IsEnabled(true); input.Text(L"Keep me");
+    fixture.Children().RemoveAt(0);
+    co_await NextNativeFrame();
+    invokeOption.Invoke(); co_await NextNativeFrame();
+    winrt::check_hresult(!input.IsLoaded() && input.Text() == L"Keep me" ? S_OK : E_FAIL);
+    options.ScrollIntoView(options.Items().GetAt(111));
+    for (int frame = 0; frame < 10 && !options.ContainerFromIndex(111); ++frame) co_await NextNativeFrame();
+    const auto lastEmoji = options.ContainerFromIndex(111).try_as<FrameworkElement>();
+    winrt::check_hresult(lastEmoji && lastEmoji.IsLoaded() && lastEmoji.ActualHeight() > 0 ? S_OK : E_FAIL);
+    SetTagManagerActive(false);
+    stage = 46;
 }
 
 winrt::Windows::Foundation::IAsyncAction AwaitHistoryOffset(double offset) {
@@ -8014,69 +8222,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 editor.Receive(JsonObject::Parse(LR"({"id":3,"op":"filtersSave","data":{"items":[{"id":"design","name":"Saved"}]}})"));
                 winrt::check_hresult(savedCount == 1 ? S_OK : E_FAIL);
             }
-            currentStage = 44;
-            {
-                using namespace vpaste::winui;
-                winrt::check_hresult(NameEmojiOptions().size() == 112 &&
-                    SelectedNameEmoji(L"1️⃣   Work") == L"1️⃣" &&
-                    ApplyNameEmoji(L"🖼️   Work", L"📌") == L"📌 Work" &&
-                    ApplyNameEmoji(L"1️⃣ Work", L"") == L"Work" &&
-                    ApplyNameEmoji(L"🖼️\u3000\uFEFF Work", L"") == L"Work" &&
-                    ApplyNameEmoji(L"👩‍💻 Notes", L"📌") == L"📌 👩‍💻 Notes" ? S_OK : E_FAIL);
-                SetTagManagerActive(true);
-                TextBox input; input.MaxLength(20); input.Text(L"1️⃣ Work");
-                auto trigger = NameEmojiButton(input, false);
-                auto popup = trigger.Flyout().as<Flyout>();
-                auto content = popup.Content().as<Grid>();
-                auto options = content.Children().GetAt(1).as<GridView>();
-                winrt::check_hresult(options.ItemContainerTransitions().Size() == 0 ? S_OK : E_FAIL);
-                auto none = content.Children().GetAt(0).as<Button>();
-                SetNameEmojiLanguage(trigger, true);
-                winrt::check_hresult(winrt::unbox_value<winrt::hstring>(none.Content()) == L"No emoji" ? S_OK : E_FAIL);
-                SetNameEmojiLanguage(trigger, false);
-                // Exercise actual item/clear activation inside our synthetic
-                // island, without opening a popup or controlling the desktop.
-                popup.Content(nullptr);
-                StackPanel fixture; fixture.Spacing(8);
-                fixture.Children().Append(input); fixture.Children().Append(trigger); fixture.Children().Append(content);
-                g_panel.xamlSource.Content(fixture); ResizeIsland();
-                co_await NextNativeFrame();
-                winrt::check_hresult(input.IsLoaded() && options.Items().Size() == 112 &&
-                    popup.Placement() == Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft &&
-                    !popup.ShouldConstrainToRootBounds() ? S_OK : E_FAIL);
-                const auto density = options.ItemsPanelRoot().as<ItemsWrapGrid>();
-                winrt::check_hresult(content.Width() == 224 && density.ItemWidth() == 28 && density.ItemHeight() == 28 ? S_OK : E_FAIL);
-                std::fprintf(stderr, "WinUI emoji palette: items=%u firstVisible=%d entranceTransitions=%u\n",
-                    options.Items().Size(), options.ContainerFromIndex(0) != nullptr, options.ItemContainerTransitions().Size());
-                const auto requestCount = previewRequests.size();
-                const auto option = options.ContainerFromIndex(3).as<FrameworkElement>();
-                winrt::check_hresult(option.ActualWidth() <= 28.5 && option.ActualHeight() <= 28.5 ? S_OK : E_FAIL);
-                const auto invokeOption = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(option)
-                    .GetPattern(Automation::Peers::PatternInterface::Invoke).as<Automation::Provider::IInvokeProvider>();
-                invokeOption.Invoke(); co_await NextNativeFrame();
-                winrt::check_hresult(input.Text() == L"📌 Work" && previewRequests.size() == requestCount ? S_OK : E_FAIL);
-                const auto invokeNone = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(none)
-                    .GetPattern(Automation::Peers::PatternInterface::Invoke).as<Automation::Provider::IInvokeProvider>();
-                invokeNone.Invoke(); co_await NextNativeFrame();
-                winrt::check_hresult(input.Text() == L"Work" && previewRequests.size() == requestCount ? S_OK : E_FAIL);
-                currentStage = 45;
-                const std::wstring fullName(20, L'x'); input.Text(fullName);
-                invokeOption.Invoke(); co_await NextNativeFrame();
-                winrt::check_hresult(input.Text() == fullName &&
-                    content.Children().GetAt(2).as<TextBlock>().Visibility() == Visibility::Visible ? S_OK : E_FAIL);
-                input.IsEnabled(false);
-                winrt::check_hresult(!trigger.IsEnabled() && !TryApplyNameEmoji(input, L"📌") && input.Text() == fullName ? S_OK : E_FAIL);
-                input.IsEnabled(true); input.Text(L"Keep me");
-                fixture.Children().RemoveAt(0);
-                co_await NextNativeFrame();
-                invokeOption.Invoke(); co_await NextNativeFrame();
-                winrt::check_hresult(!input.IsLoaded() && input.Text() == L"Keep me" ? S_OK : E_FAIL);
-                options.ScrollIntoView(options.Items().GetAt(111));
-                co_await NextNativeFrame();
-                const auto lastEmoji = options.ContainerFromIndex(111).try_as<FrameworkElement>();
-                winrt::check_hresult(lastEmoji && lastEmoji.IsLoaded() && lastEmoji.ActualHeight() > 0 ? S_OK : E_FAIL);
-                SetTagManagerActive(false);
-            }
+            co_await CheckNameEmojiPalette(previewRequests, currentStage);
             currentStage = 46;
             {
                 using namespace vpaste::winui;
@@ -9598,7 +9744,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     auto emojiFlyout = emojiTrigger.Flyout().as<Flyout>();
                     const auto emojiContent = emojiFlyout.Content().as<Grid>();
                     emojiFlyout.Content(nullptr);
-                    emojiContent.Children().GetAt(1).as<GridView>().SelectedItem(winrt::box_value(L"📌"));
+                    emojiContent.Children().GetAt(0).as<GridView>().SelectedItem(winrt::box_value(L"📌"));
                     Border emojiPlate; emojiPlate.Width(280); emojiPlate.Padding(vpaste::winui::UniformThickness(12));
                     emojiPlate.Background(vpaste::winui::WindowCanvasBackground()); emojiPlate.Child(emojiContent);
                     StackPanel emojiFixture; emojiFixture.Spacing(8);
@@ -11272,9 +11418,12 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
         winrt::check_hresult(!sent(before, L"delete", L"menu-image") ? S_OK : E_FAIL);
         HandleMainKey({.key=VK_DELETE});
         DeleteCard(L"menu-text");
+        winrt::check_hresult(!sent(before, L"delete", L"menu-text") ? S_OK : E_FAIL);
+        finishDelete(L"Synthetic delete failure");
+        winrt::check_hresult(sent(before, L"delete", L"menu-text") == 1 ? S_OK : E_FAIL);
         finishDelete(L"Synthetic delete failure");
         DeleteCard(L"missing-row");
-        winrt::check_hresult(sent(before, L"delete", L"menu-image") == 1 && !sent(before, L"delete", L"menu-text") &&
+        winrt::check_hresult(sent(before, L"delete", L"menu-image") == 1 && !sent(before, L"delete", L"missing-row") &&
             !g_deleteConfirmationOpen ? S_OK : E_FAIL);
         SetQueueViewActive(true);
         g_panel.history.SelectedItems().Append(g_panel.history.Items().GetAt(0));
@@ -11584,8 +11733,8 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     using namespace winrt::Windows::Data::Json;
     const auto require = [](bool condition) { winrt::check_hresult(condition ? S_OK : E_FAIL); };
-    const std::string show = R"({"op":"nativeTrayShow","data":{"anchor":{"x":390,"y":360,"cursor":true},
-        "workArea":{"left":0,"top":0,"right":640,"bottom":480},"dpiScale":1,
+    const std::string show = R"({"op":"nativeTrayShow","data":{"anchor":[378,360,402,384],
+        "workArea":[0,0,640,420],"monitorArea":[0,0,640,480],"dpiScale":1,
         "english":false,"paused":false,"theme":"light","textScale":1,"updateReady":false}})";
     stage = 27801;
     require(!g_panel.trayWindow && !IsWindowVisible(g_panel.window));
@@ -12069,7 +12218,130 @@ winrt::Windows::Foundation::IAsyncAction CheckHistoryRemoval(
     ApplyResponse(R"({"op":"historyRemovalDiscarded","data":{}})");
     apply(JsonObject::Parse(reduced), g_latestQueryId);
     winrt::check_hresult(g_panel.undoDelete.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+    stage = 3404;
+    query(full);
+    co_await AwaitNativeLoaded(FindCard(L"removed")->frame);
+    g_panel.history.SelectedIndex(1);
+    g_testHistoryRemovalAnimations = true;
+    HandleMainKey({.key=VK_DELETE});
+    const auto first = g_historyRemovalRequest;
+    HandleMainKey({.key=VK_DELETE, .repeated=true});
+    DeleteCard(L"removed");
+    HandleMainKey({.key=VK_DELETE});
+    winrt::check_hresult(first && g_historyRemovalRequest == first && g_historyRemovalQueue.size() == 2 &&
+        g_historyRemovalQueue.back().hash == L"after" ? S_OK : E_FAIL);
+
+    stage = 3405;
+    mutation(deleteReply);
+    const auto second = JsonObject::Parse(winrt::to_hstring(requests.back()));
+    winrt::check_hresult(second.GetNamedString(L"op") == L"delete" && second.GetNamedString(L"hash") == L"after" &&
+        second.GetNamedNumber(L"recordId") == 32 && !g_panel.undoDelete.IsEnabled() &&
+        g_panel.historyRemovalNotice.Visibility() == Visibility::Visible &&
+        !g_panel.historyRemovalNotice.IsHitTestVisible() && !g_panel.feedback.IsOpen() ? S_OK : E_FAIL);
+    apply(JsonObject::Parse(reduced), g_latestQueryId);
+    winrt::check_hresult(g_historyRemovalMotion && g_historyRemovalMotion->fade ? S_OK : E_FAIL);
+    DeleteCard(L"before");
+    DeleteCard(L"removed");
+    winrt::check_hresult(g_historyRemovalQueue.size() == 2 && g_historyRemovalQueue.back().hash == L"before" ? S_OK : E_FAIL);
+
+    stage = 3406;
+    mutation(LR"({"op":"delete","error":"Synthetic removal failed"})");
+    const auto third = JsonObject::Parse(winrt::to_hstring(requests.back()));
+    winrt::check_hresult(third.GetNamedString(L"hash") == L"before" && third.GetNamedNumber(L"recordId") == 34 &&
+        g_panel.feedback.IsOpen() && g_removalUndo == 67 ? S_OK : E_FAIL);
+    const auto olderQuery = g_latestQueryId;
+    mutation(LR"({"op":"delete","data":{"removalUndo":68,"removedHash":"before"}})");
+    apply(JsonObject::Parse(reduced), olderQuery);
+    winrt::check_hresult(g_removalUndo == 68 && !g_panel.feedback.IsOpen() &&
+        g_panel.historyRemovalNotice.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+    query(LR"({"op":"query","data":{"removalUndo":68,"removedHash":"before","items":[{"id":32,"hash":"after"}]}})");
+    for (int frame = 0; frame < 60 && g_historyRemovalMotion; ++frame) co_await NextNativeFrame();
+    winrt::check_hresult(g_hashes == std::vector<std::wstring>{L"after"} && g_selectedHash == L"after" &&
+        g_panel.undoDelete.IsEnabled() ? S_OK : E_FAIL);
+    HandleMainKey({.key='Z', .control=true});
+    winrt::check_hresult(JsonObject::Parse(winrt::to_hstring(requests.back())).GetNamedNumber(L"removalUndo") == 68 ? S_OK : E_FAIL);
+    mutation(LR"({"op":"undoDelete","data":{"restored":true,"removalUndo":null,"removedHash":null}})");
+    query(LR"({"op":"query","data":{"removalUndo":null,"removedHash":null,"items":[{"id":34,"hash":"before"},{"id":32,"hash":"after"}]}})");
+    stage = 3407;
+    winrt::check_hresult(g_hashes == std::vector<std::wstring>{L"before", L"after"} &&
+        g_selectedHash == L"after" && g_panel.undoDelete.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
     g_testHistoryRemovalAnimations.reset();
+}
+
+winrt::Windows::Foundation::IAsyncAction CheckHistoryEdgeHover(std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Windows::Data::Json;
+    const auto require = [](bool condition) { winrt::check_hresult(condition ? S_OK : E_FAIL); };
+    const auto query = [] {
+        RequestHistory();
+        JsonArray items;
+        for (int index = 0; index < 16; ++index) {
+            JsonObject item;
+            item.Insert(L"hash", JsonValue::CreateStringValue(L"edge-" + std::to_wstring(index)));
+            items.Append(item);
+        }
+        JsonObject data; data.Insert(L"items", items);
+        JsonObject response;
+        response.Insert(L"op", JsonValue::CreateStringValue(L"query"));
+        response.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestQueryId)));
+        response.Insert(L"data", data);
+        ApplyResponse(winrt::to_string(response.Stringify()));
+    };
+    stage = 3620;
+    query();
+    co_await AwaitHistoryOffset(0);
+    const auto scroll = g_panel.historyScroll;
+    constexpr double offset = 120;
+    QueueHistoryOffset(offset, g_latestHistoryRequestId);
+    SyncHistoryViewport();
+    co_await AwaitHistoryOffset(offset);
+
+    std::wstring left, right;
+    for (std::size_t index = 0; index < g_panel.rows.size(); ++index) {
+        const auto frame = g_panel.rows[index].frame;
+        if (!frame.IsLoaded()) continue;
+        const auto x = frame.TransformToVisual(scroll).TransformPoint({0, 0}).X;
+        const auto end = x + frame.ActualWidth();
+        if (x < 0 && end > 0) left = g_hashes[index];
+        if (x > 0 && x < scroll.ViewportWidth() && end > scroll.ViewportWidth()) right = g_hashes[index];
+    }
+    std::fprintf(stderr, "WinUI edge-hover fixture: left=%ls right=%ls viewport=%.1f offset=%.1f\n",
+        left.c_str(), right.c_str(), scroll.ViewportWidth(), scroll.HorizontalOffset());
+    require(!left.empty() && !right.empty());
+    stage = 3621;
+    const auto nativeSelection = g_panel.history.SelectedIndex();
+    for (const auto &hash : {right, left, right}) {
+        // 非输入桌面直接调用 PointerMoved 通过前台权限检查后的处理。
+        SelectHoveredHistoryCard(hash, L"Text", false);
+        for (int i = 0; i < 3; ++i) co_await NextNativeFrame();
+        std::fprintf(stderr, "WinUI edge hover: target=%ls selected=%ls offset=%.1f focusScroll=%d\n",
+            hash.c_str(), g_selectedHash.c_str(), scroll.HorizontalOffset(), scroll.BringIntoViewOnFocusChange());
+        require(g_selectedHash == hash && g_panel.history.SelectedIndex() == nativeSelection &&
+            std::abs(scroll.HorizontalOffset() - offset) <= 0.5);
+    }
+
+    stage = 3622;
+    HistoryViewportInput();
+    g_panel.history.ScrollIntoView(FindCard(right)->frame);
+    for (int i = 0; i < 12; ++i) co_await NextNativeFrame();
+    require(scroll.HorizontalOffset() > offset);
+    QueueHistoryOffset(offset, g_latestHistoryRequestId);
+    SyncHistoryViewport();
+    co_await AwaitHistoryOffset(offset);
+    require(HandleMainKey({.key=VK_RIGHT}));
+    for (int i = 0; i < 12; ++i) co_await NextNativeFrame();
+    require(scroll.HorizontalOffset() > offset && scroll.BringIntoViewOnFocusChange());
+    HandleMainKey({.key=VK_HOME});
+    for (int i = 0; i < 12; ++i) co_await NextNativeFrame();
+    require(g_selectedHash == g_hashes.front() && scroll.HorizontalOffset() < offset);
+    HandleMainKey({.key=VK_END});
+    for (int i = 0; i < 12; ++i) co_await NextNativeFrame();
+    require(g_selectedHash == g_hashes.back() && scroll.ScrollableWidth() - scroll.HorizontalOffset() < kCardWidth);
+    SetSearchText(L"viewport reset");
+    query();
+    co_await AwaitHistoryOffset(0);
+    stage = 3623;
 }
 
 winrt::Windows::Foundation::IAsyncAction CheckCardDragOutHide(
@@ -13253,12 +13525,20 @@ winrt::fire_and_forget RunNativeShellRegression(
             co_await vpaste::winui::TestFilterEditorControls(fixture, stage);
             completion->set_value({S_OK, stage}); co_return;
         }
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_NAME_EMOJI_CHECK", nullptr, 0)) {
+            co_await CheckNameEmojiPalette(requests, stage);
+            completion->set_value({S_OK, stage}); co_return;
+        }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_CARD_MENU_CHECK", nullptr, 0)) {
             co_await CheckCardContextMenu(requests, stage);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_HISTORY_REMOVAL_CHECK", nullptr, 0)) {
             co_await CheckHistoryRemoval(requests, stage);
+            completion->set_value({S_OK, stage}); co_return;
+        }
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_EDGE_HOVER_CHECK", nullptr, 0)) {
+            co_await CheckHistoryEdgeHover(stage);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_DRAG_OUT_HIDE_CHECK", nullptr, 0)) {
@@ -15020,7 +15300,7 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
         // 2006: TrayWindow Update 深色模式应同步刷新 DWM 暗色标题栏属性。
         stage = 2006;
         {
-            ApplyResponse(R"({"op":"nativeTrayShow","data":{"anchor":{"x":300,"y":300,"cursor":true},"workArea":{"left":0,"top":0,"right":640,"bottom":480},"dpiScale":1,"english":false,"paused":false,"theme":"light","textScale":1,"updateReady":false}})");
+            ApplyResponse(R"({"op":"nativeTrayShow","data":{"anchor":[300,300,300,300],"workArea":[0,0,640,480],"monitorArea":[0,0,640,480],"dpiScale":1,"english":false,"paused":false,"theme":"light","textScale":1,"updateReady":false}})");
             co_await NextNativeFrame();
             ApplyResponse(R"({"op":"nativeTrayState","data":{"english":false,"paused":false,"theme":"dark","textScale":1,"updateReady":false}})");
             BOOL trayDark = FALSE;

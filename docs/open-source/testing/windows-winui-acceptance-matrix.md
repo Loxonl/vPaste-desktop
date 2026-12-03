@@ -36,6 +36,16 @@ physical acceptance; it does not authorize further product changes.
 An implemented row is not an unconditional desktop pass. The last column names
 the remaining acceptance boundary. No physical-desktop row was auto-approved.
 
+## 2026-12-03 WinUI history interactions and tray placement
+
+| Evidence | Local result |
+| --- | --- |
+| **S** | Delete accepts successive mouse and keyboard gestures while WinUI submits the mutations in order. SQLite checks the record ID and hash together. A compact, non-interactive notice is replaced on success, and Undo keeps the latest successful deletion. Hover on a clipped card updates the app selection without asking `ListView` to select or focus that item. A click or navigation key can reveal it. The Emoji picker starts with the grid, and removing a prefix uses the name field. The native tray popup anchors to the clicked icon or overflow click in physical coordinates, with a 2-DIP gap and monitor-bound clipping. |
+| **U** | Four targeted assertions failed before the fixes. `npm run build`, `npm run check:styles`, and all 994 frontend unit tests passed. The Rust all-targets runs reached 573 passing tests with default features and 664 with `winui`. Each full run hit the same seven access-denied errors when creating isolated clipboard stations. Excluding those seven fixtures gave zero failures in both runs, and all 15 example tests passed in each run. Tray geometry covers 100%, 125%, 150% and 200% DPI, four taskbar edges, multiple taskbar thicknesses, negative monitor origins and overflow anchors. |
+| **X** | On private desktops, history removal passed at stage 3407, edge hover at 3623, the Emoji picker at 46 and the tray at 27810. The edge probe kept a 120-DIP offset across alternating clipped cards, then verified explicit navigation and query reset. The picker exercised the 112 options, 28-DIP cells, text-field prefix removal and the length error. The card menu, native editor, search and full shell probes passed at stages 276, 872, 313 and 3305. The older history/queue fixture stopped at stage 13 on a fabricated delete reply with no matching request. The base revision has the same reply guard. |
+| **A** | In a marked synthetic profile, two posted Delete presses removed two records from SQLite. Toolbar Undo restored the later one with its original ID. Posted Left, Right, Home and End changed selection, and End scrolled the history. A synthetic tray icon rectangle produced a 300-pixel-wide native popup with a 3-pixel gap at 144 DPI. Escape closed it, and the App reported `webview_created=false`. |
+| **M** | Pending physical desktop acceptance for pointer hover and card actions, actual Explorer tray and overflow clicks, and mixed-monitor placement. macOS deletion was inspected in source. |
+
 ## 2026-12-03 WinUI history card drag-out auto-hide
 
 | Evidence | History card drag-out auto-hide (Windows parity for #457 change B) |

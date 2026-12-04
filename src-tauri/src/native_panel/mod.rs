@@ -25,8 +25,6 @@ use tauri::{AppHandle, Emitter, Listener, Manager};
 
 // Reuse the settings validator and parser, and translate the parsed key to AppKit.
 fn plain_text_menu_shortcut(keys: &crate::config::Shortcutkey) -> Option<Value> {
-    use tauri_plugin_global_shortcut::Code;
-
     let shortcut = keys.paste_into_plain_text.as_deref();
     crate::validate_paste_as_text_shortcut(shortcut).ok()?;
     let shortcut = crate::parse_optional_shortcut(shortcut, "粘贴为文本").ok()??;
@@ -38,11 +36,18 @@ fn plain_text_menu_shortcut(keys: &crate::config::Shortcutkey) -> Option<Value> 
         return None;
     }
 
+    menu_shortcut(shortcut)
+}
+
+pub(crate) fn menu_shortcut(shortcut: crate::Shortcut) -> Option<Value> {
+    use tauri_plugin_global_shortcut::Code;
+
     let code = shortcut.key.to_string();
     let key = match shortcut.key {
         Code::Enter => "\r",
         Code::NumpadEnter => "\u{0003}",
-        Code::Backspace => "\u{0008}",
+        // Match the AppKit key events for the backward and forward Delete keys.
+        Code::Backspace => "\u{007f}",
         Code::Delete => "\u{f728}",
         Code::Backquote => "`",
         Code::Backslash => "\\",
@@ -80,7 +85,10 @@ fn plain_text_menu_shortcut(keys: &crate::config::Shortcutkey) -> Option<Value> 
     Some(menu_shortcut_value(key, shortcut.mods))
 }
 
-fn menu_shortcut_value(key: &str, mods: tauri_plugin_global_shortcut::Modifiers) -> Value {
+pub(crate) fn menu_shortcut_value(
+    key: &str,
+    mods: tauri_plugin_global_shortcut::Modifiers,
+) -> Value {
     use tauri_plugin_global_shortcut::Modifiers;
     json!({
         "key": key,
@@ -189,6 +197,7 @@ fn main_docked_frame(app: &AppHandle) -> Option<Value> {
     let window = app.get_webview_window("clipboard")?;
     let native = window.ns_window().ok()? as id;
     // SAFETY: main thread; Tauri owns the live NSWindow for this scope.
+    #[allow(unexpected_cfgs)] // objc 0.2 expands a legacy cargo-clippy feature check here.
     let frame: NSRect = unsafe { msg_send![native, frame] };
     Some(json!({"x":frame.origin.x,"y":frame.origin.y,
         "width":frame.size.width,"height":frame.size.height}))
@@ -1379,6 +1388,19 @@ struct Card {
 fn bounded(s: &str) -> String {
     s.chars().take(16_384).collect()
 }
+fn file_card_path(raw: &str, single_file: bool) -> (std::path::PathBuf, bool) {
+    let file_url = raw
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .and_then(|_| tauri::Url::parse(raw).ok());
+    let (path, directory_hint) = file_url
+        .and_then(|url| Some((url.to_file_path().ok()?, url.path().ends_with('/'))))
+        .unwrap_or_else(|| (std::path::PathBuf::from(raw), raw.ends_with('/')));
+    // Finder capture stores plain paths, so resolve unmarked folders on the card worker.
+    let directory = single_file && (directory_hint || path.is_dir());
+    (path, directory)
+}
+
 fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item::Item>), String> {
     let payload = clipboard::history_card_payload(hash, false)?;
     let item = payload.item;
@@ -1390,10 +1412,23 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     let mut is_gif = false;
     let mut media_width = 0;
     let mut media_height = 0;
-    let file_info = if item.item_type == ItemType::File {
-        crate::build_file_preview_info(item.content.clone()).ok()
+    let file_paths = if item.item_type == ItemType::File {
+        crate::parse_file_clipboard_content(&item.content).unwrap_or_default()
     } else {
-        None
+        Vec::new()
+    };
+    let single_file = file_paths.len() == 1;
+    let (file_path, directory) = file_paths
+        .first()
+        .map(|raw| file_card_path(raw, single_file))
+        .unwrap_or_default();
+    let file_format = if single_file && !directory {
+        file_path
+            .to_str()
+            .map(crate::file_extension)
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
     let link: Vec<_> = if item.item_type == ItemType::Link {
         item.content.split("|||").collect()
@@ -1402,10 +1437,9 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     };
     let path = match item.item_type {
         ItemType::Image => Some(item.preview_content.clone()),
-        ItemType::File => file_info
-            .as_ref()
-            .filter(|v| v.kind == "single-preview")
-            .map(|v| v.preview_path.clone()),
+        ItemType::File if crate::is_image_preview_extension(&file_format) => {
+            file_path.to_str().map(str::to_owned)
+        }
         ItemType::Link => link_auto_preview
             .then(|| {
                 link.get(1)
@@ -1438,9 +1472,7 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         ItemType::TextFile => clipboard::plain_text_preview(hash)
             .map(|p| p.text)
             .unwrap_or_default(),
-        ItemType::File => crate::parse_file_clipboard_content(&item.content)
-            .unwrap_or_default()
-            .join("\n"),
+        ItemType::File => file_paths.join("\n"),
         ItemType::Link => item.content.replace("|||", "\n"),
         _ => {
             if item.text_content.is_empty() {
@@ -1451,29 +1483,23 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         }
     };
     let (display_title, display_subtitle, display_symbol, file_format) =
-        if let Some(info) = &file_info {
-            let name = info
-                .paths
-                .first()
-                .and_then(|path| std::path::Path::new(path).file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| info.display_path.clone());
+        if let Some(display_path) = file_paths.first() {
+            let name = file_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(display_path);
             (
-                name,
-                info.display_path.clone(),
-                if info.paths.len() > 1 {
+                name.to_string(),
+                display_path.clone(),
+                if file_paths.len() > 1 {
                     "doc.on.doc"
-                } else if info.contains_directories {
+                } else if directory {
                     "folder.fill"
                 } else {
                     "doc.fill"
                 }
                 .to_string(),
-                info.extension
-                    .chars()
-                    .take(8)
-                    .collect::<String>()
-                    .to_uppercase(),
+                file_format.chars().take(8).collect(),
             )
         } else if item.item_type == ItemType::Link {
             let url = link.first().copied().unwrap_or_default();
@@ -1744,6 +1770,78 @@ fn copy_generated_text(app: &AppHandle, text: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_file_card_preserves_directory_hints_and_moved_paths() {
+        let (folder, directory) = file_card_path("file:///missing/Archive%20Copy.pdf/", true);
+        assert_eq!(folder.file_name().unwrap(), "Archive Copy.pdf");
+        assert!(directory);
+        assert!(file_card_path("/missing/project/", true).1);
+        let (moved, directory) = file_card_path("/missing/moved.PDF", true);
+        assert_eq!(moved.extension().unwrap(), "PDF");
+        assert!(!directory);
+        assert!(!file_card_path("/missing/extensionless", true).1);
+    }
+
+    #[test]
+    fn native_file_card_recognizes_legacy_directory_without_trailing_slash() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("screenshots.png");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(file_card_path(directory.to_str().unwrap(), true).1);
+        assert!(!file_card_path(directory.to_str().unwrap(), false).1);
+        let regular_file = root.path().join("screenshot.png");
+        std::fs::write(&regular_file, []).unwrap();
+        assert!(!file_card_path(regular_file.to_str().unwrap(), true).1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_file_card_falls_back_after_preview_source_moves() {
+        use crate::config::{self, Config};
+
+        struct Restore(Option<String>, Option<Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = self.0.take();
+                config::replace_test_cache(self.1.take());
+            }
+        }
+
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let storage_dir = root.path().to_string_lossy().into_owned();
+        let previous_dir = crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap()
+            .replace(storage_dir.clone());
+        let previous_config = config::replace_test_cache(Some(Config {
+            storage_dir,
+            ..Default::default()
+        }));
+        let _restore = Restore(previous_dir, previous_config);
+        clipboard::db::init();
+        let source = root.path().join("screenshot.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 80, 255]))
+            .save(&source)
+            .unwrap();
+        clipboard::db::db()
+            .execute(
+                "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,app_source,app_icon_path,title_color,icon,label) values('file',1000,?1,'','File',1,'','','','','',0)",
+                [json!([source]).to_string()],
+            )
+            .unwrap();
+
+        let (before, _) = display_card("file", 480).unwrap();
+        assert!(!before.asset_path.is_empty());
+        assert_eq!(before.file_format, "PNG");
+        std::fs::rename(&source, root.path().join("moved.png")).unwrap();
+        let (after, _) = display_card("file", 480).unwrap();
+        assert!(after.asset_path.is_empty());
+        assert_eq!(after.display_title, "screenshot.png");
+        assert_eq!(after.display_symbol, "doc.fill");
+        assert_eq!(after.file_format, "PNG");
+    }
 
     #[test]
     fn plain_text_menu_shortcut_uses_valid_config_and_skips_global_conflicts() {

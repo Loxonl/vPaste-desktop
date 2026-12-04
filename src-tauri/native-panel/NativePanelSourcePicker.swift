@@ -89,7 +89,7 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
 
   override func loadView() {
     let listHeight = CGFloat(min(7, max(2, options.count))) * 27
-    let root = PickerSurface(frame: NSRect(x: 0, y: 0, width: 300, height: listHeight + 78))
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: listHeight + 78))
     view = root
     search.frame = NSRect(x: 12, y: listHeight + 42, width: 276, height: 24)
     let searchLabel = local("Find source apps", "搜索来源应用")
@@ -105,6 +105,10 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
     any.action = #selector(clearSelection)
     root.addSubview(any)
 
+    let separator = NSBox(frame: NSRect(x: 12, y: listHeight + 11, width: 276, height: 1))
+    separator.boxType = .separator
+    root.addSubview(separator)
+
     scroll.frame = NSRect(x: 12, y: 9, width: 276, height: listHeight)
     scroll.drawsBackground = false
     scroll.hasVerticalScroller = true
@@ -112,7 +116,8 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
     scroll.scrollerStyle = .overlay
     scroll.documentView = document
     root.addSubview(scroll)
-    empty.frame = NSRect(x: 15, y: listHeight - 15, width: 270, height: 20)
+    empty.frame = scroll.frame.insetBy(dx: 3, dy: (listHeight - 20) / 2)
+    empty.alignment = .center
     empty.textColor = .secondaryLabelColor
     empty.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
     root.addSubview(empty)
@@ -207,13 +212,6 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
     onChange(selected)
   }
   private func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
-
-  private final class PickerSurface: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-      NSColor.windowBackgroundColor.setFill()
-      dirtyRect.fill()
-    }
-  }
 
   private final class FlippedView: NSView { override var isFlipped: Bool { true } }
   private final class Choice: NSButton {

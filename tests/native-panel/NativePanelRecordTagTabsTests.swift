@@ -96,13 +96,21 @@ final class NativePanelRecordTagTabsTests: XCTestCase {
     var chosen: [Bool] = []
     let handler = PanelTabKindHandler { chosen.append($0) }
     let menu = PanelContextMenu.tabKindMenu(chinese: true, handler: handler)
-    XCTAssertEqual(menu.items.map { $0.attributedTitle?.string }, [
-      "筛选型标签\n按筛选条件自动归类", "记录型标签\n手动添加到粘贴项",
-    ])
     let english = PanelContextMenu.tabKindMenu(chinese: false, handler: handler)
-    XCTAssertEqual(english.items.map { $0.attributedTitle?.string }, [
-      "Filter Tag\nAuto-grouped by filters", "Record Tag\nManually added to items",
-    ])
+    if #available(macOS 14.4, *) {
+      XCTAssertEqual(menu.items.map(\.title), ["筛选型标签", "记录型标签"])
+      XCTAssertEqual(menu.items.map(\.subtitle), ["按筛选条件自动归类", "手动添加到粘贴项"])
+      XCTAssertEqual(english.items.map(\.title), ["Filter Tag", "Record Tag"])
+      XCTAssertEqual(english.items.map(\.subtitle), ["Auto-grouped by filters", "Manually added to items"])
+      XCTAssertTrue((menu.items + english.items).allSatisfy { $0.attributedTitle == nil })
+    } else {
+      XCTAssertEqual(menu.items.map { $0.attributedTitle?.string }, [
+        "筛选型标签\n按筛选条件自动归类", "记录型标签\n手动添加到粘贴项",
+      ])
+      XCTAssertEqual(english.items.map { $0.attributedTitle?.string }, [
+        "Filter Tag\nAuto-grouped by filters", "Record Tag\nManually added to items",
+      ])
+    }
     handler.select(menu.items[0])
     handler.select(menu.items[1])
     XCTAssertEqual(chosen, [false, true])

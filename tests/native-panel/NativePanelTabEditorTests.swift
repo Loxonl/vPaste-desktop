@@ -317,6 +317,18 @@ final class NativePanelTabEditorTests: XCTestCase {
     let sourcePicker = try XCTUnwrap(editor.sourcePopover.contentViewController)
     let sourceSearch = try XCTUnwrap(descendants(sourcePicker.view).compactMap { $0 as? NSSearchField }.first)
     let sourceInput = try XCTUnwrap(sourceSearch.currentEditor() as? NSTextView)
+    let sourceList = try XCTUnwrap(sourcePicker.view.subviews.compactMap { $0 as? NSScrollView }.first)
+    let separator = try XCTUnwrap(sourcePicker.view.subviews.compactMap { $0 as? NSBox }.first)
+    XCTAssertEqual(separator.boxType, .separator)
+    XCTAssertGreaterThan(separator.frame.minY, sourceList.frame.maxY)
+    sourceInput.insertText("unmatched fixture", replacementRange: NSRange(location: 0, length: 0))
+    let empty = try XCTUnwrap(sourcePicker.view.subviews.compactMap { $0 as? NSTextField }
+      .first { $0.stringValue == "No matching apps" })
+    XCTAssertFalse(empty.isHidden)
+    XCTAssertEqual(empty.alignment, .center)
+    XCTAssertEqual(empty.frame.midY, sourceList.frame.midY)
+    sourceInput.insertText("", replacementRange: NSRange(location: 0, length: sourceInput.string.utf16.count))
+    XCTAssertTrue(empty.isHidden)
     func sourceRow(_ title: String) -> NSButton? {
       descendants(sourcePicker.view).compactMap { $0 as? NSButton }.first { $0.title == title }
     }
@@ -351,6 +363,9 @@ final class NativePanelTabEditorTests: XCTestCase {
     let pickerDelegate = try XCTUnwrap(search.delegate)
     let icons = pickerViews.compactMap { $0 as? NSButton }
     let clear = try XCTUnwrap(icons.first { $0.title == "No emoji" })
+    XCTAssertEqual(clear.image?.isTemplate, true)
+    XCTAssertEqual(clear.imagePosition, .imageLeading)
+    XCTAssertTrue(icons.allSatisfy { !$0.isBordered })
     XCTAssertEqual(pickerDelegate.control?(search, textView: fieldEditor, doCommandBy: #selector(NSResponder.insertTab(_:))), true)
     XCTAssertTrue(searchWindow.firstResponder === clear)
     XCTAssertTrue(searchWindow.makeFirstResponder(search))

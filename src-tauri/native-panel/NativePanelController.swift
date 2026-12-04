@@ -435,6 +435,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     backdrop.installToolbar(toolbar)
     backdrop.onDisplayOptionsChanged = { [weak self] options in
       guard let self, !self.closed else { return }
+      self.queueBar.reducedTransparency = options.reducedTransparency
       let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
       for view in self.renderedViews.allObjects {
         view.updateDisplayOptions(increasedContrast: options.increasedContrast, reduceMotion: reduceMotion)
@@ -545,6 +546,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       emptyState.topAnchor.constraint(equalTo: scroll.topAnchor),
       emptyState.bottomAnchor.constraint(equalTo: scroll.bottomAnchor),
       queueBar.centerXAnchor.constraint(equalTo: surface.centerXAnchor),
+      queueBar.widthAnchor.constraint(lessThanOrEqualTo: surface.widthAnchor, constant: -16 * config.scale),
       queueBar.bottomAnchor.constraint(equalTo: infoBar.topAnchor, constant: -12 * config.scale),
     ])
     scroll.contentView.postsBoundsChangedNotifications = true
@@ -868,6 +870,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     searchEnter = nil
     closeTabEditor()
     toolbar.cancelInteraction()
+    for view in renderedViews.allObjects { view.stopHoverScroll() }
     if animated {
       guard !hiding else { return }
       hiding = true
@@ -938,7 +941,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     if onboarding?.model.state.step == 1 { onboarding?.model.perform("status") }
   }
   func windowDidResignKey(_ notification: Notification) {
-    for view in renderedViews.allObjects { view.clearQueueHover() }
+    for view in renderedViews.allObjects {
+      view.clearQueueHover()
+      view.stopHoverScroll()
+    }
     pointerRemovalHash = nil
     bridge.setKey(false)
     searchEnter = nil

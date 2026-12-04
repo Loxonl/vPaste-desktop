@@ -14,7 +14,7 @@ fn only_left_and_right_releases_open_the_menu() {
 
 #[test]
 fn menu_order_state_and_update_actions_match_the_tray() {
-    let recording = menu(false, None, "English", "English", &[]);
+    let recording = menu(false, None, "English", "English", &[], None);
     assert_eq!(
         recording.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
         [
@@ -36,14 +36,76 @@ fn menu_order_state_and_update_actions_match_the_tray() {
     assert_eq!(recording.selection(0).unwrap(), None);
 
     for update in [Action::Restart, Action::AppStore] {
-        let paused = menu(true, Some(update), "Chinese", "English", &[]);
+        let paused = menu(true, Some(update), "Chinese", "English", &[], None);
         assert_eq!(paused.rows[0].title, "恢复记录");
         let status = paused.rows[0].recording.as_ref().unwrap();
         assert!(status.paused);
         assert_eq!(status.label, "已暂停");
         assert!(paused.rows[1..].iter().all(|row| row.recording.is_none()));
-        assert_eq!(paused.rows[1].id, update);
+        assert_eq!(
+            paused.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [
+                Action::Pause,
+                Action::ShowMain,
+                Action::Settings,
+                update,
+                Action::Quit
+            ]
+        );
+        assert_eq!(
+            paused
+                .rows
+                .iter()
+                .filter(|row| row.separator_before)
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            [Action::ShowMain, Action::Quit]
+        );
         assert_eq!(paused.selection(update as i32).unwrap(), Some(update));
+    }
+}
+
+#[test]
+fn tray_serializes_native_equivalents_without_inventing_a_global_shortcut() {
+    let menu = |shortcut| {
+        serde_json::to_value(menu(false, None, "English", "English", &[], shortcut)).unwrap()
+    };
+    let configured = menu(Some("CmdOrCtrl+Shift+Space"));
+    let rows = configured["rows"].as_array().unwrap();
+    assert_eq!(rows[0]["separatorBefore"], false);
+    assert_eq!(rows[1]["separatorBefore"], true);
+    assert_eq!(rows[1]["shortcut"]["key"], " ");
+    assert_eq!(rows[1]["shortcut"]["command"], true);
+    assert_eq!(rows[1]["shortcut"]["shift"], true);
+    assert_eq!(rows[2]["separatorBefore"], false);
+    assert_eq!(
+        rows[2]["shortcut"],
+        menu_shortcut_value(",", tauri_plugin_global_shortcut::Modifiers::SUPER)
+    );
+    assert_eq!(rows[3]["separatorBefore"], true);
+    assert_eq!(
+        rows[3]["shortcut"],
+        menu_shortcut_value("q", tauri_plugin_global_shortcut::Modifiers::SUPER)
+    );
+    assert_eq!(menu(Some("Alt+V"))["rows"][1]["shortcut"]["option"], true);
+    assert_eq!(menu(Some("Alt+V"))["rows"][1]["shortcut"]["key"], "v");
+    assert_eq!(
+        menu(Some("Ctrl+ArrowRight"))["rows"][1]["shortcut"]["key"],
+        "\u{f703}"
+    );
+    for (shortcut, expected) in [("Ctrl+Delete", "\u{f728}"), ("Ctrl+Backspace", "\u{007f}")] {
+        let configured = menu(Some(shortcut));
+        assert_eq!(configured["rows"][1]["shortcut"]["key"], expected);
+        assert_eq!(configured["rows"][1]["shortcut"]["control"], true);
+    }
+    for unsupported in [
+        None,
+        Some(" "),
+        Some("does-not-exist"),
+        Some("Super+V"),
+        Some("Ctrl+Numpad1"),
+    ] {
+        assert!(menu(unsupported)["rows"][1].get("shortcut").is_none());
     }
 }
 
@@ -67,10 +129,10 @@ fn external_language_and_english_fallback_follow_the_existing_menu() {
             }),
         ),
     ];
-    let external = menu(false, None, "Custom", "Chinese", &packs);
+    let external = menu(false, None, "Custom", "Chinese", &packs, None);
     assert_eq!(external.rows[0].title, "Hold clip history");
     assert_eq!(external.rows[0].recording.as_ref().unwrap().label, "On");
-    let external_paused = menu(true, None, "Custom", "Chinese", &packs);
+    let external_paused = menu(true, None, "Custom", "Chinese", &packs, None);
     assert_eq!(external_paused.rows[0].title, "Resume Recording");
     assert_eq!(
         external_paused.rows[0].recording.as_ref().unwrap().label,
@@ -80,7 +142,7 @@ fn external_language_and_english_fallback_follow_the_existing_menu() {
     assert_eq!(external.rows[2].title, "Settings");
     assert_eq!(external.rows[3].title, "Quit");
 
-    let fallback = menu(false, None, "Missing", "Chinese", &packs);
+    let fallback = menu(false, None, "Missing", "Chinese", &packs, None);
     assert_eq!(fallback.rows[1].title, "显示主面板");
     assert_eq!(fallback.rows[2].title, "自定义设置");
 }
@@ -130,6 +192,8 @@ fn tray_language_follows_preview_settings_and_reloaded_config() {
     .unwrap();
 
     let show_main = || current_menu(None).rows[1].title.clone();
+    let shortcut = || current_menu(None).rows[1].shortcut.clone();
+    assert_eq!(shortcut().unwrap()["key"], "v");
     assert_eq!(show_main(), "Show Main Panel");
     set_language_preview(Some("Chinese".into()));
     assert_eq!(show_main(), "显示主面板");
@@ -137,10 +201,12 @@ fn tray_language_follows_preview_settings_and_reloaded_config() {
 
     let mut settings = config::get();
     settings.multilingual = "fixture".into();
+    settings.shortcut_keys.main_window = Some("Ctrl+Shift+K".into());
     let saved = crate::persist_settings_config(settings).unwrap();
     assert_eq!(saved.multilingual, "fixture");
     assert_eq!(preview_language(), None);
     assert_eq!(show_main(), "Fixture history");
+    assert_eq!(shortcut().unwrap()["key"], "k");
     assert_eq!(current_menu(None).rows[2].title, "Settings");
     config::replace_test_cache(None);
     assert_eq!(show_main(), "Fixture history");
@@ -151,6 +217,10 @@ fn tray_language_follows_preview_settings_and_reloaded_config() {
         crate::persist_settings_config(settings).unwrap();
         assert_eq!(show_main(), expected);
     }
+    let mut settings = config::get();
+    settings.shortcut_keys.main_window = Some(String::new());
+    crate::persist_settings_config(settings).unwrap();
     config::replace_test_cache(None);
     assert_eq!(show_main(), "Show Main Panel");
+    assert!(shortcut().is_none());
 }

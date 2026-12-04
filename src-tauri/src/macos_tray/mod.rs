@@ -176,13 +176,19 @@ fn menu(
             translate("tray.historyRecordingShort", "On", "记录中"),
         )
     };
+    // 与 WinUI 3 托盘分组保持双端一致：存在待安装更新时，更新项位于分隔线下方、「退出」正上方。
+    let has_update = matches!(update, Some(Action::Restart | Action::AppStore));
     let mut rows = Vec::new();
     let mut row = |action: Action, title, recording| {
         rows.push(Row {
             id: action,
             title,
             recording,
-            separator_before: matches!(action, Action::ShowMain | Action::Quit),
+            separator_before: match action {
+                Action::ShowMain | Action::Restart | Action::AppStore => true,
+                Action::Quit => !has_update,
+                _ => false,
+            },
             shortcut: match action {
                 Action::ShowMain => main_shortcut(configured_shortcut),
                 Action::Settings => Some(menu_shortcut_value(",", Modifiers::SUPER)),

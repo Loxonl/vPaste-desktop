@@ -129,25 +129,44 @@ final class NativePanelPasteQueueTests: XCTestCase {
     bar.update(count: 1, busy: false)
     bar.layoutSubtreeIfNeeded()
     let material = try XCTUnwrap(bar.subviews.first)
+    XCTAssertEqual(material.layer?.borderWidth ?? 0, 0)
     let add = try XCTUnwrap(descendants(of: bar).compactMap { $0 as? NSButton }.first)
     var submitted = false
     bar.onAdd = { submitted = true }
 
+    bar.appearance = NSAppearance(named: .aqua)
     bar.reducedTransparency = true
     bar.layoutSubtreeIfNeeded()
     let opaque = try XCTUnwrap(bar.subviews.first)
     XCTAssertFalse(opaque === material)
     XCTAssertEqual(opaque.layer?.backgroundColor?.alpha, 1)
+    XCTAssertEqual(opaque.layer?.borderWidth, 1)
+    var expectedLightBorder: CGColor?
+    bar.effectiveAppearance.performAsCurrentDrawingAppearance {
+      expectedLightBorder = NSColor.separatorColor.cgColor
+    }
+    XCTAssertEqual(opaque.layer?.borderColor, expectedLightBorder)
     XCTAssertTrue(add.isDescendant(of: opaque))
     XCTAssertTrue(add.isEnabled)
     add.performClick(nil)
     XCTAssertTrue(submitted)
+
+    // 切换深色外观时，降低透明度模式的外描边色应同步刷新。
+    bar.appearance = NSAppearance(named: .darkAqua)
+    bar.viewDidChangeEffectiveAppearance()
+    var expectedDarkBorder: CGColor?
+    bar.effectiveAppearance.performAsCurrentDrawingAppearance {
+      expectedDarkBorder = NSColor.separatorColor.cgColor
+    }
+    XCTAssertEqual(opaque.layer?.borderColor, expectedDarkBorder)
+    XCTAssertNotEqual(expectedLightBorder, expectedDarkBorder)
 
     bar.reducedTransparency = false
     bar.layoutSubtreeIfNeeded()
     let restored = try XCTUnwrap(bar.subviews.first)
     XCTAssertFalse(restored === opaque)
     XCTAssertTrue(type(of: restored) == type(of: material))
+    XCTAssertEqual(restored.layer?.borderWidth ?? 0, 0)
     XCTAssertTrue(add.isDescendant(of: restored))
   }
 
@@ -605,7 +624,8 @@ final class NativePasteQueueWindowTests: XCTestCase {
     }
     let next = try XCTUnwrap(labels(in: root).first { $0.stringValue == "下一项" })
     XCTAssertEqual(next.font, .systemFont(ofSize: 10, weight: .semibold))
-    XCTAssertEqual(next.textColor, PanelStyle.accent(next))
+    let nextColor: NSColor = PanelDisplayOptions.system.reducedTransparency ? .labelColor : PanelStyle.accent(next)
+    XCTAssertEqual(next.textColor, nextColor)
     XCTAssertGreaterThan(next.superview?.bounds.width ?? 0, next.fittingSize.width)
     let surface = try XCTUnwrap(root.subviews.first)
     let material = try XCTUnwrap(surface.subviews.first)

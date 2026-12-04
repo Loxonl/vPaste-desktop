@@ -247,7 +247,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       return
     }
     self.clearPreviewFeedback()
-    self.previewRequestId = self.bridge.send(operation, args) { [weak self] result in
+    self.bridge.send(operation, args, onAssigned: { self.previewRequestId = $0 }) { [weak self] result in
       guard let self, !self.closed, !self.hiding else { return }
       self.previewRequestId = nil
       if case .failure(let error) = result {
@@ -1188,8 +1188,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     syncListSize()
     scroll.contentView.scroll(to: .zero)
     showQueryLoading()
-    queryRequestId = bridge.send("open", ["keywords": query.keywords, "label": query.label, "tabId": query.tabId,
-      "revalidatePreview": revalidatePreview]) { [weak self] result in
+    let sentId = bridge.send("open", ["keywords": query.keywords, "label": query.label, "tabId": query.tabId,
+      "revalidatePreview": revalidatePreview], onAssigned: { self.queryRequestId = $0 }) { [weak self] result in
       guard let self, self.generation == epoch, !self.closed, !self.hiding,
         self.currentQuery == query, self.searchEditor?.hasMarkedText() != true else { return }
       let openRequestId = self.queryRequestId ?? 0
@@ -1217,11 +1217,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.queryFailed(error.localizedDescription)
       }
     }
-    guard queryRequestId != nil else {
+    guard sentId != nil else {
       if revalidatePreview { previews.clear() }
       queryFailed(local("The search request could not be sent.", "无法发送查询请求。"))
       return
     }
+    guard generation == epoch, loadingQuery == query else { return }
     let timeout = DispatchWorkItem { [weak self] in
       guard let self, self.generation == epoch, self.loadingQuery == query, !self.hiding else { return }
       if revalidatePreview { self.previews.clear() }
@@ -1269,7 +1270,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let epoch = generation
     let args: [String: Any] = ["preserveHistory": config.developerReconfigure == true,
       "hash": config.editorReturnHash ?? ""]
-    let sentId = bridge.send("history-resume", args) { [weak self] result in
+    let sentId = bridge.send("history-resume", args, onAssigned: { self.resumeRequestId = $0 }) { [weak self] result in
       guard let self, !self.closed, self.generation == epoch else { return }
       let resumeId = self.resumeRequestId
       self.resumeRequestId = 0
@@ -1304,7 +1305,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.synchronizeHistoryIfNeeded()
       } catch { self.queryFailed(error.localizedDescription) }
     }
-    resumeRequestId = sentId ?? 0
+    if sentId == nil { resumeRequestId = 0 }
   }
   private func requestHistorySync() {
     guard onboarding == nil else { return }
@@ -1331,8 +1332,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let requestedViewport = viewportRevision
     let epoch = generation
     let sentId = bridge.send("history-sync", ["viewId": token.viewId, "revision": token.revision,
-      "checkpoint": checkpoint, "hashes": historyRecovery ? [] : Array(Set(pages.values.flatMap { $0.map(\.hash) }))]) {
-      [weak self] result in
+      "checkpoint": checkpoint, "hashes": historyRecovery ? [] : Array(Set(pages.values.flatMap { $0.map(\.hash) }))],
+      onAssigned: { self.historySyncRequestId = $0 }) { [weak self] result in
       guard let self, !self.closed, self.generation == epoch else { return }
       let syncId = self.historySyncRequestId
       self.historySyncing = false
@@ -1363,9 +1364,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       }
       self.synchronizeHistoryIfNeeded()
     }
-    if let sentId {
-      historySyncRequestId = sentId
-    } else {
+    if sentId == nil {
       historySyncing = false
       historySyncRequestId = 0
     }
@@ -2216,13 +2215,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     while removalRequestId == nil, let target = removalQueue.first {
       var args: [String: Any] = ["hash": target.hash]
       if let id = target.id { args["recordId"] = id }
-      let sent = bridge.send("delete", args) { [weak self] result in
+      let sent = bridge.send("delete", args, onAssigned: { self.removalRequestId = $0 }) { [weak self] result in
         self?.handleHistoryRemovalReply(
           target: target, generation: expectedGeneration, result: result)
       }
-      if let sent {
-        removalRequestId = sent
-        break
+      if sent != nil {
+        updateHistoryRemovalUndoUI()
+        return
       }
       removalQueue.removeFirst()
       removalPendingUndo = false
@@ -2319,7 +2318,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     removalRefreshWork = nil
     historyActionError = nil
     let expectedGeneration = removalGeneration
-    let sent = bridge.send("undo-delete", ["removalUndo": token]) { [weak self] result in
+    let sent = bridge.send("undo-delete", ["removalUndo": token],
+      onAssigned: { self.undoRemovalRequestId = $0 }) { [weak self] result in
       guard let self, !self.closed, self.removalGeneration == expectedGeneration else { return }
       self.undoRemovalRequestId = nil
       self.removalStateAfter = self.bridge.lastRequestId
@@ -2346,8 +2346,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.requestHistorySync()
       }
     }
-    if let sent {
-      undoRemovalRequestId = sent
+    if sent != nil {
       updateHistoryRemovalUndoUI()
     } else {
       let message = local("Could not send the action.", "无法发送操作。")

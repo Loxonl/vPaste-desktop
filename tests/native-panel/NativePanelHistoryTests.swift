@@ -3,6 +3,8 @@ import XCTest
 
 @MainActor
 private var historyPanelRequests: [[String: Any]] = []
+@MainActor
+private var syncHistoryReplyHandler: (([String: Any]) -> Void)?
 
 @MainActor
 final class NativePanelHistoryTests: XCTestCase {
@@ -544,6 +546,97 @@ final class NativePanelHistoryTests: XCTestCase {
       XCTAssertTrue(window.keyHandler?(try key(124, characters: "", window: window)) == true)
       XCTAssertGreaterThan(scroll.contentView.bounds.origin.x, initialOffset)
     }
+  }
+
+  func testSynchronousBridgeRepliesSeeAssignedRequestIdsForResumeAndSync() throws {
+    _ = NSApplication.shared
+    let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+      {"session":77,"sizePreview":false,"language":"English","theme":"light","scale":1,
+       "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
+       "dockedFrame":{"x":0,"y":0,"width":1280,"height":302},
+       "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
+       "showCurve":[],"hideCurve":[],"developerReconfigure":true}
+      """.utf8))
+    historyPanelRequests = []
+    defer { syncHistoryReplyHandler = nil }
+    let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
+      guard let bytes, let value = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))
+        as? [String: Any] else { return }
+      MainActor.assumeIsolated {
+        historyPanelRequests.append(value)
+        syncHistoryReplyHandler?(value)
+      }
+    }, set_key: { _ in })
+    let controller = NativePanelController(callbacks: callbacks, config: config)
+    defer { controller.dismiss(animated: false) }
+
+    var syncAttempts = 0
+    syncHistoryReplyHandler = { [weak controller] request in
+      guard let controller, let op = request["op"] as? String else { return }
+      switch op {
+      case "history-resume":
+        self.replyHistory(controller, request, data: [
+          "tabs": [], "tabId": "all", "keywords": "", "label": "", "delta": [
+            "token": ["viewId": "history-view", "revision": 1], "baseRevision": 0, "full": true,
+            "pages": [["pageIndex": 0, "hashes": ["A", "B", "C"]]],
+            "refs": [self.refDict("A", id: 1), self.refDict("B", id: 2), self.refDict("C", id: 3)],
+            "knownCount": 3, "hasMore": false, "anchorIndex": 0, "selectedIndex": 0, "offset": 0,
+            "viewportRevision": 0, "invalidated": [], "resourcesChanged": false,
+          ],
+        ])
+      case "delete":
+        let hash = request["hash"] as? String ?? ""
+        self.replyHistory(controller, request, data: ["removalUndo": 901, "removedHash": hash])
+      case "history-sync":
+        syncAttempts += 1
+        // 防止回归时因误判 stale 触发无限递归。
+        guard syncAttempts <= 3 else { return }
+        let checkpoint = request["checkpoint"] as? [String: Any]
+        self.replyHistory(controller, request, data: [
+          "token": ["viewId": "history-view", "revision": 2], "baseRevision": 1, "full": false,
+          "pages": [["pageIndex": 0, "hashes": ["D", "B", "C"]]],
+          "refs": [self.refDict("D", id: 4), self.refDict("B", id: 2), self.refDict("C", id: 3)],
+          "knownCount": 3, "hasMore": false, "anchorIndex": 0, "selectedIndex": 0, "offset": 0,
+          "viewportRevision": checkpoint?["viewportRevision"] ?? 0, "invalidated": [],
+          "resourcesChanged": false, "removalUndo": 901, "removedHash": "A",
+        ])
+      case "open":
+        self.replyHistory(controller, request, data: [
+          "token": ["viewId": "fav-view", "revision": 1], "pageIndex": 0, "startIndex": 0,
+          "items": [self.refDict("E", id: 5)], "knownCount": 1, "hasMore": false,
+        ])
+      default:
+        break
+      }
+    }
+
+    // 1. history-resume 同步回包时不应读到旧值 0 而被误判为过期响应，也不会多发冗余 history-sync。
+    controller.present()
+    let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller } as? NativeHistoryPanel)
+    let root = try XCTUnwrap(window.contentView)
+    let views = allHistoryViews(root)
+    let list = try XCTUnwrap(views.compactMap { $0 as? PanelList }.first)
+    let toolbar = try XCTUnwrap(views.compactMap { $0 as? PanelToolbar }.first)
+    window.makeKeyAndOrderFront(nil)
+    window.makeFirstResponder(list)
+    list.layoutSubtreeIfNeeded()
+    XCTAssertEqual(historyRequests(op: "history-resume").count, 1)
+    XCTAssertTrue(historyRequests(op: "history-sync").isEmpty)
+    XCTAssertEqual(controller.collectionView(list, numberOfItemsInSection: 0), 3)
+
+    // 2. 删除同步回包更新 removalStateAfter 后，紧随的同步 history-sync 不应被误判为 stale 或递归重试。
+    XCTAssertTrue(window.keyHandler?(try key(51, characters: "\u{7f}", window: window)) == true)
+    XCTAssertEqual(historyRequests(op: "delete").count, 1)
+    XCTAssertEqual(controller.collectionView(list, numberOfItemsInSection: 0), 2)
+
+    controller.bridge.receive(["session": 77, "event": "history-dirty"])
+    XCTAssertEqual(historyRequests(op: "history-sync").count, 1)
+    XCTAssertEqual(controller.collectionView(list, numberOfItemsInSection: 0), 3)
+
+    // 3. 切换标签触发同步 open 回包也应正确消费而不残留脏请求状态。
+    toolbar.onFilter?(1)
+    XCTAssertEqual(historyRequests(op: "open").count, 1)
+    XCTAssertEqual(controller.collectionView(list, numberOfItemsInSection: 0), 1)
   }
 
   private func ref(_ hash: String) -> PanelRef {

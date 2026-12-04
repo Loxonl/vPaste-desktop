@@ -3,17 +3,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import TextEditor from "../../../src/clipboard/TextEditor";
 import type { TextDocument } from "../../../src/clipboard/textEditorContent";
 
-const { invoke, events } = vi.hoisted(() => ({ invoke: vi.fn(), events: new Map<string, () => void>() }));
+const { invoke, events, isAlwaysOnTop, setAlwaysOnTop } = vi.hoisted(() => ({
+    invoke: vi.fn(),
+    events: new Map<string, () => void>(),
+    isAlwaysOnTop: vi.fn(async () => true),
+    setAlwaysOnTop: vi.fn(async () => undefined),
+}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (name: string, callback: () => void) => {
     events.set(name, callback);
     return () => events.delete(name);
 }) }));
+vi.mock("@tauri-apps/api/window", () => ({
+    getCurrentWindow: () => ({ isAlwaysOnTop, setAlwaysOnTop }),
+}));
 vi.mock("../../../src/lang", () => ({ useLanguage: () => ({ t: (key: string) => key }) }));
 vi.mock("../../../src/theme", () => ({ loadAndApplyTheme: vi.fn(async () => undefined) }));
 
 afterEach(cleanup);
-beforeEach(() => { invoke.mockReset(); events.clear(); });
+beforeEach(() => {
+    invoke.mockReset();
+    events.clear();
+    isAlwaysOnTop.mockReset().mockResolvedValue(true);
+    setAlwaysOnTop.mockReset().mockResolvedValue(undefined);
+});
 
 function open(document: Pick<TextDocument, "text" | "html">) {
     invoke.mockImplementation(async (command: string) => command === "get_text_editor_document"
@@ -158,5 +171,50 @@ describe("text editor target lifecycle", () => {
         fireEvent.keyDown(window, { key: "Escape" });
         fireEvent.click(await screen.findByRole("button", { name: "editor.discard" }));
         await waitFor(() => expect(invoke).toHaveBeenCalledWith("hide_text_editor_window"));
+    });
+
+    it("syncs WinUI chrome pin button, Fluent edit SVG, and close SVG without affecting non-WinUI mode", async () => {
+        const originalUrl = window.location.href;
+        // 先验证非 WinUI 模式不渲染置顶按钮。
+        open({ text: "Non-WinUI", html: "" });
+        await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue("Non-WinUI"));
+        expect(screen.queryByRole("button", { name: "editor.unpin" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "editor.pin" })).not.toBeInTheDocument();
+        cleanup();
+
+        window.history.replaceState(null, "", "/text-editor.html?chrome=winui");
+        try {
+            open({ text: "Formatted", html: "<strong>Formatted</strong>" });
+            act(() => events.get("text-editor-open")?.());
+            await screen.findByText("Formatted", { selector: "strong" });
+            const heading = screen.getByRole("heading", { name: "editor.title" });
+            expect(heading.querySelector("svg")).not.toBeNull();
+            expect(heading).not.toHaveTextContent("\uE70F");
+
+            const unpinButton = await screen.findByRole("button", { name: "editor.unpin" });
+            expect(unpinButton).toHaveAttribute("aria-pressed", "true");
+            expect(unpinButton).toHaveTextContent("\uE842");
+
+            const closeButton = screen.getByRole("button", { name: "common.close" });
+            expect(closeButton.querySelector("svg")).not.toBeNull();
+            expect(closeButton).not.toHaveTextContent("\uE711");
+
+            fireEvent.click(unpinButton);
+            await waitFor(() => expect(setAlwaysOnTop).toHaveBeenCalledWith(false));
+            const pinButton = await screen.findByRole("button", { name: "editor.pin" });
+            expect(pinButton).toHaveAttribute("aria-pressed", "false");
+            expect(pinButton).toHaveTextContent("\uE718");
+
+            // 模拟切换置顶失败时自动回滚状态。
+            setAlwaysOnTop.mockRejectedValueOnce(new Error("denied"));
+            fireEvent.click(pinButton);
+            await waitFor(() => expect(setAlwaysOnTop).toHaveBeenCalledWith(true));
+            await waitFor(() => expect(screen.getByRole("button", { name: "editor.pin" })).toHaveAttribute("aria-pressed", "false"));
+
+            fireEvent.click(closeButton);
+            await waitFor(() => expect(invoke).toHaveBeenCalledWith("hide_text_editor_window"));
+        } finally {
+            window.history.replaceState(null, "", originalUrl);
+        }
     });
 });

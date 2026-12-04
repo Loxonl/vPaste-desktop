@@ -163,6 +163,8 @@ const enUS: LanguagePack = {
         "ocr.timeout": "Recognition timed out",
         "ocr.failed": "Recognition failed",
         "editor.title": "Edit text",
+        "editor.pin": "Pin editor",
+        "editor.unpin": "Unpin editor",
         "editor.content": "Text content",
         "editor.save": "Save",
         "editor.loading": "Loading…",

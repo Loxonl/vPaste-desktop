@@ -14,8 +14,10 @@ async function openEditor(page: Page, rich = false, rejectSave = false, clipboar
         let sequence = 0;
         const callbacks = new Map<number, (event: unknown) => void>();
         const listeners = new Map<string, number>();
+        let alwaysOnTop = true;
         const probe = {
             saves: [] as Update[], opened: [] as string[], hidden: 0, searches: 0, text: "完整正文\n".repeat(2500),
+            alwaysOnTopCalls: [] as boolean[],
             emit: (event: string, payload?: unknown) => callbacks.get(listeners.get(event)!)?.({ payload }),
         };
         const row = { id: 1, hash: "original", itemType: "Text", content: "原文", previewContent: "原文", textContent: "", richHtml: "", time: 1, label: 1, tags: [], appSource: "Browser", appIconPath: "" };
@@ -24,6 +26,12 @@ async function openEditor(page: Page, rich = false, rejectSave = false, clipboar
             __TAURI_INTERNALS__: {
                 invoke: async (command: string, args: Record<string, unknown> = {}) => {
                     if (command === "get_config") return JSON.stringify({ multilingual: "Chinese", onboarding_completed: true });
+                    if (command === "plugin:window|is_always_on_top") return alwaysOnTop;
+                    if (command === "plugin:window|set_always_on_top") {
+                        alwaysOnTop = Boolean(args.value);
+                        probe.alwaysOnTopCalls.push(alwaysOnTop);
+                        return null;
+                    }
                     if (command === "auxiliary_window_ready" && location.pathname === "/text-editor.html") probe.emit("text-editor-open");
                     if (command === "get_text_editor_document") return { id: 1, hash: "original", revision: "version-1", text: rich ? "原文 link" : probe.text,
                         html: rich ? '<p><strong style="color:rgb(255,0,0)">原文</strong> <a href="https://example.com/">link</a></p>' : "" };
@@ -74,9 +82,23 @@ for (const colorScheme of ["light", "dark"] as const) {
         await expect(heading).toHaveCSS("color", colorScheme === "light"
             ? "rgba(0, 0, 0, 0.894)" : "rgb(255, 255, 255)");
         expect(await header.evaluate(element => getComputedStyle(element).getPropertyValue("app-region"))).toBe("drag");
-        expect(await header.getByRole("button", { name: "关闭" }).evaluate(element =>
+        const pinButton = header.getByRole("button", { name: "取消置顶" });
+        const closeButton = header.getByRole("button", { name: "关闭" });
+        expect(await pinButton.evaluate(element =>
             getComputedStyle(element).getPropertyValue("app-region"))).toBe("no-drag");
-        await expect(heading.locator('span[aria-hidden="true"]')).toHaveText("\uE70F");
+        expect(await closeButton.evaluate(element =>
+            getComputedStyle(element).getPropertyValue("app-region"))).toBe("no-drag");
+        await expect(heading.locator('svg[aria-hidden="true"]')).toHaveCount(1);
+        await expect(closeButton.locator('svg[aria-hidden="true"]')).toHaveCount(1);
+        await expect(pinButton).toHaveAttribute("aria-pressed", "true");
+        await expect(pinButton).toHaveCSS("border-radius", "6px");
+        await expect(closeButton).toHaveCSS("border-radius", "6px");
+        expect(await pinButton.boundingBox()).toMatchObject({ width: 32, height: 32 });
+        expect(await closeButton.boundingBox()).toMatchObject({ width: 32, height: 32 });
+        await pinButton.click();
+        await expect(header.getByRole("button", { name: "置顶编辑器" })).toHaveAttribute("aria-pressed", "false");
+        await header.getByRole("button", { name: "置顶编辑器" }).click();
+        await expect(header.getByRole("button", { name: "取消置顶" })).toHaveAttribute("aria-pressed", "true");
         expect(await header.evaluate(element => getComputedStyle(element).borderBottomWidth)).toBe("1px");
         const headerBox = (await header.boundingBox())!;
         const label = page.getByText("文字内容", { exact: true });

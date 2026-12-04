@@ -4,6 +4,7 @@ import TextField from "@mui/material/TextField";
 import CloseIcon from "@mui/icons-material/Close";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { notifyAuxiliaryWindowReady } from "../auxiliaryWindowReady";
 import { useLanguage } from "../lang";
 import { loadAndApplyTheme } from "../theme";
@@ -13,6 +14,7 @@ import { ToolbarIconButton } from "../ui/ToolbarIconButton";
 import { prepareRichEditorHtml, sanitizeEditorHtml, serializeRichDraft, type TextDocument } from "./textEditorContent";
 import styles from "./TextEditor.module.css";
 import { applyRichPreviewCanvas } from "./useRichPreviewCanvas";
+import { WinUiCloseIcon, WinUiEditIcon } from "./winUiChromeIcons";
 
 const errorMessage = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
 
@@ -28,6 +30,9 @@ export default function TextEditor() {
     const [composing, setComposing] = useState(false);
     const [failure, setFailure] = useState("");
     const [confirmClose, setConfirmClose] = useState(false);
+    // WinUI 模式下富文本编辑窗默认置顶，与原生纯文本编辑窗初始状态保持一致。
+    const [pinned, setPinned] = useState(true);
+    const pinnedRef = useRef(true);
     const richRef = useRef<HTMLDivElement>(null);
     const plainRef = useRef<HTMLTextAreaElement>(null);
     const generation = useRef(0);
@@ -56,6 +61,18 @@ export default function TextEditor() {
 
     useEffect(() => {
         let disposed = false;
+        const syncAlwaysOnTop = async () => {
+            if (!winuiChrome) return;
+            try {
+                const topmost = await getCurrentWindow().isAlwaysOnTop();
+                if (!disposed && typeof topmost === "boolean") {
+                    pinnedRef.current = topmost;
+                    setPinned(topmost);
+                }
+            } catch {
+                // 非 Tauri 环境或查询失败时保持当前置顶状态。
+            }
+        };
         const load = async () => {
             if (saveInFlight.current) return;
             const request = ++generation.current;
@@ -67,6 +84,7 @@ export default function TextEditor() {
             setFailure("");
             setConfirmClose(false);
             void loadAndApplyTheme();
+            void syncAlwaysOnTop();
             try {
                 const document = await invoke<TextDocument | null>("get_text_editor_document");
                 if (disposed || request !== generation.current) return;
@@ -86,7 +104,9 @@ export default function TextEditor() {
         const unlistenClose = listen("text-editor-close-requested", () => closeRef.current());
         const cancelReady = notifyAuxiliaryWindowReady([unlistenOpen, unlistenClose]);
         // The WinUI host publishes the target only after this page reports ready.
-        if (!winuiChrome) {
+        if (winuiChrome) {
+            void syncAlwaysOnTop();
+        } else {
             void Promise.all([unlistenOpen, unlistenClose]).then(() => {
                 if (!disposed) void load();
             });
@@ -134,6 +154,19 @@ export default function TextEditor() {
         finally { saveInFlight.current = false; setSaving(false); }
     };
 
+    const togglePinned = async () => {
+        const previous = pinnedRef.current;
+        const next = !previous;
+        pinnedRef.current = next;
+        setPinned(next);
+        try {
+            await getCurrentWindow().setAlwaysOnTop(next);
+        } catch {
+            pinnedRef.current = previous;
+            setPinned(previous);
+        }
+    };
+
     const failureMessage = failure.startsWith("editor.")
         ? t(failure) : t("editor.failed", { error: failure });
 
@@ -142,12 +175,33 @@ export default function TextEditor() {
             <section className={styles.panel} aria-labelledby="text-editor-title">
                 <header className={styles.header} data-tauri-drag-region={ipcDragRegion}>
                     {winuiChrome ? <h1 className={styles.title} id="text-editor-title">
-                        <span className={styles.glyph} aria-hidden="true">{"\uE70F"}</span>
+                        <WinUiEditIcon className={styles.titleIcon} />
                         <span className={styles.titleText}>{t("editor.title")}</span>
                     </h1> : <strong id="text-editor-title" data-tauri-drag-region>{t("menu.editText")}</strong>}
-                    <ToolbarIconButton label={t("common.close")} size={winuiChrome ? "medium" : "small"} disabled={saving} onClick={() => closeRef.current()}>
-                        {winuiChrome ? <span className={styles.glyph} aria-hidden="true">{"\uE711"}</span> : <CloseIcon />}
-                    </ToolbarIconButton>
+                    {winuiChrome ? <div className={styles.headerActions}>
+                        <ToolbarIconButton
+                            label={pinned ? t("editor.unpin") : t("editor.pin")}
+                            size="medium"
+                            disableRipple
+                            aria-pressed={pinned}
+                            className={[styles.headerAction, pinned ? styles.pinned : ""].filter(Boolean).join(" ")}
+                            onClick={() => { void togglePinned(); }}
+                        >
+                            <span className={`${styles.glyph} ${styles.actionIcon}`} aria-hidden="true">{pinned ? "\uE842" : "\uE718"}</span>
+                        </ToolbarIconButton>
+                        <ToolbarIconButton
+                            label={t("common.close")}
+                            size="medium"
+                            disableRipple
+                            disabled={saving}
+                            className={styles.headerAction}
+                            onClick={() => closeRef.current()}
+                        >
+                            <WinUiCloseIcon className={styles.actionIcon} />
+                        </ToolbarIconButton>
+                    </div> : <ToolbarIconButton label={t("common.close")} size="small" disabled={saving} onClick={() => closeRef.current()}>
+                        <CloseIcon />
+                    </ToolbarIconButton>}
                 </header>
                 {winuiChrome && <span className={styles.fieldLabel}>{t("editor.content")}</span>}
                 {rich ? <div
@@ -188,8 +242,8 @@ export default function TextEditor() {
                 {loading && <OperationStatus busy message={t("editor.loading")} />}
                 {failure && <OperationStatus tone="error" message={failureMessage} />}
                 <footer className={styles.actions}>
-                    <Button className={winuiChrome ? styles.action : undefined} variant={winuiChrome ? "contained" : "text"} color={winuiChrome ? "inherit" : "primary"} disabled={saving} onClick={() => closeRef.current()}>{t("common.cancel")}</Button>
-                    <Button className={winuiChrome ? styles.primaryAction : undefined} variant="contained" disabled={!entry || !dirty || !draft.trim() || loading || saving || composing} onClick={() => { void save(); }}>{t("editor.save")}</Button>
+                    <Button className={winuiChrome ? styles.action : undefined} disableElevation={winuiChrome || undefined} disableRipple={winuiChrome || undefined} variant={winuiChrome ? "contained" : "text"} color={winuiChrome ? "inherit" : "primary"} disabled={saving} onClick={() => closeRef.current()}>{t("common.cancel")}</Button>
+                    <Button className={winuiChrome ? styles.primaryAction : undefined} disableElevation={winuiChrome || undefined} disableRipple={winuiChrome || undefined} variant="contained" disabled={!entry || !dirty || !draft.trim() || loading || saving || composing} onClick={() => { void save(); }}>{t("editor.save")}</Button>
                 </footer>
             </section>
             <ConfirmDialog open={confirmClose} title={t("editor.discardTitle")} description={t("editor.discardDescription")}

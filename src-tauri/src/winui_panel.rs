@@ -101,6 +101,7 @@ struct NativeLibraries {
 static NATIVE_LIBRARIES: OnceLock<Result<NativeLibraries, String>> = OnceLock::new();
 static NATIVE_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 static APP: OnceLock<AppHandle> = OnceLock::new();
+const WINUI_HISTORY_REMOVAL: &str = "winui-history-removal";
 static ACTION_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -482,11 +483,15 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         return Err(error);
     }
     let _ = APP.set(app.clone());
-    for event in ["listen_new_clipboard", "clipboard-resources-updated"] {
-        // Resource notifications may explicitly target the clipboard WebView,
-        // which does not exist in this backend.
-        app.listen_any(event, move |_| refresh());
-    }
+    app.listen_any("listen_new_clipboard", |event| {
+        // The native panel reconciles its own removals after draining the FIFO.
+        if serde_json::from_str::<&str>(event.payload()).ok() != Some(WINUI_HISTORY_REMOVAL) {
+            refresh();
+        }
+    });
+    // Resource notifications may explicitly target the clipboard WebView,
+    // which does not exist in this backend.
+    app.listen_any("clipboard-resources-updated", |_| refresh());
     app.listen_any("clipboard-item-edited", move |event| {
         if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
             send_response(0, "clipboardItemEdited", Ok(payload));
@@ -1190,7 +1195,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 actions::dispatch(app.clone(), op.clone(), request.hash, request.argument).await
             }
             "favorite" => update_favorite(app.clone(), request.hash, request.favorite).await,
-            "delete" => delete_history_item(request.hash).await,
+            "delete" => delete_history_item(request.hash, request.record_id).await,
             "undoDelete" => undo_history_removal(request.removal_undo).await,
             "edit" => editor::open(app.clone(), request.hash).await,
             "nativeEditorSave" => editor::save(app.clone(), payload).await,
@@ -1240,7 +1245,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         }
         if history_changed {
             crate::paste_queue::emit_state(&app);
-            let _ = app.emit("listen_new_clipboard", ());
+            let _ = app.emit("listen_new_clipboard", WINUI_HISTORY_REMOVAL);
         }
     });
 }
@@ -1493,10 +1498,16 @@ fn set_history_removal_state(payload: &mut serde_json::Value) {
     payload["removedHash"] = json!(pending.map(|entry| entry.1));
 }
 
-async fn delete_history_item(hash: String) -> Result<serde_json::Value, String> {
+async fn delete_history_item(
+    hash: String,
+    record_id: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let record_id = record_id
+        .filter(|&id| id > 0)
+        .ok_or("Invalid history record ID")?;
     tauri::async_runtime::spawn_blocking(move || {
         // The shared mutation holds storage and snapshot guards for its transaction.
-        let token = crate::clipboard::native_removal::remove(&hash)?;
+        let token = crate::clipboard::native_removal::remove(&hash, Some(record_id))?;
         Ok(json!({ "removalUndo": token, "removedHash": hash }))
     })
     .await

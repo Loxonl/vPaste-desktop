@@ -56,7 +56,7 @@ std::wstring ApplyNameEmoji(const std::wstring &name, const std::wstring &emoji)
         while (offset < name.size() && whitespace(name[offset])) ++offset;
         rest = name.substr(offset);
     }
-    return emoji.empty() ? rest : emoji + (rest.empty() ? L"" : L" " + rest);
+    return emoji + (rest.empty() ? L"" : L" " + rest);
 }
 
 bool TryApplyNameEmoji(const TextBox &target, const std::wstring &emoji) {
@@ -90,8 +90,7 @@ void SetNameEmojiLanguage(const Button &button, bool english) {
         (emoji ? winrt::hstring{L" "} + emoji.Text() : winrt::hstring{}));
     if (const auto flyout = button.Flyout().try_as<Flyout>()) {
         const auto root = flyout.Content().as<Grid>();
-        root.Children().GetAt(0).as<Button>().Content(winrt::box_value(english ? L"No emoji" : L"无表情"));
-        Automation::AutomationProperties::SetName(root.Children().GetAt(1), english ? L"Name emoji" : L"名称表情");
+        Automation::AutomationProperties::SetName(root.Children().GetAt(0), english ? L"Name emoji" : L"名称表情");
     }
 }
 
@@ -102,10 +101,8 @@ Button NameEmojiButton(const TextBox &target, bool english) {
     button.CornerRadius(UniformRadius(8));
     button.VerticalAlignment(VerticalAlignment::Bottom);
     button.Tag(winrt::box_value(english));
-    Grid root; root.Width(224); root.RowSpacing(8);
-    for (int i = 0; i < 3; ++i) { RowDefinition row; row.Height(GridLength{1, GridUnitType::Auto}); root.RowDefinitions().Append(row); }
-    Button clear; ApplyStyle(clear, L"VPaste.CompactButton"); clear.Height(32); clear.HorizontalAlignment(HorizontalAlignment::Stretch);
-    root.Children().Append(clear);
+    Grid root; root.Width(224); root.RowSpacing(0);
+    for (int i = 0; i < 2; ++i) { RowDefinition row; row.Height(GridLength{1, GridUnitType::Auto}); root.RowDefinitions().Append(row); }
     GridView grid;
     grid.MaxHeight(224); grid.Padding(Thickness{0});
     grid.SelectionMode(ListViewSelectionMode::Single);
@@ -125,9 +122,10 @@ Button NameEmojiButton(const TextBox &target, bool english) {
     // staggered item entrance otherwise reveals these 112 choices late.
     grid.ItemContainerTransitions(Media::Animation::TransitionCollection{});
     for (const auto &emoji : NameEmojiOptions()) grid.Items().Append(winrt::box_value(emoji));
-    Grid::SetRow(grid, 1); root.Children().Append(grid);
+    root.Children().Append(grid);
     TextBlock error; ApplyStyle(error, L"VPaste.Secondary"); error.TextWrapping(TextWrapping::Wrap);
-    error.Visibility(Visibility::Collapsed); Grid::SetRow(error, 2); root.Children().Append(error);
+    error.Margin(Thickness{0, 8, 0, 0});
+    error.Visibility(Visibility::Collapsed); Grid::SetRow(error, 1); root.Children().Append(error);
     Flyout flyout;
     flyout.ShouldConstrainToRootBounds(false);
     flyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
@@ -139,7 +137,6 @@ Button NameEmojiButton(const TextBox &target, bool english) {
     const auto weakFlyout = winrt::make_weak(flyout);
     const auto weakGrid = winrt::make_weak(grid);
     const auto weakError = winrt::make_weak(error);
-    const auto weakClear = winrt::make_weak(clear);
     const auto weakRoot = winrt::make_weak(root);
     auto applied = std::make_shared<bool>(false);
     const auto choose = [weakTarget, weakButton, weakFlyout, weakGrid, weakError, applied](const std::wstring &emoji) {
@@ -158,16 +155,14 @@ Button NameEmojiButton(const TextBox &target, bool english) {
             }
         }
     };
-    clear.Click([choose](auto const &, auto const &) { choose(L""); });
     grid.ItemClick([choose](auto const &, auto const &args) { choose(std::wstring{winrt::unbox_value<winrt::hstring>(args.ClickedItem())}); });
-    flyout.Opening([weakTarget, weakButton, weakGrid, weakError, weakClear, weakRoot, applied](auto const &, auto const &) {
+    flyout.Opening([weakTarget, weakButton, weakGrid, weakError, weakRoot, applied](auto const &, auto const &) {
         *applied = false;
         const auto input = weakTarget.get(); const auto owner = weakButton.get(); const auto options = weakGrid.get();
         if (!input || !owner || !options) return;
         if (const auto content = weakRoot.get()) content.RequestedTheme(input.ActualTheme());
         if (const auto message = weakError.get()) message.Visibility(Visibility::Collapsed);
         const auto selected = SelectedNameEmoji(std::wstring{input.Text()});
-        if (const auto clearOption = weakClear.get()) clearOption.IsEnabled(!selected.empty());
         Automation::AutomationProperties::SetName(options, English(owner) ? L"Name emoji" : L"名称表情");
         options.SelectedItem(selected.empty() ? nullptr : winrt::box_value(selected));
         if (!selected.empty()) options.ScrollIntoView(options.SelectedItem());

@@ -33,7 +33,7 @@ pub(crate) struct Images {
     pub(crate) missing_local: bool,
 }
 
-fn directory(source: &str) -> PathBuf {
+pub(crate) fn directory(source: &str) -> PathBuf {
     directory_at(Path::new(&crate::history_storage_dir()), source)
 }
 

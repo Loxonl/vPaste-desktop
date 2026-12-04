@@ -44,6 +44,11 @@ describe("WinUI auxiliary renderer migration", () => {
         expect(reader).toContain("captionBar.CapturePointer(");
         expect(reader).toContain("captionBar.PointerCaptureLost(");
     });
+    it("positions the native tray surface without reserving a second shadow gutter", () => {
+        const tray = read("src-tauri/native-demo/windows/winui/WinUiTrayWindow.cpp");
+        expect(tray).not.toContain("Gutter * 2");
+        expect(tray).toContain("pixels(ContentWidth)");
+    });
 
     it("uses the shipping permission illustrations in the native guide", () => {
         const reference = read("src/clipboard/TutorialOverlay.tsx");

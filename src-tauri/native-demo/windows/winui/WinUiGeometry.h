@@ -6,7 +6,7 @@
 namespace vpaste::winui {
 // Auxiliary HWND coordinates are already physical outer bounds. Do not apply
 // the WebView main window's client-to-frame correction a second time here.
-inline RECT ClampToWorkArea(RECT const &rect, RECT const &work) {
+inline constexpr RECT ClampToWorkArea(RECT const &rect, RECT const &work) {
     const auto width = std::clamp<LONG>(rect.right - rect.left, 1, work.right - work.left);
     const auto height = std::clamp<LONG>(rect.bottom - rect.top, 1, work.bottom - work.top);
     const auto x = std::clamp(rect.left, work.left, work.right - width);

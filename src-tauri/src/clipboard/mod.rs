@@ -2433,17 +2433,34 @@ fn is_path_inside_history_storage(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+struct InternalPathTargets<'a> {
+    paths: &'a HashSet<PathBuf>,
+    by_parent: HashMap<&'a Path, Vec<&'a PathBuf>>,
+}
+
 fn internal_paths_for_cleanup(
     item_type: &str,
     hash: &str,
     content: &str,
     source: &str,
+    targets: Option<&InternalPathTargets<'_>>,
 ) -> Vec<PathBuf> {
+    // For survivors, compare only the paths we might delete. The deletion
+    // itself checks file existence and storage containment once per candidate.
+    let explicit_path_matches = |path: &Path| {
+        targets.map_or_else(
+            || path.exists() && is_path_inside_history_storage(path),
+            |targets| targets.paths.contains(path),
+        )
+    };
     let mut paths = Vec::new();
     if matches!(item_type, "Image" | "TextFile") {
-        paths.push(data_dir().join(hash));
+        let path = data_dir().join(hash);
+        if targets.is_none_or(|targets| targets.paths.contains(&path)) {
+            paths.push(path);
+        }
         let content_path = PathBuf::from(content);
-        if content_path.exists() && is_path_inside_history_storage(&content_path) {
+        if explicit_path_matches(&content_path) {
             paths.push(content_path);
         }
     }
@@ -2451,17 +2468,24 @@ fn internal_paths_for_cleanup(
     if item_type == "Link" {
         if let Some(path) = content.split("|||").nth(1) {
             let path = PathBuf::from(path);
-            if path.exists() && is_path_inside_history_storage(&path) {
+            if explicit_path_matches(&path) {
                 paths.push(path);
             }
         }
     }
 
     if let Some(meta) = rich_meta_from_source(source) {
-        paths.extend(crate::rich_card_assets::files_for_source(&meta.html_path));
+        if let Some(targets) = targets {
+            let directory = crate::rich_card_assets::directory(&meta.html_path);
+            if let Some(files) = targets.by_parent.get(directory.as_path()) {
+                paths.extend(files.iter().map(|path| (*path).clone()));
+            }
+        } else {
+            paths.extend(crate::rich_card_assets::files_for_source(&meta.html_path));
+        }
         for path in [meta.html_path, meta.rtf_path, meta.png_path] {
             let path = PathBuf::from(path);
-            if path.exists() && is_path_inside_history_storage(&path) {
+            if explicit_path_matches(&path) {
                 paths.push(path);
             }
         }
@@ -2476,6 +2500,7 @@ pub(crate) fn internal_paths_for_stored_item(stored: &StoredItem) -> HashSet<Pat
         &stored.hash,
         &stored.content,
         &stored.source,
+        None,
     )
     .into_iter()
     .collect()
@@ -2521,6 +2546,7 @@ fn internal_paths_for_candidates(candidates: &[CleanupCandidate]) -> HashSet<Pat
             &candidate.hash,
             &candidate.content,
             &candidate.source,
+            None,
         ));
     }
     paths
@@ -2538,20 +2564,27 @@ fn internal_paths_referenced_by_survivors(
         .iter()
         .map(|candidate| candidate.id)
         .collect::<HashSet<_>>();
+    let mut targets = InternalPathTargets {
+        paths: paths_to_check,
+        by_parent: HashMap::new(),
+    };
+    for path in paths_to_check {
+        if let Some(parent) = path.parent() {
+            targets.by_parent.entry(parent).or_default().push(path);
+        }
+    }
+    retained_paths.retain(|path| paths_to_check.contains(path));
     for candidate in cleanup_candidates(0, true)? {
         if candidate_ids.contains(&candidate.id) {
             continue;
         }
-        for path in internal_paths_for_cleanup(
+        retained_paths.extend(internal_paths_for_cleanup(
             &candidate.item_type,
             &candidate.hash,
             &candidate.content,
             &candidate.source,
-        ) {
-            if paths_to_check.contains(&path) {
-                retained_paths.insert(path);
-            }
-        }
+            Some(&targets),
+        ));
         if retained_paths.len() == paths_to_check.len() {
             break;
         }
@@ -2572,11 +2605,13 @@ fn internal_paths_referenced_by_survivors(
         .map_err(|err| err.to_string())?;
     for row in queue_rows {
         let (hash, item_type, content, source) = row.map_err(|err| err.to_string())?;
-        for path in internal_paths_for_cleanup(&item_type, &hash, &content, &source) {
-            if paths_to_check.contains(&path) {
-                retained_paths.insert(path);
-            }
-        }
+        retained_paths.extend(internal_paths_for_cleanup(
+            &item_type,
+            &hash,
+            &content,
+            &source,
+            Some(&targets),
+        ));
     }
     Ok(retained_paths)
 }
@@ -3032,6 +3067,7 @@ fn store_captured_item(
             &item.hash,
             &item.content,
             source,
+            None,
         )
         .into_iter()
         .collect::<HashSet<_>>();

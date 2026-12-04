@@ -36,6 +36,45 @@ physical acceptance; it does not authorize further product changes.
 An implemented row is not an unconditional desktop pass. The last column names
 the remaining acceptance boundary. No physical-desktop row was auto-approved.
 
+## 2026-12-03 WinUI history interactions and tray placement
+
+| Evidence | Local result |
+| --- | --- |
+| **S** | Delete accepts successive mouse and keyboard gestures while WinUI submits the mutations in order. SQLite checks the record ID and hash together. A compact, non-interactive notice is replaced on success, and Undo keeps the latest successful deletion. Hover on a clipped card updates the app selection without asking `ListView` to select or focus that item. A click or navigation key can reveal it. The Emoji picker starts with the grid, and removing a prefix uses the name field. The native tray popup anchors to the clicked icon or overflow click in physical coordinates, with a 2-DIP gap and monitor-bound clipping. |
+| **U** | Four targeted assertions failed before the fixes. `npm run build`, `npm run check:styles`, and all 994 frontend unit tests passed. The Rust all-targets runs reached 573 passing tests with default features and 664 with `winui`. Each full run hit the same seven access-denied errors when creating isolated clipboard stations. Excluding those seven fixtures gave zero failures in both runs, and all 15 example tests passed in each run. Tray geometry covers 100%, 125%, 150% and 200% DPI, four taskbar edges, multiple taskbar thicknesses, negative monitor origins and overflow anchors. |
+| **X** | On private desktops, history removal passed at stage 3407, edge hover at 3623, the Emoji picker at 46 and the tray at 27810. The edge probe kept a 120-DIP offset across alternating clipped cards, then verified explicit navigation and query reset. The picker exercised the 112 options, 28-DIP cells, text-field prefix removal and the length error. The card menu, native editor, search and full shell probes passed at stages 276, 872, 313 and 3305. The older history/queue fixture stopped at stage 13 on a fabricated delete reply with no matching request. The base revision has the same reply guard. |
+| **A** | In a marked synthetic profile, two posted Delete presses removed two records from SQLite. Toolbar Undo restored the later one with its original ID. Posted Left, Right, Home and End changed selection, and End scrolled the history. A synthetic tray icon rectangle produced a 300-pixel-wide native popup with a 3-pixel gap at 144 DPI. Escape closed it, and the App reported `webview_created=false`. |
+| **M** | Pending physical desktop acceptance for pointer hover and card actions, actual Explorer tray and overflow clicks, and mixed-monitor placement. macOS deletion was inspected in source. |
+
+### Rapid history deletion follow-up
+
+The owner physically accepted the clipped-card hover, Emoji picker, and tray
+placement fixes. Further testing isolated a delay on successive history deletes.
+The WinUI panel now removes the chosen card from the live list during input and
+keeps the nearest surviving selection. SQLite mutations are sent in input order.
+The history pane replenishes once after the queue empties and a 150 ms quiet
+period. Pending or acknowledged deletions are filtered out of older replies by
+record ID and hash. A failed deletion is reconciled from storage, and Undo is
+enabled after the outstanding mutations finish.
+
+On an isolated desktop with 8,500 mixed synthetic records, the five Delete
+events reached ListView layout after 279, 216, 1,339, 1,292, and 2,343 ms before
+the change. The same events reached layout after 9.1, 4.0, 5.8, 4.1, and 2.4 ms
+with the change. Reclaiming the previous text-file snapshot on the third delete
+took 1,120 ms before and 86 ms after. Survivor references now match stored paths
+before any filesystem validation of files scheduled for removal. The WinUI
+history query count dropped from 10 to 1 per five-key burst. Measurements stop
+at the XAML layout event. Physical acceptance of rapid deletion stays with the
+owner.
+
+| Evidence | Local result |
+| --- | --- |
+| **S** | Compared React's post-delete list update with the native keyboard and menu routes and the shared SQLite snapshot, search overlay, and attachment ownership rules. |
+| **U** | The focused storage test covers five deletions, the last undo token, shared rich attachments, and search membership. Frontend build, style checks, and 996 unit tests passed. Rust formatting passed. 665 Rust unit tests and 15 example tests passed with seven existing fixtures excluded after the full run reported Windows error 5 creating their clipboard stations. |
+| **X** | The loaded deletion probe reached stage 3407, including five inputs before any acknowledgment, late query replies, a failed deletion, selection, and toolbar Undo. The edge hover, Emoji picker, and tray probes reached stages 3623, 46, and 27810. |
+| **A** | The marked Debug App deleted five records in SQLite order in the 8,500-record history and a separate 12 ms search burst. A single query replenished each burst. Undo restored just the last ID and reindexed it. The native tray route produced a 3-pixel gap at 144 DPI on its synthetic icon fixture. |
+| **M** | The owner verified the three neighboring fixes. Verification of the new deletion latency and focus on the physical desktop is pending. |
+
 ## 2026-12-03 WinUI history card drag-out auto-hide
 
 | Evidence | History card drag-out auto-hide (Windows parity for #457 change B) |
@@ -111,7 +150,7 @@ C09 and Q06 include the December 1 WinUI follow-up to #451 with bridge version 1
 | --- | --- |
 | C00–C02, C07 | **S/X.** The native menu puts Delete with a separator at the top of the upward popup. The text menu's actual automation rectangles place Delete at Y299, plain paste at Y466 and normal paste at Y499. File, link, image, color and long-text entries follow the native type rules. Normal and plain paste have different requests. |
 | C03–C06, C08 | **S/X/A.** The menu binds the record and displayed intent. In the isolated App a trigger-induced direct assignment error was visible, a retry with a valid tag updated the chip, and removing the last result on the active tag view emptied it in the same panel. The fixture checks tag catalogue states and deferred type metadata. The App preview followed a selected record while unpinned and stayed on its pinned record when another card menu opened. |
-| C09 | **S/U/X.** WinUI Delete and the card menu remove a single current record directly. Delete ignores repeats, queue selection, editors and active drags. The header Undo button and Ctrl+Z outside text input restore the most recent removal with its original ID, timestamp, media, favorite, existing tags and OCR. Ctrl+Z ignores repeats and additional modifiers. A duplicate hash or ID reports an error and keeps the undo available. Cleanup, clear, storage changes and exit discard the history undo. Native probes cover the undo button, keyboard guards, same-index selection after reflow and the immediate Reduced Motion path. Tag and custom-filter deletions still require confirmation. **A/M pending.** |
+| C09 | **S/U/X/A.** WinUI Delete and the card menu remove one current record immediately from the list. Five rapid inputs advance selection before any mutation reply, and the next query reconciles a failure and replenishes the list. Delete ignores repeats, queue selection, editors and active drags. After the queue clears, toolbar Undo and Ctrl+Z outside text input restore the latest successful removal with its original ID, timestamp, media, favorite, existing tags and OCR. Ctrl+Z ignores repeats and additional modifiers. A duplicate hash or ID reports an error and keeps the undo available. Cleanup, clear, storage changes and exit discard the history undo. Tag and custom-filter deletions still require confirmation. **M pending for rapid deletion.** |
 | K01–K06 | **S/X.** The native click-mode and drag paths remain in use. Normal Copy is separate from plain paste. Menus preserve keyboard opening cues. Queue list Enter uses the source card, and explicit preview uses the queue card without changing the selection. |
 | T01–T05 | **S/X/A.** Both editors accept visible default names. Storage errors leave the draft. Create-and-assign retries the original card/tag pair, and a successful assignment refreshes the current history. In the isolated App, Enter created and assigned a tag and returned focus to the card. Filter Escape discarded the draft and returned focus to Add tab. Enter on a blank filter persisted the generated name. Tab deletion confirms and preserves the search. Native tab reorder still uses a relative move. |
 

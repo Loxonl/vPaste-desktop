@@ -68,7 +68,7 @@ fn write_row(
     Ok(())
 }
 
-pub(crate) fn remove(hash: &str) -> Result<u64, String> {
+pub(crate) fn remove(hash: &str, expected_id: Option<i64>) -> Result<u64, String> {
     let _cleanup = crate::auto_cleanup::pause();
     let _storage = crate::image_ocr::storage_guard();
     let store = history_storage_dir();
@@ -78,10 +78,6 @@ pub(crate) fn remove(hash: &str) -> Result<u64, String> {
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|err| err.to_string())?;
     let (row, id, tags, ocr, files) = (|| -> rusqlite::Result<_> {
-        let mut row =
-            read_row(&tx, "clipboard", ITEM_COLUMNS, hash)?.ok_or(Error::QueryReturnedNoRows)?;
-        // Pending index work must reflect the restored data, even after a restart.
-        row[6] = Value::Integer(0);
         let (id, item_type, content, source): (
             i64,
             Option<String>,
@@ -92,11 +88,20 @@ pub(crate) fn remove(hash: &str) -> Result<u64, String> {
             [hash],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
+        // 排队时记录的 ID 可能已被同一 hash 的新记录替代。
+        if expected_id.is_some_and(|expected| id != expected) {
+            return Err(Error::QueryReturnedNoRows);
+        }
+        let mut row =
+            read_row(&tx, "clipboard", ITEM_COLUMNS, hash)?.ok_or(Error::QueryReturnedNoRows)?;
+        // 恢复记录后，即使重启也要重新开始尚未完成的索引工作。
+        row[6] = Value::Integer(0);
         let files = internal_paths_for_cleanup(
             item_type.as_deref().unwrap_or(""),
             hash,
             content.as_deref().unwrap_or(""),
             source.as_deref().unwrap_or(""),
+            None,
         )
         .into_iter()
         .collect();
@@ -230,7 +235,9 @@ mod tests {
               VALUES('sample', 47, 'done', 'visible text', 1, 1);",
         )
         .unwrap();
-        let id = remove("sample").unwrap();
+        assert!(remove("sample", Some(46)).is_err());
+        assert_eq!(count_by_hash(&"sample".to_string()), 1);
+        let id = remove("sample", Some(47)).unwrap();
         assert_eq!(count_by_hash(&"sample".to_string()), 0);
         assert!(asset.is_file());
         conn.execute(
@@ -247,7 +254,7 @@ mod tests {
         .unwrap();
         assert_eq!(cleanup_older_than(1).unwrap().items, 1);
         assert!(asset.is_file());
-        assert!(remove("missing").is_err());
+        assert!(remove("missing", None).is_err());
         conn.execute_batch(
             "CREATE TRIGGER test_reject_restore BEFORE INSERT ON clipboard
             BEGIN SELECT RAISE(ABORT, 'synthetic database failure'); END;",
@@ -270,13 +277,81 @@ mod tests {
         );
         assert_eq!(fs::read(&asset).unwrap(), b"synthetic attachment");
 
-        let id = remove("sample").unwrap();
+        let id = remove("sample", None).unwrap();
         conn.execute("INSERT INTO clipboard(hash, time, content, item_type) VALUES ('sample', 100, 'new', 'Text')", []).unwrap();
+        assert!(remove("sample", Some(47)).is_err());
+        assert_eq!(pending(), Some((id, "sample".into())));
         assert!(restore(id).is_err());
         assert_eq!(count_by_hash(&"sample".to_string()), 1);
         discard();
         assert!(!asset.exists());
         assert!(!restore(id).unwrap());
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn successive_removals_preserve_shared_rich_assets_and_restore_only_the_last_record() {
+        let _test = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().display().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().display().to_string(),
+            ..Default::default()
+        });
+        db::init();
+        let html = root.path().join("shared.html");
+        fs::write(&html, "<p>shared</p>").unwrap();
+        let html_path = html.to_str().unwrap();
+        let directory = crate::rich_card_assets::directory(html_path);
+        fs::create_dir_all(&directory).unwrap();
+        let asset = directory.join("image.png");
+        fs::write(&asset, b"synthetic rich attachment").unwrap();
+        let rich = format!(
+            "{RICH_META_PREFIX}{}",
+            serde_json::json!({"version": 1, "html_path": html_path, "rtf_path": "", "png_path": ""})
+        );
+        let conn = db();
+        for (id, hash, source) in [
+            (11, "first", rich.as_str()),
+            (12, "second", ""),
+            (13, "third", rich.as_str()),
+            (14, "fourth", ""),
+            (15, "fifth", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, source, search_index, title_color, label)
+                VALUES (?1, ?2, ?1, 'rolling native removal', 'rolling native removal', 'Text', ?3, 1, '', 0)",
+                params![id, hash, source],
+            ).unwrap();
+        }
+        rebuild_search_index().unwrap();
+        let first = remove("first", Some(11)).unwrap();
+        remove("second", Some(12)).unwrap();
+        assert!(html.is_file() && asset.is_file());
+        remove("third", Some(13)).unwrap();
+        assert!(asset.is_file());
+        remove("fourth", Some(14)).unwrap();
+        assert!(!html.exists() && !asset.exists());
+        let last = remove("fifth", Some(15)).unwrap();
+        assert!(engine::search_page("rolling native removal", 0, 10)
+            .unwrap()
+            .hashes
+            .is_empty());
+        assert!(!restore(first).unwrap());
+        assert!(restore(last).unwrap());
+        assert_eq!(
+            engine::search_page("rolling native removal", 0, 10)
+                .unwrap()
+                .hashes,
+            vec!["fifth"]
+        );
+        assert_eq!(
+            conn.query_row("SELECT id FROM clipboard", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            15
+        );
+        engine::shutdown_runtime_for_tests();
         crate::config::save(crate::config::Config::default());
         *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }

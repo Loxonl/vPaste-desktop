@@ -57,8 +57,6 @@ it("gives native image cards the original-source fallback used by WebView", () =
 
 it("routes OCR updates separately from unconditional native history refreshes", () => {
     expect(bridge).toMatch(/app\.listen_any\("image-ocr-updated"[\s\S]*?send_response\(0, "imageOcrUpdated"/);
-    const refresh = panel.slice(panel.indexOf("void RequestHistory("), panel.indexOf("void AnimateResultBatch("));
-    expect(refresh).toContain("RequestHistory(bool preserveSearchSubmit = false)");
     expect(panel).toContain('operation == L"imageOcrUpdated"');
     expect(panel).toContain("RequestHistory(true)");
 });
@@ -69,6 +67,6 @@ it("leaves OCR refresh to the committed IME query while composing", () => {
 });
 
 it("retires a pending search debounce when dispatching a history query with the latest text", () => {
-    const refresh = panel.slice(panel.indexOf("void RequestHistory(bool preserveSearchSubmit) {"), panel.indexOf("void AnimateResultBatch("));
+    const refresh = panel.slice(panel.indexOf("void RequestHistory(bool preserveSearchSubmit,"), panel.indexOf("void AnimateResultBatch("));
     expect(refresh).toMatch(/g_searchTimer\.Stop\(\)[\s\S]*?SendRequest\(L"query"\)/);
 });

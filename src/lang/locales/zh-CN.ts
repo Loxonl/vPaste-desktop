@@ -163,6 +163,8 @@ const zhCN: LanguagePack = {
         "ocr.timeout": "识别超时",
         "ocr.failed": "识别失败",
         "editor.title": "编辑文本",
+        "editor.pin": "置顶编辑器",
+        "editor.unpin": "取消置顶",
         "editor.content": "文字内容",
         "editor.save": "保存",
         "editor.loading": "正在读取…",

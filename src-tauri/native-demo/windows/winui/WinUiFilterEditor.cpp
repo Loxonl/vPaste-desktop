@@ -177,14 +177,14 @@ ResourceDictionary FilterTypeChipResources() {
     return Markup::XamlReader::Load(winrt::hstring{xaml}).as<ResourceDictionary>();
 }
 
-struct TypeOption { const wchar_t *value; const wchar_t *chinese; const wchar_t *english; };
+struct TypeOption { const wchar_t *value; const wchar_t *emoji; const wchar_t *chinese; const wchar_t *english; };
 constexpr TypeOption TypeOptions[] = {
-    {L"", L"不限", L"Any"},
-    {L"Text", L"文本", L"Text"},
-    {L"Image", L"图片", L"Image"},
-    {L"File", L"文件", L"File"},
-    {L"Link", L"链接", L"Link"},
-    {L"Color", L"颜色", L"Color"},
+    {L"", L"", L"不限", L"Any"},
+    {L"Text", L"📝", L"文本", L"Text"},
+    {L"Image", L"🖼️", L"图片", L"Image"},
+    {L"File", L"📁", L"文件", L"File"},
+    {L"Link", L"🔗", L"链接", L"Link"},
+    {L"Color", L"🎨", L"颜色", L"Color"},
 };
 // Kept in parity with appSource.ts and the shipping language packs by a unit test.
 struct AppSourceName { const wchar_t *source; const wchar_t *chinese; const wchar_t *english; };
@@ -309,7 +309,11 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             const auto &option = TypeOptions[index];
             const auto choice = type.Items().GetAt(index).as<RadioButton>();
             const auto label = Text(option.chinese, option.english);
-            choice.Content().as<Grid>().Children().GetAt(1).as<TextBlock>().Text(label);
+            if (option.emoji[0] == L'\0') {
+                choice.Content().as<TextBlock>().Text(label);
+            } else {
+                choice.Content().as<StackPanel>().Children().GetAt(1).as<TextBlock>().Text(label);
+            }
             Automation::AutomationProperties::SetName(choice, label);
         }
     }
@@ -326,20 +330,34 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             const auto &option = TypeOptions[index];
             RadioButton choice;
             choice.Style(chipStyle);
-            Grid content; content.ColumnSpacing(5);
-            ColumnDefinition lead; lead.Width(GridLength{1, GridUnitType::Auto});
-            content.ColumnDefinitions().Append(lead); content.ColumnDefinitions().Append(ColumnDefinition{});
-            // 图标与文字不固定前景色，统一随芯片的未选中/悬停/选中/高对比度状态联动。
-            FontIcon icon;
-            icon.Glyph(index == 0 ? winrt::hstring{L"\uE8FD"} : TypeGlyph(option.value));
-            icon.FontSize(14); icon.VerticalAlignment(VerticalAlignment::Center);
-            Automation::AutomationProperties::SetAccessibilityView(icon, Automation::Peers::AccessibilityView::Raw);
-            content.Children().Append(icon);
-            TextBlock label;
-            label.FontSize(13); label.VerticalAlignment(VerticalAlignment::Center);
-            label.TextTrimming(TextTrimming::CharacterEllipsis);
-            Grid::SetColumn(label, 1); content.Children().Append(label);
-            choice.Content(content);
+            // 「不限」芯片保持清爽纯文字居中；其余 5 类内容使用彩色 Emoji 与文字水平居中排布。
+            if (option.emoji[0] == L'\0') {
+                TextBlock label;
+                label.FontSize(13);
+                label.HorizontalAlignment(HorizontalAlignment::Center);
+                label.VerticalAlignment(VerticalAlignment::Center);
+                label.TextTrimming(TextTrimming::CharacterEllipsis);
+                choice.Content(label);
+            } else {
+                StackPanel content;
+                content.Orientation(Orientation::Horizontal);
+                content.Spacing(5);
+                content.HorizontalAlignment(HorizontalAlignment::Center);
+                content.VerticalAlignment(VerticalAlignment::Center);
+                TextBlock emojiGlyph;
+                emojiGlyph.Text(option.emoji);
+                emojiGlyph.FontSize(14);
+                emojiGlyph.IsColorFontEnabled(true);
+                emojiGlyph.VerticalAlignment(VerticalAlignment::Center);
+                Automation::AutomationProperties::SetAccessibilityView(emojiGlyph, Automation::Peers::AccessibilityView::Raw);
+                content.Children().Append(emojiGlyph);
+                TextBlock label;
+                label.FontSize(13);
+                label.VerticalAlignment(VerticalAlignment::Center);
+                label.TextTrimming(TextTrimming::CharacterEllipsis);
+                content.Children().Append(label);
+                choice.Content(content);
+            }
             type.Items().Append(choice);
             if (selectedValue == option.value) selected = static_cast<int>(index);
         }
@@ -807,10 +825,18 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     winrt::check_hresult(actions().Children().Size() == 2 ? S_OK : E_FAIL);
     const auto criteria = form().Children().GetAt(1).as<Border>().Child().as<StackPanel>();
     const auto types = criteria.Children().GetAt(0).as<RadioButtons>();
+    const auto anyChip = types.Items().GetAt(0).as<RadioButton>();
     const auto image = types.Items().GetAt(2).as<RadioButton>();
+    const auto imageEmoji = image.Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>();
     stage = 85119;
     winrt::check_hresult(types.IsLoaded() && types.Items().Size() == 6 && types.SelectedIndex() == 1 &&
-        image.IsLoaded() && image.IsEnabled() && image.Content().as<Grid>().Children().GetAt(0).as<FontIcon>().Glyph() == TypeGlyph(L"Image") ? S_OK : E_FAIL);
+        anyChip.Content().try_as<TextBlock>() && anyChip.Content().as<TextBlock>().Text() == L"Any" &&
+        image.IsLoaded() && image.IsEnabled() && imageEmoji.Text() == L"🖼️" && imageEmoji.IsColorFontEnabled() &&
+        types.Items().GetAt(1).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"📝" &&
+        types.Items().GetAt(3).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"📁" &&
+        types.Items().GetAt(4).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"🔗" &&
+        types.Items().GetAt(5).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"🎨"
+        ? S_OK : E_FAIL);
     Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(image)
         .GetPattern(Automation::Peers::PatternInterface::SelectionItem).as<Automation::Provider::ISelectionItemProvider>().Select();
     co_await NextNativeFrame();

@@ -59,15 +59,20 @@ describe("WinUI auxiliary renderer migration", () => {
         }
     });
 
-    it("uses native pager navigation and shared icon motion on the tag editors", () => {
+    it("uses native pager navigation with color emoji filter tiles and shared icon motion on the tag editors", () => {
         const guide = read("src-tauri/native-demo/windows/winui/WinUiOnboarding.cpp");
         const styles = read("src-tauri/native-demo/windows/winui/WinUiOnboardingStyles.xaml");
         expect(guide).toContain("PipsPager pager");
         expect(guide).toContain("pager.SelectedIndexChanged");
         expect(guide).toContain("pager.SelectedPageIndex");
         expect(guide).toContain("PipsPagerSelectionIndicatorForegroundSelected");
+        expect(guide).toContain('item.GetNamedString(L"name")');
+        expect(guide).not.toContain("VPaste.GuideFilterGlyphSlot");
+        expect(guide).not.toContain("VPaste.GuideFilterGlyph");
         expect(guide).not.toContain("GetElementVisual");
-        expect(styles).toContain("VPaste.GuideFilterGlyphSlotSelected");
+        expect(styles).toContain("VPaste.GuidePager");
+        expect(styles).not.toContain("VPaste.GuideFilterGlyphSlot");
+        expect(styles).not.toContain("VPaste.GuideFilterGlyph");
         for (const name of ["FilterEditor", "RecordTagEditor"]) {
             const editor = read(`src-tauri/native-demo/windows/winui/WinUi${name}.cpp`);
             expect(editor).toContain("BindIconMotion(close)");

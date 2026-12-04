@@ -68,6 +68,7 @@ public:
     void SetError(const std::wstring &message);
     void SetLanguage(bool english);
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
+    void RefreshAppearance();
     void AddItems(const std::vector<std::wstring> &hashes);
     bool UndoRemoval();
     void CancelDrag();

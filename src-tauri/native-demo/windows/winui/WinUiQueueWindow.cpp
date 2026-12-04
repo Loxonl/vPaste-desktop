@@ -201,6 +201,11 @@ LRESULT CALLBACK QueueWindow::WindowProc(HWND handle, UINT message, WPARAM wpara
         case WM_DISPLAYCHANGE: self->Constrain(); return 0;
         case WM_SETTINGCHANGE:
             if (wparam == SPI_SETWORKAREA) self->Constrain();
+            self->view.RefreshAppearance();
+            UpdateQueueFrame(handle);
+            break;
+        case WM_THEMECHANGED:
+            self->view.RefreshAppearance();
             UpdateQueueFrame(handle);
             break;
         case WM_EXITSIZEMOVE: self->Constrain(); return 0;

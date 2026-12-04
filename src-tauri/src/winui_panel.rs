@@ -980,13 +980,23 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         return;
     }
     // SAFETY: the C++ caller keeps the JSON buffer alive for this callback.
-    let Ok((request, payload)) =
+    let Ok((mut request, payload)) =
         bridge::request(unsafe { std::slice::from_raw_parts(input, length) })
     else {
         return;
     };
     let Some(app) = APP.get().cloned() else {
         return;
+    };
+    let replace_reader = if request.op == "nativeReaderImageText" {
+        let Some((generation, hash)) = reader::image_ocr_target(&request.argument) else {
+            return;
+        };
+        request.op = "imageText".into();
+        request.hash = hash;
+        Some(generation)
+    } else {
+        None
     };
     let id = request.id;
     let op = request.op.clone();
@@ -1063,7 +1073,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         return;
     }
     let preview_request = if op == "imageText" {
-        Some(preview::reserve(request.id, crate::PreviewMode::Manual))
+        preview::reserve(request.id, crate::PreviewMode::Manual, replace_reader)
     } else if matches!(
         op.as_str(),
         "previewToggle" | "previewSelect" | "hoverPreview"
@@ -1080,10 +1090,13 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         ) {
             return;
         }
-        Some(preview::reserve(request.id, preview_mode))
+        preview::reserve(request.id, preview_mode, None)
     } else {
         None
     };
+    if replace_reader.is_some() && preview_request.is_none() {
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         let result = match request.op.as_str() {
             "nativeTrayAction" => tray::dispatch(app.clone(), &request.argument, &payload).await,
@@ -1190,6 +1203,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
             }
             "imageText" => ocr::open(app.clone(), request.hash, preview_request.unwrap()).await,
             "nativeOcrCopy" => ocr::copy(app.clone(), payload).await,
+            "nativeReaderCopy" => reader::copy_image(app.clone(), &request.argument).await,
             "openFolder" | "copyFolder" | "copyColor" | "clearTags" | "exportPrepare"
             | "exportImage" => {
                 actions::dispatch(app.clone(), op.clone(), request.hash, request.argument).await
@@ -1241,7 +1255,13 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
             .as_ref()
             .is_ok_and(|data| op == "delete" || (op == "undoDelete" && data["restored"] == true));
         if preview_request.is_none_or(preview::current) && query_current {
-            send_response(id, &op, result);
+            // 复用阅读器现有的复制回包出口，两种复制动作都通过请求 ID 认领结果。
+            let reply = if op == "nativeReaderCopy" {
+                "nativeOcrCopy"
+            } else {
+                &op
+            };
+            send_response(id, reply, result);
         }
         if history_changed {
             crate::paste_queue::emit_state(&app);

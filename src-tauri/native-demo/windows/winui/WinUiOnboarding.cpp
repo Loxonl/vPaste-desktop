@@ -6,7 +6,6 @@
 #include "WinUiMotion.h"
 #include <algorithm>
 #include <array>
-#include <cwctype>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -165,8 +164,6 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
     struct FilterTile {
         ToggleSwitch control{nullptr};
         Border surface{nullptr};
-        Border badge{nullptr};
-        FontIcon icon{nullptr};
     };
     std::array<FilterTile, 5> switches{};
     std::optional<bool> compactLayout;
@@ -444,29 +441,24 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         for (std::uint32_t i = 0; i < switches.size() && i < filters.Size(); ++i) {
             const auto item = filters.GetObjectAt(i);
             const auto id = item.GetNamedString(L"id");
-            auto type = std::wstring{id};
-            if (!type.empty()) type.front() = static_cast<wchar_t>(std::towupper(type.front()));
-            const auto typeName = winrt::hstring{type};
             ToggleSwitch toggle;
             toggle.MinWidth(0);
             toggle.OnContent(winrt::box_value(L"")); toggle.OffContent(winrt::box_value(L""));
             toggle.HorizontalAlignment(HorizontalAlignment::Center);
-            const auto name = TypeLabel(typeName, english);
+            // 直接使用带彩色 Emoji 的筛选标签名，保持与默认标签一致的直观展示。
+            const auto name = item.GetNamedString(L"name");
             AutomationProperties::SetName(toggle, name);
             AutomationProperties::SetAutomationId(toggle, L"TutorialFilter-" + id);
-            StackPanel face; face.VerticalAlignment(VerticalAlignment::Center); face.Spacing(4);
-            const auto icon = Glyph(TypeGlyph(typeName));
-            AutomationProperties::SetAccessibilityView(icon, Automation::Peers::AccessibilityView::Raw);
-            Border badge; ApplyStyle(badge, L"VPaste.GuideFilterGlyphSlot");
-            badge.Child(icon); face.Children().Append(badge);
+            StackPanel face; face.VerticalAlignment(VerticalAlignment::Center);
             auto label = Label(name, 14); label.FontWeight(FontWeights::Bold()); label.TextAlignment(TextAlignment::Center);
+            label.IsColorFontEnabled(true);
             AutomationProperties::SetAccessibilityView(label, Automation::Peers::AccessibilityView::Raw);
             face.Children().Append(label);
             face.Children().Append(toggle);
             Border tile;
             tile.MinHeight(112); tile.Padding(Thickness{6, 8, 6, 8});
             tile.CornerRadius(UniformRadius(12)); tile.Child(face);
-            switches[i] = {toggle, tile, badge, icon};
+            switches[i] = {toggle, tile};
             toggle.Toggled([weak, id, i](auto const &sender, auto const &) {
                 if (auto self = weak.lock(); self && !self->syncing && !self->finished &&
                     self->step == Step::Filters && self->switches[i].control == sender) {
@@ -498,8 +490,6 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
 
     void PaintFilterTile(std::uint32_t index, bool on) {
         ApplyStyle(switches[index].surface, on ? L"VPaste.GuideSelectedSection" : L"VPaste.GuideSection");
-        ApplyStyle(switches[index].badge, on ? L"VPaste.GuideFilterGlyphSlotSelected" : L"VPaste.GuideFilterGlyphSlot");
-        ApplyStyle(switches[index].icon, on ? L"VPaste.GuideFilterGlyphSelected" : L"VPaste.GuideFilterGlyph");
     }
 
     Grid PermissionCards() {
@@ -681,7 +671,7 @@ winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement ho
     const auto fixture = host.as<Border>();
     for (const bool mac : {false, true}) {
         auto data = JsonObject::Parse(LR"({"session":73,"ready":true,"preview":true,"english":true,"shortcut":"Alt + V",
-            "filters":[{"id":"text","name":"Text","enabled":true}],
+            "filters":[{"id":"text","name":"📝 Text","enabled":true}],
             "permissions":{"background":{"done":true},"paste":{"done":false}}})");
         data.Insert(L"mac", JsonValue::CreateBooleanValue(mac));
         std::vector<std::pair<std::wstring, bool>> requests;
@@ -728,13 +718,15 @@ winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement ho
         winrt::check_hresult(pager.SelectedPageIndex() == last - 1 && requests.back() ==
             std::pair<std::wstring, bool>{L"tutorialDemo", false} ? S_OK : E_FAIL);
         data.Insert(L"english", JsonValue::CreateBooleanValue(false));
+        data.GetNamedArray(L"filters").GetObjectAt(0).Insert(L"name", JsonValue::CreateStringValue(L"📝 文本"));
         guide.Update(data, requests.size());
         const auto tiles = page().Children().GetAt(1).as<Grid>();
         const auto firstTile = tiles.Children().GetAt(0).as<Border>().Child().as<StackPanel>();
         stage = 3933;
         winrt::check_hresult(AutomationProperties::GetName(pager) == L"引导步骤" &&
-            AutomationProperties::GetName(firstTile.Children().GetAt(2).as<ToggleSwitch>()) == L"文本" &&
-            firstTile.Children().GetAt(0).as<Border>().Child().as<FontIcon>().Glyph() == TypeGlyph(L"Text") ? S_OK : E_FAIL);
+            firstTile.Children().Size() == 2 &&
+            firstTile.Children().GetAt(0).as<TextBlock>().Text() == L"📝 文本" &&
+            AutomationProperties::GetName(firstTile.Children().GetAt(1).as<ToggleSwitch>()) == L"📝 文本" ? S_OK : E_FAIL);
         invoke(primary()); co_await NextNativeFrame();
         winrt::check_hresult(pager.SelectedPageIndex() == last &&
             winrt::unbox_value<winrt::hstring>(primary().Content()) == L"完成" ? S_OK : E_FAIL);
@@ -747,11 +739,15 @@ winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement ho
     if (artifactLength > 0 && artifactLength < MAX_PATH) {
         const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(artifactPath);
         for (const bool dark : {false, true}) {
-            auto sampleData = JsonObject::Parse(LR"({"session":74,"ready":true,"preview":true,"mac":false,"shortcut":"Alt + V",
-                "filters":[{"id":"text","name":"Text","enabled":true},{"id":"image","name":"Image","enabled":true},
-                           {"id":"link","name":"Link","enabled":false},{"id":"file","name":"File","enabled":true},{"id":"color","name":"Color","enabled":false}],
-                "permissions":{"background":{"done":true},"paste":{"done":false}}})");
-            sampleData.Insert(L"english", JsonValue::CreateBooleanValue(dark));
+            auto sampleData = JsonObject::Parse(dark
+                ? LR"({"session":74,"ready":true,"preview":true,"mac":false,"english":true,"shortcut":"Alt + V",
+                    "filters":[{"id":"text","name":"📝 Text","enabled":true},{"id":"image","name":"🖼️ Image","enabled":true},
+                               {"id":"link","name":"🔗 Link","enabled":false},{"id":"file","name":"📁 File","enabled":true},{"id":"color","name":"🎨 Color","enabled":false}],
+                    "permissions":{"background":{"done":true},"paste":{"done":false}}})"
+                : LR"({"session":74,"ready":true,"preview":true,"mac":false,"english":false,"shortcut":"Alt + V",
+                    "filters":[{"id":"text","name":"📝 文本","enabled":true},{"id":"image","name":"🖼️ 图片","enabled":true},
+                               {"id":"link","name":"🔗 链接","enabled":false},{"id":"file","name":"📁 文件","enabled":true},{"id":"color","name":"🎨 颜色","enabled":false}],
+                    "permissions":{"background":{"done":true},"paste":{"done":false}}})");
             OnboardingView sampleGuide(sampleData, [](auto const &, auto const &) { return std::uint64_t{1}; });
             const auto sampleRoot = sampleGuide.Root().as<ContentControl>();
             sampleRoot.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);

@@ -17,6 +17,7 @@ import { notifyAuxiliaryWindowReady } from "../auxiliaryWindowReady";
 import { m, motionDurationsMs, motionTokens, useMotionPreset, useReducedMotionConfig } from "../ui/motion";
 import styles from "./Preview.module.css";
 import { NativeLinkPreview } from "./NativeLinkPreview";
+import { WinUiCloseIcon } from "./winUiChromeIcons";
 
 const FileTypePresentation = lazy(() => import("./FileTypePresentation")
     .then(module => ({ default: module.FileTypePresentation })));
@@ -533,8 +534,18 @@ export default function Preview() {
         onClick={togglePinned}
     >
         {nativeToolbar
-            ? <span className={styles["preview-native-glyph"]} aria-hidden="true">{pinned ? "\uE842" : "\uE718"}</span>
+            ? <span className={`${styles["preview-native-glyph"]} ${styles["preview-native-icon"]}`} aria-hidden="true">{pinned ? "\uE842" : "\uE718"}</span>
             : pinned ? <PushPinIcon fontSize="small" /> : <PushPinOutlinedIcon fontSize="small" />}
+    </ToolbarIconButton>;
+    // WinUI 顶栏右侧补齐关闭按钮，与原生阅读器及富文本编辑窗保持一致的按钮组布局。
+    const closeButton = <ToolbarIconButton
+        size="medium"
+        className={styles["preview-native-action"]}
+        disableRipple
+        label={t("common.close")}
+        onClick={closePreview}
+    >
+        <WinUiCloseIcon className={styles["preview-native-icon"]} />
     </ToolbarIconButton>;
 
     return (
@@ -544,7 +555,10 @@ export default function Preview() {
         >
             {nativeToolbar ? <header className={styles["preview-native-toolbar"]} data-preview-toolbar="native">
                 <h1 className={styles["preview-native-title"]}>{t("preview.title")}</h1>
-                {pinButton}
+                <div className={styles["preview-native-actions"]}>
+                    {pinButton}
+                    {closeButton}
+                </div>
             </header> : pinButton}
             <div className={styles["preview-content"]}>
                 {layers.length === 0 && <div className={styles["preview-empty"]}>{t("preview.waiting")}</div>}

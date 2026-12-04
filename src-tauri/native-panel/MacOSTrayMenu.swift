@@ -67,6 +67,7 @@ struct TrayMenuContent: Decodable {
       entry.tag = Int(row.id.rawValue)
       entry.target = selection
       entry.image = row.image()
+      PanelContextMenu.ensureImageVisible(on: entry)
       if let recording = row.recording {
         selection.setRecordingItem(entry, highlightedImage: row.image(recordingHighlighted: true))
         let fullTitle = "\(row.title) — \(recording.label)"

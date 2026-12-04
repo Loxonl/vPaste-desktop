@@ -40,6 +40,7 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
     root.addSubview(search)
 
     clear.frame = NSRect(x: 12, y: 232, width: 264, height: 28)
+    clear.cell = ClearChoiceCell(textCell: "")
     clear.title = local("No emoji", "不使用图标")
     clear.alignment = .left
     clear.image = PanelSymbol.image("nosign", fallback: "xmark.circle", pointSize: 13, weight: .light, scale: .small)
@@ -150,6 +151,13 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
       let keywords = names[emoji].map { "\($0.english) \($0.chinese)" } ?? ""
       let text = "\(emoji) \(keywords)"
       return tokens.allSatisfy { text.range(of: String($0), options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+    }
+  }
+
+  private final class ClearChoiceCell: NSButtonCell {
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+      // 只内缩图标和文字，保留整行的圆角底、点击和悬停区域。
+      super.drawInterior(withFrame: cellFrame.insetBy(dx: 7, dy: 0), in: controlView)
     }
   }
 

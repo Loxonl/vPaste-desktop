@@ -3,15 +3,39 @@ import AppKit
 @MainActor
 private final class PasteQueueBadge: NSView {
   let label = NSTextField(labelWithString: "")
-  var reducedTransparency = false { didSet { needsDisplay = true } }
+  var reducedTransparency = false {
+    didSet {
+      guard oldValue != reducedTransparency else { return }
+      updateColor()
+      needsDisplay = true
+    }
+  }
+  private let followsSystemTransparency: Bool
+  private let workspaceCenter = NSWorkspace.shared.notificationCenter
+  private var displayObserver: NSObjectProtocol?
 
-  override init(frame: NSRect) {
-    super.init(frame: frame)
+  init(followsSystemTransparency: Bool = false) {
+    self.followsSystemTransparency = followsSystemTransparency
+    super.init(frame: .zero)
     label.alignment = .center
     label.font = .systemFont(ofSize: 10, weight: .semibold)
     addSubview(label)
+    if followsSystemTransparency {
+      reducedTransparency = PanelDisplayOptions.system.reducedTransparency
+      displayObserver = workspaceCenter.addObserver(
+        forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+        object: NSWorkspace.shared, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.reducedTransparency = PanelDisplayOptions.system.reducedTransparency
+        }
+      }
+    }
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  deinit {
+    if let displayObserver { workspaceCenter.removeObserver(displayObserver) }
+  }
 
   override var intrinsicContentSize: NSSize {
     let size = label.fittingSize
@@ -45,7 +69,10 @@ private final class PasteQueueBadge: NSView {
     }
   }
 
-  func updateColor() { label.textColor = PanelStyle.accent(self) }
+  func updateColor() {
+    // 「下一项」标签在降低透明度时用原生实底及文字色，提升浅色外观下的对比度。
+    label.textColor = followsSystemTransparency && reducedTransparency ? .labelColor : PanelStyle.accent(self)
+  }
 }
 
 // A floating action row using Liquid Glass where available. It does not
@@ -104,6 +131,8 @@ final class PanelPasteQueueBar: NSView {
       let solid = NSView()
       solid.wantsLayer = true
       solid.layer?.cornerRadius = 12 * scale
+      // 实底与主面板同色时，用 1pt 描边区分两者。
+      solid.layer?.borderWidth = 1
       solid.addSubview(content)
       return solid
     }
@@ -163,16 +192,7 @@ final class PanelPasteQueueBar: NSView {
     let promptHeight = prompt.fittingSize.height
     prompt.frame = NSRect(x: padding, y: bounds.midY - promptHeight / 2,
       width: max(0, countBadge.frame.minX - spacing - padding), height: promptHeight)
-    #if VPASTE_LIQUID_GLASS_SDK
-      if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
-        glass.tintColor = PanelStyle.dark(self) ? nil : NSColor.white.withAlphaComponent(0.18)
-      }
-    #endif
-    if reducedTransparency {
-      effectiveAppearance.performAsCurrentDrawingAppearance {
-        backdrop.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-      }
-    }
+    updateBackdropAppearance()
     layer?.cornerRadius = 12 * scale
     layer?.shadowColor = NSColor.black.cgColor
     layer?.shadowOpacity = PanelStyle.dark(self) ? 0.28 : 0.12
@@ -183,8 +203,23 @@ final class PanelPasteQueueBar: NSView {
     add.bezelColor = PanelStyle.accent(self)
     add.contentTintColor = .white
   }
+  private func updateBackdropAppearance() {
+    guard let backdrop else { return }
+    #if VPASTE_LIQUID_GLASS_SDK
+      if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
+        glass.tintColor = PanelStyle.dark(self) ? nil : NSColor.white.withAlphaComponent(0.18)
+      }
+    #endif
+    if reducedTransparency {
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        backdrop.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        backdrop.layer?.borderColor = NSColor.separatorColor.cgColor
+      }
+    }
+  }
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
+    updateBackdropAppearance()
     needsLayout = true
   }
   @objc private func submit() { onAdd?() }
@@ -1064,7 +1099,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     let type = NSTextField(labelWithString: "")
     type.font = .systemFont(ofSize: 10.5)
     type.textColor = PasteQueueStyle.muted
-    let next = PasteQueueBadge()
+    let next = PasteQueueBadge(followsSystemTransparency: true)
     next.label.stringValue = local("Next", "下一项")
     next.updateColor()
     let labels = stack([title, type, next])

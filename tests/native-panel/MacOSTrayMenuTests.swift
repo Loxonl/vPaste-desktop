@@ -12,8 +12,11 @@ final class MacOSTrayMenuTests: XCTestCase {
       ["id": 5, "title": "Settings",
         "shortcut": ["key": ",", "command": true, "control": false, "option": false, "shift": false]],
     ]
-    if let update { rows.append(["id": update, "title": update == 2 ? "Update and restart" : "Update in App Store"]) }
-    rows.append(["id": 6, "title": "Quit", "separatorBefore": true,
+    if let update {
+      rows.append(["id": update, "title": update == 2 ? "Update and restart" : "Update in App Store",
+        "separatorBefore": true])
+    }
+    rows.append(["id": 6, "title": "Quit", "separatorBefore": update == nil,
       "shortcut": ["key": "q", "command": true, "control": false, "option": false, "shift": false]])
     let data = try JSONSerialization.data(withJSONObject: ["title": "Fixture tray", "rows": rows])
     return try JSONDecoder().decode(TrayMenuContent.self, from: data)
@@ -25,15 +28,18 @@ final class MacOSTrayMenuTests: XCTestCase {
       let selection = TrayMenuSelection()
       let model = try content(paused: update == 2, update: update)
       let menu = model.makeMenu(selection: selection)
-      var expected = [1, 0, 4, 5]
+      var expected = [1, 0, 4, 5, 0]
       if let update { expected.append(update) }
-      expected += [0, 6]
+      expected.append(6)
       XCTAssertEqual(menu.items.map { $0.isSeparatorItem ? 0 : $0.tag }, expected)
       XCTAssertEqual(menu.items.filter(\.isSeparatorItem).count, 2)
       let entries = menu.items.filter { !$0.isSeparatorItem }
       for entry in entries {
         let image = try XCTUnwrap(entry.image)
         XCTAssertEqual(image.isTemplate, entry.tag != 1)
+        if #available(macOS 27.0, *), entry.responds(to: NSSelectorFromString("preferredImageVisibility")) {
+          XCTAssertEqual((entry.value(forKey: "preferredImageVisibility") as? NSNumber)?.intValue, 1)
+        }
       }
       XCTAssertEqual(menu.item(withTag: 4)?.keyEquivalent, " ")
       XCTAssertEqual(menu.item(withTag: 4)?.keyEquivalentModifierMask, [.command, .shift])

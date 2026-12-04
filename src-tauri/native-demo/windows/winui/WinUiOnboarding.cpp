@@ -6,12 +6,21 @@
 #include "WinUiMotion.h"
 #include <algorithm>
 #include <array>
+#include <cwctype>
 #include <optional>
 #include <string_view>
 #include <utility>
 #include <winrt/Microsoft.UI.Text.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#ifdef _DEBUG
+#include <vector>
+#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
+#include <winrt/Windows.Storage.h>
+winrt::Windows::Foundation::IAsyncAction NextNativeFrame();
+winrt::Windows::Foundation::IAsyncAction CaptureNativeView(winrt::Microsoft::UI::Xaml::FrameworkElement view,
+    winrt::Windows::Storage::StorageFolder folder, winrt::hstring name);
+#endif
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
@@ -146,6 +155,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
     Grid page{nullptr};
     Grid stage{nullptr};
     ScrollViewer scroller{nullptr};
+    PipsPager pager;
     StackPanel welcome{nullptr}, side{nullptr};
     TextBlock welcomeTitle{nullptr}, welcomeSlogan{nullptr}, shortcutValue{nullptr};
     Border welcomeUnderline{nullptr};
@@ -155,6 +165,8 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
     struct FilterTile {
         ToggleSwitch control{nullptr};
         Border surface{nullptr};
+        Border badge{nullptr};
+        FontIcon icon{nullptr};
     };
     std::array<FilterTile, 5> switches{};
     std::optional<bool> compactLayout;
@@ -179,12 +191,15 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         else if (!finished && root.IsLoaded()) root.Focus(FocusState::Programmatic);
     }
 
-    void Go(Step next) {
-        if (finished) return;
+    Step FirstStep() const { return mac ? Step::Permissions : Step::Filters; }
+
+    void Go(Step next, bool focusPrimary = true) {
+        if (finished || next == step) return;
         step = next;
         (void)Send(L"tutorialDemo", {}, step == Step::Shortcut);
-        Render();
-        Focus();
+        Render(focusPrimary);
+        scroller.ChangeView(nullptr, winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(), nullptr, true);
+        if (focusPrimary) Focus();
     }
 
     bool Finish(bool cancelled) {
@@ -214,7 +229,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
                 Animate(self->page, -self->Distance(L"emphasis"), 0, self->Duration(L"standard"), Seconds{0}, true);
                 self->welcomeTimer.Interval(std::chrono::duration_cast<TimeSpan>(self->Duration(L"standard")));
                 self->welcomeTimer.Start();
-            } else self->Go(self->mac ? Step::Permissions : Step::Filters);
+            } else self->Go(self->FirstStep());
         });
         welcomeTimer.Start();
     }
@@ -321,17 +336,22 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         Animate(welcomeUnderline, 0, 0, Duration(L"standard"), Seconds{0}, false, true);
     }
 
-    void BuildStep() {
-        side = StackPanel{}; side.Spacing(7); side.VerticalAlignment(VerticalAlignment::Center);
+    void BuildStep(bool focusPrimary) {
+        const bool firstLayout = !side;
+        if (firstLayout) {
+            side = StackPanel{}; side.Spacing(7); side.VerticalAlignment(VerticalAlignment::Center);
+            side.Children().Append(pager);
+            page.Children().Append(side);
+        } else {
+            // 圆点保留在原可视树中，切页后键盘焦点仍由 PipsPager 管理。
+            while (side.Children().Size() > 1) side.Children().RemoveAtEnd();
+        }
+        const int index = static_cast<int>(step) - static_cast<int>(FirstStep());
+        pager.SelectedPageIndex(index);
+        pager.Language(english ? L"en-US" : L"zh-CN");
+        AutomationProperties::SetName(pager, Text(L"引导步骤", L"Tutorial steps"));
         const bool filters = step == Step::Filters;
         const bool last = step == Step::Shortcut;
-        const int index = last ? (mac ? 3 : 2) : filters ? (mac ? 2 : 1) : 1;
-        Border badge; ApplyStyle(badge, L"VPaste.GuideIndex");
-        badge.Width(42); badge.Height(24); badge.HorizontalAlignment(HorizontalAlignment::Left);
-        auto number = Label(L"0" + winrt::to_hstring(index), 12, true);
-        number.FontWeight(FontWeights::Bold()); number.HorizontalAlignment(HorizontalAlignment::Center);
-        number.VerticalAlignment(VerticalAlignment::Center); badge.Child(number);
-        side.Children().Append(badge);
         auto heading = Label(filters ? Text(L"添加筛选标签", L"Add filters") : last ?
             Text(L"记住默认快捷键", L"Keep the shortcut close") : Text(L"开启必要能力", L"Enable the essentials"), 20);
         heading.FontWeight(FontWeights::Bold());
@@ -350,7 +370,6 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
             });
             side.Children().Append(previous);
         }
-        page.Children().Append(side);
         stage = filters ? FilterControls() : last ? ShortcutArt() : PermissionCards();
         stage.VerticalAlignment(VerticalAlignment::Center);
         page.Children().Append(stage);
@@ -358,33 +377,43 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         AddNext(last ? Text(L"完成", L"Finish") : Text(L"下一步", L"Next"), 0, [last](Impl &self) {
             if (last) self.Finish(false);
             else self.Go(self.step == Step::Permissions ? Step::Filters : Step::Shortcut);
-        });
-        Animate(page, Distance(L"standard"), 0, Duration(L"slow"));
-        Animate(side, -Distance(L"subtle"), 0, Duration(L"standard"));
+        }, focusPrimary);
+        if (firstLayout) {
+            Animate(page, Distance(L"standard"), 0, Duration(L"slow"));
+            Animate(side, -Distance(L"subtle"), 0, Duration(L"standard"));
+        }
         Animate(primary, Distance(L"subtle"), 0, Duration(L"standard"));
     }
 
-    void Render() {
-        page = Grid(); page.ColumnSpacing(14);
-        page.HorizontalAlignment(HorizontalAlignment::Center);
-        page.VerticalAlignment(VerticalAlignment::Center);
+    void Render(bool focusPrimary = true) {
+        if (ready && step != Step::Welcome && side) {
+            while (page.Children().Size() > 1) page.Children().RemoveAtEnd();
+        } else {
+            if (side) side.Children().Clear();
+            side = nullptr;
+            page = Grid(); page.ColumnSpacing(14);
+            page.HorizontalAlignment(HorizontalAlignment::Center);
+            page.VerticalAlignment(VerticalAlignment::Center);
+        }
+        if (!scroller) {
+            scroller = ScrollViewer{};
+            scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+            scroller.HorizontalScrollMode(ScrollMode::Disabled);
+            scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+            scroller.HorizontalContentAlignment(HorizontalAlignment::Center);
+        }
         compactLayout.reset(); switches.fill({});
-        primary = nullptr; info = nullptr; stage = nullptr; side = nullptr;
+        primary = nullptr; info = nullptr; stage = nullptr;
         welcome = nullptr; welcomeTitle = nullptr; welcomeSlogan = nullptr; welcomeUnderline = nullptr; shortcutValue = nullptr;
         if (!ready) {
             page.RowDefinitions().Append(AutoRow()); page.RowDefinitions().Append(AutoRow());
             ErrorRow(0);
             AddNext(Text(L"重试", L"Retry"), 1, [](Impl &self) { self.latestRequest = self.Send(L"tutorialRetry"); });
         } else if (step == Step::Welcome) BuildWelcome();
-        else BuildStep();
-        scroller = ScrollViewer{};
-        scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
-        scroller.HorizontalScrollMode(ScrollMode::Disabled);
-        scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
-        scroller.HorizontalContentAlignment(HorizontalAlignment::Center);
-        scroller.Content(page);
+        else BuildStep(focusPrimary);
         Layout(root.ActualWidth());
-        root.Content(scroller);
+        if (scroller.Content() != page) scroller.Content(page);
+        if (!root.Content()) root.Content(scroller);
         UpdateControls();
         StartWelcome();
     }
@@ -395,14 +424,14 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         Grid::SetRow(info, row); page.Children().Append(info);
     }
 
-    void AddNext(winrt::hstring const &label, int row, std::function<void(Impl &)> action) {
+    void AddNext(winrt::hstring const &label, int row, std::function<void(Impl &)> action, bool focusOnLoad = true) {
         const auto weak = weak_from_this();
         primary = Button(); primary.Content(winrt::box_value(label));
         ApplyStyle(primary, L"VPaste.GuidePrimary");
         primary.VerticalAlignment(VerticalAlignment::Center);
         AutomationProperties::SetAutomationId(primary, L"TutorialPrimaryAction");
         primary.Click([weak, action = std::move(action)](auto const &, auto const &) { if (auto self = weak.lock()) action(*self); });
-        primary.Loaded([weak](auto const &sender, auto const &) {
+        if (focusOnLoad) primary.Loaded([weak](auto const &sender, auto const &) {
             if (auto self = weak.lock(); self && self->primary == sender && self->shown) self->Focus();
         });
         Grid::SetRow(primary, row); page.Children().Append(primary);
@@ -415,14 +444,21 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         for (std::uint32_t i = 0; i < switches.size() && i < filters.Size(); ++i) {
             const auto item = filters.GetObjectAt(i);
             const auto id = item.GetNamedString(L"id");
+            auto type = std::wstring{id};
+            if (!type.empty()) type.front() = static_cast<wchar_t>(std::towupper(type.front()));
+            const auto typeName = winrt::hstring{type};
             ToggleSwitch toggle;
             toggle.MinWidth(0);
             toggle.OnContent(winrt::box_value(L"")); toggle.OffContent(winrt::box_value(L""));
             toggle.HorizontalAlignment(HorizontalAlignment::Center);
-            const auto name = item.GetNamedString(L"name");
+            const auto name = TypeLabel(typeName, english);
             AutomationProperties::SetName(toggle, name);
             AutomationProperties::SetAutomationId(toggle, L"TutorialFilter-" + id);
-            StackPanel face; face.VerticalAlignment(VerticalAlignment::Center);
+            StackPanel face; face.VerticalAlignment(VerticalAlignment::Center); face.Spacing(4);
+            const auto icon = Glyph(TypeGlyph(typeName));
+            AutomationProperties::SetAccessibilityView(icon, Automation::Peers::AccessibilityView::Raw);
+            Border badge; ApplyStyle(badge, L"VPaste.GuideFilterGlyphSlot");
+            badge.Child(icon); face.Children().Append(badge);
             auto label = Label(name, 14); label.FontWeight(FontWeights::Bold()); label.TextAlignment(TextAlignment::Center);
             AutomationProperties::SetAccessibilityView(label, Automation::Peers::AccessibilityView::Raw);
             face.Children().Append(label);
@@ -430,7 +466,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
             Border tile;
             tile.MinHeight(112); tile.Padding(Thickness{6, 8, 6, 8});
             tile.CornerRadius(UniformRadius(12)); tile.Child(face);
-            switches[i] = {toggle, tile};
+            switches[i] = {toggle, tile, badge, icon};
             toggle.Toggled([weak, id, i](auto const &sender, auto const &) {
                 if (auto self = weak.lock(); self && !self->syncing && !self->finished &&
                     self->step == Step::Filters && self->switches[i].control == sender) {
@@ -462,6 +498,8 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
 
     void PaintFilterTile(std::uint32_t index, bool on) {
         ApplyStyle(switches[index].surface, on ? L"VPaste.GuideSelectedSection" : L"VPaste.GuideSection");
+        ApplyStyle(switches[index].badge, on ? L"VPaste.GuideFilterGlyphSlotSelected" : L"VPaste.GuideFilterGlyphSlot");
+        ApplyStyle(switches[index].icon, on ? L"VPaste.GuideFilterGlyphSelected" : L"VPaste.GuideFilterGlyph");
     }
 
     Grid PermissionCards() {
@@ -572,6 +610,43 @@ OnboardingView::OnboardingView(JsonObject const &data, Request request)
     impl_->root.HorizontalContentAlignment(HorizontalAlignment::Stretch);
     impl_->root.VerticalContentAlignment(VerticalAlignment::Stretch);
     AutomationProperties::SetAutomationId(impl_->root, L"NativeOnboarding");
+    ApplyStyle(impl_->pager, L"VPaste.GuidePager");
+    // 局部覆盖 PipsPager 选中/未选中指示点颜色：浅/深色突出品牌强调色，高对比度回退系统色。
+    impl_->pager.Resources(Markup::XamlReader::Load(LR"(
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForeground" Color="#661F242B"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundPointerOver" Color="#B81F242B"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundPressed" Color="#FF1269DF"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundSelected" Color="#FF1E92EE"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForeground" Color="#66EEF2F8"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundPointerOver" Color="#B8EEF2F8"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundPressed" Color="#FF3594F0"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundSelected" Color="#FF4AA8FF"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="PipsPagerSelectionIndicatorForegroundSelected" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>)").as<ResourceDictionary>());
+    const int stepCount = impl_->mac ? 3 : 2;
+    impl_->pager.NumberOfPages(stepCount);
+    impl_->pager.MaxVisiblePips(stepCount);
+    AutomationProperties::SetAutomationId(impl_->pager, L"TutorialStepPager");
+    impl_->pager.SelectedIndexChanged([weak = std::weak_ptr<Impl>{impl_}](auto const &sender, auto const &) {
+        if (const auto self = weak.lock(); self && self->ready && self->step != Step::Welcome) {
+            const auto index = sender.SelectedPageIndex();
+            if (index >= 0 && index < sender.NumberOfPages())
+                self->Go(static_cast<Step>(static_cast<int>(self->FirstStep()) + index), false);
+        }
+    });
     impl_->root.SizeChanged([weak = std::weak_ptr<Impl>{impl_}](auto const &, auto const &args) {
         if (const auto self = weak.lock()) self->Layout(args.NewSize().Width);
     });
@@ -600,6 +675,110 @@ void OnboardingView::Update(JsonObject const &data, std::uint64_t request) {
 #ifdef _DEBUG
 winrt::hstring OnboardingView::TestWelcomeTitle() const {
     return impl_->welcomeSlogan ? impl_->welcomeSlogan.Text() : L"";
+}
+
+winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement host, std::uint32_t &stage) {
+    const auto fixture = host.as<Border>();
+    for (const bool mac : {false, true}) {
+        auto data = JsonObject::Parse(LR"({"session":73,"ready":true,"preview":true,"english":true,"shortcut":"Alt + V",
+            "filters":[{"id":"text","name":"Text","enabled":true}],
+            "permissions":{"background":{"done":true},"paste":{"done":false}}})");
+        data.Insert(L"mac", JsonValue::CreateBooleanValue(mac));
+        std::vector<std::pair<std::wstring, bool>> requests;
+        OnboardingView guide(data, [&](std::wstring const &op, JsonObject const &payload) {
+            winrt::check_hresult(payload.GetNamedNumber(L"session") == 73 ? S_OK : E_FAIL);
+            requests.emplace_back(op, payload.GetNamedBoolean(L"enabled"));
+            return static_cast<std::uint64_t>(requests.size());
+        });
+        const auto root = guide.Root().as<ContentControl>();
+        root.RequestedTheme(mac ? ElementTheme::Dark : ElementTheme::Light);
+        fixture.Child(root); guide.Shown();
+        const auto page = [&] { return root.Content().as<ScrollViewer>().Content().as<Grid>(); };
+        const auto sidebar = [&] { return page().Children().GetAt(0).as<StackPanel>(); };
+        const auto primary = [&] { return page().Children().GetAt(page().Children().Size() - 1).as<Button>(); };
+        const auto invoke = [](Button const &button) {
+            Automation::Peers::ButtonAutomationPeer(button).GetPattern(Automation::Peers::PatternInterface::Invoke)
+                .as<Automation::Provider::IInvokeProvider>().Invoke();
+        };
+        stage = 3930;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (page().Children().Size() < 4 && std::chrono::steady_clock::now() < deadline) co_await NextNativeFrame();
+        const auto pager = sidebar().Children().GetAt(0).as<PipsPager>();
+        const std::function<ItemsRepeater(DependencyObject const &)> findRepeater = [&](auto const &node) -> ItemsRepeater {
+            if (const auto repeater = node.try_as<ItemsRepeater>()) return repeater;
+            for (int index = 0; index < VisualTreeHelper::GetChildrenCount(node); ++index)
+                if (const auto child = findRepeater(VisualTreeHelper::GetChild(node, index))) return child;
+            return nullptr;
+        };
+        co_await NextNativeFrame();
+        const auto list = findRepeater(pager);
+        const int last = mac ? 2 : 1;
+        winrt::check_hresult(pager.IsLoaded() && pager.ActualWidth() > 0 && pager.NumberOfPages() == last + 1 &&
+            pager.SelectedPageIndex() == 0 && list && list.TryGetElement(last) ? S_OK : E_FAIL);
+        stage = 3931;
+        const auto pip = list.TryGetElement(last).as<Button>();
+        pip.Focus(FocusState::Keyboard);
+        invoke(pip); co_await NextNativeFrame();
+        winrt::check_hresult(pager == sidebar().Children().GetAt(0) && pager.SelectedPageIndex() == last &&
+            winrt::unbox_value<winrt::hstring>(primary().Content()) == L"Finish" &&
+            requests.back() == std::pair<std::wstring, bool>{L"tutorialDemo", true} ? S_OK : E_FAIL);
+        stage = 3932;
+        const auto previous = sidebar().Children().GetAt(sidebar().Children().Size() - 1).as<Button>();
+        invoke(previous); co_await NextNativeFrame();
+        winrt::check_hresult(pager.SelectedPageIndex() == last - 1 && requests.back() ==
+            std::pair<std::wstring, bool>{L"tutorialDemo", false} ? S_OK : E_FAIL);
+        data.Insert(L"english", JsonValue::CreateBooleanValue(false));
+        guide.Update(data, requests.size());
+        const auto tiles = page().Children().GetAt(1).as<Grid>();
+        const auto firstTile = tiles.Children().GetAt(0).as<Border>().Child().as<StackPanel>();
+        stage = 3933;
+        winrt::check_hresult(AutomationProperties::GetName(pager) == L"引导步骤" &&
+            AutomationProperties::GetName(firstTile.Children().GetAt(2).as<ToggleSwitch>()) == L"文本" &&
+            firstTile.Children().GetAt(0).as<Border>().Child().as<FontIcon>().Glyph() == TypeGlyph(L"Text") ? S_OK : E_FAIL);
+        invoke(primary()); co_await NextNativeFrame();
+        winrt::check_hresult(pager.SelectedPageIndex() == last &&
+            winrt::unbox_value<winrt::hstring>(primary().Content()) == L"完成" ? S_OK : E_FAIL);
+        invoke(primary()); co_await NextNativeFrame();
+        winrt::check_hresult(!root.Content() && requests.back().first == L"tutorialFinish" ? S_OK : E_FAIL);
+        fixture.Child(nullptr);
+    }
+    wchar_t artifactPath[MAX_PATH]{};
+    const auto artifactLength = GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH3_ARTIFACT_DIR", artifactPath, MAX_PATH);
+    if (artifactLength > 0 && artifactLength < MAX_PATH) {
+        const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(artifactPath);
+        for (const bool dark : {false, true}) {
+            auto sampleData = JsonObject::Parse(LR"({"session":74,"ready":true,"preview":true,"mac":false,"shortcut":"Alt + V",
+                "filters":[{"id":"text","name":"Text","enabled":true},{"id":"image","name":"Image","enabled":true},
+                           {"id":"link","name":"Link","enabled":false},{"id":"file","name":"File","enabled":true},{"id":"color","name":"Color","enabled":false}],
+                "permissions":{"background":{"done":true},"paste":{"done":false}}})");
+            sampleData.Insert(L"english", JsonValue::CreateBooleanValue(dark));
+            OnboardingView sampleGuide(sampleData, [](auto const &, auto const &) { return std::uint64_t{1}; });
+            const auto sampleRoot = sampleGuide.Root().as<ContentControl>();
+            sampleRoot.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            Border plate;
+            plate.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            plate.Background(SolidColorBrush{dark ? winrt::Windows::UI::Color{255, 32, 32, 32}
+                                                  : winrt::Windows::UI::Color{255, 243, 243, 243}});
+            plate.Child(sampleRoot);
+            fixture.Child(plate);
+            sampleGuide.Shown();
+            const auto samplePage = [&] { return sampleRoot.Content().as<ScrollViewer>().Content().as<Grid>(); };
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (samplePage().Children().Size() < 4 && std::chrono::steady_clock::now() < deadline) co_await NextNativeFrame();
+            // 等待 5 张筛选卡片的错峰淡入动画全部完成再截图。
+            const auto settle = std::chrono::steady_clock::now() + std::chrono::milliseconds(850);
+            while (std::chrono::steady_clock::now() < settle) co_await NextNativeFrame();
+            co_await CaptureNativeView(plate, folder, dark ? L"onboarding-filters-dark.png" : L"onboarding-filters-light.png");
+            const auto nextButton = samplePage().Children().GetAt(samplePage().Children().Size() - 1).as<Button>();
+            Automation::Peers::ButtonAutomationPeer(nextButton).GetPattern(Automation::Peers::PatternInterface::Invoke)
+                .as<Automation::Provider::IInvokeProvider>().Invoke();
+            const auto settleShortcut = std::chrono::steady_clock::now() + std::chrono::milliseconds(450);
+            while (std::chrono::steady_clock::now() < settleShortcut) co_await NextNativeFrame();
+            co_await CaptureNativeView(plate, folder, dark ? L"onboarding-shortcut-dark.png" : L"onboarding-shortcut-light.png");
+            fixture.Child(nullptr);
+        }
+    }
+    stage = 3934;
 }
 #endif
 }

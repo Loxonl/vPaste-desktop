@@ -13,6 +13,9 @@
             <SolidColorBrush x:Key="GuideAccent" Color="#FF1E92EE"/>
             <SolidColorBrush x:Key="GuideSecondary" Color="#131F242B"/>
             <SolidColorBrush x:Key="GuideReady" Color="#E0157CE0"/>
+            <SolidColorBrush x:Key="GuideFilterSlotSelectedBg" Color="#1A1E92EE"/>
+            <SolidColorBrush x:Key="GuideFilterSlotSelectedBorder" Color="#4D1E92EE"/>
+            <SolidColorBrush x:Key="GuideFilterGlyphSelectedFg" Color="#FF0F6CBD"/>
             <LinearGradientBrush x:Key="GuideTile" StartPoint="0,0" EndPoint="0,1">
                 <GradientStop Color="#EBFFFFFF" Offset="0"/>
                 <GradientStop Color="#D7FFFFFF" Offset="1"/>
@@ -31,6 +34,9 @@
             <SolidColorBrush x:Key="GuideAccent" Color="#FF4AA8FF"/>
             <SolidColorBrush x:Key="GuideSecondary" Color="#1CFFFFFF"/>
             <SolidColorBrush x:Key="GuideReady" Color="#DB2284E2"/>
+            <SolidColorBrush x:Key="GuideFilterSlotSelectedBg" Color="#2E4AA8FF"/>
+            <SolidColorBrush x:Key="GuideFilterSlotSelectedBorder" Color="#664AA8FF"/>
+            <SolidColorBrush x:Key="GuideFilterGlyphSelectedFg" Color="#FF7BC4FF"/>
             <SolidColorBrush x:Key="GuideTile" Color="#C71F232A"/>
             <SolidColorBrush x:Key="GuideSelected" Color="#D1222A36"/>
         </ResourceDictionary>
@@ -43,6 +49,9 @@
             <SolidColorBrush x:Key="GuideAccent" Color="{ThemeResource SystemColorHighlightColor}"/>
             <SolidColorBrush x:Key="GuideSecondary" Color="{ThemeResource SystemColorButtonFaceColor}"/>
             <SolidColorBrush x:Key="GuideReady" Color="{ThemeResource SystemColorWindowColor}"/>
+            <SolidColorBrush x:Key="GuideFilterSlotSelectedBg" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="GuideFilterSlotSelectedBorder" Color="{ThemeResource SystemColorHighlightColor}"/>
+            <SolidColorBrush x:Key="GuideFilterGlyphSelectedFg" Color="{ThemeResource SystemColorHighlightTextColor}"/>
             <SolidColorBrush x:Key="GuideStatusForeground" Color="{ThemeResource SystemColorWindowTextColor}"/>
             <SolidColorBrush x:Key="GuideActionForeground" Color="{ThemeResource SystemColorHighlightTextColor}"/>
             <SolidColorBrush x:Key="GuideBlueAction" Color="{ThemeResource SystemColorHighlightColor}"/>
@@ -81,6 +90,28 @@
     <Style x:Key="VPaste.GuideIndex" TargetType="Border" BasedOn="{StaticResource VPaste.GuideSection}">
         <Setter Property="Background" Value="{ThemeResource GuideSoft}"/>
         <Setter Property="CornerRadius" Value="12"/>
+    </Style>
+    <Style x:Key="VPaste.GuidePager" TargetType="PipsPager">
+        <Setter Property="HorizontalAlignment" Value="Left"/>
+        <Setter Property="PreviousButtonVisibility" Value="Collapsed"/>
+        <Setter Property="NextButtonVisibility" Value="Collapsed"/>
+    </Style>
+    <Style x:Key="VPaste.GuideFilterGlyphSlot" TargetType="Border" BasedOn="{StaticResource VPaste.GuideIndex}">
+        <Setter Property="Height" Value="30"/>
+        <Setter Property="Width" Value="30"/>
+        <Setter Property="HorizontalAlignment" Value="Center"/>
+        <Setter Property="CornerRadius" Value="8"/>
+    </Style>
+    <Style x:Key="VPaste.GuideFilterGlyphSlotSelected" TargetType="Border" BasedOn="{StaticResource VPaste.GuideFilterGlyphSlot}">
+        <Setter Property="Background" Value="{ThemeResource GuideFilterSlotSelectedBg}"/>
+        <Setter Property="BorderBrush" Value="{ThemeResource GuideFilterSlotSelectedBorder}"/>
+    </Style>
+    <Style x:Key="VPaste.GuideFilterGlyph" TargetType="FontIcon">
+        <Setter Property="FontSize" Value="16"/>
+        <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+    </Style>
+    <Style x:Key="VPaste.GuideFilterGlyphSelected" TargetType="FontIcon" BasedOn="{StaticResource VPaste.GuideFilterGlyph}">
+        <Setter Property="Foreground" Value="{ThemeResource GuideFilterGlyphSelectedFg}"/>
     </Style>
     <Style x:Key="VPaste.GuideUnderline" TargetType="Border">
         <Setter Property="CornerRadius" Value="2"/>

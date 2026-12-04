@@ -58,4 +58,21 @@ describe("WinUI auxiliary renderer migration", () => {
             expect(resources).toContain(artwork);
         }
     });
+
+    it("uses native pager navigation and shared icon motion on the tag editors", () => {
+        const guide = read("src-tauri/native-demo/windows/winui/WinUiOnboarding.cpp");
+        const styles = read("src-tauri/native-demo/windows/winui/WinUiOnboardingStyles.xaml");
+        expect(guide).toContain("PipsPager pager");
+        expect(guide).toContain("pager.SelectedIndexChanged");
+        expect(guide).toContain("pager.SelectedPageIndex");
+        expect(guide).toContain("PipsPagerSelectionIndicatorForegroundSelected");
+        expect(guide).not.toContain("GetElementVisual");
+        expect(styles).toContain("VPaste.GuideFilterGlyphSlotSelected");
+        for (const name of ["FilterEditor", "RecordTagEditor"]) {
+            const editor = read(`src-tauri/native-demo/windows/winui/WinUi${name}.cpp`);
+            expect(editor).toContain("BindIconMotion(close)");
+            expect(editor).toContain("BindIconMotion(emoji)");
+            expect(editor).not.toContain("GetElementVisual");
+        }
+    });
 });

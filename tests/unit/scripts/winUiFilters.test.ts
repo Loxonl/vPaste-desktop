@@ -23,6 +23,17 @@ describe("WinUI custom filter architecture", () => {
     it("retains a source summary automation target when app icons accompany the text", () => {
         expect(read(`${native}WinUiFilterEditor.cpp`)).toContain('L"filter-source-summary"');
     });
+    it("presents one native type selection and keeps the six stored values", () => {
+        const editor = read(`${native}WinUiFilterEditor.cpp`);
+        expect(editor).toContain("RadioButtons type");
+        expect(editor).toContain("FilterTypeChipStyle");
+        expect(editor).toContain("SystemColorHighlightColor");
+        expect(editor).not.toContain("GetElementVisual");
+        const types = editor.match(/TypeOptions\[\] = \{([\s\S]*?)\n\};/)?.[1] ?? "";
+        expect(Array.from(types.matchAll(/\{L"([^"]*)",/g), ([, value]) => value))
+            .toEqual(["", "Text", "Image", "File", "Link", "Color"]);
+        expect(editor).toMatch(/filter\.Insert\(L"itemType"[^\n]*type\.SelectedIndex\(\)/);
+    });
     it("uses a native unconstrained flyout without resizing the dock or creating a WebView", () => {
         const editor = read(`${native}WinUiFilterEditor.cpp`);
         expect(editor).toContain("ShouldConstrainToRootBounds(false)");

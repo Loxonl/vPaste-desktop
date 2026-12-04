@@ -107,6 +107,7 @@ struct PanelRef: Decodable {
   let label: UInt64
   let appSource: String
   let titleColor: String
+  var id: Int64? = nil
 }
 struct PanelPage: Decodable {
   let token: PanelToken
@@ -232,6 +233,60 @@ struct PanelHistoryEdits {
     self.inserted = inserted
   }
 }
+struct PanelHistoryRemovalTarget: Equatable {
+  let hash: String
+  let id: Int64?
+
+  func matches(_ ref: PanelRef) -> Bool {
+    guard hash == ref.hash else { return false }
+    if let id, let refId = ref.id { return id == refId }
+    return true
+  }
+}
+enum PanelHistoryPages {
+  static func removeItem(
+    at index: Int, from pages: [Int: [PanelRef]], count: Int
+  ) -> (pages: [Int: [PanelRef]], count: Int)? {
+    guard index >= 0, index < count else { return nil }
+    let startPage = index / 36
+    let slot = index % 36
+    guard var current = pages[startPage], slot < current.count else { return nil }
+    current.remove(at: slot)
+    var next = pages
+    next[startPage] = current
+    var page = startPage
+    while var following = next[page + 1], !following.isEmpty {
+      let first = following.removeFirst()
+      next[page, default: []].append(first)
+      if following.isEmpty {
+        next.removeValue(forKey: page + 1)
+        break
+      }
+      next[page + 1] = following
+      page += 1
+    }
+    // Drop non-contiguous pages beyond an unloaded gap whose global indices shifted by -1.
+    for key in next.keys where key > page + 1 {
+      next.removeValue(forKey: key)
+    }
+    if next[startPage]?.isEmpty == true {
+      next.removeValue(forKey: startPage)
+    }
+    return (next, max(0, count - 1))
+  }
+
+  static func index(of hash: String, in pages: [Int: [PanelRef]], count: Int) -> Int? {
+    guard count > 0 else { return nil }
+    for pageIndex in pages.keys.sorted() {
+      let start = pageIndex * 36
+      guard start < count, let items = pages[pageIndex] else { continue }
+      for (slot, item) in items.prefix(count - start).enumerated() where item.hash == hash {
+        return start + slot
+      }
+    }
+    return nil
+  }
+}
 struct PanelRun: Decodable {
   let text: String
   let bold: Bool
@@ -308,6 +363,7 @@ final class PanelBridge {
   private let callbacks: VPastePanelCallbacks
   let session: UInt64
   private var next: UInt64 = 0
+  var lastRequestId: UInt64 { next }
   private var pending: [UInt64: (Result<Any, Error>) -> Void] = [:]
   private(set) var closed = false
   var changed: (() -> Void)?

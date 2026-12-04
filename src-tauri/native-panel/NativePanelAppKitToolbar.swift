@@ -26,8 +26,8 @@ enum PanelToolbarIcon {
     }
   }()
 
-  static func queueSymbol(active: Bool, usesList: Bool = hasListClipboard) -> String {
-    let base = usesList ? "list.clipboard" : "doc.on.clipboard"
+  static func queueSymbol(active: Bool, usesList: Bool? = nil) -> String {
+    let base = (usesList ?? hasListClipboard) ? "list.clipboard" : "doc.on.clipboard"
     return active ? base + ".fill" : base
   }
 
@@ -382,6 +382,7 @@ final class PanelLegacyToolbar: NSView {
   private var updateButton: PanelIconButton!
   private var updateAction: PanelUpdateAction?
   private var updateEnabled = true
+  private var historyUndoEnabled = true
   private var searchCapsule: PanelSearchCapsule!
   private var search: NSSearchField? { searchCapsule?.search }
   private var animateSearchLayout = false
@@ -615,8 +616,10 @@ final class PanelLegacyToolbar: NSView {
         layoutSubtreeIfNeeded()
         animateSearchLayout = false
       } completionHandler: { [weak self] in
-        guard let self, self.searchTransition == transition, !self.searchOpen else { return }
-        self.searchButton.isHidden = false
+        MainActor.assumeIsolated {
+          guard let self, self.searchTransition == transition, !self.searchOpen else { return }
+          self.searchButton.isHidden = false
+        }
       }
     }
   }
@@ -635,6 +638,7 @@ final class PanelLegacyToolbar: NSView {
     searchButton?.isEnabled = !locked
     search?.isEnabled = !locked
     addButton.isEnabled = !locked
+    undoButton?.isEnabled = !locked && historyUndoEnabled && !(undoButton?.isHidden ?? true)
     updateButton?.isEnabled = !locked && updateEnabled
     tabs.forEach { $0.isEnabled = !locked }
     tabStrip.interactionEnabled = !locked
@@ -658,11 +662,18 @@ final class PanelLegacyToolbar: NSView {
   @objc private func requestAddTab() {
     if !navigationLocked && !tabStrip.isReordering { onAddTab?() }
   }
-  func setHistoryUndoAvailable(_ available: Bool) {
-    undoButton.isHidden = !available
-    needsLayout = true
+  func setHistoryUndoAvailable(_ available: Bool, enabled: Bool = true) {
+    let hidden = !available
+    if undoButton.isHidden != hidden {
+      undoButton.isHidden = hidden
+      needsLayout = true
+    }
+    historyUndoEnabled = available && enabled
+    undoButton.isEnabled = historyUndoEnabled && !navigationLocked
   }
-  @objc private func undoHistory() { if !navigationLocked { onUndoHistory?() } }
+  @objc private func undoHistory() {
+    if !navigationLocked && historyUndoEnabled { onUndoHistory?() }
+  }
   @objc private func toggleQueue() { onPasteQueue?() }
   func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
     let hidden = action == nil

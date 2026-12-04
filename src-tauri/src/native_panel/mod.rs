@@ -126,6 +126,7 @@ static CALLBACKS: Callbacks = Callbacks {
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static SESSION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(super) const NATIVE_HISTORY_REMOVAL: &str = "native-history-removal";
 static KEY: AtomicBool = AtomicBool::new(false);
 static LISTENERS: Mutex<Vec<tauri::EventId>> = Mutex::new(Vec::new());
 static ACTION: AtomicBool = AtomicBool::new(false);
@@ -243,6 +244,13 @@ pub(crate) fn toggle(app: AppHandle) -> Result<(), String> {
         false,
         None,
     )
+}
+
+pub(crate) fn history_removal_discarded() {
+    let session = SESSION.load(Ordering::Acquire);
+    if current(session) {
+        deliver(session, json!({"event": "history-removal-discarded"}));
+    }
 }
 
 pub(crate) fn close_preview(app: &AppHandle) -> Result<(), String> {
@@ -610,6 +618,8 @@ struct Request {
     activation_epoch: u64,
     #[serde(default)]
     removal_undo: u64,
+    #[serde(default)]
+    record_id: Option<i64>,
     #[serde(default)]
     plain: bool,
     #[serde(default)]
@@ -1003,25 +1013,36 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             Ok(Value::Null)
         }
         "delete" => {
-            blocking(move || {
-                history::mutate_removal(|| clipboard::native_removal::remove(&hash, None))
+            let record_id = r.record_id.filter(|&id| id > 0);
+            let removed_hash = hash.clone();
+            let token = blocking(move || {
+                history::mutate_removal(|| {
+                    clipboard::native_removal::remove(&hash, record_id).map(|token| (token, true))
+                })
             })
             .await?;
             crate::paste_queue::emit_state(app);
-            let _ = app.emit("listen_new_clipboard", ());
-            Ok(Value::Null)
+            let _ = app.emit("listen_new_clipboard", NATIVE_HISTORY_REMOVAL);
+            Ok(json!({ "removalUndo": token, "removedHash": removed_hash }))
         }
         "undo-delete" => {
             let token = r.removal_undo;
-            if blocking(move || {
-                history::mutate_removal(|| clipboard::native_removal::restore(token))
+            let (restored, pending) = blocking(move || {
+                let restored = history::mutate_removal(|| {
+                    clipboard::native_removal::restore(token).map(|restored| (restored, restored))
+                })?;
+                Ok((restored, clipboard::native_removal::pending()))
             })
-            .await?
-            {
+            .await?;
+            if restored {
                 crate::paste_queue::emit_state(app);
-                let _ = app.emit("listen_new_clipboard", ());
+                let _ = app.emit("listen_new_clipboard", NATIVE_HISTORY_REMOVAL);
             }
-            Ok(Value::Null)
+            Ok(json!({
+                "restored": restored,
+                "removalUndo": pending.as_ref().map(|entry| entry.0),
+                "removedHash": pending.map(|entry| entry.1),
+            }))
         }
         "tabs" => {
             let tabs = blocking(panel_tabs).await?;

@@ -176,6 +176,11 @@ pub(super) fn invalidate_record_tags() {
     schedule();
 }
 
+pub(super) fn should_ignore_clipboard_event(name: &str, payload: &str) -> bool {
+    name == "listen_new_clipboard"
+        && serde_json::from_str::<&str>(payload).ok() == Some(super::NATIVE_HISTORY_REMOVAL)
+}
+
 pub(super) fn watch(app: &AppHandle) {
     if WATCHING.swap(true, Ordering::AcqRel) {
         return;
@@ -191,6 +196,10 @@ pub(super) fn watch(app: &AppHandle) {
     ] {
         // Resource updates may target the clipboard WebView, including native-only mode.
         app.listen_any(name, move |event| {
+            // The native panel reconciles its own removals after draining its FIFO.
+            if should_ignore_clipboard_event(name, event.payload()) {
+                return;
+            }
             if name == "native-clipboard-resources-updated"
                 && !serde_json::from_str::<Value>(event.payload())
                     .ok()
@@ -524,10 +533,14 @@ pub(super) fn resume(
 }
 
 pub(super) fn mutate_removal<T>(
-    operation: impl FnOnce() -> Result<T, String>,
+    operation: impl FnOnce() -> Result<(T, bool), String>,
 ) -> Result<T, String> {
     let _operation = OPERATIONS.lock().unwrap_or_else(|err| err.into_inner());
-    operation()
+    let (value, mutated) = operation()?;
+    if mutated {
+        CHANGES.fetch_add(1, Ordering::AcqRel);
+    }
+    Ok(value)
 }
 
 pub(super) fn synchronize(view_id: &str, revision: u64, known: &[String]) -> Result<Value, String> {
@@ -1285,6 +1298,108 @@ mod tests {
         closing.view_revision = 2;
         closing.attach_cursor(&previous, 2, &latest);
         assert_eq!(closing.cursor.as_ref().unwrap().time, 900);
+    }
+
+    #[test]
+    fn self_originated_removal_broadcasts_are_ignored_while_external_events_remain_active() {
+        let tagged = serde_json::to_string(super::super::NATIVE_HISTORY_REMOVAL).unwrap();
+        assert!(should_ignore_clipboard_event(
+            "listen_new_clipboard",
+            &tagged
+        ));
+        assert!(!should_ignore_clipboard_event(
+            "listen_new_clipboard",
+            "null"
+        ));
+        assert!(!should_ignore_clipboard_event(
+            "listen_new_clipboard",
+            "\"\""
+        ));
+        assert!(!should_ignore_clipboard_event("history-reset", &tagged));
+        assert!(!should_ignore_clipboard_event(
+            "clipboard-item-edited",
+            &tagged
+        ));
+    }
+
+    #[test]
+    fn mutate_removal_bumps_changes_synchronously_so_trailing_sync_rebases_without_broadcast() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().to_string_lossy().into());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into(),
+            ..Default::default()
+        });
+        clipboard::db::init();
+        let conn = clipboard::db::db();
+        for (id, hash, time) in [(11_i64, "r1", 300_u64), (12, "r2", 200), (13, "r3", 100)] {
+            conn.execute(
+                "insert into clipboard(id,hash,time,content,preview_content,item_type,search_index,source,app_source,app_icon_path,title_color,icon,label)
+                 values(?1,?2,?3,'body','body','Text',1,'','','','','',0)",
+                rusqlite::params![id, hash, time],
+            )
+            .unwrap();
+        }
+        let opened = open(
+            &HistoryQuery {
+                keywords: String::new(),
+                label: String::new(),
+            },
+            "all".into(),
+            history_views::reserve_native_open(),
+        )
+        .unwrap();
+        let view_id = opened.token.view_id.clone();
+        let seq_before = CHANGES.load(Ordering::Acquire);
+        // A no-op restore (stale token) must not bump CHANGES.
+        assert!(!mutate_removal(|| Ok((false, false))).unwrap());
+        assert_eq!(CHANGES.load(Ordering::Acquire), seq_before);
+        // Deleting r1 and r2 with exact record IDs bumps CHANGES synchronously.
+        assert!(mutate_removal(|| {
+            clipboard::native_removal::remove("r1", Some(999)).map(|t| (t, true))
+        })
+        .is_err());
+        assert_eq!(CHANGES.load(Ordering::Acquire), seq_before);
+        let t1 =
+            mutate_removal(|| clipboard::native_removal::remove("r1", Some(11)).map(|t| (t, true)))
+                .unwrap();
+        let t2 =
+            mutate_removal(|| clipboard::native_removal::remove("r2", Some(12)).map(|t| (t, true)))
+                .unwrap();
+        assert_eq!(CHANGES.load(Ordering::Acquire), seq_before + 2);
+        // Immediate trailing synchronize rebases against SQLite without any listen_new_clipboard event.
+        let delta = synchronize(&view_id, 1, &["r3".into()]).unwrap();
+        assert_eq!(delta["knownCount"], 1);
+        assert_eq!(delta["pages"][0]["hashes"], json!(["r3"]));
+        assert_eq!(delta["removalUndo"], json!(t2));
+        assert_eq!(delta["removedHash"], json!("r2"));
+        assert_ne!(t1, t2);
+        // Restoring latest record (r2) bumps CHANGES synchronously and reappears on sync.
+        let restored =
+            mutate_removal(|| clipboard::native_removal::restore(t2).map(|done| (done, done)))
+                .unwrap();
+        assert!(restored);
+        let after_undo = synchronize(
+            &view_id,
+            delta["token"]["revision"].as_u64().unwrap(),
+            &["r3".into()],
+        )
+        .unwrap();
+        assert_eq!(after_undo["knownCount"], 2);
+        assert_eq!(after_undo["pages"][0]["hashes"], json!(["r2", "r3"]));
+        assert!(after_undo["removalUndo"].is_null());
+
+        history_views::close(&view_id);
+        let mut state = STATE.lock().unwrap();
+        state.token = None;
+        state.sent.clear();
+        state.checkpoint = Checkpoint::default();
+        drop(state);
+        clipboard::native_removal::discard();
+        crate::search::engine::shutdown_runtime_for_tests();
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }
 
     fn reference(hash: &str, time: u64) -> HistoryRef {

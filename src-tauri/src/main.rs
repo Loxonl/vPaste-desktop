@@ -9684,6 +9684,10 @@ fn discard_native_history_removal() -> bool {
     if discarded {
         winui_panel::history_removal_discarded();
     }
+    #[cfg(target_os = "macos")]
+    if discarded {
+        native_panel::history_removal_discarded();
+    }
     discarded
 }
 

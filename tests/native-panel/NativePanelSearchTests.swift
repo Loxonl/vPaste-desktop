@@ -232,7 +232,8 @@ final class NativePanelSearchTests: XCTestCase {
 
       controller.performMenu(.delete, card: try panelDecode(PanelCard.self, card("A")))
       let deletion = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "delete" })
-      reply(controller, deletion, data: [:])
+      reply(controller, deletion, data: ["removalUndo": 1, "removedHash": "A"])
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
       let sync = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "history-sync" })
       let checkpoint = try XCTUnwrap(sync["checkpoint"] as? [String: Any])
       reply(controller, sync, data: [
@@ -370,7 +371,7 @@ final class NativePanelSearchTests: XCTestCase {
         styleMask: [.titled], backing: .buffered, defer: false)
       other.isReleasedWhenClosed = false
       defer { other.close() }
-      func mouse(_ type: NSEvent.EventType) throws {
+      @MainActor func mouse(_ type: NSEvent.EventType) throws {
         let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: main.windowNumber, context: nil,
           eventNumber: 41, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
@@ -547,7 +548,7 @@ final class NativePanelSearchTests: XCTestCase {
       let views = allViews(try XCTUnwrap(window.contentView))
       let empty = try XCTUnwrap(views.compactMap { $0 as? PanelEmptyState }.first)
       let imageView = try XCTUnwrap(empty.subviews.compactMap { $0 as? NSImageView }.first)
-      func check(_ name: String, fallback: String? = nil, title: String) throws {
+      @MainActor func check(_ name: String, fallback: String? = nil, title: String) throws {
         empty.layoutSubtreeIfNeeded()
         let expected = try XCTUnwrap(PanelSymbol.image(name, fallback: fallback,
           pointSize: 28, weight: .light, scale: .large))

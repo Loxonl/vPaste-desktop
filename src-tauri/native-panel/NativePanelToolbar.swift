@@ -22,7 +22,7 @@ protocol PanelToolbarContent: AnyObject {
   func setSelection(_ index: Int)
   func setTabs(_ tabs: [PanelTab])
   func setInfoVisible(_ visible: Bool)
-  func setHistoryUndoAvailable(_ available: Bool)
+  func setHistoryUndoAvailable(_ available: Bool, enabled: Bool)
   func setQueueActive(_ active: Bool)
   func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool)
   func setNavigationLocked(_ locked: Bool)
@@ -134,7 +134,9 @@ final class PanelToolbar: NSView {
   func setSelection(_ index: Int) { content?.setSelection(index) }
   func setTabs(_ tabs: [PanelTab]) { content?.setTabs(tabs) }
   func setInfoVisible(_ visible: Bool) { content?.setInfoVisible(visible) }
-  func setHistoryUndoAvailable(_ available: Bool) { content?.setHistoryUndoAvailable(available) }
+  func setHistoryUndoAvailable(_ available: Bool, enabled: Bool = true) {
+    content?.setHistoryUndoAvailable(available, enabled: enabled)
+  }
   func setQueueActive(_ active: Bool) { content?.setQueueActive(active) }
   func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
     content?.setUpdateAction(action, enabled: enabled)
@@ -329,6 +331,7 @@ final class PanelToolbarState: ObservableObject {
   var releaseTabDrag: (() -> Void)?
   @Published var infoVisible = false
   @Published var historyUndoAvailable = false
+  @Published var historyUndoEnabled = true
   @Published var updateAction: PanelUpdateAction?
   @Published var updateEnabled = true
   @Published var queueActive = false
@@ -532,7 +535,10 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
     state.select(index)
   }
   func setInfoVisible(_ visible: Bool) { state.infoVisible = visible }
-  func setHistoryUndoAvailable(_ available: Bool) { state.historyUndoAvailable = available }
+  func setHistoryUndoAvailable(_ available: Bool, enabled: Bool = true) {
+    state.historyUndoAvailable = available
+    state.historyUndoEnabled = available && enabled
+  }
   func setQueueActive(_ active: Bool) { state.queueActive = active }
   func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
     if state.updateAction != action { state.updateAction = action }
@@ -630,7 +636,7 @@ struct PanelToolbarView: View {
         icon("arrow.uturn.backward", state.local("Undo history deletion", "撤销删除历史记录")) {
           state.onUndoHistory?()
         }
-        .disabled(state.navigationLocked)
+        .disabled(!state.historyUndoEnabled || state.navigationLocked)
         .position(x: undoX, y: size.height / 2)
       }
       icon(PanelToolbarIcon.queueSymbol(active: state.queueActive), state.queueActive

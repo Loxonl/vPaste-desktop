@@ -101,6 +101,11 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccent" Color="{ThemeResource SystemAccentColorDark2}"/>
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPointerOver" Color="{ThemeResource SystemAccentColorDark3}"/>
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPressed" Color="{ThemeResource SystemAccentColorDark1}"/>
+              <SolidColorBrush x:Key="VPaste.CardHoverBorderBrush" Color="#381C2321"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconUpdateAccent" Color="#16734B"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="#C42B1C"/>
+              <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="#18000000"/>
+              <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="#FFD54F"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#A3FFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1C1C2321"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#E01864D2"/>
@@ -112,6 +117,11 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccent" Color="{ThemeResource SystemAccentColorLight3}"/>
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPointerOver" Color="{ThemeResource SystemAccentColorLight3}"/>
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPressed" Color="{ThemeResource SystemAccentColorLight2}"/>
+              <SolidColorBrush x:Key="VPaste.CardHoverBorderBrush" Color="#4DFFFFFF"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconUpdateAccent" Color="#65D9A0"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="#FF99A4"/>
+              <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="#1FFFFFFF"/>
+              <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="#FFD54F"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#9E1A1F26"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1EFFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#EB70A6FF"/>
@@ -123,6 +133,11 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccent" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}"/>
               <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPressed" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.CardHoverBorderBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconUpdateAccent" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="{ThemeResource SystemColorButtonFaceColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
@@ -242,6 +257,22 @@ inline void InstallAppearanceResources() {
           <Style x:Key="VPaste.CardOutline" TargetType="Border" BasedOn="{StaticResource VPaste.SelectedSurface}">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="IsHitTestVisible" Value="False"/>
+          </Style>
+          <Style x:Key="VPaste.CardHoverOutline" TargetType="Border">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource VPaste.CardHoverBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+          </Style>
+          <Style x:Key="VPaste.EmptyIconBadge" TargetType="Border">
+            <Setter Property="Width" Value="52"/>
+            <Setter Property="Height" Value="52"/>
+            <Setter Property="CornerRadius" Value="26"/>
+            <Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
           </Style>
           <Style x:Key="VPaste.CardTagSurface" TargetType="Border" BasedOn="{StaticResource VPaste.Surface}">
             <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorSecondaryBrush}"/>
@@ -389,6 +420,15 @@ inline void InstallAppearanceResources() {
     xaml += LR"(
           <Style x:Key="VPaste.CardMenuPresenter" TargetType="MenuFlyoutPresenter">
             <Setter Property="MinWidth" Value="220"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="0,4,0,4"/>
+          </Style>
+          <Style x:Key="VPaste.CompactMenuPresenter" TargetType="MenuFlyoutPresenter">
+            <Setter Property="MinWidth" Value="168"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="0,4,0,4"/>
           </Style>
           <Style x:Key="VPaste.CardMenuSeparator" TargetType="MenuFlyoutSeparator">
             <Setter Property="Padding" Value="12,1,12,1"/>
@@ -734,8 +774,8 @@ inline winrt::Microsoft::UI::Xaml::Controls::StackPanel EmptyState(
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     StackPanel panel;
-    panel.Spacing(8);
-    panel.MaxWidth(420);
+    panel.Spacing(6);
+    panel.MaxWidth(380);
     panel.HorizontalAlignment(HorizontalAlignment::Center);
     panel.VerticalAlignment(VerticalAlignment::Center);
     TextBlock heading;
@@ -746,14 +786,20 @@ inline winrt::Microsoft::UI::Xaml::Controls::StackPanel EmptyState(
     detail.Text(description);
     detail.TextWrapping(TextWrapping::Wrap);
     detail.TextAlignment(TextAlignment::Center);
+    detail.MaxWidth(340);
+    detail.LineHeight(19);
     ApplyStyle(detail, L"VPaste.Secondary");
+    // 使用柔和圆底徽章包裹空状态图标，保持 Children[0]=图标徽章, [1]=主标题, [2]=副文案的索引契约。
+    Border iconBadge;
+    ApplyStyle(iconBadge, L"VPaste.EmptyIconBadge");
     auto icon = Glyph(glyph);
-    icon.FontSize(32);
-    icon.Margin(Thickness{0, 0, 0, 4});
-    // Shared order: icon, title, description, then optional recovery actions.
+    icon.FontSize(22);
+    icon.HorizontalAlignment(HorizontalAlignment::Center);
+    icon.VerticalAlignment(VerticalAlignment::Center);
+    iconBadge.Child(icon);
     panel.Children().Append(heading);
     panel.Children().Append(detail);
-    panel.Children().InsertAt(0, icon);
+    panel.Children().InsertAt(0, iconBadge);
     return panel;
 }
 

@@ -19,7 +19,7 @@ The bundles include Microsoft's Windows App SDK license terms and third-party no
 
 ## Native Icon Artwork
 
-The WinUI card context menu (`src-tauri/native-demo/windows/winui/icons/card-icons.json` and generated `src-tauri/native-demo/windows/winui/WinUiCardArtwork.h`) embeds 24 Regular SVG paths from [Microsoft Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons/tree/a3de63245b4fa49c30e20d9838593a105affe774/assets) (MIT), including Clipboard (for Paste and Paste as Plain Text), Folder Link, Star Add (`ic_fluent_star_add_24_regular`), Star Off, Delete, Eye, Edit, [Scan Text 24 Regular](https://github.com/microsoft/fluentui-system-icons/blob/main/assets/Scan%20Text/SVG/ic_fluent_scan_text_24_regular.svg), Tag, Folder Open, Arrow Download, Color, and Add.
+The WinUI native menus and toolbar (`src-tauri/native-demo/windows/winui/icons/card-icons.json` and generated `src-tauri/native-demo/windows/winui/WinUiCardArtwork.h`) embed 24 Regular SVG paths from [Microsoft Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons/tree/a3de63245b4fa49c30e20d9838593a105affe774/assets) (MIT), including Clipboard (for Paste and Paste as Plain Text), Folder Link, Star Add (`ic_fluent_star_add_24_regular`), Star Off, Delete, Eye, Edit, [Scan Text 24 Regular](https://github.com/microsoft/fluentui-system-icons/blob/main/assets/Scan%20Text/SVG/ic_fluent_scan_text_24_regular.svg), Tag, Folder Open, Arrow Download, Color, Add, Filter, Arrow Circle Down, Panel Bottom, Settings, and Power.
 
 > Copyright (c) 2020 Microsoft Corporation
 >

@@ -2,6 +2,7 @@
 #undef GetCurrentTime
 #include "WinUiAppActions.h"
 #include "WinUiAppearance.h"
+#include "WinUiCardArtwork.h"
 #include "WinUiHeaderArtwork.h"
 #include "WinUiIconMotion.h"
 #include <utility>
@@ -54,6 +55,8 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
     std::vector<TextBlock> guideCaptions;
     std::vector<Border> developerDividers;
     Button tools, update;
+    PathIcon updateGlyph{nullptr};
+    InfoBadge updateBadge{nullptr};
     std::vector<Button> developerButtons;
     ContentDialog confirmation{nullptr};
     std::int64_t revision = -1;
@@ -109,10 +112,40 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
                 developerActions.Children().Append(divider);
             }
         }
-        // 更新箭头适当留白，保证在 100% 和 150% DPI 下上下尖角均不贴边裁剪。
-        update.Content(HeaderIcon(HeaderArtwork::SyncRounded, HeaderIconMetrics{CompactIconSize, 0.98, 0.0, 0.0}));
+        // 顶栏更新按钮升级为协调的 Fluent 24 Regular 1.5px 更新下载图标，并叠加原生 InfoBadge 小圆点提示。
+        const auto updatePath = std::wstring{CardArtwork::Update.base} + CardArtwork::Update.accent;
+        updateGlyph = HeaderIcon(updatePath.c_str(), HeaderIconMetrics{CompactIconSize, CardArtwork::Update.opticalScale, 0.0, 0.0});
+        updateGlyph.Name(L"UpdateActionGlyph");
+        updateGlyph.HorizontalAlignment(HorizontalAlignment::Center);
+        updateGlyph.VerticalAlignment(VerticalAlignment::Center);
+        updateGlyph.IsHitTestVisible(false);
+
+        updateBadge = InfoBadge();
+        updateBadge.Name(L"UpdateReadyBadge");
+        updateBadge.Width(6);
+        updateBadge.Height(6);
+        updateBadge.HorizontalAlignment(HorizontalAlignment::Right);
+        updateBadge.VerticalAlignment(VerticalAlignment::Top);
+        updateBadge.Margin({0, 1, 1, 0});
+        updateBadge.IsHitTestVisible(false);
+        updateBadge.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAccessibilityView(updateBadge, Automation::Peers::AccessibilityView::Raw);
+
+        // 24x24 居中容器确保 16 DIP 图标与右上角 InfoBadge 对齐且不撑歪 48 DIP 顶栏。
+        Grid updateContent;
+        updateContent.Width(24);
+        updateContent.Height(24);
+        updateContent.HorizontalAlignment(HorizontalAlignment::Center);
+        updateContent.VerticalAlignment(VerticalAlignment::Center);
+        updateContent.IsHitTestVisible(false);
+        updateContent.Children().Append(updateGlyph);
+        updateContent.Children().Append(updateBadge);
+        update.Content(updateContent);
         ApplyHeaderButton(update, L"VPaste.HeaderUpdateButton");
-        BindIconMotion(update);
+        BindIconMotionTo(update, [weak](Button const &) -> PathIcon {
+            if (const auto self = weak.lock()) return self->updateGlyph;
+            return nullptr;
+        });
         update.Click([weak](auto const &, auto const &) { if (const auto self = weak.lock()) self->Confirm(); });
         Localize();
     }
@@ -133,6 +166,9 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         }
         update.Visibility(ready || installing ? Visibility::Visible : Visibility::Collapsed);
         update.IsEnabled(ready && !confirming && !closing && !pendingInstall);
+        if (updateBadge) {
+            updateBadge.Visibility(ready && !installing && !pendingInstall ? Visibility::Visible : Visibility::Collapsed);
+        }
         const auto label = installing || pendingInstall ? Text(L"正在安装…", L"Installing…") : Text(L"重启更新", L"Restart to update");
         NameIconButton(update, label + (version.empty() ? L"" : L" · " + version));
     }
@@ -363,6 +399,16 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
     stage = 98;
     runtime(true); update(1, L"ready"); co_await NextNativeFrame();
     winrt::check_hresult(actions.ToolsButton().Visibility() == Visibility::Visible && actions.UpdateButton().IsEnabled() ? S_OK : E_FAIL);
+    const auto updateHost = actions.UpdateButton().Content().try_as<Grid>();
+    PathIcon updateGlyph{nullptr};
+    InfoBadge updateBadge{nullptr};
+    if (updateHost) {
+        for (const auto &child : updateHost.Children()) {
+            if (const auto icon = child.try_as<PathIcon>(); icon && icon.Name() == L"UpdateActionGlyph") updateGlyph = icon;
+            if (const auto badge = child.try_as<InfoBadge>(); badge && badge.Name() == L"UpdateReadyBadge") updateBadge = badge;
+        }
+    }
+    winrt::check_hresult(updateHost && updateGlyph && updateBadge && updateBadge.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
     const auto tools = actions.DeveloperButtons();
     const auto guideFits = [](const Button &button, const wchar_t *label) {
         const auto row = button.Content().try_as<StackPanel>();
@@ -465,7 +511,8 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
     winrt::check_hresult(actions.UpdateButton().IsEnabled() && errors.size() == 2 ? S_OK : E_FAIL);
     stage = 103;
     update(3, L"installing", L"1.7.2"); update(2, L"ready");
-    winrt::check_hresult(actions.UpdateButton().Visibility() == Visibility::Visible && !actions.UpdateButton().IsEnabled() ? S_OK : E_FAIL);
+    winrt::check_hresult(actions.UpdateButton().Visibility() == Visibility::Visible && !actions.UpdateButton().IsEnabled() &&
+        updateBadge.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
     update(4, L"ready", L"1.7.2", true);
     winrt::check_hresult(actions.UpdateButton().Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
     update(5, L"failed");

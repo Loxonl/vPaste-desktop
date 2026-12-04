@@ -24,6 +24,40 @@ impl Action {
     }
 }
 
+/// 将配置中的全局快捷键格式化为托盘菜单右侧展示的简洁提示（如 "Alt+V"），无配置返回空串。
+fn format_tray_shortcut(raw: Option<&str>) -> String {
+    let Some(text) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return String::new();
+    };
+    text.split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let trimmed = part
+                .strip_prefix("Key")
+                .or_else(|| part.strip_prefix("Digit"))
+                .unwrap_or(part);
+            match trimmed.to_ascii_lowercase().as_str() {
+                "commandorcontrol" | "cmdorctrl" | "control" | "ctrl" => "Ctrl".to_string(),
+                "super" | "meta" | "win" | "windows" | "command" | "cmd" => "Win".to_string(),
+                "alt" | "option" => "Alt".to_string(),
+                "shift" => "Shift".to_string(),
+                "space" => "Space".to_string(),
+                "return" | "enter" => "Enter".to_string(),
+                _ if trimmed.len() == 1 => trimmed.to_ascii_uppercase(),
+                _ => {
+                    let mut chars = trimmed.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn snapshot(app: &AppHandle) -> Value {
     let config = crate::config::get();
     json!({
@@ -32,6 +66,7 @@ fn snapshot(app: &AppHandle) -> Value {
         "english": config.multilingual.to_ascii_lowercase().starts_with("en"),
         "theme": config.theme_mode,
         "textScale": crate::ui_text_scale::current(),
+        "mainShortcut": format_tray_shortcut(config.shortcut_keys.main_window.as_deref()),
     })
 }
 
@@ -130,5 +165,17 @@ mod tests {
                 [-100, 980, -100, 980]
             );
         }
+    }
+
+    #[test]
+    fn formats_main_window_shortcut_for_tray_menu() {
+        assert_eq!(format_tray_shortcut(Some("Alt+V")), "Alt+V");
+        assert_eq!(
+            format_tray_shortcut(Some("CommandOrControl+Shift+KeyV")),
+            "Ctrl+Shift+V"
+        );
+        assert_eq!(format_tray_shortcut(Some("Super+Alt+v")), "Win+Alt+V");
+        assert_eq!(format_tray_shortcut(Some("   ")), "");
+        assert_eq!(format_tray_shortcut(None), "");
     }
 }

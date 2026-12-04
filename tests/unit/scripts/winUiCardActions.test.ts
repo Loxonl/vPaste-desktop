@@ -34,6 +34,7 @@ describe("WinUI card action wiring", () => {
         const expectedIds = [
             "Paste", "PastePlain", "CopyFolder", "Favorite", "RemoveFavorite", "Delete",
             "Preview", "Edit", "ScanText", "Tag", "OpenFolder", "ExportImage", "CopyColor", "Add",
+            "Filter", "Update", "OpenMain", "Settings", "Quit",
         ];
         expect(manifest.icons.map((icon: { id: string }) => icon.id)).toEqual(expectedIds);
         for (const icon of manifest.icons) {
@@ -43,6 +44,14 @@ describe("WinUI card action wiring", () => {
             if (icon.id === "Add") {
                 expect(icon.accentRole).toBe("none");
                 expect(icon.accent).toBe("");
+            } else if (icon.id === "Update") {
+                expect(icon.accentRole).toBe("positive-accent");
+                expect(icon.accent.trim().length).toBeGreaterThan(0);
+                expect(icon.accent).toMatch(/^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]+$/);
+            } else if (icon.id === "Quit") {
+                expect(icon.accentRole).toBe("danger-accent");
+                expect(icon.accent.trim().length).toBeGreaterThan(0);
+                expect(icon.accent).toMatch(/^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]+$/);
             } else {
                 expect(icon.accentRole).toBe("action-accent");
                 expect(icon.accent.trim().length).toBeGreaterThan(0);

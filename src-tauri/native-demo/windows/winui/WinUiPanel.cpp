@@ -225,6 +225,7 @@ struct HistoryRowVisual {
     double imageWidth = 0, imageHeight = 0;
     std::uint64_t recordId = 0;
     winrt::Microsoft::UI::Xaml::Controls::Border outline{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Border hoverBorder{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Border tagChip{nullptr};
     bool pointerOver = false;
     winrt::Microsoft::UI::Xaml::Controls::TextBlock gifBadge{nullptr};
@@ -279,6 +280,7 @@ struct Panel {
     winrt::Microsoft::UI::Xaml::Controls::SelectorBar filter{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer filterScroll{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::StackPanel filterStrip{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Border filterFadeLeft{nullptr}, filterFadeRight{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Border tabIndicatorHost{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Border tabDropMarker{nullptr};
     std::unique_ptr<vpaste::winui::TabIndicator> tabIndicator;
@@ -293,6 +295,7 @@ struct Panel {
     winrt::Microsoft::UI::Xaml::Controls::TextBlock status{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::ProgressBar loading{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::StackPanel emptyState{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::FontIcon emptyIcon{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button resetFilters{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button retry{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button cancelSelection{nullptr};
@@ -504,6 +507,7 @@ std::uint64_t g_queueSelectionAddRequest = 0;
 bool g_queueSelectionAdding = false;
 std::vector<std::wstring> g_queueSubmittedHashes;
 std::vector<bool> g_favorites;
+std::optional<std::pair<std::wstring, bool>> g_pendingFavoriteBounce;
 std::vector<std::int64_t> g_tagIds;
 std::vector<std::wstring> g_tagNames;
 vpaste::winui::SearchTerms g_highlightTerms;
@@ -775,10 +779,13 @@ void UpdateSearchWidth() {
 
 void ShowSearch() {
     using namespace winrt::Microsoft::UI::Xaml;
-    UpdateSearchWidth(); g_panel.search.Visibility(Visibility::Visible);
+    vpaste::winui::ResetSearchMotion(g_panel.searchButton);
+    UpdateSearchWidth();
+    g_panel.search.Visibility(Visibility::Visible);
     g_panel.searchButton.Visibility(Visibility::Collapsed);
     g_panel.search.Focus(FocusState::Programmatic);
-    vpaste::winui::FadeFeedback(g_panel.search);
+    // 左锚点横向平滑展开 + 淡入，零布局重排且保持 TextBox/IME 焦点稳定。
+    vpaste::winui::AnimateSearchExpand(g_panel.searchField);
 }
 
 winrt::Windows::UI::Color Rgb(std::uint8_t red, std::uint8_t green, std::uint8_t blue) {
@@ -951,9 +958,93 @@ void UpdateFilePresentation(HistoryRowVisual &row, bool refresh = false) {
         row.fileData.GetNamedBoolean(L"imageFile", false));
 }
 
+// 根据标签栏横向滚动位置实时更新左右边缘渐隐遮罩；高对比度模式自动隐藏且绝不拦截点击。
+void UpdateFilterEdgeFades(bool contrast = vpaste::winui::HighContrastEnabled()) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Media;
+    if (!g_panel.filterScroll || !g_panel.filterFadeLeft || !g_panel.filterFadeRight) return;
+    if (contrast) {
+        g_panel.filterFadeLeft.Visibility(Visibility::Collapsed);
+        g_panel.filterFadeRight.Visibility(Visibility::Collapsed);
+        return;
+    }
+    const bool dark = IsDarkTheme();
+    const auto makeFadeBrush = [dark](bool left) {
+        LinearGradientBrush brush;
+        brush.StartPoint(left ? winrt::Windows::Foundation::Point{0.0f, 0.5f}
+                              : winrt::Windows::Foundation::Point{1.0f, 0.5f});
+        brush.EndPoint(left ? winrt::Windows::Foundation::Point{1.0f, 0.5f}
+                            : winrt::Windows::Foundation::Point{0.0f, 0.5f});
+        const auto edgeColor = dark ? winrt::Windows::UI::Color{196, 26, 30, 36}
+                                    : winrt::Windows::UI::Color{196, 246, 247, 249};
+        const auto clearColor = dark ? winrt::Windows::UI::Color{0, 26, 30, 36}
+                                     : winrt::Windows::UI::Color{0, 246, 247, 249};
+        GradientStop start; start.Offset(0.0); start.Color(edgeColor);
+        GradientStop mid; mid.Offset(0.45); mid.Color(winrt::Windows::UI::Color{92, edgeColor.R, edgeColor.G, edgeColor.B});
+        GradientStop end; end.Offset(1.0); end.Color(clearColor);
+        brush.GradientStops().Append(start);
+        brush.GradientStops().Append(mid);
+        brush.GradientStops().Append(end);
+        return brush;
+    };
+    g_panel.filterFadeLeft.Background(makeFadeBrush(true));
+    g_panel.filterFadeRight.Background(makeFadeBrush(false));
+
+    const double scrollable = g_panel.filterScroll.ScrollableWidth();
+    const double offset = g_panel.filterScroll.HorizontalOffset();
+    const double remaining = std::max(0.0, scrollable - offset);
+    const bool showLeft = scrollable > 1.0 && offset > 1.0;
+    const bool showRight = scrollable > 1.0 && remaining > 1.0;
+    g_panel.filterFadeLeft.Visibility(showLeft ? Visibility::Visible : Visibility::Collapsed);
+    g_panel.filterFadeRight.Visibility(showRight ? Visibility::Visible : Visibility::Collapsed);
+    if (showLeft) g_panel.filterFadeLeft.Opacity(std::clamp(offset / 24.0, 0.0, 1.0));
+    if (showRight) g_panel.filterFadeRight.Opacity(std::clamp(remaining / 24.0, 0.0, 1.0));
+}
+
+// 统一更新卡片收藏星标图标与色彩：收藏态呈清晰金色实心星，悬停未收藏呈柔和空心星，高对比度回退系统色。
+void StyleFavoriteGlyph(HistoryRowVisual const &row, bool contrast) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    if (!row.favoriteButton) return;
+    const auto favoriteGlyph = row.favoriteButton.Content().try_as<FontIcon>();
+    if (!favoriteGlyph) return;
+    favoriteGlyph.Glyph(row.favorite ? L"\uE735" : L"\uE734");
+    if (contrast) {
+        favoriteGlyph.ClearValue(IconElement::ForegroundProperty());
+        vpaste::winui::ApplyStyle(favoriteGlyph, L"VPaste.Glyph");
+    } else if (row.favorite) {
+        favoriteGlyph.Foreground(Application::Current().Resources()
+            .Lookup(winrt::box_value(L"VPaste.FavoriteStarFillBrush")).as<Media::Brush>());
+    } else {
+        favoriteGlyph.Foreground(Media::SolidColorBrush{winrt::Windows::UI::Color{217, 255, 255, 255}});
+    }
+    favoriteGlyph.FontSize(13);
+}
+
+void UpdateFavoriteButtonVisibility(HistoryRowVisual const &row) {
+    using winrt::Microsoft::UI::Xaml::Visibility;
+    if (!row.favoriteButton) return;
+    row.favoriteButton.Visibility((row.favorite || row.pointerOver) ? Visibility::Visible : Visibility::Collapsed);
+}
+
+// 深/浅色卡片悬停 1px 高亮边框平滑过渡：仅作用于无 ThemeShadow 的独立覆盖边框，严禁触碰 surface 的 GetElementVisual。
+void UpdateCardHoverVisual(HistoryRowVisual const &row, bool contrast, bool animate) {
+    using winrt::Microsoft::UI::Xaml::Visibility;
+    if (!row.hoverBorder) return;
+    if (contrast) {
+        row.hoverBorder.Visibility(Visibility::Collapsed);
+        row.hoverBorder.Opacity(0.0);
+        return;
+    }
+    row.hoverBorder.Visibility(Visibility::Visible);
+    vpaste::winui::AnimateOpacityTo(row.hoverBorder, row.pointerOver ? 1.0f : 0.0f, 0.14,
+        vpaste::winui::HoverBorderOpacityResource, animate && vpaste::winui::NativeAnimationsEnabled());
+}
+
 void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
     ApplyWindowTheme(contrast);
     SyncTabIndicator();
+    UpdateFilterEdgeFades(contrast);
     vpaste::winui::ApplyElevation(g_panel.header, vpaste::winui::HeaderElevation, contrast, g_panel.shadowReceiver);
     vpaste::winui::ApplyElevation(g_panel.selectionBar, vpaste::winui::HoveredCardElevation, contrast, g_panel.shadowReceiver);
     if (g_panel.deletionDialog) g_panel.deletionDialog.RequestedTheme(EffectivePanelTheme(g_panel.root.RequestedTheme()));
@@ -969,6 +1060,7 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
         row.surface.CanDrag(!g_queueSelectionMode);
         vpaste::winui::ApplyStyle(row.surface, L"VPaste.Surface");
         UpdateCardOutline(index);
+        UpdateCardHoverVisual(row, contrast, false);
         vpaste::winui::ApplyElevation(row.surface, row.pointerOver
             ? vpaste::winui::HoveredCardElevation : vpaste::winui::CardElevation, contrast, g_panel.shadowReceiver);
         if (contrast) {
@@ -982,14 +1074,8 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
             ? nullptr : vpaste::winui::TransparencyBrush(EffectivePanelTheme(g_panel.root.RequestedTheme()) == winrt::Microsoft::UI::Xaml::ElementTheme::Dark));
         row.preview.ClearValue(winrt::Microsoft::UI::Xaml::Controls::TextBlock::ForegroundProperty());
         if (!contrast && row.itemType == L"Color") row.preview.Foreground(Brush(40, 40, 40));
-        const auto favoriteGlyph = row.favoriteButton.Content().as<winrt::Microsoft::UI::Xaml::Controls::FontIcon>();
-        if (contrast) {
-            favoriteGlyph.ClearValue(winrt::Microsoft::UI::Xaml::Controls::IconElement::ForegroundProperty());
-            vpaste::winui::ApplyStyle(favoriteGlyph, L"VPaste.Glyph");
-        } else {
-            favoriteGlyph.Foreground(Brush(255, 255, 255));
-        }
-        favoriteGlyph.FontSize(12);
+        StyleFavoriteGlyph(row, contrast);
+        UpdateFavoriteButtonVisibility(row);
         ApplyFormatBadgeColors(row, contrast);
         vpaste::winui::ApplyStyle(row.tags, L"VPaste.CardTag");
         vpaste::winui::ApplyStyle(row.dimensions, L"VPaste.Caption");
@@ -1135,10 +1221,12 @@ void UpdateHistoryState() {
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     if (!g_panel.emptyState) return;
-    const bool filtered = std::wstring_view{SearchText()}.find_first_not_of(L" \t\r\n") != std::wstring_view::npos ||
-        FilterIndex() != 0 || g_selectedTagId != 0 || !g_selectedFilterId.empty();
+    const bool hasSearch = std::wstring_view{SearchText()}.find_first_not_of(L" \t\r\n") != std::wstring_view::npos;
+    const bool hasCategoryFilter = FilterIndex() != 0 || g_selectedTagId != 0 || !g_selectedFilterId.empty();
+    const bool filtered = hasSearch || hasCategoryFilter;
     const bool searching = IsHistorySearching();
     const bool empty = g_hashes.empty() && !searching;
+    const bool enteringEmpty = empty && g_panel.emptyState.Visibility() != Visibility::Visible;
     // Existing rows stay in place while the new query is loading.
     // 仅在查询耗时超过 250ms 仍未返回时才显示顶部进度条，彻底消除常规标签切换的蓝条闪烁。
     if (searching && !g_hashes.empty()) {
@@ -1157,13 +1245,34 @@ void UpdateHistoryState() {
     g_panel.emptyState.Visibility(empty ? Visibility::Visible : Visibility::Collapsed);
     const auto heading = g_panel.emptyState.Children().GetAt(1).as<TextBlock>();
     const auto detail = g_panel.emptyState.Children().GetAt(2).as<TextBlock>();
+    const bool favoriteEmpty = !g_historyFailed && !hasSearch && FilterIndex() == 1 &&
+        g_selectedTagId == 0 && g_selectedFilterId.empty();
+    const bool tabEmpty = !g_historyFailed && !hasSearch && hasCategoryFilter && !favoriteEmpty;
+    if (g_panel.emptyIcon) {
+        g_panel.emptyIcon.Glyph(g_historyFailed ? L"\uE783"
+            : hasSearch ? L"\uE721"
+            : favoriteEmpty ? L"\uE734"
+            : g_selectedTagId != 0 ? L"\uE8EC"
+            : tabEmpty ? L"\uE71C"
+            : L"\uE77F");
+    }
     heading.Text(g_historyFailed ? Text(L"暂时无法读取历史", L"History is unavailable")
-        : filtered ? Text(L"没有匹配的剪贴项", L"No matching items") : Text(L"剪贴板还是空的", L"Your clipboard shelf is empty"));
+        : hasSearch ? Text(L"没有找到匹配的内容", L"No matching items")
+        : favoriteEmpty ? Text(L"还没有收藏的剪贴项", L"No favorites yet")
+        : tabEmpty ? Text(L"当前标签下暂无剪贴项", L"No items in this tab")
+        : Text(L"剪贴板还是空的", L"Your clipboard shelf is empty"));
     detail.Text(g_historyFailed ? g_panel.staleHistory.Message()
-        : filtered ? Text(L"试试其他关键词，或清除筛选条件。", L"Try another search or clear the filters.")
+        : hasSearch ? Text(L"试试更换关键词，或清空当前搜索条件。", L"Try another keyword or clear your search.")
+        : favoriteEmpty ? Text(L"点击卡片星标或右键收藏，常用内容会固定在这里。", L"Star a card or favorite it from the menu to keep it handy.")
+        : tabEmpty ? Text(L"尝试切换其他标签，或重置当前筛选条件。", L"Switch to another tab or reset the current filter.")
         : Text(L"在其他应用中复制文字、图片或文件，它们会出现在这里。", L"Copy text, images or files in another app to see them here."));
+    g_panel.resetFilters.Content(winrt::box_value(hasSearch && !hasCategoryFilter
+        ? Text(L"清空搜索", L"Clear search")
+        : favoriteEmpty ? Text(L"查看全部", L"Show all")
+        : Text(L"重置筛选", L"Reset filters")));
     g_panel.retry.Visibility(g_historyFailed ? Visibility::Visible : Visibility::Collapsed);
     g_panel.resetFilters.Visibility(!g_historyFailed && filtered ? Visibility::Visible : Visibility::Collapsed);
+    if (enteringEmpty && PanelVisible()) vpaste::winui::FadeFeedback(g_panel.emptyState);
     g_panel.more.Visibility(g_hasMore && HistoryRowsCurrent() ? Visibility::Visible : Visibility::Collapsed);
 }
 
@@ -1280,7 +1389,8 @@ void ShowFeedback(const winrt::hstring &message, winrt::Microsoft::UI::Xaml::Con
     g_panel.feedback.Severity(severity);
     g_panel.feedback.IsClosable(severity != InfoBarSeverity::Success);
     g_panel.feedback.IsOpen(true);
-    vpaste::winui::FadeFeedback(g_panel.feedback);
+    // 反馈条使用上浮渐入（TranslationY 10 -> 0 + Opacity 0 -> 1）入场动效。
+    vpaste::winui::SlideUpFadeFeedback(g_panel.feedback, 10.0f);
     // This is notification dwell time, not an app-authored animation duration.
     if (severity == InfoBarSeverity::Success && g_feedbackTimer) {
         g_feedbackTimer.Interval(std::chrono::seconds(3));
@@ -1987,12 +2097,17 @@ void RebuildDynamicTabs() {
     for (auto const &id : g_dynamicIds) {
         SelectorBarItem tab;
         MenuFlyout menu;
+        // 与卡片右键菜单统一 MenuFlyoutPresenter 样式规范，并保留内嵌向下展开防光标转圈保护。
+        menu.MenuFlyoutPresenterStyle(Application::Current().Resources().Lookup(
+            winrt::box_value(L"VPaste.CompactMenuPresenter")).as<Style>());
         // 标签菜单仅有 2 项（~84 DIP），主面板内嵌向下展开可彻底避免创建独立 PopupWindowSiteBridge 顶层弹窗，
         // 消除 WinUI 3 #12516/#8829 静止光标持续转圈并对齐 React WebView 展开方向。
         menu.ShouldConstrainToRootBounds(true);
         menu.Placement(Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
         menu.Opened([](auto const &, auto const &) { g_searchSubmitRequestId = 0; CancelHoverPreview(); });
-        MenuFlyoutItem edit, remove; edit.Icon(SymbolIcon{Symbol::Edit}); remove.Icon(SymbolIcon{Symbol::Delete});
+        MenuFlyoutItem edit, remove;
+        vpaste::winui::SetCardMenuItemIcon(edit, vpaste::winui::CardArtwork::Edit);
+        vpaste::winui::SetCardMenuItemIcon(remove, vpaste::winui::CardArtwork::Delete);
         const auto filter = std::find_if(filters.begin(), filters.end(),
             [&](auto const &draft) { return std::wstring{draft.GetNamedString(L"id")} == id; });
         const auto contentKey = winrt::hstring{g_english ? L"en:" : L"zh:"} + (filter != filters.end()
@@ -2026,7 +2141,9 @@ void RebuildDynamicTabs() {
             remove.Click([tagId](auto const &, auto const &) { (void)ConfirmDeleteTab(RecordTabId(tagId)); });
             tab.DoubleTapped([tagId](auto const &, auto const &args) { ShowRecordTagEditor(tagId); args.Handled(true); });
         }
-        menu.Items().Append(edit); menu.Items().Append(remove);
+        MenuFlyoutSeparator tabDivider;
+        vpaste::winui::ApplyStyle(tabDivider, L"VPaste.CardMenuSeparator");
+        menu.Items().Append(edit); menu.Items().Append(tabDivider); menu.Items().Append(remove);
         vpaste::winui::BindMenuOpeningFocus(menu, g_panel.menuInput);
         // 菜单归属 tab.Resources()，统一走 ContextRequested + FlyoutShowOptions，不与 ContextFlyout 混用。
         tab.Resources().Insert(winrt::box_value(L"VPaste.TabContextMenu"), menu);
@@ -2066,6 +2183,7 @@ void RebuildDynamicTabs() {
     g_panel.customTabs.Visibility(g_dynamicIds.empty() ? Visibility::Collapsed : Visibility::Visible);
     g_updatingTagFilter = updating;
     BringSelectedTabIntoView(g_panel.customTabs);
+    UpdateFilterEdgeFades();
 }
 
 std::vector<winrt::Windows::Data::Json::JsonObject> FilterObjects(
@@ -2835,7 +2953,8 @@ void UpdateQueueSelectionControls() {
     AutomationProperties::SetName(g_panel.selectionCount, countText);
     AutomationProperties::SetLiveSetting(g_panel.selectionCount, Peers::AutomationLiveSetting::Polite);
     if (g_queueSelectionMode && PanelVisible()) {
-        if (enteringSelection) vpaste::winui::FadeFeedback(g_panel.selectionBar);
+        // 多选底栏采用上浮渐入（TranslationY 12 -> 0 + Opacity 0 -> 1），且保留 ThemeShadow 的 Z 轴抬升。
+        if (enteringSelection) vpaste::winui::SlideUpFadeFeedback(g_panel.selectionBar, 12.0f);
         if (countChanged) if (const auto peer = Peers::FrameworkElementAutomationPeer::FromElement(g_panel.selectionCount))
             peer.RaiseAutomationEvent(Peers::AutomationEvents::LiveRegionChanged);
     }
@@ -3110,6 +3229,30 @@ void EditSelectedItem() {
     }
 }
 
+// 统一处理卡片星标与右键菜单的收藏切换：即时更新星标色态并播放 180ms 弹性微弹（1.0 -> 1.22 -> 1.0）。
+void TriggerFavoriteChange(CardTarget const &target, bool nextFavorite) {
+    if (g_queueSelectionMode || !HistoryRowsCurrent()) return;
+    auto *card = FindCard(target);
+    if (!card) return;
+    if (!SendRequest(L"favorite", target.hash, nextFavorite)) {
+        ShowFeedback(Text(L"收藏更改未发送，请重试", L"Could not send the favorite change. Try again."), true);
+        return;
+    }
+    card->favorite = nextFavorite;
+    const auto index = static_cast<std::size_t>(card - g_panel.rows.data());
+    if (index < g_favorites.size()) g_favorites[index] = nextFavorite;
+    StyleFavoriteGlyph(*card, vpaste::winui::HighContrastEnabled());
+    UpdateFavoriteButtonVisibility(*card);
+    if (card->favoriteButton) {
+        vpaste::winui::NameIconButton(card->favoriteButton,
+            nextFavorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite"));
+        if (const auto glyph = card->favoriteButton.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>()) {
+            vpaste::winui::AnimatePulseScale(glyph, 1.22f, 0.18, vpaste::winui::FavoriteBounceResource);
+        }
+    }
+    g_pendingFavoriteBounce = {target.hash, nextFavorite};
+}
+
 winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     HistoryRowVisual &row, std::wstring const &rowHash) {
     using namespace winrt::Microsoft::UI::Xaml;
@@ -3153,9 +3296,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     };
     const auto favoriteItem = MakeCardShortcut(flyout, favoriteLabel(row.favorite), favoriteArtwork(row.favorite), {},
         [target, favoriteIntent] {
-            if (!g_queueSelectionMode && HistoryRowsCurrent() && FindCard(target) &&
-                !SendRequest(L"favorite", target.hash, !*favoriteIntent))
-                ShowFeedback(Text(L"收藏更改未发送，请重试", L"Could not send the favorite change. Try again."), true);
+            TriggerFavoriteChange(target, !*favoriteIntent);
         });
     shortcuts.Children().Append(favoriteItem);
     const auto deleteItem = MakeCardShortcut(flyout, Text(L"删除记录", L"Delete record"),
@@ -4430,6 +4571,11 @@ void ApplyResponse(const std::string &bytes) {
             outline.Margin(Thickness{4, 0, 4, 0});
             outline.Visibility(Visibility::Collapsed);
 
+            Border hoverBorder;
+            vpaste::winui::ApplyStyle(hoverBorder, L"VPaste.CardHoverOutline");
+            hoverBorder.CornerRadius(vpaste::winui::UniformRadius(kCardRadius));
+            hoverBorder.Margin(Thickness{8, 4, 8, 4});
+            hoverBorder.Opacity(0.0);
             Border surface;
             surface.Width(kCardWidth);
             surface.Height(kCardHeight);
@@ -4442,6 +4588,7 @@ void ApplyResponse(const std::string &bytes) {
             cardFrame.Width(kCardWidth + 16);
             cardFrame.Height(kCardHeight + 8);
             cardFrame.Children().Append(surface);
+            cardFrame.Children().Append(hoverBorder);
             cardFrame.Children().Append(outline);
             const auto rowHash = std::wstring(hash);
             const CardTarget target{rowHash, static_cast<std::uint64_t>(item.GetNamedNumber(L"id", 0))};
@@ -4450,16 +4597,22 @@ void ApplyResponse(const std::string &bytes) {
                 if (auto *current = FindCard(rowHash)) {
                     current->pointerOver = true;
                     UpdateCardPreviewMotion();
+                    const bool contrast = vpaste::winui::HighContrastEnabled();
+                    UpdateCardHoverVisual(*current, contrast, true);
+                    UpdateFavoriteButtonVisibility(*current);
                     vpaste::winui::ApplyElevation(current->surface, vpaste::winui::HoveredCardElevation,
-                        vpaste::winui::HighContrastEnabled(), g_panel.shadowReceiver);
+                        contrast, g_panel.shadowReceiver);
                 }
             });
             surface.PointerExited([rowHash](auto const &, auto const &) {
                 if (auto *current = FindCard(rowHash)) {
                     current->pointerOver = false;
                     UpdateCardPreviewMotion();
+                    const bool contrast = vpaste::winui::HighContrastEnabled();
+                    UpdateCardHoverVisual(*current, contrast, true);
+                    UpdateFavoriteButtonVisibility(*current);
                     vpaste::winui::ApplyElevation(current->surface, vpaste::winui::CardElevation,
-                        vpaste::winui::HighContrastEnabled(), g_panel.shadowReceiver);
+                        contrast, g_panel.shadowReceiver);
                 }
             });
             Automation::AutomationProperties::SetHelpText(surface, source);
@@ -4502,10 +4655,10 @@ void ApplyResponse(const std::string &bytes) {
                 if (g_panel.cardDrag) g_panel.cardDrag->Finish(sender.as<UIElement>(), args.DropResult());
             });
             surface.PointerPressed([](auto const &, auto const &) { g_suppressDragTap = false; });
-            favoriteButton.Click([target, favorite](auto const &, auto const &) {
-                if (!g_queueSelectionMode && HistoryRowsCurrent() && FindCard(target) &&
-                    !SendRequest(L"favorite", target.hash, !favorite))
-                    ShowFeedback(Text(L"收藏更改未发送，请重试", L"Could not send the favorite change. Try again."), true);
+            favoriteButton.Click([target](auto const &, auto const &) {
+                if (const auto *current = FindCard(target)) {
+                    TriggerFavoriteChange(target, !current->favorite);
+                }
             });
             // 右键或 Shift+F10/菜单键触发上下文菜单时才按需构建，避免切标签同步构造 36 套菜单；
             // 统一使用 FlyoutShowOptions 与指针避让 ExclusionRect，避免独立弹窗直接落在静止光标下方触发 WinUI #12516/#8829。
@@ -4563,7 +4716,7 @@ void ApplyResponse(const std::string &bytes) {
             visual.filePresentation = filePresentation;
             visual.dimensionsFrame = dimensionsFrame;
             visual.fileInvalidBadge = fileInvalidBadge;
-            visual.outline = outline; visual.tagChip = tagChip;
+            visual.outline = outline; visual.hoverBorder = hoverBorder; visual.tagChip = tagChip;
             visual.autoPreview = std::move(autoPreview); visual.recordTags = recordTags;
             visual.isRichText = item.GetNamedBoolean(L"isRichText", false);
             visual.recordId = target.recordId;
@@ -4636,6 +4789,14 @@ void ApplyResponse(const std::string &bytes) {
         UpdateHistoryState();
         ApplyRowTheme();
         UpdateCardPreviewMotion();
+        if (g_pendingFavoriteBounce) {
+            const auto pending = std::exchange(g_pendingFavoriteBounce, std::nullopt);
+            if (const auto *card = FindCard(pending->first); card && card->favorite == pending->second && card->favoriteButton) {
+                if (const auto glyph = card->favoriteButton.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>()) {
+                    vpaste::winui::AnimatePulseScale(glyph, 1.22f, 0.18, vpaste::winui::FavoriteBounceResource);
+                }
+            }
+        }
         if (hadHistoryFocus && PanelVisible() && g_panel.history && g_panel.history.IsLoaded()) {
             // 旧卡片容器刚被 RemoveAt 从树中移除时，WinUI 会把焦点回落到顶栏首控件；
             // 立即将焦点锚定回历史列表并在下一帧精确定位新选中卡片。
@@ -5795,8 +5956,9 @@ HRESULT CreatePanel() noexcept {
                     UpdateSearchSurface(false);
                     g_searchSubmitRequestId = 0;
                     g_searchComposing = false;
+                    vpaste::winui::ResetSearchMotion(g_panel.searchField);
                     vpaste::winui::ResetFeedbackOpacity(g_panel.search);
-                    if (PanelVisible()) vpaste::winui::FadeFeedback(g_panel.searchButton);
+                    if (PanelVisible()) vpaste::winui::AnimateSearchCollapseTrigger(g_panel.searchButton);
                 }
             });
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
@@ -5936,11 +6098,15 @@ HRESULT CreatePanel() noexcept {
         vpaste::winui::ApplyHeaderButton(g_panel.addTag);
         vpaste::winui::BindIconMotion(g_panel.addTag);
         MenuFlyout addMenu;
+        // 与卡片右键、标签右键菜单统一 MenuFlyoutPresenter 样式与双层 Fluent 24 Regular 图标规范。
+        addMenu.MenuFlyoutPresenterStyle(Application::Current().Resources().Lookup(
+            winrt::box_value(L"VPaste.CompactMenuPresenter")).as<Style>());
         addMenu.Opened([](auto const &, auto const &) { g_searchSubmitRequestId = 0; CancelHoverPreview(); });
         addMenu.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
         addMenu.ShouldConstrainToRootBounds(false);
         MenuFlyoutItem addFilter;
-        addFilter.Text(Text(L"筛选型标签", L"Filter Tag")); addFilter.Icon(SymbolIcon{Symbol::Filter});
+        addFilter.Text(Text(L"筛选型标签", L"Filter Tag"));
+        vpaste::winui::SetCardMenuItemIcon(addFilter, vpaste::winui::CardArtwork::Filter);
         addFilter.Click([](auto const &, auto const &) {
             winrt::Windows::Data::Json::JsonObject draft;
             draft.Insert(L"filter", winrt::Windows::Data::Json::JsonObject{});
@@ -5948,7 +6114,8 @@ HRESULT CreatePanel() noexcept {
         });
         addMenu.Items().Append(addFilter);
         MenuFlyoutItem addRecordTag;
-        addRecordTag.Text(Text(L"记录型标签", L"Record Tag")); addRecordTag.Icon(SymbolIcon{Symbol::Add});
+        addRecordTag.Text(Text(L"记录型标签", L"Record Tag"));
+        vpaste::winui::SetCardMenuItemIcon(addRecordTag, vpaste::winui::CardArtwork::Tag);
         addRecordTag.Click([](auto const &, auto const &) { ShowRecordTagEditor(); });
         addMenu.Items().Append(addRecordTag);
         vpaste::winui::BindMenuOpeningFocus(addMenu, g_panel.menuInput);
@@ -5965,6 +6132,29 @@ HRESULT CreatePanel() noexcept {
         g_panel.filterScroll.Drop(dropTab);
         Grid::SetColumn(g_panel.filterScroll, 1);
         header.Children().Append(g_panel.filterScroll);
+        // 左右边缘渐隐遮罩：叠加于标签栏滚动容器边缘，不拦截点击命中，高对比度模式自动隐藏。
+        g_panel.filterFadeLeft = Border();
+        g_panel.filterFadeLeft.Width(20);
+        g_panel.filterFadeLeft.Height(kHeaderHeight);
+        g_panel.filterFadeLeft.HorizontalAlignment(HorizontalAlignment::Left);
+        g_panel.filterFadeLeft.VerticalAlignment(VerticalAlignment::Stretch);
+        g_panel.filterFadeLeft.IsHitTestVisible(false);
+        g_panel.filterFadeLeft.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(g_panel.filterFadeLeft, L"filter-edge-fade-left");
+        Automation::AutomationProperties::SetAccessibilityView(g_panel.filterFadeLeft, Automation::Peers::AccessibilityView::Raw);
+        Grid::SetColumn(g_panel.filterFadeLeft, 1);
+        header.Children().Append(g_panel.filterFadeLeft);
+        g_panel.filterFadeRight = Border();
+        g_panel.filterFadeRight.Width(20);
+        g_panel.filterFadeRight.Height(kHeaderHeight);
+        g_panel.filterFadeRight.HorizontalAlignment(HorizontalAlignment::Right);
+        g_panel.filterFadeRight.VerticalAlignment(VerticalAlignment::Stretch);
+        g_panel.filterFadeRight.IsHitTestVisible(false);
+        g_panel.filterFadeRight.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(g_panel.filterFadeRight, L"filter-edge-fade-right");
+        Automation::AutomationProperties::SetAccessibilityView(g_panel.filterFadeRight, Automation::Peers::AccessibilityView::Raw);
+        Grid::SetColumn(g_panel.filterFadeRight, 1);
+        header.Children().Append(g_panel.filterFadeRight);
         g_panel.tabIndicatorHost = Markup::XamlReader::Load(LR"(<Border
             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" IsHitTestVisible="False"/>)").as<Border>();
@@ -5986,7 +6176,12 @@ HRESULT CreatePanel() noexcept {
             g_panel.tabIndicatorHost.Clip(clip); SyncTabIndicator();
         });
         g_panel.tabIndicatorHost.LayoutUpdated([](auto const &, auto const &) { SyncTabIndicator(); });
-        g_panel.filterScroll.ViewChanged([](auto const &, auto const &) { SyncTabIndicator(); });
+        g_panel.filterScroll.ViewChanged([](auto const &, auto const &) {
+            SyncTabIndicator();
+            UpdateFilterEdgeFades();
+        });
+        g_panel.filterScroll.SizeChanged([](auto const &, auto const &) { UpdateFilterEdgeFades(); });
+        g_panel.filterStrip.SizeChanged([](auto const &, auto const &) { UpdateFilterEdgeFades(); });
         g_panel.tagFilter = ComboBox();
         g_panel.tagFilter.Width(128);
         g_panel.tagFilter.MinHeight(32);
@@ -6194,13 +6389,18 @@ HRESULT CreatePanel() noexcept {
         root.Children().Append(g_panel.history);
 
         g_panel.emptyState = vpaste::winui::EmptyState(L"\uE77F", L"", L"");
+        if (const auto badge = g_panel.emptyState.Children().GetAt(0).try_as<Border>()) {
+            g_panel.emptyIcon = badge.Child().try_as<FontIcon>();
+        }
         Grid::SetRow(g_panel.emptyState, 1);
         StackPanel recovery;
         recovery.Orientation(Orientation::Horizontal);
         recovery.HorizontalAlignment(HorizontalAlignment::Center);
+        recovery.Margin(Thickness{0, 6, 0, 0});
         recovery.Spacing(8);
         g_panel.resetFilters = Button();
-        g_panel.resetFilters.Content(winrt::box_value(Text(L"清除筛选", L"Clear filters")));
+        vpaste::winui::ApplyStyle(g_panel.resetFilters, L"VPaste.CompactButton");
+        g_panel.resetFilters.Content(winrt::box_value(Text(L"重置筛选", L"Reset filters")));
         g_panel.resetFilters.Click([](auto const &, auto const &) {
             if (g_searchTimer) g_searchTimer.Stop();
             SetSearchText(L"");
@@ -6210,6 +6410,7 @@ HRESULT CreatePanel() noexcept {
         });
         recovery.Children().Append(g_panel.resetFilters);
         g_panel.retry = Button();
+        vpaste::winui::ApplyStyle(g_panel.retry, L"VPaste.CompactButton");
         g_panel.retry.Content(winrt::box_value(Text(L"重试", L"Try again")));
         g_panel.retry.Click([](auto const &, auto const &) { RequestHistory(); });
         recovery.Children().Append(g_panel.retry);
@@ -6628,6 +6829,8 @@ void RunUiThread() noexcept {
     g_panel.filter = nullptr;
     g_panel.filterScroll = nullptr;
     g_panel.filterStrip = nullptr;
+    g_panel.filterFadeLeft = nullptr;
+    g_panel.filterFadeRight = nullptr;
     g_panel.tabIndicatorHost = nullptr;
     g_panel.tabDropMarker = nullptr; g_tabDrop = {}; g_renderedDynamicTabs = L"";
     g_panel.customTabs = nullptr;
@@ -6637,6 +6840,7 @@ void RunUiThread() noexcept {
     g_panel.status = nullptr;
     g_panel.loading = nullptr;
     g_panel.emptyState = nullptr;
+    g_panel.emptyIcon = nullptr;
     g_panel.resetFilters = nullptr;
     g_panel.retry = nullptr;
     g_panel.cancelSelection = nullptr;
@@ -6675,6 +6879,7 @@ void RunUiThread() noexcept {
     g_panel.dockFramePresented = false;
     g_hashes.clear();
     g_favorites.clear();
+    g_pendingFavoriteBounce.reset();
     g_queueSelectionAddRequest = 0;
     g_queueSelectionAdding = false;
     g_queueSubmittedHashes.clear();
@@ -7226,9 +7431,10 @@ winrt::Windows::Foundation::IAsyncAction AwaitCardDetailState(
     winrt::check_hresult(reached ? S_OK : HRESULT_FROM_WIN32(ERROR_TIMEOUT));
 }
 
-winrt::Windows::Foundation::IAsyncAction CaptureNativeView(
+winrt::Windows::Foundation::IAsyncAction CaptureNativeViewWithBackdrop(
     winrt::Microsoft::UI::Xaml::FrameworkElement view,
-    winrt::Windows::Storage::StorageFolder folder, winrt::hstring name) {
+    winrt::Windows::Storage::StorageFolder folder, winrt::hstring name,
+    std::optional<winrt::Windows::UI::Color> backdropColor) {
     using namespace winrt::Windows::Graphics::Imaging;
     using namespace winrt::Windows::Storage;
     using namespace winrt::Windows::Storage::Streams;
@@ -7254,12 +7460,29 @@ winrt::Windows::Foundation::IAsyncAction CaptureNativeView(
     const auto pixels = co_await bitmap.GetPixelsAsync();
     std::vector<std::uint8_t> bytes(pixels.Length());
     DataReader::FromBuffer(pixels).ReadBytes(bytes);
+    if (backdropColor) {
+        // 将半透明 Acrylic 弹窗（Premultiplied BGRA）合到指定的浅/深主题底色上，保证截图在任意查看器下清晰可读。
+        const auto bg = *backdropColor;
+        for (std::size_t i = 0; i + 3 < bytes.size(); i += 4) {
+            const std::uint32_t invAlpha = 255u - bytes[i + 3];
+            bytes[i + 0] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255u, bytes[i + 0] + (bg.B * invAlpha) / 255u));
+            bytes[i + 1] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255u, bytes[i + 1] + (bg.G * invAlpha) / 255u));
+            bytes[i + 2] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255u, bytes[i + 2] + (bg.R * invAlpha) / 255u));
+            bytes[i + 3] = 255u;
+        }
+    }
     const auto file = co_await folder.CreateFileAsync(name, CreationCollisionOption::ReplaceExisting);
     const auto stream = co_await file.OpenAsync(FileAccessMode::ReadWrite);
     const auto encoder = co_await BitmapEncoder::CreateAsync(BitmapEncoder::PngEncoderId(), stream);
     encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied,
         bitmap.PixelWidth(), bitmap.PixelHeight(), 96, 96, bytes);
     co_await encoder.FlushAsync();
+}
+
+winrt::Windows::Foundation::IAsyncAction CaptureNativeView(
+    winrt::Microsoft::UI::Xaml::FrameworkElement view,
+    winrt::Windows::Storage::StorageFolder folder, winrt::hstring name) {
+    co_await CaptureNativeViewWithBackdrop(view, folder, name, std::nullopt);
 }
 
 // Local regression test only: exercise the real controls with synthetic records.
@@ -8759,7 +8982,8 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 const auto tabMenu = DynamicTabMenu(dynamicTab);
                 const auto dynamicPadding = dynamicTab.Padding();
                 winrt::check_hresult(add.Items().Size() == 2 && !dynamicTab.ContextFlyout() &&
-                    tabMenu && tabMenu.Items().Size() == 2 &&
+                    tabMenu && tabMenu.Items().Size() == 3 &&
+                    tabMenu.Items().GetAt(1).try_as<MenuFlyoutSeparator>() &&
                     tabMenu.ShouldConstrainToRootBounds() &&
                     tabMenu.Placement() == Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft &&
                     dynamicTab.VerticalContentAlignment() == VerticalAlignment::Center &&
@@ -11757,9 +11981,10 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     };
     finish(pause, true);
     require(IsWindowVisible(popup) && list.GetAt(0).as<Button>().Opacity() == 1 &&
-        Automation::AutomationProperties::GetName(list.GetAt(0)) == L"恢复记录, 已暂停");
+        Automation::AutomationProperties::GetName(list.GetAt(0)) == L"剪贴板记录, 已暂停监听剪贴板");
     stage = 27809;
-    before = requests.size(); invoke(3); co_await NextNativeFrame();
+    // 新托盘菜单顺序：0=Status, 1=Main, 2=Settings, 3=Separator, 4=UpdateRow, 5=Quit。
+    before = requests.size(); invoke(2); co_await NextNativeFrame();
     const auto settings = checkRequest(before, L"settings");
     const auto position = JsonObject::Parse(winrt::to_hstring(requests.back()));
     RECT bounds{};
@@ -11768,7 +11993,7 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
         position.GetNamedNumber(L"y") == (bounds.top + bounds.bottom) / 2);
     finish(settings, false);
     require(IsWindowVisible(popup));
-    before = requests.size(); invoke(2); co_await NextNativeFrame();
+    before = requests.size(); invoke(1); co_await NextNativeFrame();
     finish(checkRequest(before, L"showMain"), true);
     require(!IsWindowVisible(popup));
     stage = 27810;
@@ -12980,9 +13205,17 @@ winrt::Windows::Foundation::IAsyncAction TestHeaderToolbar(std::uint32_t &stage)
         const auto queueInk = queue.Content().as<FontIcon>();
         const auto settingsIcon = ReadAnimatedIcon(settings);
         const auto updateInk = color(presenter(update).Foreground());
-        winrt::check_hresult(color(settingsIcon.Foreground()) == normalInk &&
+        const auto updateHost = update.Content().as<Grid>();
+        PathIcon updateGlyph{nullptr};
+        InfoBadge updateBadge{nullptr};
+        for (const auto &child : updateHost.Children()) {
+            if (const auto icon = child.try_as<PathIcon>(); icon && icon.Name() == L"UpdateActionGlyph") updateGlyph = icon;
+            if (const auto badge = child.try_as<InfoBadge>(); badge && badge.Name() == L"UpdateReadyBadge") updateBadge = badge;
+        }
+        winrt::check_hresult(updateGlyph && updateBadge &&
+            color(settingsIcon.Foreground()) == normalInk &&
             color(queueInk.Foreground()) == normalInk && close(queueInk.ActualHeight(), settingsIcon.ActualHeight()) &&
-            color(update.Content().as<PathIcon>().Foreground()) == updateInk &&
+            color(updateGlyph.Foreground()) == updateInk && updateBadge.Visibility() == Visibility::Visible &&
             (contrast || normalInk != updateInk) ? S_OK : E_FAIL);
         if (mode == 1) lightInk = normalInk;
         else winrt::check_hresult(contrast || lightInk != normalInk ? S_OK : E_FAIL);
@@ -13375,6 +13608,298 @@ winrt::Windows::Foundation::IAsyncAction TestGalleryIcons(std::uint32_t &stage, 
     std::fprintf(stderr, "WinUI Gallery icons: shared hover scaling, official press and search, reduced motion and card hit targets\n");
 }
 
+// Batch 1 综合原生 XAML 探针：覆盖标签右键菜单、+ 下拉菜单、边缘渐隐遮罩、更新 InfoBadge、
+// 搜索展开/收起、多选底栏与 InfoBar 上浮渐入、卡片悬停高亮边框与收藏星标弹性微弹、场景化空状态、
+// 以及系统托盘菜单，并按需导出 Light/Dark 双主题实机渲染截图。
+winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
+    const std::vector<std::string> &requests, std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    using namespace winrt::Windows::Data::Json;
+    using namespace winrt::Windows::Storage;
+    const auto require = [](bool condition) { winrt::check_hresult(condition ? S_OK : E_FAIL); };
+    const bool contrast = vpaste::winui::HighContrastEnabled();
+
+    StorageFolder artifacts{nullptr};
+    wchar_t artifactDir[MAX_PATH]{};
+    const auto dirLen = GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH1_ARTIFACT_DIR", artifactDir, MAX_PATH);
+    if (dirLen) {
+        require(dirLen < MAX_PATH);
+        artifacts = co_await StorageFolder::GetFolderFromPathAsync(artifactDir);
+    }
+
+    // 3800: 准备多自定义筛选标签与丰富历史卡片，覆盖横向滚动溢出与多卡片交互。
+    stage = 3800;
+    WindowProc(g_panel.window, kSetLanguage, false, 0);
+    ApplyResponse(R"({"op":"appState","data":{"developerMode":false,"update":{"revision":10,"status":"ready","portable":false,"source":"direct","availableVersion":"2.0.1"}}})");
+    g_tagIds = {101, 102, 103};
+    g_tagNames = {L"工作常用", L"代码片段", L"设计素材"};
+    RebuildTagFilter();
+    ApplyFilters(JsonArray::Parse(LR"([
+        {"id":"b1-f1","name":"产品文案","filter":{}},
+        {"id":"b1-f2","name":"接口文档","filter":{}},
+        {"id":"b1-f3","name":"常用链接与指令","filter":{}},
+        {"id":"b1-f4","name":"视觉配色参考","filter":{}},
+        {"id":"b1-f5","name":"项目交付清单","filter":{}}
+    ])"));
+    RequestHistory();
+    auto reply = JsonObject::Parse(LR"({"op":"query","data":{"items":[
+        {"id":1,"hash":"b1-fav","itemType":"Text","favorite":true,"previewText":"已收藏的重点剪贴项：WinUI 3 原生体验与微交互打磨验收样本","appSource":"VS Code","time":1764800000000,"tags":[{"id":101,"name":"工作常用"}]},
+        {"id":2,"hash":"b1-hover","itemType":"Link","favorite":false,"previewText":"https://vpaste.app/docs/winui-polish","appSource":"Edge","time":1764799900000,"tags":[]},
+        {"id":3,"hash":"b1-color","itemType":"Color","favorite":false,"previewText":"#2F6FED","appSource":"Figma","time":1764799800000,"tags":[{"id":103,"name":"设计素材"}]},
+        {"id":4,"hash":"b1-plain","itemType":"Text","favorite":false,"previewText":"普通文本卡片样本，用于验证深浅色卡片悬停 1px 高亮边框过渡与阴影层次。","appSource":"Notepad","time":1764799700000,"tags":[]}
+    ],"hasMore":false}})");
+    reply.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+    ApplyResponse(winrt::to_string(reply.Stringify()));
+    co_await NextNativeFrame();
+    co_await NextNativeFrame();
+
+    // 3801: 校验标签右键菜单与 + 下拉菜单样式、Fluent 双层图标与保护标志。
+    stage = 3801;
+    const auto addMenu = g_panel.addTag.Flyout().as<MenuFlyout>();
+    const auto compactPresenter = Application::Current().Resources()
+        .Lookup(winrt::box_value(L"VPaste.CompactMenuPresenter")).as<Style>();
+    require(addMenu.MenuFlyoutPresenterStyle() == compactPresenter && addMenu.Items().Size() == 2);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        const auto item = addMenu.Items().GetAt(i).as<MenuFlyoutItem>();
+        require(CardCommandIconLayer(item, L"CardIconBase") != nullptr &&
+            CardCommandIconLayer(item, L"CardIconAccent") != nullptr);
+    }
+    const auto sampleTab = DynamicTab(L"b1-f1");
+    const auto tabMenu = DynamicTabMenu(sampleTab);
+    require(tabMenu && tabMenu.MenuFlyoutPresenterStyle() == compactPresenter &&
+        tabMenu.ShouldConstrainToRootBounds() &&
+        tabMenu.Items().Size() == 3 &&
+        tabMenu.Items().GetAt(1).try_as<MenuFlyoutSeparator>() &&
+        CardCommandIconLayer(tabMenu.Items().GetAt(0).as<MenuFlyoutItem>(), L"CardIconBase") != nullptr &&
+        CardCommandIconLayer(tabMenu.Items().GetAt(0).as<MenuFlyoutItem>(), L"CardIconAccent") != nullptr &&
+        CardCommandIconLayer(tabMenu.Items().GetAt(2).as<MenuFlyoutItem>(), L"CardIconBase") != nullptr &&
+        CardCommandIconLayer(tabMenu.Items().GetAt(2).as<MenuFlyoutItem>(), L"CardIconAccent") != nullptr);
+
+    // 3802: 校验标签栏横向溢出左右边缘渐隐遮罩。
+    stage = 3802;
+    const double originalRootWidth = g_panel.root.Width();
+    g_panel.root.Width(760);
+    g_panel.root.UpdateLayout();
+    co_await NextNativeFrame();
+    UpdateFilterEdgeFades();
+    const double scrollable = g_panel.filterScroll.ScrollableWidth();
+    require(scrollable > 20.0 && !g_panel.filterFadeLeft.IsHitTestVisible() && !g_panel.filterFadeRight.IsHitTestVisible());
+    if (!contrast) {
+        require(g_panel.filterFadeLeft.Visibility() == Visibility::Collapsed &&
+            g_panel.filterFadeRight.Visibility() == Visibility::Visible);
+        g_panel.filterScroll.ChangeView(winrt::box_value(std::min(48.0, scrollable / 2.0)).as<winrt::Windows::Foundation::IReference<double>>(),
+            nullptr, nullptr, true);
+        co_await NextNativeFrame();
+        UpdateFilterEdgeFades();
+        require(g_panel.filterFadeLeft.Visibility() == Visibility::Visible &&
+            g_panel.filterFadeRight.Visibility() == Visibility::Visible);
+    }
+    g_panel.root.Width(originalRootWidth);
+    g_panel.root.UpdateLayout();
+    co_await NextNativeFrame();
+
+    // 3803: 校验顶栏更新按钮位置（设置右侧）、Fluent 图标与原生 InfoBadge。
+    stage = 3803;
+    std::uint32_t settingsIndex = 0, updateIndex = 0;
+    require(g_panel.commands.Children().IndexOf(g_panel.settings, settingsIndex) &&
+        g_panel.commands.Children().IndexOf(g_panel.appActions->UpdateButton(), updateIndex) &&
+        updateIndex == settingsIndex + 1);
+    const auto updateHost = g_panel.appActions->UpdateButton().Content().as<Grid>();
+    PathIcon updateGlyph{nullptr};
+    InfoBadge updateBadge{nullptr};
+    for (const auto &child : updateHost.Children()) {
+        if (const auto icon = child.try_as<PathIcon>(); icon && icon.Name() == L"UpdateActionGlyph") updateGlyph = icon;
+        if (const auto badge = child.try_as<InfoBadge>(); badge && badge.Name() == L"UpdateReadyBadge") updateBadge = badge;
+    }
+    require(updateGlyph != nullptr && updateBadge != nullptr && updateBadge.Visibility() == Visibility::Visible);
+
+    // 3804: 校验卡片悬停 1px 高亮边框过渡、未收藏星标悬停显隐与收藏弹性微弹。
+    stage = 3804;
+    auto *hoverCard = FindCard(L"b1-hover");
+    require(hoverCard && hoverCard->hoverBorder && hoverCard->favoriteButton.Visibility() == Visibility::Collapsed);
+    hoverCard->pointerOver = true;
+    UpdateCardHoverVisual(*hoverCard, contrast, false);
+    UpdateFavoriteButtonVisibility(*hoverCard);
+    co_await NextNativeFrame();
+    require(hoverCard->favoriteButton.Visibility() == Visibility::Visible &&
+        (contrast || hoverCard->hoverBorder.Opacity() > 0.9));
+    const auto beforeFav = requests.size();
+    TriggerFavoriteChange(CardTarget{L"b1-hover", hoverCard->recordId}, true);
+    require(requests.size() > beforeFav && hoverCard->favorite &&
+        hoverCard->favoriteButton.Content().as<FontIcon>().Glyph() == L"\uE735");
+    if (vpaste::winui::NativeAnimationsEnabled()) {
+        require(hoverCard->favoriteButton.Content().as<FrameworkElement>().Resources()
+            .HasKey(winrt::box_value(vpaste::winui::FavoriteBounceResource)));
+    }
+    // 复原以便截图中保留收藏+未收藏混合展示。
+    hoverCard->favorite = false;
+    StyleFavoriteGlyph(*hoverCard, contrast);
+
+    // 3805: 校验 selectionBar 与 InfoBar 反馈条上浮渐入（保留 ThemeShadow Z 抬升且不损命中测试）。
+    stage = 3805;
+    ToggleQueueSelectionMode();
+    co_await NextNativeFrame();
+    require(g_panel.selectionBar.Visibility() == Visibility::Visible &&
+        OwnsNativePointer(g_panel.cancelSelection, false, g_panel.root));
+    if (!contrast) {
+        require(g_panel.selectionBar.Translation().z == vpaste::winui::HoveredCardElevation);
+    }
+    ShowFeedback(L"已加入粘贴队列");
+    co_await NextNativeFrame();
+    require(g_panel.feedback.IsOpen());
+    DismissFeedback();
+    ToggleQueueSelectionMode();
+    co_await NextNativeFrame();
+
+    // 3806: 校验搜索栏横向展开/收起过渡与焦点稳定。
+    stage = 3806;
+    ShowSearch();
+    co_await NextNativeFrame();
+    require(g_panel.searchField.Visibility() == Visibility::Visible &&
+        g_panel.search.FocusState() != FocusState::Unfocused);
+    g_panel.search.Visibility(Visibility::Collapsed);
+    co_await NextNativeFrame();
+    require(g_panel.searchField.Visibility() == Visibility::Collapsed &&
+        g_panel.searchButton.Visibility() == Visibility::Visible);
+
+    // 3807: 校验场景化空状态（搜索无匹配 / 收藏为空 / 标签为空）。
+    stage = 3807;
+    SetSearchText(L"不存在关键词");
+    if (g_searchTimer) g_searchTimer.Stop();
+    ApplyResponse(R"({"id":9801,"op":"query","data":{"items":[],"hasMore":false}})");
+    co_await NextNativeFrame();
+    require(g_panel.emptyState.Visibility() == Visibility::Visible &&
+        g_panel.emptyIcon && g_panel.emptyIcon.Glyph() == L"\uE721" &&
+        g_panel.emptyState.Children().GetAt(1).as<TextBlock>().Text() == L"没有找到匹配的内容" &&
+        winrt::unbox_value<winrt::hstring>(g_panel.resetFilters.Content()) == L"清空搜索");
+    SetSearchText(L"");
+    if (g_searchTimer) g_searchTimer.Stop();
+    SelectBuiltinCategory(1, false);
+    ApplyResponse(R"({"id":9802,"op":"query","data":{"items":[],"hasMore":false}})");
+    co_await NextNativeFrame();
+    require(g_panel.emptyIcon.Glyph() == L"\uE734" &&
+        g_panel.emptyState.Children().GetAt(1).as<TextBlock>().Text() == L"还没有收藏的剪贴项" &&
+        winrt::unbox_value<winrt::hstring>(g_panel.resetFilters.Content()) == L"查看全部");
+    SelectBuiltinCategory(0, false);
+
+    // 3808: 若指定截图目录，则输出 Light + Dark 双主题全套实机 WinUI 渲染截图。
+    stage = 3808;
+    if (artifacts) {
+        const auto originalTheme = g_themeMode;
+        const bool hadAcrylic = static_cast<bool>(g_panel.acrylicBackdrop);
+        ConfigureAcrylicBackdrop(false);
+        for (const int mode : {1, 2}) {
+            const winrt::hstring suffix = mode == 1 ? L"light" : L"dark";
+            WindowProc(g_panel.window, kSetTheme, mode, 0);
+            // 恢复 4 张卡片 + 悬停态 + 顶栏更新 InfoBadge + 边缘渐隐
+            RequestHistory();
+            reply.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+            ApplyResponse(winrt::to_string(reply.Stringify()));
+            g_panel.root.Width(820);
+            g_panel.root.UpdateLayout();
+            co_await NextNativeFrame();
+            if (g_panel.filterScroll.ScrollableWidth() > 20.0) {
+                g_panel.filterScroll.ChangeView(winrt::box_value(28.0).as<winrt::Windows::Foundation::IReference<double>>(),
+                    nullptr, nullptr, true);
+                co_await NextNativeFrame();
+            }
+            UpdateFilterEdgeFades();
+            if (auto *card = FindCard(L"b1-hover")) {
+                card->pointerOver = true;
+                UpdateCardHoverVisual(*card, contrast, false);
+                UpdateFavoriteButtonVisibility(*card);
+                vpaste::winui::ApplyElevation(card->surface, vpaste::winui::HoveredCardElevation, contrast, g_panel.shadowReceiver);
+            }
+            co_await CaptureNativeView(g_panel.root, artifacts, L"panel-main-cards-" + suffix + L".png");
+
+            // 搜索框展开态 + 多选底栏 + InfoBar
+            ShowSearch();
+            SetSearchText(L"WinUI");
+            if (g_searchTimer) g_searchTimer.Stop();
+            ToggleQueueSelectionMode();
+            ShowFeedback(L"已将 2 项加入粘贴队列");
+            co_await NextNativeFrame();
+            co_await CaptureNativeView(g_panel.root, artifacts, L"panel-search-selection-" + suffix + L".png");
+            DismissFeedback();
+            ToggleQueueSelectionMode();
+            SetSearchText(L"");
+            if (g_searchTimer) g_searchTimer.Stop();
+            g_panel.search.Visibility(Visibility::Collapsed);
+            co_await NextNativeFrame();
+
+            // 搜索无匹配空状态
+            SetSearchText(L"vPaste-no-match");
+            if (g_searchTimer) g_searchTimer.Stop();
+            ApplyResponse(R"({"id":9810,"op":"query","data":{"items":[],"hasMore":false}})");
+            co_await NextNativeFrame();
+            co_await CaptureNativeView(g_panel.root, artifacts, L"panel-empty-search-" + suffix + L".png");
+            SetSearchText(L"");
+            if (g_searchTimer) g_searchTimer.Stop();
+
+            // 收藏为空状态
+            SelectBuiltinCategory(1, false);
+            ApplyResponse(R"({"id":9811,"op":"query","data":{"items":[],"hasMore":false}})");
+            co_await NextNativeFrame();
+            co_await CaptureNativeView(g_panel.root, artifacts, L"panel-empty-favorite-" + suffix + L".png");
+            SelectBuiltinCategory(0, false);
+
+            // 标签右键菜单（直接捕获已打开的 MenuFlyoutPresenter 弹出面，合到主题底色确保深/浅色清晰可读）
+            const auto popupBackdrop = mode == 1 ? Rgb(246, 247, 249) : Rgb(44, 46, 52);
+            if (const auto tTab = DynamicTab(L"b1-f1")) {
+                if (const auto tMenu = DynamicTabMenu(tTab)) {
+                    tMenu.ShowAt(tTab);
+                    co_await NextNativeFrame();
+                    const auto popups = Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(g_panel.root.XamlRoot());
+                    for (const auto &popup : popups) {
+                        if (const auto presenter = popup.Child().try_as<MenuFlyoutPresenter>()) {
+                            co_await CaptureNativeViewWithBackdrop(presenter, artifacts, L"tab-context-menu-" + suffix + L".png", popupBackdrop);
+                            break;
+                        }
+                    }
+                    co_await CloseNativeFlyout(tMenu);
+                }
+            }
+
+            // + 添加标签下拉菜单
+            addMenu.ShowAt(g_panel.addTag);
+            co_await NextNativeFrame();
+            for (const auto &popup : Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(g_panel.root.XamlRoot())) {
+                if (const auto presenter = popup.Child().try_as<MenuFlyoutPresenter>()) {
+                    co_await CaptureNativeViewWithBackdrop(presenter, artifacts, L"add-tag-menu-" + suffix + L".png", popupBackdrop);
+                    break;
+                }
+            }
+            co_await CloseNativeFlyout(addMenu);
+
+            // 系统托盘右键菜单（方案 A：固定名词 + Win11 滑块开关、4 项 Fluent 图标、Alt+V 快捷键、分隔线下方“更新并重启”与“退出”），
+            // 分别导出 Light/Dark × 记录中(ON)/已暂停(OFF) 共 4 态实机截图。
+            const auto trayBackdrop = mode == 1 ? Rgb(246, 247, 249) : Rgb(32, 36, 42);
+            const std::string themeName = mode == 1 ? "light" : "dark";
+            for (const bool trayPaused : {false, true}) {
+                const std::string trayShow = std::string(R"({"op":"nativeTrayShow","data":{"anchor":[378,360,402,384],"workArea":[0,0,640,420],"monitorArea":[0,0,640,480],"dpiScale":1,"english":false,"paused":)") +
+                    (trayPaused ? "true" : "false") + R"(,"theme":")" + themeName + R"(","textScale":1,"updateReady":true,"mainShortcut":"Alt+V"}})";
+                ApplyResponse(trayShow);
+                co_await NextNativeFrame();
+                co_await NextNativeFrame();
+                if (g_panel.trayWindow) {
+                    const auto trayRoot = g_panel.trayWindow->TestRoot().as<Grid>();
+                    const winrt::hstring stateSuffix = trayPaused ? L"-off" : L"-on";
+                    co_await CaptureNativeViewWithBackdrop(trayRoot, artifacts,
+                        L"tray-menu-" + suffix + stateSuffix + L".png", trayBackdrop);
+                    g_panel.trayWindow.reset();
+                }
+            }
+        }
+        g_panel.root.Width(originalRootWidth);
+        g_panel.root.UpdateLayout();
+        ConfigureAcrylicBackdrop(hadAcrylic);
+        WindowProc(g_panel.window, kSetTheme, originalTheme, 0);
+    }
+    stage = 3809;
+    std::fprintf(stderr, "WinUI Batch 1 polish probe passed (stage=%u)\n", stage);
+}
+
 winrt::fire_and_forget RunNativeShellRegression(
     std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) {
     std::uint32_t stage = 1;
@@ -13393,7 +13918,12 @@ winrt::fire_and_forget RunNativeShellRegression(
         g_request = +[](const std::uint8_t *data, std::size_t length) {
             requests.emplace_back(reinterpret_cast<const char *>(data), length);
         };
-        if (GetEnvironmentVariableW(L"VPASTE_WINUI_GALLERY_MOTION_CHECK", nullptr, 0)) {
+    if (GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH1_POLISH_CHECK", nullptr, 0)) {
+        co_await CheckBatch1Polish(requests, stage);
+        completion->set_value({S_OK, stage});
+        co_return;
+    }
+    if (GetEnvironmentVariableW(L"VPASTE_WINUI_GALLERY_MOTION_CHECK", nullptr, 0)) {
             co_await TestGalleryTabIndicator(stage);
             co_await TestGalleryIcons(stage, requests);
             completion->set_value({S_OK, stage});
@@ -15073,8 +15603,9 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_test_shell_parity(std::uin
     // Artifact captures deliberately settle 400 ms each before saving. Keep
     // the ordinary regression deadline; allow its optional screenshot batch.
     const auto timeout = (GetEnvironmentVariableW(L"VPASTE_WINUI_ARTIFACT_DIR", nullptr, 0) ||
-        GetEnvironmentVariableW(L"VPASTE_WINUI_AUXILIARY_ARTIFACT_DIR", nullptr, 0))
-        ? std::chrono::seconds(60) : std::chrono::seconds(15);
+        GetEnvironmentVariableW(L"VPASTE_WINUI_AUXILIARY_ARTIFACT_DIR", nullptr, 0) ||
+        GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH1_ARTIFACT_DIR", nullptr, 0))
+        ? std::chrono::seconds(90) : std::chrono::seconds(15);
     if (result.wait_for(timeout) != std::future_status::ready) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     const auto [status, completedStage] = result.get(); *stage = completedStage;
     return status;

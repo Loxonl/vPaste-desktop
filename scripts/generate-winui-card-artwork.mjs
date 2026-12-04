@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const MANIFEST_REL_PATH = "src-tauri/native-demo/windows/winui/icons/card-icons.json";
 const HEADER_REL_PATH = "src-tauri/native-demo/windows/winui/WinUiCardArtwork.h";
 
-const ALLOWED_ACCENT_ROLES = new Set(["action-accent", "none"]);
+const ALLOWED_ACCENT_ROLES = new Set(["action-accent", "positive-accent", "danger-accent", "none"]);
 const ALLOWED_SLOTS = new Set(["shortcut", "list"]);
 const SVG_PATH_RE = /^[MmLlHhVvCcSsQqTtAaZz0-9.,+\-\sEe]+$/;
 const IDENTIFIER_RE = /^[A-Z][A-Za-z0-9_]*$/;
@@ -177,6 +177,8 @@ export function renderPreviewHtml(manifest) {
             muted: "#5E5E5E",
             base: "#1B1B1B",
             accent: "#003E92",
+            positive: "#16734B",
+            danger: "#C42B1C",
         },
         {
             name: "Dark (SystemAccentColorLight3)",
@@ -187,6 +189,8 @@ export function renderPreviewHtml(manifest) {
             muted: "#B8B8B8",
             base: "#FFFFFF",
             accent: "#99EBFF",
+            positive: "#65D9A0",
+            danger: "#FF99A4",
         },
         {
             name: "High Contrast (Fallback to Base)",
@@ -197,6 +201,8 @@ export function renderPreviewHtml(manifest) {
             muted: "#FFFF00",
             base: "#FFFFFF",
             accent: "#FFFFFF",
+            positive: "#FFFFFF",
+            danger: "#FFFFFF",
         },
     ];
 
@@ -205,8 +211,14 @@ export function renderPreviewHtml(manifest) {
             const cells = manifest.icons
                 .map((icon) => {
                     const size = icon.slot === "shortcut" ? 18 : 16;
+                    const accentColor =
+                        icon.accentRole === "positive-accent"
+                            ? theme.positive
+                            : icon.accentRole === "danger-accent"
+                              ? theme.danger
+                              : theme.accent;
                     const accentPath = icon.accent
-                        ? `<path d="${escapeHtml(icon.accent)}" fill="${theme.accent}" />`
+                        ? `<path d="${escapeHtml(icon.accent)}" fill="${accentColor}" />`
                         : "";
                     const svg = (px) =>
                         `<svg width="${px}" height="${px}" viewBox="0 0 24 24" aria-hidden="true">` +

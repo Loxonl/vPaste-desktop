@@ -1,33 +1,105 @@
 @preconcurrency import AppKit
 
-private struct TrayMenuContent: Decodable {
+struct TrayMenuContent: Decodable {
+  enum Action: Int32, Decodable {
+    case pause = 1, restart, appStore, showMain, settings, quit
+  }
+
   struct RecordingStatus: Decodable {
     let paused: Bool
     let label: String
   }
 
   struct Row: Decodable {
-    let id: Int32
+    let id: Action
     let title: String
     let recording: RecordingStatus?
+    let separatorBefore: Bool?
+    let shortcut: PanelMenuShortcut?
+
+    func image(recordingHighlighted: Bool = false) -> NSImage? {
+      switch id {
+      case .pause:
+        let paused = recording?.paused == true
+        let name = paused ? "pause.circle.fill" : "record.circle.fill"
+        guard let template = PanelContextMenu.symbolImage(name,
+          fallback: paused ? "pause.circle" : "record.circle", description: title) else { return nil }
+        // Preserve recording status color while the ordinary entries use the system selection tint.
+        let statusColor = paused ? NSColor.systemRed : NSColor.systemGreen
+        let image = NSImage(size: template.size, flipped: false) { rect in
+          template.draw(in: rect)
+          let color = recordingHighlighted
+            ? statusColor.blended(withFraction: 0.78, of: .selectedMenuItemTextColor) ?? statusColor
+            : statusColor
+          color.setFill()
+          rect.fill(using: .sourceIn)
+          return true
+        }
+        image.alignmentRect = template.alignmentRect
+        image.accessibilityDescription = title
+        return image
+      case .showMain:
+        return PanelContextMenu.symbolImage("rectangle.bottomthird.inset.filled",
+          fallback: "macwindow", description: title)
+      case .settings:
+        return PanelContextMenu.symbolImage("gearshape", fallback: "gear", description: title)
+      case .restart, .appStore:
+        return PanelContextMenu.symbolImage("arrow.triangle.2.circlepath",
+          fallback: "arrow.clockwise", description: title)
+      case .quit:
+        return PanelContextMenu.symbolImage("power", description: title)
+      }
+    }
   }
 
   let title: String
   let rows: [Row]
-}
 
-private func recordingDot(_ color: NSColor) -> NSImage {
-  let image = NSImage(size: NSSize(width: 10, height: 10), flipped: false) { rect in
-    color.setFill()
-    NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2)).fill()
-    return true
+  func makeMenu(selection: TrayMenuSelection) -> NSMenu {
+    let menu = NSMenu(title: title)
+    menu.autoenablesItems = false
+    menu.delegate = selection
+    for row in rows {
+      if row.separatorBefore == true { menu.addItem(.separator()) }
+      let entry = NSMenuItem(title: row.title, action: #selector(TrayMenuSelection.select(_:)),
+        keyEquivalent: row.shortcut?.key ?? "")
+      entry.keyEquivalentModifierMask = row.shortcut?.modifiers ?? []
+      entry.tag = Int(row.id.rawValue)
+      entry.target = selection
+      entry.image = row.image()
+      if let recording = row.recording {
+        selection.setRecordingItem(entry, highlightedImage: row.image(recordingHighlighted: true))
+        let fullTitle = "\(row.title) — \(recording.label)"
+        if #available(macOS 14.0, *) {
+          entry.badge = NSMenuItemBadge(string: recording.label)
+          entry.setAccessibilityLabel(fullTitle)
+        } else {
+          entry.title = fullTitle
+        }
+      }
+      menu.addItem(entry)
+    }
+    return menu
   }
-  image.isTemplate = false
-  return image
 }
 
-private final class TrayMenuSelection: NSObject {
+final class TrayMenuSelection: NSObject, NSMenuDelegate {
   private(set) var action: Int32 = 0
+  private weak var recordingItem: NSMenuItem?
+  private var recordingImage: NSImage?
+  private var highlightedRecordingImage: NSImage?
+
+  func setRecordingItem(_ item: NSMenuItem, highlightedImage: NSImage?) {
+    recordingItem = item
+    recordingImage = item.image
+    highlightedRecordingImage = highlightedImage
+  }
+
+  func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+    guard let recordingItem else { return }
+    let image = item === recordingItem ? highlightedRecordingImage ?? recordingImage : recordingImage
+    if recordingItem.image !== image { recordingItem.image = image }
+  }
 
   @objc func select(_ sender: NSMenuItem) {
     guard action == 0, sender.isEnabled, let id = Int32(exactly: sender.tag), id > 0 else { return }
@@ -51,29 +123,8 @@ public func vpasteShowMacOSTrayMenu(
   displayID.pointee = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?
     .uint32Value ?? 0
   let selection = TrayMenuSelection()
-  let menu = NSMenu(title: content.title)
-  menu.autoenablesItems = false
-  for row in content.rows {
-    let entry = NSMenuItem(title: row.title, action: #selector(TrayMenuSelection.select(_:)), keyEquivalent: "")
-    entry.tag = Int(row.id)
-    entry.target = selection
-    if let recording = row.recording {
-      entry.offStateImage = recordingDot(.systemGreen)
-      entry.onStateImage = recordingDot(.systemRed)
-      entry.state = recording.paused ? .on : .off
-      let fullTitle = "\(row.title) — \(recording.label)"
-      if #available(macOS 14.0, *) {
-        entry.badge = NSMenuItemBadge(string: recording.label)
-        entry.setAccessibilityLabel(fullTitle)
-      } else {
-        entry.title = fullTitle
-      }
-    }
-    menu.addItem(entry)
-  }
-
-  // The status item supplies the system menu's material and menu-bar placement.
-  item.menu = menu
+  // The status item supplies the system material and menu-bar placement while tracking.
+  item.menu = content.makeMenu(selection: selection)
   defer { item.menu = nil }
   button.performClick(nil)
   return selection.action

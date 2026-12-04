@@ -158,12 +158,16 @@ enum PanelContextMenu {
       ? [("筛选型标签", "按筛选条件自动归类"), ("记录型标签", "手动添加到粘贴项")]
       : [("Filter Tag", "Auto-grouped by filters"), ("Record Tag", "Manually added to items")]
     for (index, choice) in choices.enumerated() {
-      let title = NSMutableAttributedString(string: choice.0 + "\n",
-        attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)])
-      title.append(NSAttributedString(string: choice.1,
-        attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
       let item = NSMenuItem(title: choice.0, action: #selector(PanelTabKindHandler.select(_:)), keyEquivalent: "")
-      item.attributedTitle = title
+      if #available(macOS 14.4, *) {
+        item.subtitle = choice.1
+      } else {
+        let title = NSMutableAttributedString(string: choice.0 + "\n",
+          attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)])
+        title.append(NSAttributedString(string: choice.1,
+          attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
+        item.attributedTitle = title
+      }
       setImage(index == 0
         ? .symbol("line.3.horizontal.decrease.circle", fallback: "line.horizontal.3.decrease.circle")
         : .symbol("tag"), on: item)
@@ -185,6 +189,7 @@ enum PanelContextMenu {
       item.tag = index
       setImage(.symbol(index == 0 ? "pencil" : "trash"), on: item)
       if index == 1 {
+        menu.addItem(.separator())
         item.attributedTitle = NSAttributedString(string: title,
           attributes: [.foregroundColor: NSColor.systemRed, .font: NSFont.menuFont(ofSize: 0)])
       }
@@ -321,7 +326,7 @@ enum PanelContextMenu {
     case .delete: return PanelMenuShortcut(key: "\u{8}")
     case .pastePlainText:
       guard let plainText else { return nil }
-      if plainText.modifiers.isEmpty, ["\r", "\u{3}", " ", "\u{8}", "\u{f728}"].contains(plainText.key) {
+      if plainText.modifiers.isEmpty, ["\r", "\u{3}", " ", "\u{8}", "\u{7f}", "\u{f728}"].contains(plainText.key) {
         return nil
       }
       if plainText.modifiers == .command, ["c", "f", "r", "z"].contains(plainText.key) { return nil }

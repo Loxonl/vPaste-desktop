@@ -65,11 +65,13 @@ final class NativePanelTabDragTests: XCTestCase {
       writes.append("\(source):\(target):\(before)")
       finish = settled
     }
-    let start = NSPoint(x: 220, y: 24)
+    let start = NSPoint(x: 194, y: 13)
     let end = NSPoint(x: 425, y: 24)
     XCTAssertNil(surface.beginPreview(at: NSPoint(x: 40, y: 24)))
-    XCTAssertNotNil(surface.beginPreview(at: start))
-    XCTAssertEqual(buttons[0].alphaValue, 0)
+    let item = try XCTUnwrap(surface.beginPreview(at: start))
+    XCTAssertEqual(item.draggingFrame.midX - start.x, 26, accuracy: 0.001)
+    XCTAssertEqual(item.draggingFrame.midY - start.y, 11, accuracy: 0.001)
+    XCTAssertEqual(buttons[0].alphaValue, 0.18, accuracy: 0.001)
     surface.updateTarget(end)
     XCTAssertEqual(buttons.map { $0.frame.minX }, [356, 180, 268])
     XCTAssertEqual(fixed.frame.minX, 0)
@@ -106,16 +108,51 @@ final class NativePanelTabDragTests: XCTestCase {
     try XCTUnwrap(finish)()
     XCTAssertEqual(buttons.map { $0.frame.minX }, [356, 180, 268])
     XCTAssertFalse(surface.isReordering)
+    XCTAssertEqual(buttons[0].alphaValue, 1)
+
+    let movedSource = buttons[0].frame
+    XCTAssertNotNil(surface.beginPreview(at: NSPoint(x: movedSource.midX, y: movedSource.midY)))
+    XCTAssertEqual(buttons[0].alphaValue, 0.18, accuracy: 0.001)
+    window.contentView = nil
+    XCTAssertEqual(buttons[0].alphaValue, 1)
+    XCTAssertFalse(surface.isReordering)
+    XCTAssertEqual(writes.count, 2)
   }
-  func testDragPreviewContainsOnlyTheTabTitle() throws {
-    let button = NSButton(frame: NSRect(x: 0, y: 0, width: 120, height: 48))
+  func testDragPreviewShowsCapsuleShadowAndTransparentCanvasInBothAppearances() throws {
+    let button = NSButton(frame: NSRect(x: 0, y: 0, width: 120, height: 35))
     button.title = "📝 Text"
-    let preview = try XCTUnwrap(PanelTabDragSurface.textPreview(for: button))
-    XCTAssertEqual(preview.image.size, preview.frame.size)
-    XCTAssertLessThan(preview.frame.width, button.bounds.width)
-    XCTAssertLessThan(preview.frame.height, button.bounds.height)
-    XCTAssertEqual(preview.frame.midX, button.bounds.midX, accuracy: 0.001)
-    XCTAssertEqual(preview.frame.midY, button.bounds.midY, accuracy: 0.001)
+    func bitmap(_ preview: NSImage) throws -> NSBitmapImageRep {
+      try XCTUnwrap(NSBitmapImageRep(data: try XCTUnwrap(preview.tiffRepresentation)))
+    }
+    func sample(_ bitmap: NSBitmapImageRep, x: Int, top: Double) throws -> NSColor {
+      // Read stored components of the preview's own sRGB bitmap without applying a display profile.
+      try XCTUnwrap(bitmap.colorAt(x: x, y: Int(Double(bitmap.pixelsHigh) * top)))
+    }
+    for appearance: NSAppearance.Name in [.aqua, .darkAqua] {
+      button.appearance = NSAppearance(named: appearance)
+      let preview = try XCTUnwrap(PanelTabDragSurface.textPreview(for: button))
+      XCTAssertEqual(preview.image.size, preview.frame.size)
+      XCTAssertEqual(preview.frame.midX, button.bounds.midX, accuracy: 0.001)
+      XCTAssertEqual(preview.frame.midY, button.bounds.midY, accuracy: 0.001)
+      let pixels = try bitmap(preview.image)
+      XCTAssertEqual(try sample(pixels, x: 0, top: 0).alphaComponent, 0, accuracy: 0.025)
+      let ratio = Double(pixels.pixelsWide) / preview.image.size.width
+      let fill = try sample(pixels, x: Int(17 * ratio), top: 0.5)
+      XCTAssertEqual(fill.alphaComponent, appearance == .aqua ? 0.94 : 0.92, accuracy: 0.035)
+      XCTAssertEqual(fill.redComponent, appearance == .aqua ? 1 : 43.0 / 255, accuracy: 0.025)
+      let shadow = try sample(pixels, x: Int(11 * ratio), top: 0.5)
+      XCTAssertGreaterThan(shadow.alphaComponent, 0.005)
+      XCTAssertLessThan(shadow.alphaComponent, 0.30)
+    }
+    button.title = "Text only"
+    let text = try XCTUnwrap(PanelTabDragSurface.textPreview(for: button))
+    button.image = NSImage(systemSymbolName: "star", accessibilityDescription: nil)
+    button.imagePosition = .imageLeading
+    let icon = try XCTUnwrap(PanelTabDragSurface.textPreview(for: button))
+    XCTAssertGreaterThan(icon.frame.width, text.frame.width)
+    button.title = String(repeating: "Long title ", count: 25)
+    let long = try XCTUnwrap(PanelTabDragSurface.textPreview(for: button))
+    XCTAssertLessThan(long.frame.width, button.bounds.width + 50)
   }
   func testSwiftUIStateReleasesTheDragSurfaceExactlyOnce() throws {
     guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }

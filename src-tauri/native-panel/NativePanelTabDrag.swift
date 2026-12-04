@@ -86,6 +86,8 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
   }
   private var snapshot: [Snapshot] = []
   private var source: Int?
+  private var previewFrame = NSRect.zero
+  private var dragSessionID: ObjectIdentifier?
   private var pending: PanelTabDrop?
   private var saving = false
   private var generation = 0
@@ -132,11 +134,17 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
     return tabs.count > 1 && tabs.contains { $0.frame.contains(point) }
   }
   @objc private func startDrag(_ gesture: NSPanGestureRecognizer) {
-    guard gesture.state == .began, let down = pan.down,
-      let item = beginPreview(at: convert(down.locationInWindow, from: nil)) else { return }
+    guard gesture.state == .began, let window, window.isVisible, let down = pan.down,
+      down.window === window,
+      let item = beginPreview(at: convert(down.locationInWindow, from: nil)), isReordering else { return }
+    // AppKit documents a nil result even though Swift imports this selector as nonoptional.
+    let selector = #selector(NSView.beginDraggingSession(with:event:source:))
+    typealias BeginSession = @convention(c) (NSView, Selector, NSArray, NSEvent, AnyObject) -> NSDraggingSession?
+    let begin = unsafeBitCast(method(for: selector), to: BeginSession.self)
+    guard let started = begin(self, selector, [item], down, self) else { finish(); return }
+    dragSessionID = ObjectIdentifier(started)
+    started.animatesToStartingPositionsOnCancelOrFail = false
     NSCursor.closedHand.set()
-    beginDraggingSession(with: [item], event: down, source: self)
-      .animatesToStartingPositionsOnCancelOrFail = false
   }
   func beginPreview(at point: NSPoint) -> NSDraggingItem? {
     guard interactionEnabled, !closed, !isReordering, visibleRect.contains(point),
@@ -156,7 +164,8 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
     generation &+= 1
     snapshot = initial
     source = index
-    initial[index].view.alphaValue = 0
+    previewFrame = preview.frame
+    initial[index].view.alphaValue = 0.18
     onDragChanged?(tab.id)
     return item
   }
@@ -164,6 +173,8 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
     !closed && context == .withinApplication ? .move : []
   }
   func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+    guard dragSessionID == ObjectIdentifier(session) else { return }
+    dragSessionID = nil
     endPreview(accepting: operation == .move)
   }
   func endPreview(accepting: Bool) {
@@ -196,9 +207,7 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
   }
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
     guard draggingUpdated(sender) == .move, let source else { return false }
-    guard let button = snapshot[source].view as? NSButton,
-      let preview = Self.textPreview(for: button) else { return false }
-    let destination = button.convert(preview.frame, to: self)
+    let destination = snapshot[source].view.convert(previewFrame, to: self)
     if sender.animatesToDestination {
       sender.enumerateDraggingItems(options: [], for: self, classes: [NSPasteboardItem.self], searchOptions: [:]) {
         item, _, _ in item.draggingFrame = destination
@@ -208,31 +217,80 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
   }
 
   static func textPreview(for button: NSButton) -> (frame: NSRect, image: NSImage)? {
-    let title = button.attributedTitle
-    guard !title.string.isEmpty else { return nil }
-    let measured = title.boundingRect(
-      with: NSSize(width: .greatestFiniteMagnitude, height: button.bounds.height),
-      options: [.usesLineFragmentOrigin, .usesFontLeading]
-    )
-    let inset: CGFloat = 2
-    let size = NSSize(
-      width: ceil(measured.width) + inset * 2,
-      height: ceil(measured.height) + inset * 2
-    )
-    guard size.width < button.bounds.width, size.height < button.bounds.height else { return nil }
-    let image = NSImage(size: size)
-    image.lockFocus()
-    title.draw(in: NSRect(
-      x: inset, y: inset, width: size.width - inset * 2, height: size.height - inset * 2
-    ))
-    image.unlockFocus()
-    let frame = NSRect(
-      x: (button.bounds.width - size.width) / 2,
-      y: (button.bounds.height - size.height) / 2,
-      width: size.width,
-      height: size.height
-    )
-    return (frame, image)
+    let title = NSMutableAttributedString(attributedString: button.attributedTitle)
+    guard title.length > 0, !button.bounds.isEmpty else { return nil }
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
+    let textRange = NSRange(location: 0, length: title.length)
+    title.addAttribute(.paragraphStyle, value: paragraph, range: textRange)
+    title.addAttribute(.foregroundColor, value: NSColor.labelColor, range: textRange)
+    let icon = button.imagePosition == .noImage ? nil : button.image
+    let measured = title.size()
+    let textHeight = ceil(measured.height)
+    let iconSide = icon == nil ? 0 : textHeight
+    let iconSpace = iconSide > 0 ? iconSide + 5 : 0
+    let textWidth = min(ceil(measured.width), max(1, floor(button.bounds.width - 12 - iconSpace)))
+    let shadowInset: CGFloat = 12
+    let plate = NSRect(x: shadowInset, y: shadowInset,
+      width: textWidth + iconSpace + 20, height: textHeight + 10)
+    let size = NSSize(width: plate.width + 2 * shadowInset, height: plate.height + 2 * shadowInset)
+    let canvas = NSRect(origin: .zero, size: size)
+    let backingScale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+      let context = CGContext(data: nil, width: Int(ceil(size.width * backingScale)),
+        height: Int(ceil(size.height * backingScale)), bitsPerComponent: 8, bytesPerRow: 0,
+        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    context.scaleBy(x: backingScale, y: backingScale)
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+    button.effectiveAppearance.performAsCurrentDrawingAppearance {
+      let dark = PanelStyle.dark(button)
+      let radius = plate.height / 2
+      let path = CGPath(roundedRect: plate, cornerWidth: radius, cornerHeight: radius, transform: nil)
+      // Clip away the shadow beneath the translucent plate so it cannot darken the fill.
+      context.saveGState()
+      context.addRect(canvas)
+      context.addPath(path)
+      context.clip(using: .evenOdd)
+      context.setShadow(offset: CGSize(width: 0, height: -2), blur: 4,
+        color: NSColor.black.withAlphaComponent(dark ? 0.30 : 0.22).cgColor)
+      context.setFillColor(NSColor.black.cgColor)
+      context.addPath(path)
+      context.fillPath()
+      context.restoreGState()
+
+      context.setFillColor(PanelStyle.rgb(dark ? 0x2b313b : 0xffffff, dark ? 0.92 : 0.94).cgColor)
+      context.addPath(path)
+      context.fillPath()
+      let edge = plate.insetBy(dx: 0.25, dy: 0.25)
+      context.setLineWidth(0.5)
+      context.setStrokeColor((dark ? NSColor.white : NSColor.black).withAlphaComponent(dark ? 0.18 : 0.13).cgColor)
+      context.addPath(CGPath(roundedRect: edge, cornerWidth: radius - 0.25,
+        cornerHeight: radius - 0.25, transform: nil))
+      context.strokePath()
+
+      if let icon, icon.size.width > 0, icon.size.height > 0 {
+        let factor = iconSide / max(icon.size.width, icon.size.height)
+        let width = icon.size.width * factor
+        let height = icon.size.height * factor
+        let rect = NSRect(x: plate.minX + 10 + (iconSide - width) / 2,
+          y: plate.midY - height / 2, width: width, height: height)
+        if icon.isTemplate { context.beginTransparencyLayer(auxiliaryInfo: nil) }
+        icon.draw(in: rect)
+        if icon.isTemplate {
+          NSColor.labelColor.setFill()
+          rect.fill(using: .sourceIn)
+          context.endTransparencyLayer()
+        }
+      }
+      title.draw(with: NSRect(x: plate.minX + 10 + iconSpace, y: plate.minY + 5,
+        width: textWidth, height: textHeight), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+    guard let bitmap = context.makeImage() else { return nil }
+    let frame = NSRect(x: button.bounds.midX - size.width / 2, y: button.bounds.midY - size.height / 2,
+      width: size.width, height: size.height)
+    return (frame, NSImage(cgImage: bitmap, size: size))
   }
 
   func updateTarget(_ point: NSPoint) {
@@ -294,6 +352,7 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
   }
   private func finish(replacingTabs: Bool = false, animated: Bool = false) {
     stopTimer()
+    dragSessionID = nil
     guard let source else { return }
     if !replacingTabs { placeTabs(source: source, drop: nil, animated: animated) }
     snapshot[source].view.alphaValue = 1
@@ -307,6 +366,10 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
       visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
       NSCursor.pointingHand.set()
     }
+  }
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if let window, window !== newWindow { finish() }
+    super.viewWillMove(toWindow: newWindow)
   }
   func cancelInteraction(replacingTabs: Bool = false) { finish(replacingTabs: replacingTabs) }
   func releaseContent() {

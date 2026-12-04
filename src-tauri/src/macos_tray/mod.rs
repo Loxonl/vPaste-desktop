@@ -2,10 +2,15 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 use tauri::AppHandle;
 
-use crate::{app_updater, LanguagePackFile};
+use crate::{
+    app_updater,
+    native_panel::{menu_shortcut, menu_shortcut_value},
+    LanguagePackFile,
+};
 
 #[cfg(test)]
 mod tests;
@@ -75,6 +80,10 @@ struct Row {
     id: Action,
     title: String,
     recording: Option<RecordingStatus>,
+    #[serde(rename = "separatorBefore")]
+    separator_before: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shortcut: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -96,13 +105,40 @@ impl Menu {
     }
 }
 
+fn main_shortcut(configured: Option<&str>) -> Option<Value> {
+    use tauri_plugin_global_shortcut::Code;
+
+    crate::validate_main_window_shortcut(configured).ok()?;
+    let shortcut = crate::parse_optional_shortcut(configured, "唤起主窗口").ok()??;
+    let native_key = match shortcut.key {
+        Code::Space => " ",
+        Code::Tab => "\t",
+        Code::Escape => "\u{001b}",
+        Code::ArrowUp => "\u{f700}",
+        Code::ArrowDown => "\u{f701}",
+        Code::ArrowLeft => "\u{f702}",
+        Code::ArrowRight => "\u{f703}",
+        Code::Home => "\u{f729}",
+        Code::End => "\u{f72b}",
+        Code::PageUp => "\u{f72c}",
+        Code::PageDown => "\u{f72d}",
+        // A native key equivalent cannot reliably distinguish these from the regular keys.
+        key if key != Code::NumpadEnter && key.to_string().starts_with("Numpad") => return None,
+        _ => return menu_shortcut(shortcut),
+    };
+    Some(menu_shortcut_value(native_key, shortcut.mods))
+}
+
 fn menu(
     paused: bool,
     update: Option<Action>,
     language: &str,
     default_language: &str,
     packs: &[LanguagePackFile],
+    configured_shortcut: Option<&str>,
 ) -> Menu {
+    use tauri_plugin_global_shortcut::Modifiers;
+
     let language = if matches!(language, "Chinese" | "English")
         || packs.iter().any(|pack| pack.code == language)
     {
@@ -146,12 +182,29 @@ fn menu(
             id: action,
             title,
             recording,
+            separator_before: matches!(action, Action::ShowMain | Action::Quit),
+            shortcut: match action {
+                Action::ShowMain => main_shortcut(configured_shortcut),
+                Action::Settings => Some(menu_shortcut_value(",", Modifiers::SUPER)),
+                Action::Quit => Some(menu_shortcut_value("q", Modifiers::SUPER)),
+                _ => None,
+            },
         });
     };
     row(
         Action::Pause,
         pause_title,
         Some(RecordingStatus { paused, label }),
+    );
+    row(
+        Action::ShowMain,
+        translate("tray.showMain", "Show Main Panel", "显示主面板"),
+        None,
+    );
+    row(
+        Action::Settings,
+        translate("tray.settings", "Settings", "设置"),
+        None,
     );
     match update {
         Some(Action::Restart) => row(
@@ -170,16 +223,6 @@ fn menu(
         ),
         _ => {}
     }
-    row(
-        Action::ShowMain,
-        translate("tray.showMain", "Show Main Panel", "显示主面板"),
-        None,
-    );
-    row(
-        Action::Settings,
-        translate("tray.settings", "Settings", "设置"),
-        None,
-    );
     row(Action::Quit, translate("tray.quit", "Quit", "退出"), None);
     Menu {
         title: translate("tray.menu", "vPaste menu", "vPaste 菜单"),
@@ -223,7 +266,8 @@ pub(super) fn handle_event(tray: &TrayIcon, event: TrayIconEvent) {
 }
 
 fn current_menu(update: Option<Action>) -> Menu {
-    let language = crate::config::get().multilingual;
+    let config = crate::config::get();
+    let language = config.multilingual;
     #[cfg(debug_assertions)]
     let language = crate::native_panel::developer::preview_language().unwrap_or(language);
     let packs = crate::list_language_packs().unwrap_or_else(|error| {
@@ -236,6 +280,7 @@ fn current_menu(update: Option<Action>) -> Menu {
         &language,
         &crate::config::default_language(),
         &packs,
+        config.shortcut_keys.main_window.as_deref(),
     )
 }
 

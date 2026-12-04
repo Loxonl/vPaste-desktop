@@ -138,8 +138,10 @@ final class NativePanelContextMenuTests: XCTestCase {
     let kind = PanelTabKindHandler { _ in }
     for menu in [PanelContextMenu.tabMenu(chinese: false, handler: tab),
       PanelContextMenu.tabKindMenu(chinese: false, handler: kind)] {
-      XCTAssertTrue(menu.items.allSatisfy { $0.image?.isTemplate == true })
-      XCTAssertNotEqual(menu.items[0].image?.tiffRepresentation, menu.items[1].image?.tiffRepresentation)
+      let actions = menu.items.filter { !$0.isSeparatorItem }
+      XCTAssertEqual(actions.count, 2)
+      XCTAssertTrue(actions.allSatisfy { $0.image?.isTemplate == true })
+      XCTAssertNotEqual(actions.first?.image?.tiffRepresentation, actions.last?.image?.tiffRepresentation)
     }
   }
 

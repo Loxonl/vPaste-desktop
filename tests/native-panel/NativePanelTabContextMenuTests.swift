@@ -8,15 +8,16 @@ final class NativePanelTabContextMenuTests: XCTestCase {
     PanelTab(id: "record:9", name: "Home", label: "record", record: true),
   ]
 
-  func testTabMenuHasOnlyEditAndDeleteInTheWebViewOrder() {
+  func testTabMenuSeparatesEditFromDeleteAndPreservesActions() {
     var chosen: [PanelTabMenuAction] = []
     let handler = PanelTabMenuHandler { chosen.append($0) }
     let menu = PanelContextMenu.tabMenu(chinese: false, handler: handler)
-    XCTAssertEqual(menu.items.map(\.title), ["Edit Tab", "Delete"])
+    XCTAssertEqual(menu.items.map(\.title), ["Edit Tab", "", "Delete"])
     XCTAssertEqual(PanelContextMenu.tabMenu(chinese: true, handler: handler).items.map(\.title),
-      ["编辑标签", "删除"])
-    handler.select(menu.items[0])
-    handler.select(menu.items[1])
+      ["编辑标签", "", "删除"])
+    XCTAssertEqual(menu.items.filter(\.isSeparatorItem).count, 1)
+    XCTAssertNil(menu.items.first(where: \.isSeparatorItem)?.action)
+    menu.items.filter { !$0.isSeparatorItem }.forEach { handler.select($0) }
     XCTAssertEqual(chosen, [.edit, .delete])
   }
 

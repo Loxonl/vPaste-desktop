@@ -8,6 +8,156 @@ import XCTest
 // or the user's clipboard/database. Window focus requires a foreground XCTest host.
 @MainActor
 final class NativePanelWindowBehaviorTests: XCTestCase {
+  func testCardBorderFollowsScaleAppearanceAndContrast() throws {
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 176, height: 184))
+    view.appearance = NSAppearance(named: .aqua)
+    view.configure(nil, placeholder: "", media: PanelMedia(), scale: 0.8, chinese: false,
+      query: "", selected: false)
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
+    view.layout()
+    let surface = try XCTUnwrap(view.subviews.first?.layer)
+    XCTAssertEqual(surface.borderWidth, 0.4, accuracy: 0.001)
+    XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.07, accuracy: 0.001)
+    view.updateDisplayOptions(increasedContrast: true, reduceMotion: false)
+    view.layout()
+    XCTAssertEqual(surface.borderWidth, 0.8, accuracy: 0.001)
+    XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.25, accuracy: 0.001)
+    view.appearance = NSAppearance(named: .darkAqua)
+    view.layout()
+    XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.35, accuracy: 0.001)
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
+    view.layout()
+    XCTAssertEqual(surface.borderWidth, 0.4, accuracy: 0.001)
+    XCTAssertEqual(surface.borderColor?.alpha ?? 0, 0.12, accuracy: 0.001)
+  }
+
+  func testCardSelectionDistinguishesQueueHoverCheckAndFocusAndHonorsReduceMotion() throws {
+    _ = NSApplication.shared
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+      styleMask: [.borderless], backing: .buffered, defer: false)
+    let view = PanelCardView(frame: NSRect(x: 20, y: 20, width: 220, height: 230))
+    window.contentView?.addSubview(view)
+    window.orderFrontRegardless()
+    defer { view.releaseContent(); window.orderOut(nil) }
+    view.configure(textCard("A", "Selection fixture"), placeholder: "", media: PanelMedia(), scale: 1,
+      chinese: false, query: "", selected: false)
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
+    view.layout()
+    let ring = try XCTUnwrap(view.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
+    XCTAssertEqual(ring.path?.boundingBox, view.bounds.insetBy(dx: -3, dy: -3))
+    XCTAssertEqual(ring.lineWidth, 2)
+    XCTAssertEqual(ring.strokeColor, PanelStyle.accent(view).cgColor)
+    view.selected = true
+    let fade = try XCTUnwrap(ring.animation(forKey: "card-selection") as? CABasicAnimation)
+    XCTAssertEqual(fade.duration, 0.11, accuracy: 0.001)
+    XCTAssertEqual(fade.fromValue as? Float, 0)
+    XCTAssertEqual(fade.toValue as? Float, 1)
+    view.layout()
+    XCTAssertNotNil(ring.animation(forKey: "card-selection"))
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: true)
+    XCTAssertNil(ring.animation(forKey: "card-selection"))
+
+    view.selected = false
+    view.queueSelectionMode = true
+    let mouse = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: 40, y: 40),
+      modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+      eventNumber: 0, clickCount: 0, pressure: 0))
+    view.mouseMoved(with: mouse)
+    XCTAssertEqual(ring.opacity, 0.35, accuracy: 0.001)
+    XCTAssertFalse(view.queueCheckVisible)
+    XCTAssertNil(ring.animation(forKey: "card-selection"))
+    view.queueKeyboardFocused = true
+    XCTAssertEqual(ring.opacity, 1)
+    XCTAssertFalse(view.queueCheckVisible)
+    view.selected = true
+    view.queueKeyboardFocused = false
+    view.clearQueueHover()
+    XCTAssertEqual(ring.opacity, 1)
+    XCTAssertTrue(view.queueCheckVisible)
+    XCTAssertNil(ring.animation(forKey: "card-selection"))
+
+    view.configure(textCard("B", "Reused card"), placeholder: "", media: PanelMedia(), scale: 1,
+      chinese: false, query: "", selected: false)
+    XCTAssertEqual(ring.opacity, 0)
+    XCTAssertFalse(view.queueCheckVisible)
+    XCTAssertNil(ring.animation(forKey: "card-selection"))
+  }
+
+  func testPlainTextFadeFollowsZoomAndOnlyMasksUnreadTextAcrossReuse() throws {
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 198, height: 207))
+    let media = PanelMedia()
+    func configure(_ card: PanelCard) {
+      view.configure(card, placeholder: "", media: media, scale: 0.9, chinese: false,
+        query: "", selected: false)
+      view.layout()
+    }
+    let long = String(repeating: "Synthetic line\n", count: 24)
+    configure(textCard("A", long))
+    let scroll = try XCTUnwrap(view.subviews.first?.subviews.compactMap { $0 as? NSScrollView }.first)
+    let mask = try XCTUnwrap(scroll.layer?.mask as? CAGradientLayer)
+    XCTAssertEqual(mask.frame, scroll.bounds)
+    let start = try XCTUnwrap(mask.locations?.first).doubleValue
+    XCTAssertEqual((1 - start) * scroll.bounds.height, 16.2, accuracy: 0.01)
+
+    configure(textCard("B", "Fits" + String(repeating: "\n", count: 24)))
+    XCTAssertNil(scroll.layer?.mask, "Empty trailing lines are not more readable content")
+    configure(textCard("C", long, rich: [PanelBlock(runs: [], rows: [])]))
+    XCTAssertNil(scroll.layer?.mask, "Rich rendering is independent of the plain-text mask")
+    configure(textCard("D", long))
+    XCTAssertNotNil(scroll.layer?.mask)
+    let text = try XCTUnwrap(scroll.documentView as? NSTextView)
+    let layout = try XCTUnwrap(text.layoutManager)
+    let container = try XCTUnwrap(text.textContainer)
+    layout.ensureLayout(for: container)
+    let height = layout.usedRect(for: container).height + 8
+    text.setFrameSize(NSSize(width: scroll.bounds.width, height: height))
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: height - scroll.contentView.bounds.height))
+    let event = try XCTUnwrap(NSEvent.enterExitEvent(with: .mouseEntered, location: .zero,
+      modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0,
+      trackingNumber: 0, userData: nil))
+    view.mouseEntered(with: event)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.09))
+    XCTAssertNil(scroll.layer?.mask, "The bottom of the existing hover scroll has no hidden line")
+    view.mouseExited(with: event)
+    XCTAssertNotNil(scroll.layer?.mask)
+    text.string = "Shortened"
+    view.layout()
+    XCTAssertNil(scroll.layer?.mask, "A stale text range must clear the mask when TextKit storage shrinks")
+    view.releaseContent()
+    XCTAssertNil(scroll.layer?.mask)
+    XCTAssertEqual(scroll.contentView.bounds.origin, .zero)
+  }
+
+  func testCardBadgesUpdateWithEffectiveAppearance() throws {
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
+    view.appearance = NSAppearance(named: .darkAqua)
+    view.configure(textCard("GIF", "", tags: [PanelTag(id: 1, name: "Fixture")], isGif: true),
+      placeholder: "", media: PanelMedia(), scale: 1, chinese: false, query: "", selected: false)
+    let labels = try XCTUnwrap(view.subviews.first).subviews.compactMap { $0 as? NSTextField }
+    let tag = try XCTUnwrap(labels.first { $0.stringValue == "Fixture" })
+    let format = try XCTUnwrap(labels.first { $0.stringValue == "GIF" })
+    XCTAssertEqual(tag.textColor, PanelStyle.rgb(0x93c5fd))
+    XCTAssertEqual(tag.layer?.backgroundColor, PanelStyle.rgb(0x161b22, 0.88).cgColor)
+    XCTAssertEqual(tag.layer?.borderColor?.alpha ?? 0, 0.14, accuracy: 0.001)
+    XCTAssertEqual(tag.layer?.borderWidth, 0.5)
+    XCTAssertEqual(format.textColor, .white)
+    XCTAssertEqual(format.layer?.backgroundColor?.alpha ?? 0, 0.42, accuracy: 0.001)
+    view.appearance = NSAppearance(named: .aqua)
+    view.viewDidChangeEffectiveAppearance()
+    XCTAssertEqual(tag.textColor, PanelStyle.rgb(0x114f9e))
+    XCTAssertEqual(tag.layer?.backgroundColor?.alpha ?? 0, 0.9, accuracy: 0.001)
+    XCTAssertEqual(tag.layer?.borderWidth, 0)
+    XCTAssertEqual(format.layer?.backgroundColor?.alpha ?? 0, 0.82, accuracy: 0.001)
+  }
+
+  private func textCard(_ hash: String, _ text: String, tags: [PanelTag] = [],
+    isGif: Bool = false, rich: [PanelBlock] = []) -> PanelCard {
+    PanelCard(hash: hash, itemType: "Text", text: text, source: "", sourceIcon: "", remote: false,
+      time: 0, color: "", favorite: false, tags: tags, assetPath: "", animationPath: "",
+      dimensions: "", mediaWidth: 0, mediaHeight: 0, displayTitle: "", displaySubtitle: "",
+      displaySymbol: "", fileFormat: "", isGif: isGif, rich: rich)
+  }
+
   func testCardDragUsesClosedHandOnlyAfterThresholdAndRestoresOnRelease() throws {
     _ = NSApplication.shared
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))

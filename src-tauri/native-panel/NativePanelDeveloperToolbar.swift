@@ -62,6 +62,12 @@ final class PanelDeveloperToolbar: NSView {
   private let more = PanelIconButton(symbol: "ellipsis", label: "DEV tools")
   private var buttons: [PanelIconButton] = []
   var infoVisible = false { didSet { updateAppearance() } }
+  var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+    didSet {
+      guard oldValue != increasedContrast else { return }
+      for button in buttons + [eye, more] { button.increasedContrast = increasedContrast }
+    }
+  }
   init(tools: PanelDeveloperTools) {
     self.tools = tools
     super.init(frame: .zero)
@@ -108,7 +114,7 @@ final class PanelDeveloperToolbar: NSView {
       let id = tools.actions[index].id
       button.active = id == "native-panel" || (id == "diagnostics" && infoVisible)
       if id == "theme" {
-        button.image = NSImage(systemSymbolName: PanelStyle.dark(self) ? "moon" : "sun.max", accessibilityDescription: nil)
+        button.symbol = PanelStyle.dark(self) ? "moon" : "sun.max"
       }
     }
     group.needsDisplay = true
@@ -155,9 +161,11 @@ final class PanelDeveloperToolbar: NSView {
 struct PanelDeveloperToolsView: NSViewRepresentable {
   @ObservedObject var tools: PanelDeveloperTools
   let infoVisible: Bool
+  let increasedContrast: Bool
   func makeNSView(context: Context) -> PanelDeveloperToolbar { PanelDeveloperToolbar(tools: tools) }
   func updateNSView(_ view: PanelDeveloperToolbar, context: Context) {
     view.infoVisible = infoVisible
+    view.increasedContrast = increasedContrast
     view.needsLayout = true
   }
 }

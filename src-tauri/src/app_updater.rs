@@ -19,7 +19,7 @@ use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 use crate::{config, runtime_mode};
 
-const UPDATE_EVENT: &str = "app-update-state-changed";
+pub(crate) const UPDATE_EVENT: &str = "app-update-state-changed";
 const RELEASES_URL: &str = "https://github.com/Loxonl/vPaste-desktop/releases";
 const RC_UPDATE_ENDPOINT: &str = "https://vpaste.app/download/rc/latest.json";
 const WINDOWS_WINUI_RC: bool = cfg!(all(target_os = "windows", feature = "winui-rc"));
@@ -96,10 +96,10 @@ pub(crate) fn update_source() -> UpdateSource {
 pub struct UpdateState {
     /// Monotonic counter so windows can drop snapshots older than one they
     /// already rendered (command results and events can arrive out of order).
-    revision: u64,
+    pub(crate) revision: u64,
     status: UpdateStatus,
     current_version: String,
-    available_version: Option<String>,
+    pub(crate) available_version: Option<String>,
     date: Option<String>,
     body: Option<String>,
     downloaded_bytes: u64,
@@ -411,7 +411,7 @@ fn record_check_success() {
     config::update(|current| current.last_update_check_at = completed_at);
 }
 
-fn snapshot() -> UpdateState {
+pub(crate) fn snapshot() -> UpdateState {
     UPDATE_STATE.lock().unwrap().clone()
 }
 
@@ -1391,6 +1391,11 @@ mod tests {
             ..UpdateState::default()
         };
         assert!(state.tray_restart_ready());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            crate::macos_tray::UpdateAction::from_state(&state),
+            Some(crate::macos_tray::UpdateAction::Restart)
+        );
         state.portable = true;
         assert!(!state.tray_restart_ready());
         state.portable = false;
@@ -1413,8 +1418,14 @@ mod tests {
         assert!(!state.tray_store_update_available());
         state.source = UpdateSource::MacAppStore;
         assert!(state.tray_store_update_available());
+        use crate::macos_tray::UpdateAction;
+        assert_eq!(
+            UpdateAction::from_state(&state),
+            Some(UpdateAction::AppStore)
+        );
         state.status = UpdateStatus::Ready;
         assert!(!state.tray_store_update_available());
+        assert_eq!(UpdateAction::from_state(&state), None);
     }
 
     #[test]

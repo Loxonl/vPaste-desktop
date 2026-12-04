@@ -2,6 +2,8 @@ import AppKit
 import CoreText
 import XCTest
 
+@MainActor private var updateRequests: [[String: Any]] = []
+
 @MainActor
 final class NativePanelToolbarTests: XCTestCase {
   func testDeveloperToolsKeepMacTutorialAndExistingDiagnostics() {
@@ -147,6 +149,12 @@ final class NativePanelToolbarTests: XCTestCase {
     let control = try XCTUnwrap(descendants(of: toolbar).compactMap { $0 as? PanelFilterControl }.first)
     XCTAssertEqual(tabTitles(in: control), ["All", "Favorites", "📝 Text", "Home"])
     XCTAssertEqual(selectedIndices(in: control), [0])
+    XCTAssertEqual(control.buttons[0].image?.accessibilityDescription, "square.grid.3x3.fill")
+    XCTAssertEqual(control.buttons[1].image?.accessibilityDescription, "star")
+    sendFilterAction(1, in: control)
+    XCTAssertEqual(control.buttons[0].image?.accessibilityDescription, "square.grid.3x3")
+    XCTAssertEqual(control.buttons[1].image?.accessibilityDescription, "star.fill")
+    sendFilterAction(0, in: control)
     #if VPASTE_LIQUID_GLASS_SDK
       if #available(macOS 26.0, *) {
         let glass = try XCTUnwrap(control.subviews.first as? NSGlassEffectView)
@@ -156,10 +164,20 @@ final class NativePanelToolbarTests: XCTestCase {
         for button in control.buttons {
           XCTAssertTrue(button.superview === row)
           XCTAssertEqual(button.bezelStyle, .accessoryBar)
+          XCTAssertTrue(button.isBordered)
           XCTAssertTrue(button.showsBorderOnlyWhileMouseInside)
           XCTAssertEqual(button.tintProminence, .none)
         }
-        XCTAssertEqual(try XCTUnwrap(control.buttons.first).bezelColor, NSColor(white: 0.5, alpha: 0.4))
+        let indicator = try XCTUnwrap(control.glassSelection)
+        XCTAssertFalse(indicator is NSGlassEffectView)
+        XCTAssertTrue(indicator.superview === row)
+        XCTAssertEqual(indicator.frame, control.buttons[0].frame.insetBy(dx: 2, dy: 2))
+        XCTAssertEqual(indicator.layer?.cornerRadius ?? -1, indicator.bounds.height / 2, accuracy: 0.01)
+        XCTAssertNil(control.buttons[0].bezelColor)
+        sendFilterAction(1, in: control)
+        XCTAssertTrue(control.glassSelection === indicator)
+        XCTAssertEqual(indicator.frame, control.buttons[1].frame.insetBy(dx: 2, dy: 2))
+        XCTAssertNil(indicator.hitTest(NSPoint(x: indicator.frame.midX, y: indicator.frame.midY)))
         return
       }
     #endif
@@ -226,6 +244,166 @@ final class NativePanelToolbarTests: XCTestCase {
     }
   }
 
+  func testUpdateBridgeConfirmsRestartAndAllowsAppStoreRetry() throws {
+    _ = NSApplication.shared
+    updateRequests = []
+    let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
+      guard let bytes, let value = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))
+        as? [String: Any], value["op"] as? String == "update-action" else { return }
+      MainActor.assumeIsolated { updateRequests.append(value) }
+    }, set_key: { _ in })
+    func open(_ session: UInt64, update: String = "") throws -> (NativePanelController, NSWindow, PanelToolbar) {
+      let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+        {"session":\(session),"sizePreview":false,"language":"English","theme":"light","scale":1,
+         "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
+         "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
+         "showCurve":[],"hideCurve":[],"developerReconfigure":true\(update)}
+        """.utf8))
+      if update.isEmpty {
+        XCTAssertNil(config.updateAction)
+        XCTAssertNil(config.updateRevision)
+      }
+      let controller = NativePanelController(callbacks: callbacks, config: config)
+      controller.present()
+      let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
+      let toolbar = try XCTUnwrap(descendants(of: try XCTUnwrap(window.contentView))
+        .compactMap { $0 as? PanelToolbar }.first)
+      return (controller, window, toolbar)
+    }
+    func event(_ session: UInt64, _ revision: UInt64, _ action: String?) -> [String: Any] {
+      ["session": session, "event": "update-state", "updateRevision": revision,
+       "updateAction": action.map { $0 as Any } ?? NSNull()]
+    }
+    let (first, window, toolbar) = try open(77)
+    defer { first.dismiss(animated: false) }
+    func respond(to sheet: NSWindow, with response: NSApplication.ModalResponse) {
+      let dismissed = expectation(forNotification: NSWindow.didEndSheetNotification, object: window)
+      window.endSheet(sheet, returnCode: response)
+      wait(for: [dismissed], timeout: 2)
+    }
+    #if VPASTE_NATIVE_DEBUG
+      XCTAssertEqual(window.title, "vPaste · Native panel (DEV)")
+    #else
+      XCTAssertEqual(window.title, "vPaste")
+    #endif
+    toolbar.onUpdate?(.restart)
+    XCTAssertTrue(updateRequests.isEmpty)
+    first.bridge.receive(event(77, 2, "restart"))
+    first.bridge.receive(event(77, 1, "app-store"))
+    first.bridge.receive(event(76, 10, "app-store"))
+    toolbar.onUpdate?(.appStore)
+    XCTAssertTrue(updateRequests.isEmpty)
+    XCTAssertTrue(window.isVisible)
+    toolbar.onUpdate?(.restart)
+    let canceled = try XCTUnwrap(window.attachedSheet)
+    toolbar.onUpdate?(.restart)
+    XCTAssertTrue(window.attachedSheet === canceled)
+    XCTAssertTrue(updateRequests.isEmpty)
+    let cancel = try XCTUnwrap(descendants(of: try XCTUnwrap(canceled.contentView))
+      .compactMap { $0 as? NSButton }.first { $0.title == "Cancel" })
+    XCTAssertEqual(cancel.keyEquivalent, "\u{1b}")
+    respond(to: canceled, with: .alertSecondButtonReturn)
+    XCTAssertTrue(updateRequests.isEmpty)
+    XCTAssertTrue(window.firstResponder is PanelList)
+
+    toolbar.onUpdate?(.restart)
+    let stale = try XCTUnwrap(window.attachedSheet)
+    first.bridge.receive(event(77, 3, "restart"))
+    respond(to: stale, with: .alertFirstButtonReturn)
+    XCTAssertTrue(updateRequests.isEmpty)
+
+    toolbar.onUpdate?(.restart)
+    respond(to: try XCTUnwrap(window.attachedSheet), with: .alertFirstButtonReturn)
+    XCTAssertEqual(updateRequests.count, 1)
+    let restart = try XCTUnwrap(updateRequests.last)
+    XCTAssertEqual(restart["revision"] as? UInt64, 3)
+    XCTAssertEqual(restart["updateAction"] as? String, "restart")
+    first.bridge.receive(["session": 77, "id": try XCTUnwrap(restart["id"]), "data": NSNull()])
+    toolbar.onUpdate?(.restart)
+    XCTAssertNil(window.attachedSheet)
+    XCTAssertEqual(updateRequests.count, 1)
+
+    first.bridge.receive(event(77, 4, nil))
+    toolbar.onUpdate?(.restart)
+    XCTAssertEqual(updateRequests.count, 1)
+    let oldAction = toolbar.onUpdate
+    first.dismiss(animated: false)
+    first.bridge.receive(event(77, 5, "app-store"))
+    oldAction?(.appStore)
+    XCTAssertFalse(window.isVisible)
+    XCTAssertEqual(updateRequests.count, 1)
+
+    let (second, secondWindow, reopened) = try open(78, update: ",\"updateAction\":\"app-store\",\"updateRevision\":4")
+    defer { second.dismiss(animated: false) }
+    second.bridge.receive(event(77, 9, "restart"))
+    reopened.onUpdate?(.restart)
+    reopened.onUpdate?(.appStore)
+    reopened.onUpdate?(.appStore)
+    XCTAssertNil(secondWindow.attachedSheet)
+    XCTAssertEqual(updateRequests.count, 2)
+    XCTAssertEqual(updateRequests.last?["session"] as? UInt64, 78)
+    XCTAssertEqual(updateRequests.last?["revision"] as? UInt64, 4)
+    XCTAssertEqual(updateRequests.last?["updateAction"] as? String, "app-store")
+    let storeRequest = try XCTUnwrap(updateRequests.last?["id"])
+    second.bridge.receive(["session": 78, "id": storeRequest, "data": NSNull()])
+    reopened.onUpdate?(.appStore)
+    XCTAssertEqual(updateRequests.count, 3)
+    XCTAssertEqual(updateRequests.last?["revision"] as? UInt64, 4)
+  }
+
+  func testUpdateControlInLegacyToolbarOccupiesOneSlotRightOfSettings() throws {
+    let width: CGFloat = 560
+    let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: width, height: 48))
+    let search = NSSearchField()
+    toolbar.configure(scale: 1, chinese: true, search: search)
+    toolbar.setHistoryUndoAvailable(true)
+    toolbar.layoutSubtreeIfNeeded()
+    let buttons = toolbar.subviews.compactMap { $0 as? PanelIconButton }
+    let settings = try XCTUnwrap(buttons.first { $0.symbol == "gearshape" })
+    let queue = try XCTUnwrap(buttons.first { $0.symbol == PanelToolbarIcon.queueSymbol(active: false) })
+    let undo = try XCTUnwrap(buttons.first { $0.symbol == "arrow.uturn.backward" })
+    let update = try XCTUnwrap(buttons.first { $0.symbol == PanelToolbarIcon.updateSymbol })
+    let developer = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? PanelDeveloperToolbar }.first)
+    let originalQueue = queue.frame
+    let originalSettings = settings.frame
+    let originalUndo = undo.frame
+    let originalDeveloper = developer.frame
+    let originalSearchWidth = search.frame.width
+    XCTAssertEqual(originalSettings.maxX, width - 28)
+    XCTAssertEqual(originalQueue.maxX + 8, originalSettings.minX)
+    XCTAssertEqual(originalUndo.maxX + 8, originalQueue.minX)
+    XCTAssertEqual(originalDeveloper.maxX + 8, originalUndo.minX)
+    XCTAssertTrue(update.isHidden)
+    toolbar.setUpdateAction(.restart, enabled: true)
+    toolbar.layoutSubtreeIfNeeded()
+    XCTAssertFalse(update.isHidden)
+    XCTAssertTrue(update.isEnabled)
+    XCTAssertEqual(update.accessibilityLabel(), "更新并重启")
+    XCTAssertEqual(update.toolTip, update.accessibilityLabel())
+    XCTAssertEqual(update.frame, originalSettings)
+    XCTAssertEqual(settings.frame, originalSettings.offsetBy(dx: -36, dy: 0))
+    XCTAssertEqual(queue.frame, originalQueue.offsetBy(dx: -36, dy: 0))
+    XCTAssertEqual(undo.frame, originalUndo.offsetBy(dx: -36, dy: 0))
+    XCTAssertEqual(developer.frame, originalDeveloper.offsetBy(dx: -36, dy: 0))
+    XCTAssertEqual(search.frame.width, originalSearchWidth - 36)
+    XCTAssertNotNil(update.image)
+    var actions = 0
+    toolbar.onUpdate = { _ in actions += 1 }
+    update.performClick(nil)
+    toolbar.setUpdateAction(.appStore, enabled: false)
+    XCTAssertEqual(update.accessibilityLabel(), "前往 App Store 更新")
+    update.performClick(nil)
+    XCTAssertEqual(actions, 1)
+    toolbar.setUpdateAction(nil, enabled: true)
+    toolbar.layoutSubtreeIfNeeded()
+    XCTAssertTrue(update.isHidden)
+    XCTAssertEqual(settings.frame, originalSettings)
+    XCTAssertEqual(queue.frame, originalQueue)
+    XCTAssertEqual(undo.frame, originalUndo)
+    XCTAssertEqual(developer.frame, originalDeveloper)
+    XCTAssertEqual(search.frame.width, originalSearchWidth)
+  }
+
   @available(macOS 12.0, *)
   func testGlassToolbarLeavesItsEmptyNavigationAreaTransparent() throws {
     guard PanelToolbarMaterial.liquidGlass else { throw XCTSkip("The older toolbar retains its fallback background") }
@@ -246,8 +424,7 @@ final class NativePanelToolbarTests: XCTestCase {
   }
 
   @available(macOS 12.0, *)
-  func testGlassTabViewportFadesWithoutExtendingTheInputArea() throws {
-    guard PanelToolbarMaterial.liquidGlass else { throw XCTSkip("The older toolbar uses native clipping") }
+  func testTabViewportFadesOnlyOverflowingEdgesAndRetainsItsInputArea() throws {
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1240, height: 48))
     let window = NSWindow(contentRect: toolbar.frame, styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = toolbar
@@ -265,6 +442,9 @@ final class NativePanelToolbarTests: XCTestCase {
     XCTAssertEqual(mask.frame.width, scroll.bounds.width)
     XCTAssertGreaterThan(mask.frame.height, scroll.bounds.height, "Leave room for native shadows above and below")
 
+    let tabScroll = try XCTUnwrap(scroll as? PanelTabScroll)
+    XCTAssertFalse(tabScroll.fadesLeft)
+    XCTAssertTrue(tabScroll.fadesRight)
     let clippedButton = control.buttons[2]
     let tabRect = control.convert(control.tabFrames[2], to: surface)
     scroll.contentView.scroll(to: NSPoint(x: tabRect.midX.rounded(), y: 0))
@@ -281,6 +461,139 @@ final class NativePanelToolbarTests: XCTestCase {
     XCTAssertNil(surface.hitTest(surface.convert(outside, to: scroll.contentView)))
     let hit = surface.hitTest(surface.convert(inside, to: scroll.contentView))
     XCTAssertEqual(hit, clippedButton)
+    XCTAssertTrue(tabScroll.fadesLeft)
+    XCTAssertTrue(tabScroll.fadesRight)
+    scroll.contentView.scroll(to: NSPoint(x: surface.bounds.width - viewport.width, y: 0))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    XCTAssertTrue(tabScroll.fadesLeft)
+    XCTAssertFalse(tabScroll.fadesRight)
+
+    toolbar.setTabs([])
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    toolbar.layoutSubtreeIfNeeded()
+    XCTAssertFalse(tabScroll.fadesLeft)
+    XCTAssertFalse(tabScroll.fadesRight)
+    XCTAssertEqual(mask.colors as? [CGColor], Array(repeating: NSColor.white.cgColor, count: 4))
+
+  }
+
+  @available(macOS 12.0, *)
+  func testCompatibilitySelectionUsesOneUnderlineAndSnapsAfterTabsAreRebuilt() {
+    let state = PanelToolbarState(scale: 0.8, chinese: false, search: NSSearchField(), compatibilityMaterial: true)
+    let control = PanelFilterControl(state: state)
+    XCTAssertFalse(control.buttons[0].isBordered)
+    XCTAssertNil(control.glassSelection)
+    let underline = control.underline
+    XCTAssertEqual(underline.frame.height, 3)
+    XCTAssertEqual(underline.frame.maxY, control.bounds.maxY)
+    XCTAssertEqual(underline.frame.minX, control.tabFrames[0].minX + 10)
+    XCTAssertFalse(underline.isHidden)
+    state.select(1)
+    control.update()
+    XCTAssertEqual(underline.frame.midX, control.tabFrames[1].midX)
+    XCTAssertTrue(control.underline === underline)
+    state.setTabs([PanelTab(id: "new", name: "New", label: "Text", record: false)])
+    control.update()
+    XCTAssertEqual(underline.frame.midX, control.tabFrames[1].midX)
+    XCTAssertNil(underline.animation(forKey: PanelTabUnderline.motionKey))
+  }
+
+  func testUnderlineFrontLeadsInBothDirectionsAndReduceMotionSnaps() throws {
+    let a = CGRect(x: 12, y: 0, width: 48, height: 3)
+    let b = CGRect(x: 126, y: 0, width: 72, height: 3)
+    XCTAssertEqual(PanelTabUnderline.horizontalFrame(from: a, to: b, progress: 0), a)
+    XCTAssertEqual(PanelTabUnderline.horizontalFrame(from: a, to: b, progress: 1), b)
+    let forwards = PanelTabUnderline.horizontalFrame(from: a, to: b, progress: 0.66)
+    XCTAssertEqual(forwards.maxX, b.maxX, accuracy: 0.01)
+    XCTAssertLessThan(forwards.minX, b.minX)
+    let backwards = PanelTabUnderline.horizontalFrame(from: b, to: a, progress: 0.66)
+    XCTAssertEqual(backwards.minX, a.minX, accuracy: 0.01)
+    XCTAssertGreaterThan(backwards.maxX, a.maxX)
+
+    let host = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 48))
+    host.wantsLayer = true
+    let underline = PanelTabUnderline()
+    host.layer?.addSublayer(underline)
+    underline.place(under: a, in: host, scale: 1, animated: false)
+    underline.place(under: b, in: host, scale: 1, animated: true, reducedMotion: false)
+    let motion = try XCTUnwrap(underline.animation(forKey: PanelTabUnderline.motionKey))
+    XCTAssertEqual(motion.duration, 0.32)
+    let c = b.offsetBy(dx: 96, dy: 0)
+    underline.place(under: c, in: host, scale: 1, animated: true, reducedMotion: false)
+    XCTAssertEqual(underline.frame.midX, c.midX)
+    XCTAssertEqual(underline.animation(forKey: PanelTabUnderline.motionKey)?.duration, 0.32)
+    underline.place(under: a, in: host, scale: 1, animated: true, reducedMotion: true)
+    XCTAssertEqual(underline.frame.midX, a.midX)
+    XCTAssertNil(underline.animation(forKey: PanelTabUnderline.motionKey))
+  }
+
+  func testCompatibilityToolbarPaintsOnlyALightTintUntilTransparencyIsReduced() throws {
+    _ = NSApplication.shared
+    let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 900, height: 48))
+    toolbar.usesLiquidGlass = false
+    toolbar.displayOptions = PanelDisplayOptions(reducedTransparency: false, increasedContrast: false)
+    let window = NSWindow(contentRect: toolbar.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.contentView = toolbar
+    func alpha(_ appearance: NSAppearance.Name) throws -> Double {
+      window.appearance = NSAppearance(named: appearance)
+      let bitmap = try XCTUnwrap(toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds))
+      toolbar.cacheDisplay(in: toolbar.bounds, to: bitmap)
+      return try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)).alphaComponent
+    }
+    XCTAssertEqual(try alpha(.aqua), 0.08, accuracy: 0.01)
+    XCTAssertEqual(try alpha(.darkAqua), 0.03, accuracy: 0.01)
+
+    toolbar.displayOptions = PanelDisplayOptions(reducedTransparency: true, increasedContrast: false)
+    XCTAssertEqual(try alpha(.aqua), 1, accuracy: 0.01)
+    XCTAssertEqual(try alpha(.darkAqua), 1, accuracy: 0.01)
+  }
+
+  func testCompatibilityBackdropRoundsOnlyTopCorners() throws {
+    let backdrop = PanelBackdrop(scale: 0.8, liquidGlass: false)
+    let effect = try XCTUnwrap(backdrop.subviews.first as? NSVisualEffectView)
+    let layer = try XCTUnwrap(effect.layer)
+    XCTAssertTrue(layer.masksToBounds)
+    XCTAssertEqual(layer.cornerRadius, 14.4, accuracy: 0.001)
+    XCTAssertEqual(layer.maskedCorners, [.layerMinXMaxYCorner, .layerMaxXMaxYCorner])
+  }
+
+  func testWorkspaceDisplayChangeKeepsToolbarAndMaterialInPlace() throws {
+    _ = NSApplication.shared
+    var options = PanelDisplayOptions(reducedTransparency: false, increasedContrast: false)
+    let backdrop = PanelBackdrop(scale: 1, liquidGlass: false, readDisplayOptions: { options })
+    backdrop.frame = NSRect(x: 0, y: 0, width: 900, height: 300)
+    let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 252, width: 900, height: 48))
+    let search = NSSearchField()
+    toolbar.configure(scale: 1, chinese: false, search: search)
+    backdrop.installToolbar(toolbar)
+    let window = NSWindow(contentRect: backdrop.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.contentView = backdrop
+    toolbar.beginSearch()
+    backdrop.layoutSubtreeIfNeeded()
+    XCTAssertTrue(window.makeFirstResponder(search))
+    let responder = try XCTUnwrap(window.firstResponder)
+    let material = try XCTUnwrap(backdrop.subviews.first)
+    let toolbarContent = try XCTUnwrap(toolbar.subviews.first)
+    let workspace = NSWorkspace.shared
+    options = PanelDisplayOptions(reducedTransparency: true, increasedContrast: true)
+    NotificationCenter.default.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+      object: workspace)
+    XCTAssertFalse(backdrop.contentView.isOpaque)
+    workspace.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+      object: workspace)
+    XCTAssertTrue(backdrop.contentView.isOpaque)
+    XCTAssertTrue(toolbar.displayOptions.reducedTransparency)
+    XCTAssertTrue(window.firstResponder === responder)
+    XCTAssertTrue(backdrop.subviews.first === material)
+    XCTAssertTrue(toolbar.subviews.first === toolbarContent)
+    options = PanelDisplayOptions(reducedTransparency: false, increasedContrast: false)
+    workspace.notificationCenter.post(name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+      object: workspace)
+    XCTAssertFalse(backdrop.contentView.isOpaque)
+    XCTAssertFalse(toolbar.displayOptions.reducedTransparency)
+    XCTAssertTrue(window.firstResponder === responder)
   }
 
   func testBackdropReadsNavigationFirstAndIncludesNewHistoryAccessibilityChildren() {
@@ -298,6 +611,136 @@ final class NativePanelToolbarTests: XCTestCase {
     backdrop.contentView.addSubview(added)
     XCTAssertTrue(labels().contains("New history"),
       "The ordering must not cache a snapshot of history or queue accessibility elements")
+  }
+
+  func testQueueSymbolFallbackPairAndToolbarPointSize() {
+    for usesList in [false, true] {
+      for active in [false, true] {
+        let symbol = PanelToolbarIcon.queueSymbol(active: active, usesList: usesList)
+        XCTAssertEqual(symbol, (usesList ? "list.clipboard" : "doc.on.clipboard") + (active ? ".fill" : ""))
+        if !usesList || PanelToolbarIcon.hasListClipboard {
+          XCTAssertNotNil(PanelToolbarIcon.image(symbol, scale: 1))
+        }
+      }
+    }
+    for scale: CGFloat in [0.8, 0.9, 1] {
+      XCTAssertEqual(PanelToolbarIcon.pointSize(scale), 14 * scale)
+    }
+  }
+
+  func testAppKitToolbarButtonOnlyPaintsTheActiveAndHighContrastSurfaces() throws {
+    _ = NSApplication.shared
+    let button = PanelIconButton(symbol: "gearshape", label: "Settings")
+    button.increasedContrast = false
+    button.frame = NSRect(x: 0, y: 0, width: 28, height: 28)
+    let window = NSWindow(contentRect: button.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    window.appearance = NSAppearance(named: .aqua)
+    window.isOpaque = false
+    window.backgroundColor = .clear
+    window.contentView = button
+    func alpha(at fraction: CGFloat) throws -> CGFloat {
+      let bitmap = try XCTUnwrap(button.bitmapImageRepForCachingDisplay(in: button.bounds))
+      button.cacheDisplay(in: button.bounds, to: bitmap)
+      return try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2,
+        y: Int(CGFloat(bitmap.pixelsHigh) * fraction))).alphaComponent
+    }
+    XCTAssertEqual(try alpha(at: 0.1), 0, accuracy: 0.01)
+    button.active = true
+    XCTAssertEqual(try alpha(at: 0.1), 0.16, accuracy: 0.02)
+    button.active = false
+    button.increasedContrast = true
+    XCTAssertGreaterThan(try alpha(at: 0.035), 0.3)
+    button.increasedContrast = false
+    let pointer = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [],
+      timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+      clickCount: 0, pressure: 0))
+    button.mouseEntered(with: pointer)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
+    XCTAssertEqual(try alpha(at: 0.1), 0.06, accuracy: 0.02)
+    button.mouseExited(with: pointer)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
+    XCTAssertEqual(try alpha(at: 0.1), 0, accuracy: 0.01)
+  }
+
+  func testLegacyQueueButtonExposesDifferentOpenAndClosedClipboardSymbols() throws {
+    _ = NSApplication.shared
+    let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 900, height: 48))
+    toolbar.configure(scale: 1, chinese: false, search: NSSearchField(), developerTools: false)
+    toolbar.layoutSubtreeIfNeeded()
+    defer { toolbar.releaseContent() }
+    let queue = try XCTUnwrap(descendants(of: toolbar).compactMap { $0 as? PanelIconButton }
+      .first { $0.toolTip == "Open paste queue" })
+    let off = try XCTUnwrap(queue.image?.accessibilityDescription)
+    XCTAssertTrue(["list.clipboard", "doc.on.clipboard"].contains(off))
+    toolbar.setQueueActive(true)
+    XCTAssertEqual(queue.image?.accessibilityDescription, off + ".fill")
+    XCTAssertEqual(queue.accessibilityLabel(), "Close paste queue")
+    XCTAssertEqual(queue.frame.size, NSSize(width: 28, height: 28))
+    toolbar.setQueueActive(false)
+    XCTAssertEqual(queue.image?.accessibilityDescription, off)
+  }
+
+  func testAppKitSearchKeepsOneIconAndAlignsWithSettingsAtEachScale() throws {
+    _ = NSApplication.shared
+    for scale: CGFloat in [0.8, 0.9, 1] {
+      let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48 * scale))
+      let search = PanelSearchField()
+      toolbar.configure(scale: scale, chinese: false, search: search, developerTools: false)
+      toolbar.layoutSubtreeIfNeeded()
+      let buttons = descendants(of: toolbar).compactMap { $0 as? PanelIconButton }
+      let shortcut = try XCTUnwrap(buttons.first { $0.toolTip?.hasPrefix("Search") == true })
+      let settings = try XCTUnwrap(buttons.first { $0.toolTip == "Settings" })
+      XCTAssertEqual(shortcut.toolTip, "Search (⌘F)")
+      XCTAssertEqual(shortcut.accessibilityLabel(), shortcut.toolTip)
+      XCTAssertEqual(shortcut.frame.width, 28 * scale, accuracy: 0.01)
+      XCTAssertTrue(search.isHiddenOrHasHiddenAncestor)
+      toolbar.beginSearch()
+      XCTAssertTrue(shortcut.isHidden)
+      XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
+      XCTAssertEqual(search.controlSize, .regular)
+      XCTAssertFalse(search.isBezeled)
+      XCTAssertFalse(search.drawsBackground)
+      XCTAssertEqual(search.focusRingType, .none)
+      XCTAssertEqual(search.bounds.height, 30 * scale, accuracy: 0.01)
+      XCTAssertEqual(search.convert(search.bounds, to: toolbar).midY, settings.frame.midY, accuracy: 0.5)
+      let cell = try XCTUnwrap(search.cell as? NSSearchFieldCell)
+      XCTAssertEqual(cell.searchTextRect(forBounds: search.bounds).midY, search.bounds.midY, accuracy: 0.5)
+      XCTAssertGreaterThan(cell.searchButtonRect(forBounds: search.bounds).width, 0)
+      search.stringValue = "fixture"
+      XCTAssertGreaterThan(cell.cancelButtonRect(forBounds: search.bounds).width, 0)
+      toolbar.endEmptySearch()
+      XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
+      search.stringValue = ""
+      toolbar.endEmptySearch()
+      XCTAssertFalse(shortcut.isHidden)
+      XCTAssertTrue(search.isHiddenOrHasHiddenAncestor)
+    }
+  }
+
+  func testAppKitSearchRestoresTheShortcutAfterCollapseAndIgnoresAStaleCompletion() throws {
+    try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    _ = NSApplication.shared
+    let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48))
+    let window = NSWindow(contentRect: toolbar.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = toolbar
+    toolbar.configure(scale: 1, chinese: false, search: PanelSearchField(), developerTools: false)
+    window.orderFrontRegardless()
+    defer { toolbar.releaseContent(); window.close() }
+    let shortcut = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? PanelIconButton }
+      .first { $0.symbol == "magnifyingglass" })
+    toolbar.beginSearch()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+    XCTAssertTrue(shortcut.isHidden)
+    toolbar.endEmptySearch()
+    XCTAssertTrue(shortcut.isHidden)
+    toolbar.beginSearch()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+    XCTAssertTrue(shortcut.isHidden)
+    toolbar.endEmptySearch()
+    XCTAssertTrue(shortcut.isHidden)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+    XCTAssertFalse(shortcut.isHidden)
   }
 
   func testLegacyFilterWidthsUseWebViewFontAndPaddingAtEveryPanelSize() {
@@ -500,9 +943,9 @@ final class NativePanelToolbarTests: XCTestCase {
         window.contentView = toolbar
         toolbar.configure(scale: scale, chinese: chinese, search: NSSearchField())
         defer { toolbar.releaseContent(); window.contentView = nil }
-        func settle() {
+        func settle(searchTransition: Bool = false) {
           toolbar.layoutSubtreeIfNeeded()
-          RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+          RunLoop.main.run(until: Date(timeIntervalSinceNow: searchTransition ? 0.45 : 0.02))
           toolbar.layoutSubtreeIfNeeded()
         }
         settle()
@@ -534,13 +977,13 @@ final class NativePanelToolbarTests: XCTestCase {
         XCTAssertEqual(scroll.frame.width, limit(), accuracy: 0.5, "Overflow must stop Add at its existing right limit")
         XCTAssertGreaterThan(naturalWidth(), scroll.frame.width)
         toolbar.beginSearch()
-        settle()
+        settle(searchTransition: true)
         XCTAssertEqual(scroll.frame.width, limit(), accuracy: 0.5, "Search must preserve the right limit")
         let selected = control.convert(try XCTUnwrap(control.tabFrames.last), to: scroll.documentView)
         XCTAssertTrue(scroll.documentVisibleRect.insetBy(dx: -1, dy: -1).contains(selected))
         toolbar.endEmptySearch()
         toolbar.setTabs([])
-        settle()
+        settle(searchTransition: true)
         XCTAssertEqual(scroll.frame.width, fixedWidth, accuracy: 0.5, "Removing tabs must return Add to the last fixed tab")
         XCTAssertEqual(scroll.documentVisibleRect.minX, 0, accuracy: 0.5, "Shrinking must clear the old overflow offset")
       }
@@ -563,9 +1006,8 @@ final class NativePanelToolbarTests: XCTestCase {
       host.layoutSubtreeIfNeeded()
       let scroll = try XCTUnwrap(filterScroll(in: host))
       state.beginSearch()
-      host.rootView = PanelToolbarView(state: state, tools: state.developer)
       host.layoutSubtreeIfNeeded()
-      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))
       let control = try XCTUnwrap(descendants(of: host).compactMap { $0 as? PanelFilterControl }.first)
       control.requestReveal()
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
@@ -622,6 +1064,30 @@ final class NativePanelToolbarTests: XCTestCase {
         XCTAssertEqual(variation[NSNumber(value: 0x77676874)]?.doubleValue, selected ? 740 : 590)
       }
       XCTAssertEqual(PanelToolbarTypography.lineHeight * scale, 18 * scale)
+    }
+  }
+
+  @available(macOS 12.0, *)
+  func testSwiftUISearchCentersTheNativeCapsuleOnTheFilterButtons() throws {
+    _ = NSApplication.shared
+    for scale: CGFloat in [0.8, 0.9, 1] {
+      let search = NSSearchField()
+      let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48 * scale))
+      let window = NSWindow(contentRect: toolbar.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+      window.contentView = toolbar
+      toolbar.configure(scale: scale, chinese: false, search: search, developerTools: false)
+      defer { toolbar.releaseContent(); window.contentView = nil }
+      toolbar.layoutSubtreeIfNeeded()
+      XCTAssertTrue(search.isHiddenOrHasHiddenAncestor)
+      toolbar.beginSearch()
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.45))
+      let tab = try XCTUnwrap(descendants(of: toolbar).compactMap { $0 as? PanelFilterButton }.first)
+      let capsule = try XCTUnwrap(search.superview as? PanelSearchCapsule)
+      XCTAssertEqual(search.controlSize, .regular)
+      XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
+      XCTAssertEqual(capsule.bounds.height, 30 * scale, accuracy: 0.5)
+      XCTAssertEqual(search.convert(search.bounds, to: toolbar).midY,
+        tab.convert(tab.bounds, to: toolbar).midY, accuracy: 0.5)
     }
   }
 

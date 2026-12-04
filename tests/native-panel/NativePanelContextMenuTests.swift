@@ -165,6 +165,13 @@ final class NativePanelContextMenuTests: XCTestCase {
       let menu = PanelContextMenu.menu(options, handler: handler, plainTextShortcut: shortcut)
       XCTAssertEqual(menu.item(withTitle: "Paste as plain text")?.keyEquivalent, "")
     }
+    for shortcut in [PanelMenuShortcut(key: "c", command: true, shift: true),
+      PanelMenuShortcut(key: "f", command: true, option: true)] {
+      let menu = PanelContextMenu.menu(options, handler: handler, plainTextShortcut: shortcut)
+      let item = try XCTUnwrap(menu.item(withTitle: "Paste as plain text"))
+      XCTAssertEqual(item.keyEquivalent, shortcut.key)
+      XCTAssertEqual(item.keyEquivalentModifierMask, shortcut.modifiers)
+    }
     let editing = PanelContextMenu.menu(options, handler: handler,
       plainTextShortcut: PanelMenuShortcut(key: "\r", shift: true), shortcutsEnabled: false)
     XCTAssertTrue(editing.items.allSatisfy { $0.keyEquivalent.isEmpty })
@@ -178,10 +185,16 @@ final class NativePanelContextMenuTests: XCTestCase {
     let tags = try XCTUnwrap(menu.item(withTitle: "Tags"))
     XCTAssertEqual(paste.keyEquivalent, "\r")
     menu.delegate?.menu?(menu, willHighlight: tags)
-    menu.delegate?.menu?(menu, willHighlight: nil)
     XCTAssertEqual(paste.keyEquivalent, "")
+    menu.delegate?.menu?(menu, willHighlight: nil)
+    XCTAssertEqual(paste.keyEquivalent, "\r")
+    menu.delegate?.menu?(menu, willHighlight: tags)
     menu.delegate?.menu?(menu, willHighlight: paste)
     XCTAssertEqual(paste.keyEquivalent, "\r")
+    menu.delegate?.menu?(menu, willHighlight: tags)
+    paste.isEnabled = false
+    menu.delegate?.menu?(menu, willHighlight: nil)
+    XCTAssertEqual(paste.keyEquivalent, "")
   }
 
   func testMouseMenuCanAnchorFullyAboveThePointerWhenItCannotFitBelow() {

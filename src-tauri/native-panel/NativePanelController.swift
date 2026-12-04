@@ -183,7 +183,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private let root = NSView()
   private let backdrop: PanelBackdrop
   private var surface: NSView { backdrop.contentView }
-  private let search = NSSearchField()
+  private let search = PanelSearchField()
   private let toolbar = PanelToolbar()
   private var removalUndo: UInt64?
   private var pointerRemovalHash: String?
@@ -192,6 +192,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var pasteQueue = PanelPasteQueueIndicator()
   private let queueBar: PanelPasteQueueBar
   private var queueRequestPending = false
+  private var updateAction: PanelUpdateAction?
+  private var updateRevision: UInt64 = 0
+  private var requestedUpdateRevision: UInt64?
+  private var updateRequestPending = false
   private var queueKeyboardTarget: String?
   private let infoBar = PanelInfoBar()
   private let emptyState = PanelEmptyState()
@@ -312,10 +316,16 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     window = NativeHistoryPanel(dockedFrame: config.dockedFrame?.rect ?? fallback)
     super.init()
     if let initial = config.pasteQueue { _ = pasteQueue.apply(initial) }
+    updateAction = config.updateAction
+    updateRevision = config.updateRevision ?? 0
     build()
   }
   private func build() {
-    window.title = "vPaste · Native panel (DEV)"
+    #if VPASTE_NATIVE_DEBUG
+      window.title = "vPaste · Native panel (DEV)"
+    #else
+      window.title = "vPaste"
+    #endif
     window.sizePreview = config.sizePreview
     window.ignoresMouseEvents = config.sizePreview
     window.isOpaque = false
@@ -422,7 +432,14 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       developerTools: config.developerTools == true)
     toolbar.translatesAutoresizingMaskIntoConstraints = false
     // Keep control glass outside the window material while sharing its slide surface.
-    backdrop.addSubview(toolbar)
+    backdrop.installToolbar(toolbar)
+    backdrop.onDisplayOptionsChanged = { [weak self] options in
+      guard let self, !self.closed else { return }
+      let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      for view in self.renderedViews.allObjects {
+        view.updateDisplayOptions(increasedContrast: options.increasedContrast, reduceMotion: reduceMotion)
+      }
+    }
     search.placeholderString = local("Search clipboard history", "搜索剪贴板历史")
     search.delegate = self
     search.sendsSearchStringImmediately = true
@@ -470,6 +487,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       }
     }
     toolbar.onSettings = { [weak self] in self?.bridge.send("settings") }
+    toolbar.onUpdate = { [weak self] action in self?.requestUpdate(action) }
+    refreshUpdateButton()
     toolbar.onUndoHistory = { [weak self] in _ = self?.undoHistoryDeletion() }
     toolbar.onDiagnostics = { [weak self] in self?.setInfoVisible(self?.infoBar.isHidden ?? true) }
     toolbar.onDeveloper = { [weak self] action in
@@ -562,6 +581,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
           self.pasteQueue.reportError(error)
           self.showMessage(error)
         }
+      } else if name == "update-state", let revision = (value["updateRevision"] as? NSNumber)?.uint64Value,
+        revision >= self.updateRevision {
+        self.updateRevision = revision
+        self.updateAction = (value["updateAction"] as? String).flatMap(PanelUpdateAction.init(rawValue:))
+        self.refreshUpdateButton()
       } else if name == "tab-order-changed" {
         if !self.dragging { self.refreshTabs() }
       } else if name == "preview-focused", let number = value["windowNumber"] as? Int {
@@ -690,6 +714,57 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.pasteQueue.reportError(message)
         self.showMessage(message)
       }
+    }
+  }
+  private func refreshUpdateButton() {
+    toolbar.setUpdateAction(updateAction,
+      enabled: !updateRequestPending && requestedUpdateRevision != updateRevision)
+  }
+  private func requestUpdate(_ action: PanelUpdateAction) {
+    guard !closed, !hiding, window.isVisible, action == updateAction,
+      window.attachedSheet == nil, !updateRequestPending, requestedUpdateRevision != updateRevision
+    else { return }
+    guard action == .restart else { sendUpdate(action); return }
+    let revision = updateRevision
+    let alert = NSAlert()
+    alert.alertStyle = .informational
+    alert.messageText = local("Update and restart", "更新并重启")
+    alert.informativeText = local("An update is ready. Install it and restart vPaste now?",
+      "已准备好更新，是否立即安装并重启 vPaste？")
+    alert.addButton(withTitle: local("Update and restart", "立即更新并重启"))
+    alert.addButton(withTitle: local("Cancel", "取消")).keyEquivalent = "\u{1b}"
+    alert.beginSheetModal(for: window) { [weak self] response in
+      guard let self, !self.closed, !self.hiding, self.window.isVisible else { return }
+      if response == .alertFirstButtonReturn, self.updateAction == .restart,
+        self.updateRevision == revision {
+        self.sendUpdate(.restart)
+      } else {
+        self.focus()
+      }
+    }
+  }
+  private func sendUpdate(_ action: PanelUpdateAction) {
+    updateRequestPending = true
+    requestedUpdateRevision = updateRevision
+    refreshUpdateButton()
+    if bridge.send("update-action", ["updateAction": action.rawValue, "revision": updateRevision],
+      completion: { [weak self] result in
+        guard let self, !self.closed else { return }
+        self.updateRequestPending = false
+        if case .failure(let error) = result {
+          self.requestedUpdateRevision = nil
+          if !self.hiding {
+            self.showMessage(self.local("Action failed: \(error.localizedDescription)",
+              "操作失败：\(error.localizedDescription)"))
+          }
+        } else if action == .appStore {
+          self.requestedUpdateRevision = nil
+        }
+        self.refreshUpdateButton()
+      }) == nil {
+      updateRequestPending = false
+      requestedUpdateRevision = nil
+      refreshUpdateButton()
     }
   }
   func present() {
@@ -863,6 +938,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     if onboarding?.model.state.step == 1 { onboarding?.model.perform("status") }
   }
   func windowDidResignKey(_ notification: Notification) {
+    for view in renderedViews.allObjects { view.clearQueueHover() }
     pointerRemovalHash = nil
     bridge.setKey(false)
     searchEnter = nil
@@ -963,12 +1039,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private func escapeSearch() {
     searchEnter = nil
     if !currentQuery.keywords.isEmpty {
-      searchEditor?.string = ""
-      search.stringValue = ""
+      if let editor = searchEditor { editor.string = "" }
+      else { search.stringValue = "" }
       reload()
-    } else if !search.isHidden {
-      toolbar.endEmptySearch()
+    } else if !search.isHiddenOrHasHiddenAncestor {
       window.makeFirstResponder(list)
+      toolbar.endEmptySearch()
     } else { dismiss() }
   }
   private func abandonQuery() {
@@ -1005,7 +1081,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     readyQuery = nil
     let title = local("Could not load history", "无法加载历史记录")
     footer.stringValue = title
-    emptyState.show(title: title, detail: message, actionTitle: local("Retry", "重试")) { [weak self] in
+    emptyState.show(title: title, detail: message, symbol: .failure,
+      actionTitle: local("Retry", "重试")) { [weak self] in
       self?.reload()
     }
   }
@@ -1393,6 +1470,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
     emptyState.show(title: local("No matching history", "没有匹配的历史记录"),
       detail: local("Try another search or filter.", "试试其他关键词或筛选条件。"),
+      symbol: currentQuery.keywords.isEmpty && activeTabId == "favorite" ? .favorites : .search,
       actionTitle: local("Clear search and filters", "清除搜索与筛选")) { [weak self] in
         guard let self else { return }
         self.searchEditor?.string = ""

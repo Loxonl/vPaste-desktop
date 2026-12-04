@@ -1,6 +1,17 @@
 import AppKit
 import CoreText
 
+enum PanelSymbol {
+  static func image(_ name: String, fallback: String? = nil, pointSize: CGFloat,
+    weight: NSFont.Weight = .regular, scale: NSImage.SymbolScale = .medium) -> NSImage? {
+    let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+      ?? fallback.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+    let configured = symbol?.withSymbolConfiguration(.init(pointSize: pointSize, weight: weight, scale: scale))
+    configured?.isTemplate = true
+    return configured
+  }
+}
+
 enum PanelToolbarMaterial {
   static var liquidGlass: Bool {
     #if VPASTE_LIQUID_GLASS_SDK
@@ -152,37 +163,36 @@ enum PanelStyle {
   }
 }
 
-// Mirrors the WebView `.favorite-icon`: an 18 pt circle with an inset ring,
-// drop shadow and an 11 pt star centered on its 18 pt line box. Light values
+// The WebView `.favorite-icon` supplies the 18 pt circle, inset ring and shadow. Light values
 // follow --ui-clipboard-favorite-*; dark values follow the dark pill tokens.
 @MainActor
 final class PanelFavoriteBadge: NSView {
-  private static let star = "★" as NSString
+  private let star = NSImageView()
   var scale: CGFloat = 1 {
-    didSet { if oldValue != scale { needsLayout = true; needsDisplay = true } }
+    didSet { if oldValue != scale { updateStar() } }
+  }
+  private func updateStar() {
+    star.image = PanelSymbol.image("star.fill", pointSize: 9.5 * scale, weight: .semibold)
+    needsLayout = true
   }
   override init(frame: NSRect) {
     super.init(frame: frame)
     wantsLayer = true
     layerContentsRedrawPolicy = .onSetNeedsDisplay
     layer?.masksToBounds = false
+    star.imageScaling = .scaleNone
+    star.setAccessibilityElement(false)
+    addSubview(star)
+    updateStar()
     setAccessibilityElement(false)
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
   override var isFlipped: Bool { true }
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-  var starFont: NSFont { .systemFont(ofSize: 11 * scale) }
   var starColor: NSColor {
     PanelStyle.dark(self) ? PanelStyle.rgb(0xf7f8fa) : PanelStyle.rgb(0x7b5400)
   }
-  var starRect: NSRect {
-    let size = Self.star.size(withAttributes: [.font: starFont])
-    return NSRect(
-      x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
-      width: size.width, height: size.height)
-  }
-
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     needsLayout = true
@@ -209,9 +219,10 @@ final class PanelFavoriteBadge: NSView {
     layer.shadowRadius = (dark ? 11 : 3.5) * scale
     layer.shadowOffset = NSSize(width: 0, height: -(dark ? 8 : 2) * scale)
     layer.shadowPath = CGPath(ellipseIn: bounds, transform: nil)
-  }
-  override func draw(_ dirtyRect: NSRect) {
-    Self.star.draw(in: starRect, withAttributes: [.font: starFont, .foregroundColor: starColor])
+    let size = star.image?.size ?? .zero
+    star.frame = NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+      width: size.width, height: size.height)
+    star.contentTintColor = starColor
   }
 }
 
@@ -242,17 +253,38 @@ final class PanelInfoBar: NSView {
 
 @MainActor
 final class PanelEmptyState: NSView {
-  private let symbol = NSImageView()
+  enum Symbol: String {
+    case history = "clipboard"
+    case search = "magnifyingglass"
+    case favorites = "star"
+    case failure = "exclamationmark.triangle"
+
+    func image(scale: CGFloat) -> NSImage? {
+      PanelSymbol.image(rawValue, fallback: self == .history ? "tray" : nil,
+        pointSize: 28 * scale, weight: .light, scale: .large)
+    }
+  }
+
+  private let symbolView = NSImageView()
+  private var displayedSymbol: Symbol?
+
   private let title = NSTextField(labelWithString: "")
   private let detail = NSTextField(wrappingLabelWithString: "")
   private let progress = NSProgressIndicator()
   private let actionButton = NSButton()
   private var action: (() -> Void)?
-  var scale: CGFloat = 1
+  var scale: CGFloat = 1 {
+    didSet {
+      if oldValue != scale {
+        symbolView.image = displayedSymbol?.image(scale: scale)
+        needsLayout = true
+      }
+    }
+  }
   override init(frame: NSRect) {
     super.init(frame: frame)
-    symbol.image = NSImage(systemSymbolName: "tray", accessibilityDescription: nil)
-    symbol.imageScaling = .scaleProportionallyUpOrDown
+    symbolView.imageScaling = .scaleNone
+    symbolView.setAccessibilityElement(false)
     title.alignment = .center
     detail.alignment = .center
     progress.style = .spinning
@@ -261,12 +293,13 @@ final class PanelEmptyState: NSView {
     actionButton.target = self
     actionButton.action = #selector(activateAction)
     actionButton.isHidden = true
-    for view in [symbol, title, detail, progress, actionButton] { addSubview(view) }
+    for view in [symbolView, title, detail, progress, actionButton] { addSubview(view) }
     setAccessibilityElement(true)
     setAccessibilityRole(.staticText)
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-  func show(title: String, detail: String, loading: Bool = false, actionTitle: String? = nil,
+  func show(title: String, detail: String, symbol: Symbol = .history, loading: Bool = false,
+    actionTitle: String? = nil,
     action: (() -> Void)? = nil) {
     isHidden = false
     self.action = action
@@ -275,7 +308,11 @@ final class PanelEmptyState: NSView {
     setAccessibilityRole(actionTitle == nil ? .staticText : .group)
     self.title.stringValue = title
     self.detail.stringValue = detail
-    symbol.isHidden = loading
+    if !loading && displayedSymbol != symbol {
+      displayedSymbol = symbol
+      symbolView.image = symbol.image(scale: scale)
+    }
+    symbolView.isHidden = loading
     progress.isHidden = !loading
     if loading { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
     setAccessibilityLabel(title + ". " + detail)
@@ -296,7 +333,9 @@ final class PanelEmptyState: NSView {
     super.layout()
     let center = bounds.midX
     let top = bounds.midY - 42 * scale
-    symbol.frame = NSRect(x: center - 18 * scale, y: top, width: 36 * scale, height: 36 * scale)
+    let size = symbolView.image?.size ?? .zero
+    symbolView.frame = NSRect(x: center - size.width / 2, y: top + 18 * scale - size.height / 2,
+      width: size.width, height: size.height)
     progress.frame = NSRect(
       x: center - 10 * scale, y: top + 8 * scale, width: 20 * scale, height: 20 * scale)
     title.frame = NSRect(
@@ -310,7 +349,7 @@ final class PanelEmptyState: NSView {
     detail.font = .systemFont(ofSize: 12 * scale)
     title.textColor = PanelStyle.text(self)
     detail.textColor = PanelStyle.secondary(self)
-    symbol.contentTintColor = PanelStyle.accent(self)
+    symbolView.contentTintColor = PanelStyle.accent(self)
   }
   override var isFlipped: Bool { true }
 }

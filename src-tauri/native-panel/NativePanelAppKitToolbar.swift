@@ -14,21 +14,71 @@ class PanelPointerButton: NSButton {
 }
 
 @MainActor
+enum PanelToolbarIcon {
+  static let hoverDuration = 0.14
+  static let updateSymbol = NSImage(systemSymbolName: "arrow.triangle.2.circlepath",
+    accessibilityDescription: nil) != nil ? "arrow.triangle.2.circlepath" : "arrow.clockwise"
+
+  static let hasListClipboard: Bool = {
+    guard #available(macOS 13.0, *) else { return false }
+    return ["list.clipboard", "list.clipboard.fill"].allSatisfy {
+      NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil
+    }
+  }()
+
+  static func queueSymbol(active: Bool, usesList: Bool = hasListClipboard) -> String {
+    let base = usesList ? "list.clipboard" : "doc.on.clipboard"
+    return active ? base + ".fill" : base
+  }
+
+  static func pointSize(_ scale: CGFloat) -> CGFloat { 14 * scale }
+
+  static func image(_ name: String, scale: CGFloat) -> NSImage? {
+    guard !name.isEmpty else { return nil }
+    let image = PanelSymbol.image(name, pointSize: pointSize(scale), weight: .medium)
+    image?.accessibilityDescription = name
+    return image
+  }
+
+  static func accent(dark: Bool) -> NSColor { PanelStyle.rgb(dark ? 0x8ab7ff : 0x2466d8) }
+
+  static func hover(dark: Bool) -> NSColor {
+    (dark ? NSColor.white : NSColor.black).withAlphaComponent(dark ? 0.10 : 0.06)
+  }
+}
+
+@MainActor
+private final class PanelIconHover: NSAnimation {
+  var update: ((CGFloat) -> Void)?
+  override var currentProgress: NSAnimation.Progress {
+    didSet { update?(CGFloat(currentValue)) }
+  }
+}
+
+@MainActor
 final class PanelIconButton: PanelPointerButton {
   override var acceptsFirstResponder: Bool { false }
-  var scale: CGFloat = 1
-  var active = false {
-    didSet {
-      updateTint()
-      needsDisplay = true
-    }
+  var scale: CGFloat = 1 {
+    didSet { if scale != oldValue { updateImage() } }
   }
-  private var hovering = false
+  var symbol: String {
+    didSet { if symbol != oldValue { updateImage() } }
+  }
+  var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+    didSet { if oldValue != increasedContrast { updateTint(); needsDisplay = true } }
+  }
+  var active = false {
+    didSet { if oldValue != active { updateTint(); needsDisplay = true } }
+  }
+  private var hoverAmount: CGFloat = 0
+  private var hoverMotion: PanelIconHover?
   private var tracking: NSTrackingArea?
+
   init(symbol: String, label: String) {
+    self.symbol = symbol
     super.init(frame: .zero)
     title = ""
-    image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    updateImage()
     imagePosition = .imageOnly
     imageScaling = .scaleProportionallyDown
     isBordered = false
@@ -40,48 +90,79 @@ final class PanelIconButton: PanelPointerButton {
     updateTint()
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  private func updateImage() { image = PanelToolbarIcon.image(symbol, scale: scale) }
   private func updateTint() {
-    contentTintColor = active ? PanelStyle.accent(self) : PanelStyle.secondary(self)
+    contentTintColor = active ? PanelStyle.accent(self) : increasedContrast ? .labelColor : PanelStyle.secondary(self)
   }
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
     updateTint()
     needsDisplay = true
   }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window == nil {
+      hoverMotion?.stop()
+      hoverMotion = nil
+      hoverAmount = 0
+    }
+  }
   override func updateTrackingAreas() {
     if let tracking { removeTrackingArea(tracking) }
-    tracking = NSTrackingArea(
-      rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-      owner: self)
-    addTrackingArea(tracking!)
+    let area = NSTrackingArea(
+      rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+    addTrackingArea(area)
+    tracking = area
     super.updateTrackingAreas()
   }
-  override func mouseEntered(with event: NSEvent) {
-    hovering = true
-    needsDisplay = true
-  }
-  override func mouseExited(with event: NSEvent) {
-    hovering = false
-    needsDisplay = true
+  override func mouseEntered(with event: NSEvent) { setHover(isEnabled) }
+  override func mouseExited(with event: NSEvent) { setHover(false) }
+  private func setHover(_ hovering: Bool) {
+    hoverMotion?.stop()
+    hoverMotion = nil
+    let start = hoverAmount
+    let end: CGFloat = hovering ? 1 : 0
+    guard start != end else { return }
+    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || window == nil {
+      hoverAmount = end
+      needsDisplay = true
+      return
+    }
+    let motion = PanelIconHover(duration: PanelToolbarIcon.hoverDuration, animationCurve: .easeOut)
+    motion.animationBlockingMode = .nonblocking
+    motion.update = { [weak self] progress in
+      self?.hoverAmount = start + (end - start) * progress
+      self?.needsDisplay = true
+    }
+    hoverMotion = motion
+    motion.start()
   }
   override func draw(_ dirtyRect: NSRect) {
-    let rect = bounds.insetBy(dx: 1 * scale, dy: 1 * scale)
-    let shape = NSBezierPath(ovalIn: rect)
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowBlurRadius = 3 * scale
-    shadow.shadowOffset = NSSize(width: 0, height: -scale)
-    shadow.shadowColor = NSColor.black.withAlphaComponent(PanelStyle.dark(self) ? 0.24 : 0.09)
-    shadow.set()
-    (active
-      ? PanelStyle.accent(self).withAlphaComponent(0.16)
-      : PanelStyle.control(self, hover: hovering)).setFill()
-    shape.fill()
-    NSGraphicsContext.restoreGraphicsState()
-    PanelStyle.secondary(self).withAlphaComponent(0.08).setStroke()
-    shape.lineWidth = scale
-    shape.stroke()
+    let dark = PanelStyle.dark(self)
+    let rect = bounds.insetBy(dx: 0.5 * scale, dy: 0.5 * scale)
+    let radius = min(rect.width, rect.height) / 2
+    let shape = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+    if active {
+      PanelStyle.accent(self).withAlphaComponent(0.16).setFill()
+      shape.fill()
+    } else if isEnabled && hoverAmount > 0 {
+      let color = PanelToolbarIcon.hover(dark: dark)
+      color.withAlphaComponent(color.alphaComponent * hoverAmount).setFill()
+      shape.fill()
+    }
+    if increasedContrast {
+      NSColor.labelColor.withAlphaComponent(isEnabled ? 0.70 : 0.35).setStroke()
+      shape.lineWidth = 1
+      shape.stroke()
+    }
+    guard isHighlighted, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      let context = NSGraphicsContext.current?.cgContext else { super.draw(dirtyRect); return }
+    context.saveGState()
+    context.translateBy(x: bounds.midX, y: bounds.midY)
+    context.scaleBy(x: 0.92, y: 0.92)
+    context.translateBy(x: -bounds.midX, y: -bounds.midY)
     super.draw(dirtyRect)
+    context.restoreGState()
   }
 }
 
@@ -92,10 +173,12 @@ final class PanelTabButton: PanelPointerButton {
   override var acceptsFirstResponder: Bool { false }
   var scale: CGFloat = 1
   var emoji = ""
-  var symbol = ""
+  var symbol = "" { didSet { updateImage() } }
   var selected = false {
     didSet {
+      guard oldValue != selected else { return }
       state = selected ? .on : .off
+      updateImage()
       needsDisplay = true
     }
   }
@@ -114,9 +197,11 @@ final class PanelTabButton: PanelPointerButton {
     if event.modifierFlags.contains(.control) { rightMouseDown(with: event) }
     else { super.mouseDown(with: event) }
   }
-  var preferredWidth: CGFloat {
-    PanelFilterChoice(title: title, emoji: emoji, symbol: symbol)
-      .width(scale: scale, selected: selected)
+  private var choice: PanelFilterChoice { PanelFilterChoice(title: title, emoji: emoji, symbol: symbol) }
+  var preferredWidth: CGFloat { choice.width(scale: scale, selected: true) }
+  private func updateImage() {
+    image = choice.icon(scale: scale, selected: selected)
+    imagePosition = choice.isFixed ? .imageLeading : .noImage
   }
   override func updateTrackingAreas() {
     if let tracking { removeTrackingArea(tracking) }
@@ -135,47 +220,8 @@ final class PanelTabButton: PanelPointerButton {
     needsDisplay = true
   }
   override func draw(_ dirtyRect: NSRect) {
-    if hovering {
-      (PanelStyle.dark(self)
-        ? NSColor.white.withAlphaComponent(0.07) : NSColor.white.withAlphaComponent(0.30)).setFill()
-      bounds.fill()
-    }
-    let color = selected ? PanelStyle.accent(self) : PanelStyle.secondary(self)
-    let font = PanelToolbarTypography.tabFont(scale: scale, selected: selected)
-    let label = emoji.isEmpty ? title : "\(emoji) \(title)"
-    let titleSize = (label as NSString).size(withAttributes: [.font: font])
-    let total = titleSize.width + (emoji.isEmpty ? 22 * scale : 0)
-    let padding = (emoji.isEmpty ? 33 : 20) * scale
-    let left = 10 * scale + max(0, (bounds.width - padding - total) / 2)
-    let iconRect = NSRect(
-      x: left, y: (bounds.height - 17 * scale) / 2, width: 17 * scale, height: 17 * scale)
-    if emoji.isEmpty && symbol == "grid" {
-      color.setFill()
-      for row in 0..<3 {
-        for col in 0..<3 {
-          NSRect(
-            x: iconRect.minX + CGFloat(col) * 6 * scale,
-            y: iconRect.minY + CGFloat(row) * 6 * scale, width: 4 * scale, height: 4 * scale
-          ).fill()
-        }
-      }
-    } else if emoji.isEmpty {
-      ("☆" as NSString).draw(
-        in: iconRect.insetBy(dx: -2 * scale, dy: -2 * scale),
-        withAttributes: [.font: NSFont.systemFont(ofSize: 17 * scale), .foregroundColor: color])
-    }
-    (label as NSString).draw(
-      at: NSPoint(x: left + (emoji.isEmpty ? 22 * scale : 0), y: (bounds.height - titleSize.height) / 2),
-      withAttributes: [.font: font, .foregroundColor: color])
-    if selected {
-      color.setFill()
-      NSBezierPath(
-        roundedRect: NSRect(
-          x: 10 * scale, y: isFlipped ? bounds.height - 3 * scale : 0,
-          width: bounds.width - 20 * scale, height: 3 * scale),
-        xRadius: 2 * scale, yRadius: 2 * scale
-      ).fill()
-    }
+    choice.drawLabel(in: self, scale: scale, selected: selected, hovering: isEnabled && hovering,
+      glass: false, image: image)
   }
 }
 
@@ -194,6 +240,119 @@ final class PanelDeveloperGroup: NSView {
 }
 
 @MainActor
+private final class PanelSearchFieldCell: NSSearchFieldCell {
+  private var lineHeight: CGFloat {
+    guard let font else { return 16 }
+    return ceil(font.ascender - font.descender + font.leading)
+  }
+
+  override func drawingRect(forBounds rect: NSRect) -> NSRect {
+    let text = super.drawingRect(forBounds: rect)
+    return text.insetBy(dx: 0, dy: max(0, (text.height - lineHeight) / 2))
+  }
+}
+
+@MainActor
+final class PanelSearchField: NSSearchField {
+  override class var cellClass: AnyClass? {
+    get { PanelSearchFieldCell.self }
+    set {}
+  }
+
+  override func becomeFirstResponder() -> Bool {
+    let began = super.becomeFirstResponder()
+    layoutFieldEditor()
+    superview?.needsDisplay = true
+    return began
+  }
+
+  func layoutFieldEditor() {
+    guard let editor = currentEditor() as? NSTextView, let clip = editor.superview as? NSClipView,
+      clip.superview === self, let cell = cell as? NSSearchFieldCell else { return }
+    var rect = cell.drawingRect(forBounds: bounds)
+    let clear = cell.cancelButtonRect(forBounds: bounds)
+    if !clear.isEmpty && clear.minX > rect.minX {
+      rect.size.width = min(rect.maxX, clear.minX) - rect.minX
+    }
+    guard !rect.isEmpty, clip.frame != rect else { return }
+    clip.frame = rect
+    editor.frame = NSRect(origin: .zero, size: rect.size)
+    clip.scroll(to: .zero)
+  }
+
+  override func textDidEndEditing(_ notification: Notification) {
+    super.textDidEndEditing(notification)
+    superview?.needsDisplay = true
+  }
+}
+
+@MainActor
+final class PanelSearchCapsule: NSView {
+  let search: NSSearchField
+  private var displayOptions = PanelDisplayOptions.system
+  private var usesGlass = false
+  private let inset: CGFloat
+  private let height: CGFloat
+
+  init(search: NSSearchField, scale: CGFloat) {
+    self.search = search
+    inset = 6 * scale
+    height = 30 * scale
+    super.init(frame: NSRect(x: 0, y: 0, width: 28 * scale, height: height))
+    search.controlSize = .regular
+    search.font = PanelToolbarTypography.font(size: 13 * scale, cssWeight: 450)
+    search.isBezeled = false
+    search.isBordered = false
+    search.drawsBackground = false
+    search.focusRingType = .none
+    clipsToBounds = true
+    addSubview(search)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  func setFieldWidth(_ width: CGFloat) {
+    let rect = NSRect(x: inset, y: 0, width: width - 2 * inset, height: height)
+    if search.frame != rect { search.frame = rect }
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? {
+    guard !search.isHidden, bounds.contains(convert(point, from: superview)) else { return nil }
+    return super.hitTest(point)
+  }
+
+  func setMaterial(_ options: PanelDisplayOptions, glass: Bool) {
+    displayOptions = options
+    usesGlass = glass
+    needsDisplay = true
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let radius = bounds.height / 2
+    if !usesGlass {
+      let fill = displayOptions.reducedTransparency ? NSColor.windowBackgroundColor
+        : NSColor.white.withAlphaComponent(PanelStyle.dark(self) ? 0.09 : 0.78)
+      fill.setFill()
+      NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+    }
+    let focused = search.currentEditor() != nil
+    guard (focused && !usesGlass) || displayOptions.increasedContrast else { return }
+    let inset: CGFloat = 0.75
+    let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset),
+      xRadius: radius - inset, yRadius: radius - inset)
+    let contour = focused ? PanelStyle.accent(self) : NSColor.labelColor.withAlphaComponent(0.45)
+    contour.setStroke()
+    ring.lineWidth = 1.5
+    ring.stroke()
+  }
+}
+
+@MainActor
 final class PanelLegacyToolbar: NSView {
   var onFilter: ((Int) -> Void)?
   var onAddTab: (() -> Void)?
@@ -205,11 +364,14 @@ final class PanelLegacyToolbar: NSView {
   var onUndoHistory: (() -> Void)?
   var onPasteQueue: (() -> Void)?
   var onSettings: (() -> Void)?
+  var onUpdate: ((PanelUpdateAction) -> Void)?
   var onDiagnostics: (() -> Void)?
   var onDeveloper: ((String) -> Void)?
-  private let tabScroll = PanelScroll()
+  private let tabScroll = PanelTabScroll()
+  private let underline = PanelTabUnderline()
+  private var animateTabSelection = false
   private let tabStrip = PanelTabDragSurface()
-  private let addButton = PanelPointerButton()
+  private let addButton = PanelIconButton(symbol: "plus", label: "Add tab")
   private var tabs: [PanelTabButton] = []
   private var developer: PanelDeveloperToolbar!
   private var tools: PanelDeveloperTools!
@@ -217,10 +379,16 @@ final class PanelLegacyToolbar: NSView {
   private var undoButton: PanelIconButton!
   private var queueButton: PanelIconButton!
   private var settingsButton: PanelIconButton!
-  private weak var search: NSSearchField?
+  private var updateButton: PanelIconButton!
+  private var updateAction: PanelUpdateAction?
+  private var updateEnabled = true
+  private var searchCapsule: PanelSearchCapsule!
+  private var search: NSSearchField? { searchCapsule?.search }
+  private var animateSearchLayout = false
   private var scale: CGFloat = 1
   private var chinese = false
   private var searchOpen = false
+  private var searchTransition = 0
   private var navigationLocked = false
   private var built = false
   override init(frame: NSRect) { super.init(frame: frame) }
@@ -231,7 +399,6 @@ final class PanelLegacyToolbar: NSView {
     built = true
     self.scale = scale
     self.chinese = chinese
-    self.search = search
     func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
     func icon(_ symbol: String, _ label: String, _ action: Selector, in host: NSView? = nil)
       -> PanelIconButton
@@ -240,16 +407,14 @@ final class PanelLegacyToolbar: NSView {
       button.scale = scale
       button.target = self
       button.action = action
-      button.font = .systemFont(ofSize: 16 * scale)
       (host ?? self).addSubview(button)
       return button
     }
-    searchButton = icon("magnifyingglass", local("Search", "搜索"), #selector(toggleSearch))
-    addSubview(search)
+    searchButton = icon("magnifyingglass", local("Search (⌘F)", "搜索 (⌘F)"), #selector(beginSearch))
+    searchCapsule = PanelSearchCapsule(search: search, scale: scale)
     search.isHidden = true
-    search.font = PanelToolbarTypography.font(size: 13 * scale, cssWeight: 450)
-    search.controlSize = .small
-    search.focusRingType = .exterior
+    searchCapsule.alphaValue = 0
+    addSubview(searchCapsule)
     tabStrip.scale = scale
     tabStrip.tabViews = { [weak self] in
       self?.tabs.filter { !$0.tabID.isEmpty }.map { ($0.tabID, $0) } ?? []
@@ -258,7 +423,13 @@ final class PanelLegacyToolbar: NSView {
       guard let move = self?.onTabReorder else { finish(); return }
       move(source, target, before, finish)
     }
-    tabStrip.onDragChanged = { [weak self] id in self?.onTabDragging?(id != nil) }
+    tabStrip.onDragChanged = { [weak self] id in
+      self?.underline.isHidden = id != nil
+      self?.needsLayout = true
+      self?.onTabDragging?(id != nil)
+    }
+    tabStrip.layer?.addSublayer(underline)
+    tabScroll.configureFade(scale: scale)
     tabScroll.documentView = tabStrip
     tabScroll.drawsBackground = false
     tabScroll.hasHorizontalScroller = false
@@ -269,15 +440,11 @@ final class PanelLegacyToolbar: NSView {
     addSubview(tabScroll)
     addTab(local("All", "全部"), symbol: "grid")
     addTab(local("Favorites", "收藏"), symbol: "star")
-    addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
-    addButton.imagePosition = .imageOnly
-    addButton.isBordered = false
-    addButton.refusesFirstResponder = true
-    addButton.focusRingType = .none
+    addButton.scale = scale
     addButton.target = self
     addButton.action = #selector(requestAddTab)
-    addButton.contentTintColor = PanelStyle.secondary(self)
-    addButton.setAccessibilityLabel(local("Add tab", "添加标签"))
+    addButton.toolTip = local("Add tab", "添加标签")
+    addButton.setAccessibilityLabel(addButton.toolTip)
     tabStrip.addSubview(addButton)
     tools = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools)
     developer = PanelDeveloperToolbar(tools: tools)
@@ -293,16 +460,19 @@ final class PanelLegacyToolbar: NSView {
     undoButton = icon("arrow.uturn.backward", local("Undo history deletion", "撤销删除历史记录"),
       #selector(undoHistory))
     undoButton.isHidden = true
-    queueButton = icon("list.bullet", local("Open paste queue", "开启粘贴队列"), #selector(toggleQueue))
+    queueButton = icon(PanelToolbarIcon.queueSymbol(active: false), local("Open paste queue", "开启粘贴队列"), #selector(toggleQueue))
     settingsButton = icon("gearshape", local("Settings", "设置"), #selector(settings))
+    updateButton = icon(PanelToolbarIcon.updateSymbol, "", #selector(requestUpdate))
+    updateButton.isHidden = true
+    updateButton.active = true
     setSelection(0)
   }
   private func addTab(_ title: String, symbol: String = "", id: String = "") {
     let button = PanelTabButton()
     button.title = title
+    button.scale = scale
     button.symbol = symbol
     button.tabID = id
-    button.scale = scale
     button.tag = tabs.count
     button.target = self
     button.action = #selector(selectFilter(_:))
@@ -325,7 +495,7 @@ final class PanelLegacyToolbar: NSView {
     for button in tabs.dropFirst(PanelFilterQuery.fixed) { button.removeFromSuperview() }
     tabs.removeSubrange(min(PanelFilterQuery.fixed, tabs.count)...)
     for tab in dynamic { addTab(tab.name, id: tab.id) }
-    setSelection(fixedSelection ?? tabs.firstIndex { $0.tabID == selectedID } ?? 0)
+    select(fixedSelection ?? tabs.firstIndex { $0.tabID == selectedID } ?? 0, animated: false)
   }
   var tabTitles: [String] { tabs.map(\.title) }
   func releaseContent() {
@@ -340,6 +510,7 @@ final class PanelLegacyToolbar: NSView {
     onUndoHistory = nil
     onPasteQueue = nil
     onSettings = nil
+    onUpdate = nil
     onDiagnostics = nil
     onDeveloper = nil
     tools?.releaseContent()
@@ -350,19 +521,8 @@ final class PanelLegacyToolbar: NSView {
   }
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
-    addButton.contentTintColor = PanelStyle.secondary(self)
+    underline.backgroundColor = PanelStyle.accent(tabStrip).cgColor
     needsDisplay = true
-  }
-  override func draw(_ dirtyRect: NSRect) {
-    let dark = PanelStyle.dark(self)
-    let top = dark ? PanelStyle.rgb(0x252b33, 0.92) : PanelStyle.rgb(0xffffff, 0.90)
-    let bottom = dark ? PanelStyle.rgb(0x161b22, 0.86) : PanelStyle.rgb(0xf2f5f2, 0.82)
-    NSGradient(starting: top, ending: bottom)?.draw(in: bounds, angle: -90)
-    (dark ? NSColor.white.withAlphaComponent(0.08) : PanelStyle.rgb(0x747e7a, 0.14)).setFill()
-    NSRect(x: 0, y: 0, width: bounds.width, height: scale).fill()
-    (dark ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.58))
-      .setFill()
-    NSRect(x: 0, y: bounds.height - scale, width: bounds.width, height: scale).fill()
   }
   override func layout() {
     super.layout()
@@ -374,24 +534,29 @@ final class PanelLegacyToolbar: NSView {
     searchButton.frame = NSRect(x: pad, y: center, width: button, height: button)
     let devWidth = tools.width(toolbarWidth: bounds.width, searching: searchOpen)
     let undoWidth = undoButton.isHidden ? 0 : button + gap
+    let updateWidth = updateButton.isHidden ? 0 : button + gap
     let fieldWidth = min(
       276 * scale,
-      max(100 * scale, bounds.width - 2 * pad - devWidth - undoWidth - 3 * button - 4 * gap - 68 * scale))
-    let expanded: CGFloat = searchOpen ? fieldWidth + 12 * scale : 0
-    search?.frame = NSRect(
-      x: pad + button + 7 * scale, y: (bounds.height - 32 * scale) / 2, width: fieldWidth,
-      height: 32 * scale)
-    settingsButton.frame = NSRect(
+      max(100 * scale, bounds.width - 2 * pad - devWidth - undoWidth - updateWidth - 3 * button - 4 * gap - 68 * scale))
+    searchCapsule.setFieldWidth(fieldWidth)
+    let searchWidth = searchOpen ? fieldWidth : button
+    let capsuleFrame = NSRect(x: pad, y: (bounds.height - 30 * scale) / 2,
+      width: searchWidth, height: 30 * scale)
+    if animateSearchLayout { searchCapsule.animator().frame = capsuleFrame }
+    else { searchCapsule.frame = capsuleFrame }
+    updateButton.frame = NSRect(
       x: bounds.width - pad - button, y: center, width: button, height: button)
+    settingsButton.frame = updateButton.frame.offsetBy(dx: -updateWidth, dy: 0)
     queueButton.frame = settingsButton.frame.offsetBy(dx: -button - gap, dy: 0)
     undoButton.frame = queueButton.frame.offsetBy(dx: -button - gap, dy: 0)
     developer.frame = NSRect(
       x: queueButton.frame.minX - undoWidth - gap - devWidth, y: (bounds.height - 32 * scale) / 2,
       width: devWidth, height: 32 * scale)
-    let left = searchButton.frame.maxX + 15 * scale + expanded
-    tabScroll.frame = NSRect(
-      x: left, y: 0, width: max(50 * scale, developer.frame.minX - left - 10 * scale),
-      height: bounds.height)
+    let left = pad + searchWidth + 15 * scale
+    let tabFrame = NSRect(x: left, y: 0,
+      width: max(50 * scale, developer.frame.minX - left - 10 * scale), height: bounds.height)
+    if animateSearchLayout { tabScroll.animator().frame = tabFrame }
+    else { tabScroll.frame = tabFrame }
     var x: CGFloat = 0
     for tab in tabs {
       let width = tab.preferredWidth
@@ -404,36 +569,73 @@ final class PanelLegacyToolbar: NSView {
     addButton.frame = NSRect(x: addX, y: (bounds.height - 36 * scale) / 2,
       width: 36 * scale, height: 36 * scale)
     tabStrip.frame = NSRect(
-      x: 0, y: 0, width: max(tabScroll.bounds.width, addButton.frame.maxX), height: bounds.height)
-  }
-  func beginSearch() {
-    guard !navigationLocked else { return }
-    searchOpen = true
-    search?.isHidden = false
-    searchButton.active = true
-    needsLayout = true
-    layoutSubtreeIfNeeded()
-    window?.makeFirstResponder(search)
-  }
-  func endEmptySearch() {
-    if search?.stringValue.isEmpty == true {
-      searchOpen = false
-      search?.isHidden = true
-      searchButton.active = false
-      needsLayout = true
+      x: 0, y: 0, width: max(tabFrame.width, addButton.frame.maxX), height: bounds.height)
+    tabScroll.updateFade()
+    if let selected = tabs.first(where: \.selected), !tabStrip.isReordering {
+      underline.place(under: selected.frame, in: tabStrip, scale: scale, animated: animateTabSelection)
     }
   }
-  func setSelection(_ index: Int) {
+  @objc func beginSearch() {
+    guard !navigationLocked else { return }
+    setSearchOpen(true)
+    if let window, let search, search.currentEditor() !== window.firstResponder {
+      window.makeFirstResponder(search)
+      (search as? PanelSearchField)?.layoutFieldEditor()
+    }
+  }
+  func endEmptySearch() {
+    guard let search, (search.currentEditor()?.string ?? search.stringValue).isEmpty else { return }
+    setSearchOpen(false)
+  }
+  func setSearchMaterial(_ options: PanelDisplayOptions, liquidGlass: Bool) {
+    searchCapsule.setMaterial(options, glass: false)
+    for button in [searchButton, addButton, undoButton, queueButton, updateButton, settingsButton] {
+      button?.increasedContrast = options.increasedContrast
+    }
+    developer?.increasedContrast = options.increasedContrast
+  }
+  private func setSearchOpen(_ open: Bool) {
+    guard searchOpen != open else { return }
+    searchOpen = open
+    searchTransition &+= 1
+    let transition = searchTransition
+    searchButton.isHidden = true
+    search?.isHidden = !open
+    needsLayout = true
+    if window == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      searchCapsule.alphaValue = open ? 1 : 0
+      layoutSubtreeIfNeeded()
+      searchButton.isHidden = open
+    } else {
+      NSAnimationContext.runAnimationGroup { context in
+        context.duration = 0.24
+        context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
+        searchCapsule.animator().alphaValue = open ? 1 : 0
+        animateSearchLayout = true
+        layoutSubtreeIfNeeded()
+        animateSearchLayout = false
+      } completionHandler: { [weak self] in
+        guard let self, self.searchTransition == transition, !self.searchOpen else { return }
+        self.searchButton.isHidden = false
+      }
+    }
+  }
+  func setSelection(_ index: Int) { select(index, animated: true) }
+  private func select(_ index: Int, animated: Bool) {
+    let changed = tabs.firstIndex(where: \.selected) != index
     for (i, tab) in tabs.enumerated() { tab.selected = i == index }
+    animateTabSelection = changed && animated && window?.isVisible == true
     needsLayout = true
     layoutSubtreeIfNeeded()
-    if index < tabs.count { tabs[index].scrollToVisible(tabs[index].bounds) }
+    animateTabSelection = false
+    if tabs.indices.contains(index) { tabs[index].scrollToVisible(tabs[index].bounds) }
   }
   func setNavigationLocked(_ locked: Bool) {
     navigationLocked = locked
     searchButton?.isEnabled = !locked
     search?.isEnabled = !locked
     addButton.isEnabled = !locked
+    updateButton?.isEnabled = !locked && updateEnabled
     tabs.forEach { $0.isEnabled = !locked }
     tabStrip.interactionEnabled = !locked
   }
@@ -441,19 +643,12 @@ final class PanelLegacyToolbar: NSView {
   func setInfoVisible(_ visible: Bool) { developer?.infoVisible = visible }
   func setQueueActive(_ active: Bool) {
     queueButton?.active = active
+    queueButton?.symbol = PanelToolbarIcon.queueSymbol(active: active)
     let label = active
       ? (chinese ? "关闭粘贴队列" : "Close paste queue")
       : (chinese ? "开启粘贴队列" : "Open paste queue")
     queueButton?.toolTip = label
     queueButton?.setAccessibilityLabel(label)
-  }
-  @objc private func toggleSearch() {
-    if searchOpen {
-      window?.makeFirstResponder(nil)
-      endEmptySearch()
-    } else {
-      beginSearch()
-    }
   }
   @objc private func selectFilter(_ sender: PanelTabButton) {
     guard !navigationLocked, !tabStrip.isReordering else { return }
@@ -469,5 +664,21 @@ final class PanelLegacyToolbar: NSView {
   }
   @objc private func undoHistory() { if !navigationLocked { onUndoHistory?() } }
   @objc private func toggleQueue() { onPasteQueue?() }
+  func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
+    let hidden = action == nil
+    if updateButton.isHidden != hidden {
+      updateButton.isHidden = hidden
+      needsLayout = true
+    }
+    updateAction = action
+    updateEnabled = enabled
+    updateButton.isEnabled = enabled && !navigationLocked
+    let label = action?.title(chinese: chinese)
+    updateButton.toolTip = label
+    updateButton.setAccessibilityLabel(label)
+  }
+  @objc private func requestUpdate() {
+    if !navigationLocked, updateEnabled, let updateAction { onUpdate?(updateAction) }
+  }
   @objc private func settings() { onSettings?() }
 }

@@ -3,6 +3,26 @@ import XCTest
 
 @MainActor
 final class NativePanelPasteQueueTests: XCTestCase {
+  func testQueueGlyphsUseConfiguredTemplateSymbolsWithinTheirHitAreas() throws {
+    let expected: [(PasteQueueGlyph, String)] = [
+      (.close, "xmark"), (.reverse, "arrow.up.arrow.down"), (.more, "ellipsis"),
+      (.grip, "line.3.horizontal"), (.remove, "trash"), (.undo, "arrow.uturn.backward"),
+    ]
+    for (glyph, name) in expected {
+      XCTAssertEqual(glyph.rawValue, name)
+      let image = try XCTUnwrap(glyph.image)
+      let system = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        ?? NSImage(systemSymbolName: "line.horizontal.3", accessibilityDescription: nil)
+      let styled = try XCTUnwrap(system?.withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium)))
+      XCTAssertTrue(image.isTemplate)
+      XCTAssertEqual(image.size, styled.size)
+      XCTAssertGreaterThan(image.size.width, 0)
+      XCTAssertGreaterThan(image.size.height, 0)
+      XCTAssertLessThan(image.size.width, 32)
+      XCTAssertLessThan(image.size.height, 32)
+    }
+  }
+
   func testQueueIndicatorIgnoresAnOlderInitialSnapshotAfterAnEvent() throws {
     var indicator = PanelPasteQueueIndicator()
     XCTAssertTrue(indicator.apply(active: true, revision: 12))

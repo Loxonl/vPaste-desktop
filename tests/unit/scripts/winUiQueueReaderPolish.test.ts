@@ -9,6 +9,8 @@ describe("WinUI queue and reader polish", () => {
         const window = native("WinUiQueueWindow.cpp");
         expect(queue).toContain("QueueGrip()");
         expect(queue).toContain('L"queue-next"');
+        expect(queue).toContain("visual.nextBadge.Padding(next ? Thickness{6, 1, 6, 1} : Thickness{0, 1, 0, 1});");
+        expect(queue).toContain("bar.Translation({0, 0, 0});");
         expect(queue).toContain("OpacityTransition(");
         expect(queue).toContain("ScaleTransition(");
         expect(window).toContain("WS_EX_NOACTIVATE");
@@ -19,6 +21,8 @@ describe("WinUI queue and reader polish", () => {
         const reader = native("WinUiReader.cpp");
         const bridge = readFileSync("src-tauri/src/winui_panel.rs", "utf8");
         expect(reader).toContain('L"reader-image-tools"');
+        expect(reader).toContain('L"ToggleButtonBorderBrush"');
+        expect(reader).toContain("if (displayedImage) displayedImage->tools.Visibility(");
         expect(reader).toContain("PointerWheelChanged(");
         expect(reader).toContain("std::chrono::milliseconds(1200)");
         expect(reader).toContain('Target(L"Translation")');

@@ -521,6 +521,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             bar.StopAnimation(slide.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
             bar.Resources().Remove(key);
         }
+        // 停止或取消滑入动画后归零平移偏移，防止中途打断或切换减少动画时残留纵向位移。
+        bar.Translation({0, 0, 0});
         ResetFeedbackOpacity(bar);
         bar.Visibility(visibility);
         if (!show || !FadeFeedback(bar, animate)) return;
@@ -875,6 +877,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         visual.type.Text(next ? label : TypeLabel(visual.item.itemType, english));
         Automation::AutomationProperties::SetAutomationId(visual.type, next ? L"queue-next" : L"");
         Automation::AutomationProperties::SetHelpText(visual.paste, next ? label : winrt::hstring{});
+        // 仅队首“下一项”胶囊保留左右内边距，普通行清零左右内边距以与主标题严格左对齐。
+        visual.nextBadge.Padding(next ? Thickness{6, 1, 6, 1} : Thickness{0, 1, 0, 1});
         if (next) ApplyNextTheme(visual);
         else {
             visual.nextBadge.ClearValue(Border::BackgroundProperty());

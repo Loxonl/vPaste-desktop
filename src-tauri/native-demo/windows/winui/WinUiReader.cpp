@@ -673,22 +673,35 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         auto tint = colors.GetColorValue(UIColorType::Accent);
         tint.A = dark ? 62 : 31;
         const auto fill = SolidColorBrush{tint};
+        const auto transparent = SolidColorBrush{winrt::Windows::UI::Colors::Transparent()};
         for (const auto state : {L"Checked", L"CheckedPointerOver", L"CheckedPressed"}) {
             const auto fg = winrt::box_value(winrt::hstring{L"ToggleButtonForeground"} + state);
             const auto bg = winrt::box_value(winrt::hstring{L"ToggleButtonBackground"} + state);
+            const auto border = winrt::box_value(winrt::hstring{L"ToggleButtonBorderBrush"} + state);
             if (contrast) {
                 if (pin.Resources().HasKey(fg)) pin.Resources().Remove(fg);
                 if (pin.Resources().HasKey(bg)) pin.Resources().Remove(bg);
+                if (pin.Resources().HasKey(border)) pin.Resources().Remove(border);
             } else {
                 pin.Resources().Insert(fg, ink);
                 pin.Resources().Insert(bg, fill);
+                // 非高对比度下将 Checked 各态边框刷置透明，消除 1px 默认下底边以与无框关闭按钮保持一致。
+                pin.Resources().Insert(border, transparent);
             }
+        }
+        // 非高对比度下移除置顶按钮边框厚度；高对比度模式恢复系统默认边框以便清晰辨识。
+        if (contrast) {
+            pin.ClearValue(Control::BorderBrushProperty());
+            pin.ClearValue(Control::BorderThicknessProperty());
+        } else {
+            pin.BorderBrush(transparent);
+            pin.BorderThickness(UniformThickness(0));
         }
         if (pinned && !contrast) {
             pin.Foreground(ink); pin.Background(fill);
         } else {
             pin.ClearValue(Control::ForegroundProperty());
-            pin.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
+            pin.Background(transparent);
         }
         const auto label = editorWindow ? (pinned ? Text(L"取消置顶", L"Unpin editor") : Text(L"置顶编辑器", L"Pin editor"))
             : pinned ? Text(L"取消固定", L"Unpin preview") : Text(L"固定预览", L"Pin preview");
@@ -1389,24 +1402,28 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         form->imageMissing = failed;
         form->imageMessage.Text(Message(L"image_missing"));
         form->imageMessage.Visibility(failed ? Visibility::Visible : Visibility::Collapsed);
-        displayedImage->tools.Visibility(failed ? Visibility::Collapsed : Visibility::Visible);
+        // 防御性判空：仅当图片面板已挂载时同步切换工具条可见性。
+        if (displayedImage) displayedImage->tools.Visibility(failed ? Visibility::Collapsed : Visibility::Visible);
     }
 
     void SetOcrImage(JsonObject const &data, std::uint64_t generation) {
         const auto path = data.GetNamedString(L"path");
         if (path.empty()) { OcrImageReady(true); return; }
         const auto weak = weak_from_this();
-        displayedImage->naturalWidth = data.GetNamedNumber(L"imageWidth", 0);
-        displayedImage->naturalHeight = data.GetNamedNumber(L"imageHeight", 0);
+        // 防御性判空：避免图片面板未初始化或已清理时解引用空指针。
+        if (displayedImage) {
+            displayedImage->naturalWidth = data.GetNamedNumber(L"imageWidth", 0);
+            displayedImage->naturalHeight = data.GetNamedNumber(L"imageHeight", 0);
+        }
         form->image.ImageOpened([weak, generation](auto const &sender, auto const &) {
             if (auto self = weak.lock(); self && self->committed == generation && self->form) {
                 const auto pane = self->displayedImage;
-                if (pane->naturalWidth <= 0 || pane->naturalHeight <= 0) {
+                if (pane && (pane->naturalWidth <= 0 || pane->naturalHeight <= 0)) {
                     const auto bitmap = sender.template as<Image>().Source().template as<Imaging::BitmapImage>();
                     pane->naturalWidth = bitmap.PixelWidth(); pane->naturalHeight = bitmap.PixelHeight();
                 }
                 self->OcrImageReady(false);
-                pane->SizeImage();
+                if (pane) pane->SizeImage();
             }
         });
         form->image.ImageFailed([weak, generation](auto const &, auto const &) {

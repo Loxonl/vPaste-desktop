@@ -128,6 +128,13 @@ enum PanelContextMenu {
     return template
   }
 
+  static func ensureImageVisible(on item: NSMenuItem) {
+    if #available(macOS 27.0, *), item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
+      // 通过选择器兼容旧 SDK。1 对应 NSMenuItem.ImageVisibility.visible。
+      item.setValue(1, forKey: "preferredImageVisibility")
+    }
+  }
+
   private static func setImage(_ icon: PanelMenuIcon?, on item: NSMenuItem) {
     switch icon {
     case .symbol(let name, let fallback):
@@ -144,10 +151,7 @@ enum PanelContextMenu {
       }
     case nil: return
     }
-    if #available(macOS 27.0, *), item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
-      // NSMenuItem.ImageVisibility.visible, including builds with pre-27 SDKs.
-      item.setValue(1, forKey: "preferredImageVisibility")
-    }
+    ensureImageVisible(on: item)
   }
 
   @MainActor

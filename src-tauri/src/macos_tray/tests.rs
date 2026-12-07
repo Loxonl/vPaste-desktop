@@ -31,6 +31,15 @@ fn menu_order_state_and_update_actions_match_the_tray() {
     assert!(recording.rows[1..]
         .iter()
         .all(|row| row.recording.is_none()));
+    assert_eq!(
+        recording
+            .rows
+            .iter()
+            .filter(|row| row.separator_before)
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        [Action::ShowMain, Action::Quit]
+    );
     assert!(recording.selection(Action::Restart as i32).is_err());
     assert!(recording.selection(-1).is_err());
     assert_eq!(recording.selection(0).unwrap(), None);
@@ -59,7 +68,7 @@ fn menu_order_state_and_update_actions_match_the_tray() {
                 .filter(|row| row.separator_before)
                 .map(|row| row.id)
                 .collect::<Vec<_>>(),
-            [Action::ShowMain, Action::Quit]
+            [Action::ShowMain, update]
         );
         assert_eq!(paused.selection(update as i32).unwrap(), Some(update));
     }

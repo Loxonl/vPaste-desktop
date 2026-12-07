@@ -376,6 +376,15 @@ final class PanelBridge {
   func send(
     _ op: String, _ args: [String: Any] = [:], completion: ((Result<Any, Error>) -> Void)? = nil
   ) -> UInt64? {
+    send(op, args, onAssigned: { _ in }, completion: completion)
+  }
+  @discardableResult
+  func send(
+    _ op: String,
+    _ args: [String: Any],
+    onAssigned: (UInt64) -> Void,
+    completion: ((Result<Any, Error>) -> Void)?
+  ) -> UInt64? {
     guard !closed else { return nil }
     next &+= 1
     var request = args
@@ -394,6 +403,8 @@ final class PanelBridge {
     }
     let id = next
     if let completion { pending[id] = completion }
+    // 在底层回调派发前先通知调用方保存请求 ID，避免同步回包时闭包读到旧值或返回后写回已完成 ID。
+    onAssigned(id)
     data.withUnsafeBytes { bytes in
       callbacks.request(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
     }

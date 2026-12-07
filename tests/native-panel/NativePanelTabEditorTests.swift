@@ -365,6 +365,23 @@ final class NativePanelTabEditorTests: XCTestCase {
     let clear = try XCTUnwrap(icons.first { $0.title == "No emoji" })
     XCTAssertEqual(clear.image?.isTemplate, true)
     XCTAssertEqual(clear.imagePosition, .imageLeading)
+    XCTAssertEqual(clear.frame.width, 264)
+    // 验证「不使用图标」按钮在保留整行热区的前提下，左侧图标留白至少 6pt。
+    let clearBitmap = try XCTUnwrap(clear.bitmapImageRepForCachingDisplay(in: clear.bounds))
+    clear.cacheDisplay(in: clear.bounds, to: clearBitmap)
+    let scaleX = CGFloat(clearBitmap.pixelsWide) / max(1, clear.bounds.width)
+    var firstOpaquePixelX: Int?
+    for x in 0..<clearBitmap.pixelsWide where firstOpaquePixelX == nil {
+      for y in 0..<clearBitmap.pixelsHigh {
+        if let color = clearBitmap.colorAt(x: x, y: y), color.alphaComponent > 0.05 {
+          firstOpaquePixelX = x
+          break
+        }
+      }
+    }
+    let leadingPadding = CGFloat(try XCTUnwrap(firstOpaquePixelX)) / scaleX
+    XCTAssertGreaterThanOrEqual(leadingPadding, 6)
+    XCTAssertLessThanOrEqual(leadingPadding, 14)
     XCTAssertTrue(icons.allSatisfy { !$0.isBordered })
     XCTAssertEqual(pickerDelegate.control?(search, textView: fieldEditor, doCommandBy: #selector(NSResponder.insertTab(_:))), true)
     XCTAssertTrue(searchWindow.firstResponder === clear)

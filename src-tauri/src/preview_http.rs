@@ -32,10 +32,73 @@ impl HostCooldown {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum PreviewHttpError {
     RateLimited(Option<Instant>),
+    Storage,
+    HttpStatus { status: StatusCode, code: String },
     Failed(String),
+}
+
+impl PreviewHttpError {
+    /// A path-level access error is not proof that the origin's favicon is blocked.
+    pub(crate) fn is_path_access_error(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus {
+                status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn should_abort_icon_fallback(&self) -> bool {
+        match self {
+            Self::RateLimited(_) => true,
+            Self::Storage => false,
+            Self::HttpStatus { status, .. } => matches!(
+                *status,
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ),
+            Self::Failed(code) => matches!(
+                code.as_str(),
+                "link_preview_timeout"
+                    | "link_preview_network"
+                    | "link_preview_proxy_unavailable"
+                    | "link_preview_blocked"
+                    | "link_preview_redirect_limit"
+            ),
+        }
+    }
+}
+
+/// One budget for a complete lookup, including redirects and asset probes.
+pub(crate) struct PreviewRequestBudget<'a> {
+    deadline: Instant,
+    is_current: &'a dyn Fn() -> bool,
+}
+
+impl<'a> PreviewRequestBudget<'a> {
+    pub(crate) fn new(deadline: Instant, is_current: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            deadline,
+            is_current,
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> Result<Duration, PreviewHttpError> {
+        if !(self.is_current)() {
+            return Err("link_preview_cancelled".into());
+        }
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| "link_preview_timeout".into())
+    }
 }
 
 impl From<String> for PreviewHttpError {
@@ -54,6 +117,8 @@ impl From<PreviewHttpError> for String {
     fn from(error: PreviewHttpError) -> Self {
         match error {
             PreviewHttpError::RateLimited(_) => RATE_LIMITED.into(),
+            PreviewHttpError::Storage => "link_preview_storage".into(),
+            PreviewHttpError::HttpStatus { code, .. } => code,
             PreviewHttpError::Failed(error) => error,
         }
     }
@@ -159,6 +224,16 @@ pub(crate) fn preview_http_client(
 }
 
 impl PreviewHttpClient {
+    #[cfg(test)]
+    pub(crate) fn new_with_proxy_matcher_for_test(
+        user_agent: &str,
+        max_redirects: usize,
+        cookie_store: bool,
+        proxies: Matcher,
+    ) -> Result<Self, String> {
+        Self::new(user_agent, max_redirects, cookie_store, proxies)
+    }
+
     fn new(
         user_agent: &str,
         max_redirects: usize,
@@ -224,10 +299,24 @@ impl PreviewHttpClient {
             .map_err(Clone::clone)
     }
 
+    #[cfg(test)]
     pub(crate) fn get(
+        &self,
+        url: Url,
+        headers: &[(HeaderName, &str)],
+    ) -> Result<Response, PreviewHttpError> {
+        self.get_with_budget(
+            url,
+            headers,
+            &PreviewRequestBudget::new(Instant::now() + REQUEST_TIMEOUT, &|| true),
+        )
+    }
+
+    pub(crate) fn get_with_budget(
         &self,
         mut url: Url,
         headers: &[(HeaderName, &str)],
+        budget: &PreviewRequestBudget<'_>,
     ) -> Result<Response, PreviewHttpError> {
         let mut headers: HeaderMap = headers
             .iter()
@@ -236,6 +325,7 @@ impl PreviewHttpClient {
             .map_err(|_| "link_preview_network".to_string())?;
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         for previous_urls in 1..=self.max_redirects.max(1) {
+            budget.remaining()?;
             if !is_previewable_domain_link(url.as_str()) {
                 return Err("link_preview_blocked".into());
             }
@@ -246,15 +336,18 @@ impl PreviewHttpClient {
             let proxy = self.proxy_for(&url);
             let via_proxy = proxy.is_some();
             let client = self.client_for(proxy)?;
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| "link_preview_timeout".to_string())?;
+            let remaining = budget
+                .remaining()?
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if remaining.is_zero() {
+                return Err("link_preview_timeout".into());
+            }
             let response = client
                 .get(url.clone())
                 .headers(headers.clone())
                 .timeout(remaining)
                 .send()
-                .map_err(|error| request_error(&url, "request", via_proxy, error))?;
+                .map_err(|error| request_error_detail(&url, "request", via_proxy, error))?;
             if response.status() == StatusCode::TOO_MANY_REQUESTS {
                 let delay =
                     rate_limit_delay(response.headers().get(RETRY_AFTER), chrono::Utc::now());
@@ -268,7 +361,7 @@ impl PreviewHttpClient {
             }
             let response = response
                 .error_for_status()
-                .map_err(|error| request_error(&url, "request", via_proxy, error))?;
+                .map_err(|error| request_error_detail(&url, "request", via_proxy, error))?;
             if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
             }
@@ -316,7 +409,12 @@ fn next_destination(url: &Url, location: &str) -> Result<Url, String> {
         .ok_or_else(|| "link_preview_blocked".to_string())
 }
 
-fn request_error(url: &Url, stage: &str, via_proxy: bool, error: reqwest::Error) -> String {
+fn request_error_detail(
+    url: &Url,
+    stage: &str,
+    via_proxy: bool,
+    error: reqwest::Error,
+) -> PreviewHttpError {
     let code = if error.is_timeout() {
         "link_preview_timeout"
     } else if error.status().is_some() {
@@ -345,7 +443,17 @@ fn request_error(url: &Url, stage: &str, via_proxy: bool, error: reqwest::Error)
         status,
         details.join(" -> ")
     );
-    code.to_string()
+    match status {
+        Some(status) => PreviewHttpError::HttpStatus {
+            status,
+            code: code.to_string(),
+        },
+        None => PreviewHttpError::Failed(code.to_string()),
+    }
+}
+
+fn request_error(url: &Url, stage: &str, via_proxy: bool, error: reqwest::Error) -> String {
+    String::from(request_error_detail(url, stage, via_proxy, error))
 }
 
 fn diagnostic_detail(detail: &str) -> String {
@@ -615,5 +723,74 @@ mod tests {
                 .unwrap();
         assert!(document_client.cookie_jar.is_none());
         assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(8));
+    }
+
+    #[test]
+    fn expired_or_cancelled_preview_budget_returns_before_transport() {
+        let client = client(Matcher::builder().build());
+        let url = Url::parse("https://budget-fixture.example/").unwrap();
+        let expired = PreviewRequestBudget::new(Instant::now(), &|| true);
+        assert_eq!(
+            String::from(
+                client
+                    .get_with_budget(url.clone(), &[], &expired)
+                    .unwrap_err()
+            ),
+            "link_preview_timeout"
+        );
+        let cancelled = PreviewRequestBudget::new(Instant::now() + REQUEST_TIMEOUT, &|| false);
+        assert_eq!(
+            String::from(client.get_with_budget(url, &[], &cancelled).unwrap_err()),
+            "link_preview_cancelled"
+        );
+    }
+
+    #[test]
+    fn icon_fallback_abort_policy_handles_blocks_transport_errors_and_not_found() {
+        assert!(PreviewHttpError::RateLimited(None).should_abort_icon_fallback());
+        for status in [
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(
+                PreviewHttpError::HttpStatus {
+                    status,
+                    code: "link_preview_http_status".into(),
+                }
+                .should_abort_icon_fallback(),
+                "status {status} 应终止同域 icon fallback 探测"
+            );
+        }
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(
+                !PreviewHttpError::HttpStatus {
+                    status,
+                    code: "link_preview_http_status".into(),
+                }
+                .should_abort_icon_fallback(),
+                "status {status} 允许继续探测精简的站点 icon"
+            );
+        }
+        for code in [
+            "link_preview_timeout",
+            "link_preview_network",
+            "link_preview_proxy_unavailable",
+            "link_preview_blocked",
+            "link_preview_redirect_limit",
+        ] {
+            assert!(PreviewHttpError::Failed(code.into()).should_abort_icon_fallback());
+        }
+        assert!(
+            !PreviewHttpError::Failed("link_preview_cancelled".into()).should_abort_icon_fallback()
+        );
     }
 }

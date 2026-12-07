@@ -59,6 +59,10 @@ describe("WinUI main panel presentation", () => {
         expect(visibility.includes("crate::background_resources::set_visible(app, visible)")).toBe(true);
         const card = host.slice(host.indexOf("async fn query_card("), host.indexOf("fn native_color("));
         expect(card.includes("resources.submit_refs(")).toBe(true);
-        expect(card.includes("resources.epoch()")).toBe(true);
+        expect(card.includes("resources.submit_scoped_link_refs(")).toBe(true);
+        const dispatch = host.slice(host.indexOf('unsafe extern "C" fn panel_request'), host.indexOf("fn history_summary("));
+        expect(dispatch).toContain("resources.epoch()");
+        expect(dispatch.indexOf("resources.epoch()")).toBeLessThan(dispatch.indexOf("spawn(async move"));
+        expect(dispatch).toContain("Some(*view_id) == request.link_view_id");
     });
 });

@@ -1,6 +1,10 @@
 use super::*;
 use rusqlite::params;
 
+fn request_budget() -> PreviewRequestBudget<'static> {
+    PreviewRequestBudget::new(Instant::now() + LINK_PREVIEW_TOTAL_BUDGET, &|| true)
+}
+
 fn test_store() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().to_string_lossy().into_owned());
@@ -32,6 +36,7 @@ fn inline_png_icon_is_cached_without_a_network_request() {
             &client,
             &reqwest::Url::parse("https://example.com/login").unwrap(),
             &uri,
+            &request_budget(),
         )
         .unwrap();
         let bytes = fs::read(&path).unwrap_or_default();
@@ -60,7 +65,7 @@ fn inline_icon_rejects_html_svg_invalid_and_mislabeled_payloads() {
         ),
         format!("data:image/png;base64,{}", "A".repeat(8 * 1024 * 1024)),
     ] {
-        assert!(fetch_preview_image(&client, &base, &uri)
+        assert!(fetch_preview_image(&client, &base, &uri, &request_budget())
             .unwrap()
             .is_empty());
     }
@@ -70,14 +75,16 @@ fn inline_icon_rejects_html_svg_invalid_and_mislabeled_payloads() {
 fn preview_image_response_stops_reading_at_the_existing_size_limit() {
     let max_bytes = 5 * 1024 * 1024;
     let mut body = std::io::Cursor::new(vec![1; max_bytes + 4096]);
-    assert!(read_preview_image_bytes(&mut body).is_none());
+    assert!(read_preview_image_bytes(&mut body).unwrap().is_none());
     assert_eq!(body.position() as usize, max_bytes + 1);
     assert_eq!(
-        read_preview_image_bytes(&[1, 2, 3][..]).as_deref(),
+        read_preview_image_bytes(&[1, 2, 3][..]).unwrap().as_deref(),
         Some(&[1, 2, 3][..])
     );
-    assert!(read_preview_image_bytes(&[][..]).is_none());
-    assert!(read_preview_image_bytes(&vec![1; max_bytes][..]).is_some());
+    assert!(read_preview_image_bytes(&[][..]).unwrap().is_none());
+    assert!(read_preview_image_bytes(&vec![1; max_bytes][..])
+        .unwrap()
+        .is_some());
 }
 
 #[test]
@@ -585,8 +592,13 @@ fn an_empty_title_with_an_inline_icon_is_persisted_as_a_success() {
             Ok(LinkPreviewUpdate {
                 url: url.into(),
                 title: title_from_html(&document),
-                image_path: fetch_preview_image(&client, &reqwest::Url::parse(url).unwrap(), &icon)
-                    .unwrap(),
+                image_path: fetch_preview_image(
+                    &client,
+                    &reqwest::Url::parse(url).unwrap(),
+                    &icon,
+                    &request_budget(),
+                )
+                .unwrap(),
                 image_kind: "icon".into(),
             })
         })
@@ -653,13 +665,14 @@ fn stale_loaded_identity_does_not_fetch_and_a_late_result_does_not_overwrite_new
 
 #[test]
 fn cancelled_link_fetch_and_icon_fallback_do_not_start_network_requests() {
-    assert!(fetch_link_preview("https://example.com/", &|| false).is_err());
+    assert!(fetch_link_preview("https://example.com/", &|| false, None).is_err());
     let client = preview_http_client("cancelled-icon-test", 1, false).unwrap();
     let preview = fallback_link_preview(
         &client,
         &reqwest::Url::parse("https://example.com/").unwrap(),
         "",
-        &|| false,
+        false,
+        &PreviewRequestBudget::new(Instant::now() + LINK_PREVIEW_TOTAL_BUDGET, &|| false),
     )
     .unwrap();
     assert!(preview.image_path.is_empty());
@@ -919,4 +932,210 @@ fn link_progress_notifies_a_loaded_snapshot_that_was_updated_before_queueing() {
         )
     };
     assert_eq!(observed, (0, 0, 0, 1, 1));
+}
+
+#[test]
+fn a_leftover_temporary_file_cannot_block_content_addressed_writes() {
+    let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+    let _dir = test_store();
+    fs::create_dir_all(data_dir()).unwrap();
+    let bytes = b"complete asset";
+    let hash = calculate_xxhash64(bytes);
+    fs::write(data_dir().join(format!("{hash}.tmp.0")), b"partial asset").unwrap();
+    let workers = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| save_to_disk(bytes, &hash).unwrap()))
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(workers.windows(2).all(|paths| paths[0] == paths[1]));
+    assert_eq!(fs::read(data_dir().join(&hash)).unwrap(), bytes);
+    assert_eq!(fs::read_dir(data_dir()).unwrap().count(), 2);
+    fs::create_dir(data_dir().join("not-a-file")).unwrap();
+    assert!(save_to_disk(bytes, "not-a-file").is_err());
+    assert_eq!(fs::read_dir(data_dir()).unwrap().count(), 3);
+    finish_store();
+}
+
+#[test]
+fn failed_link_transport_does_not_probe_fallback_icon_candidates() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 启动本地代理监听端口，记录收到的 CONNECT 次数并立即返回 502 模拟连接失败。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let attempts_server = Arc::clone(&attempts);
+    let stop_server = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !stop_server.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    attempts_server.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = PreviewHttpClient::new_with_proxy_matcher_for_test(
+        "vPaste-preview-test",
+        2,
+        false,
+        hyper_util::client::proxy::matcher::Matcher::builder()
+            .https(format!("http://{addr}"))
+            .build(),
+    )
+    .unwrap();
+    let preview = fetch_link_preview_with_client(
+        &client,
+        "https://sub.unreachable-preview.example/article",
+        &request_budget(),
+    )
+    .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    assert_eq!(preview.image_kind, "request-failed");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "连接/代理/拦截失败时不应再额外撞击 fallback_icon_candidates"
+    );
+}
+
+#[test]
+fn concurrent_link_refresh_does_not_block_fast_links_on_slow_domain_and_dedups_urls() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+    };
+
+    let observed = {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let _dir = test_store();
+        let mut records = Vec::new();
+        for (idx, url) in [
+            (1i64, "https://slow.example/blocked"),
+            (2i64, "https://fast.example/one"),
+            (3i64, "https://fast.example/two"),
+            (4i64, "https://fast.example/one"),
+        ] {
+            let hash = format!("concurrent-{idx}");
+            db().execute(
+                "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,title_color,icon) values(?1,?2,?3,?3,'Link',1,'','','')",
+                params![hash, 100 + idx, url],
+            )
+            .unwrap();
+            let row = db()
+                .query_row(
+                    "select id, hash, cast(time as integer), content from clipboard where hash = ?1",
+                    [&hash],
+                    read_link_preview_record,
+                )
+                .unwrap();
+            records.push(row);
+        }
+
+        let fast_committed = Arc::new((Mutex::new(false), Condvar::new()));
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let fast_one_calls = Arc::new(AtomicUsize::new(0));
+        let updated_order = Mutex::new(Vec::<String>::new());
+
+        let updates = refresh_link_records_concurrent(
+            records,
+            true,
+            &|| true,
+            |url| {
+                fetch_calls.fetch_add(1, Ordering::SeqCst);
+                if url == "https://slow.example/blocked" {
+                    // 仅当主线程已把快链接真实落库并回调 on_updated 后才放行慢链接，
+                    // 彻底证明并发执行流式返回且不阻塞快链接 UI 刷新。
+                    let (lock, cvar) = &*fast_committed;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        let (next, timeout) =
+                            cvar.wait_timeout(ready, Duration::from_secs(3)).unwrap();
+                        ready = next;
+                        assert!(
+                            !timeout.timed_out(),
+                            "慢链接阻塞了同批次快链接的并发抓取与通知"
+                        );
+                    }
+                    return Err(PreviewHttpError::Failed("link_preview_timeout".into()));
+                }
+                if url == "https://fast.example/one" {
+                    fast_one_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(LinkPreviewUpdate {
+                    url: url.to_string(),
+                    title: format!("Title for {url}"),
+                    image_path: String::new(),
+                    image_kind: "default-icon".into(),
+                })
+            },
+            |_| Vec::new(),
+            |url| {
+                let mut order = updated_order.lock().unwrap();
+                order.push(url.to_string());
+                if order.len() >= 3 {
+                    let (lock, cvar) = &*fast_committed;
+                    let mut ready = lock.lock().unwrap();
+                    *ready = true;
+                    cvar.notify_all();
+                }
+            },
+            |_, _| {},
+        )
+        .unwrap();
+
+        let order = updated_order.into_inner().unwrap();
+        let res = (
+            fetch_calls.load(Ordering::SeqCst),
+            fast_one_calls.load(Ordering::SeqCst),
+            updates.len(),
+            order,
+        );
+        finish_store();
+        res
+    };
+
+    assert_eq!(observed.0, 3, "同批同 URL 只能发一次抓取请求");
+    assert_eq!(observed.1, 1, "重复 URL fast.example/one 仅抓一次");
+    assert_eq!(
+        observed.2, 4,
+        "4 条记录（含同 URL 第 4 条）都应获得落库更新"
+    );
+    assert_eq!(
+        observed.3.last().map(String::as_str),
+        Some("https://slow.example/blocked"),
+        "快链接必须先于慢链接完成并立刻回调通知 UI"
+    );
+}
+
+#[test]
+fn bounded_icon_fallback_preserves_one_same_origin_probe_for_protected_paths() {
+    let url = reqwest::Url::parse("https://www.example.com:8443/private").unwrap();
+    let restricted = fallback_icon_candidates(&url, true);
+    assert_eq!(restricted, ["/favicon.ico"]);
+    assert_eq!(url.join(&restricted[0]).unwrap().origin(), url.origin());
+    let ordinary = fallback_icon_candidates(&url, false);
+    assert_eq!(ordinary.len(), LINK_FALLBACK_ICON_PATHS.len());
+    assert!(ordinary.iter().any(|path| path == "/favicon.svg"));
 }

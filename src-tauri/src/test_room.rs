@@ -713,7 +713,7 @@ fn insert_sample_item(group_id: &str, item: &SampleItem, time: u64) -> Result<St
         }
         "Image" => {
             let bytes = image_bytes(&value)?;
-            let path = clipboard::save_to_disk(&bytes, &hash);
+            let path = clipboard::save_to_disk(&bytes, &hash)?;
             if crate::history_store::read_file(&path).ok().as_deref() != Some(bytes.as_slice()) {
                 crate::history_store::write_file(&path, &bytes)
                     .map_err(|err| format!("更新图片样板失败：{err}"))?;
@@ -727,7 +727,7 @@ fn insert_sample_item(group_id: &str, item: &SampleItem, time: u64) -> Result<St
             insert_file_paths(&hash, &paths, &item.name, &item.app_source, time)?;
         }
         "TextFile" => {
-            let path = clipboard::save_to_disk(value.as_bytes(), &hash);
+            let path = clipboard::save_to_disk(value.as_bytes(), &hash)?;
             let history_item = basic_item(
                 hash.clone(),
                 path,
@@ -1384,7 +1384,7 @@ fn animated_gif_bytes() -> Result<Vec<u8>, String> {
 fn run_gif_history_case(case_id: &str) -> Result<String, String> {
     let (created_at_ms, hash) = case_history_identity(case_id);
     let gif = animated_gif_bytes()?;
-    let path = clipboard::save_to_disk(&gif, &hash);
+    let path = clipboard::save_to_disk(&gif, &hash)?;
     let item = basic_item(hash.clone(), path, ItemType::Image, "QQ", created_at_ms);
     clipboard::insert_with_source_and_app(&item, "GIF 动画样片", "GIF 动画样片", "QQ", "");
     register_case_history(created_at_ms, &hash)?;
@@ -2311,7 +2311,8 @@ mod tests {
         let path = clipboard::save_to_disk(
             include_bytes!("../icons/source/vpaste-app-icon-1024.png"),
             &hash,
-        );
+        )
+        .unwrap();
         let legacy = crate::history_store::read_file(&path).unwrap();
         assert_eq!(image::load_from_memory(&legacy).unwrap().width(), 1024);
 

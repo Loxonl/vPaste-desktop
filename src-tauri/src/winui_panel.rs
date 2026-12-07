@@ -542,6 +542,10 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         send_response(0, "captureRejected", Ok(json!({})));
     });
     app.listen_any("clipboard-behavior-config-changed", move |_| {
+        if let Some(app) = APP.get() {
+            app.state::<crate::background_resources::BackgroundResources>()
+                .update_link_preview_preference(crate::config::get().link_auto_preview);
+        }
         app_actions::reset_preview();
         if let Err(error) = apply_behavior() {
             log::error!("Failed to update WinUI input preferences: {error}");
@@ -833,6 +837,11 @@ static PENDING_CAPTURE_SYNC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static LATEST_QUERY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// The callback is on the WinUI thread; cache the resolved query so card
+// requests do not read custom-filter storage or resend large search strings.
+static NATIVE_LINK_QUERY: std::sync::Mutex<Option<(u64, crate::history_views::HistoryQuery)>> =
+    std::sync::Mutex::new(None);
+
 fn next_query_generation() -> u64 {
     LATEST_QUERY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
@@ -1005,22 +1014,34 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         "queryMore" => current_query_generation(),
         _ => 0,
     };
-    if op == "query" || op == "syncLinkPreviews" {
-        let link_generation = if op == "query" {
-            query_generation
+    // Capture the native view before spawning work. Same-query refreshes keep
+    // the resource revision; a different query or reopen retires old lookups.
+    let (resource_epoch, link_scope) =
+        if matches!(op.as_str(), "query" | "card" | "syncLinkPreviews") {
+            let resources = app.state::<crate::background_resources::BackgroundResources>();
+            let epoch = resources.epoch();
+            let mut active = NATIVE_LINK_QUERY
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if op == "query" {
+                *active = sync_link_preview_view(
+                    &resources,
+                    epoch,
+                    query_generation,
+                    &request.query,
+                    &request.filter,
+                    &request.tag_name,
+                )
+                .map(|query| (id, query));
+            }
+            let scope = active
+                .as_ref()
+                .filter(|(view_id, _)| Some(*view_id) == request.link_view_id)
+                .and_then(|(_, query)| resources.history_link_scope(query.clone()));
+            (epoch, scope)
         } else {
-            current_query_generation()
+            (0, None)
         };
-        let resources = app.state::<crate::background_resources::BackgroundResources>();
-        sync_link_preview_view(
-            &resources,
-            resources.epoch(),
-            link_generation,
-            &request.query,
-            &request.filter,
-            &request.tag_name,
-        );
-    }
     if op == "panelBlur" {
         focus::lost(app);
         return;
@@ -1229,12 +1250,17 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                     request.hash,
                     request.argument == "refresh",
                     request.card_scale,
+                    resource_epoch,
+                    link_scope,
                 )
                 .await
             }
-            "syncLinkPreviews" => {
-                sync_link_previews(app.clone(), request.hashes, request.card_scale).await
-            }
+            "syncLinkPreviews" => match link_scope {
+                Some(scope) => {
+                    sync_link_previews(app.clone(), request.hashes, request.card_scale, scope).await
+                }
+                None => Err("Link preview view expired".into()),
+            },
             "dragPrepare" => drag::prepare(request.hash).await,
             _ => Err("Unknown WinUI panel request".to_string()),
         };
@@ -1317,12 +1343,11 @@ fn sync_link_preview_view(
     query: &str,
     filter: &str,
     tag_name: &str,
-) {
-    if let Ok(history_query) =
-        resolve_history_query(query.to_string(), filter, tag_name.to_string())
-    {
-        resources.select_history_link_view(epoch, generation, history_query);
-    }
+) -> Option<crate::history_views::HistoryQuery> {
+    let history_query =
+        resolve_history_query(query.to_string(), filter, tag_name.to_string()).ok()?;
+    resources.select_history_link_view(epoch, generation, history_query.clone());
+    Some(history_query)
 }
 
 async fn query_history(
@@ -1652,6 +1677,7 @@ async fn sync_link_previews(
     app: AppHandle,
     hashes: Vec<String>,
     scale: f64,
+    scope: crate::background_resources::HistoryLinkScope,
 ) -> Result<serde_json::Value, String> {
     if hashes.is_empty() {
         return Ok(json!({ "items": [] }));
@@ -1660,26 +1686,19 @@ async fn sync_link_previews(
         .state::<crate::background_resources::BackgroundResources>()
         .inner()
         .clone();
-    let resource_epoch = resources.epoch();
-    let app_for_submit = app.clone();
     let entries = tauri::async_runtime::spawn_blocking(move || {
         let items = collect_sync_link_preview_records(&hashes);
-        if items.is_empty() {
-            return Vec::new();
+        let refs: Vec<_> = items.iter().collect();
+        if !resources.submit_scoped_link_refs(app, &refs, scope) {
+            return Err("Link preview view expired".to_string());
         }
-        let refs: Vec<&crate::clipboard::item::Item> = items.iter().collect();
-        resources.submit_refs(app_for_submit, &refs, resource_epoch, false);
-        let link_auto_preview = crate::config::get().link_auto_preview;
-        items
+        Ok(items
             .into_iter()
-            .map(|item| {
-                let fields = parse_link_card_fields(&item.content, link_auto_preview);
-                (item.hash, fields)
-            })
-            .collect::<Vec<_>>()
+            .map(|item| (item.hash, parse_link_card_fields(&item.content, true)))
+            .collect::<Vec<_>>())
     })
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())??;
 
     let width =
         crate::media_resources::card_width_for_scale_factor(if scale.is_finite() && scale > 0.0 {
@@ -1720,20 +1739,24 @@ async fn query_card(
     hash: String,
     refresh: bool,
     scale: f64,
+    resource_epoch: u64,
+    link_scope: Option<crate::background_resources::HistoryLinkScope>,
 ) -> Result<serde_json::Value, String> {
     let resources = app
         .state::<crate::background_resources::BackgroundResources>()
         .inner()
         .clone();
-    let resource_epoch = resources.epoch();
     let summary_hash = hash.clone();
     let (mut card, media_path, original_image) = tauri::async_runtime::spawn_blocking(move || {
         let payload = crate::clipboard::history_card_payload(&summary_hash, false)?;
         let is_rich_text = presentation::is_rich_format(&payload);
         let item = payload.item;
-        // Match the shipping reader: schedule only requested/visible cards,
-        // reuse its link preference, cache, cancellation and visibility epoch.
-        resources.submit_refs(app, &[&item], resource_epoch, false);
+        let link_scheduled = if item.item_type == crate::clipboard::item::ItemType::Link {
+            link_scope.is_some_and(|scope| resources.submit_scoped_link_refs(app, &[&item], scope))
+        } else {
+            resources.submit_refs(app, &[&item], resource_epoch, false);
+            false
+        };
         let actions = actions::metadata(&item);
         let tags = item.tags.clone();
         let title_color = item.title_color.clone();
@@ -1823,6 +1846,7 @@ async fn query_card(
             json!({
                 "hash": summary_hash,
                 "itemType": item.item_type.to_string(),
+                "linkScheduled": link_scheduled,
                 "displayText": display_text,
                 "visualType": presentation::visual_type(&item.item_type.to_string(), &item.content),
                 "displayTitle": display_title,
@@ -2578,7 +2602,7 @@ mod tests {
         let epoch = resources.epoch();
 
         // 首次查询链接视图并入队两条待抓取链接。
-        super::sync_link_preview_view(&resources, epoch, 1, "", "Link", "");
+        super::sync_link_preview_view(&resources, epoch, 1, "", "Link", "").unwrap();
         let make_link = |id: usize| crate::clipboard::item::Item {
             id,
             hash: format!("winui-link-{id}"),
@@ -2601,11 +2625,11 @@ mod tests {
 
         // 模拟首条链接预览完成触发 clipboard-resources-updated -> refresh() -> 同条件 query：
         // 队列中剩余的链接预览任务不得被清空。
-        super::sync_link_preview_view(&resources, epoch, 2, "", "Link", "");
+        super::sync_link_preview_view(&resources, epoch, 2, "", "Link", "").unwrap();
         assert_eq!(resources.test_pending_link_count(), 2);
 
         // 切换搜索词或筛选视图后，旧视图的待抓取链接队列应被立即清空。
-        super::sync_link_preview_view(&resources, epoch, 3, "rust", "Link", "");
+        super::sync_link_preview_view(&resources, epoch, 3, "rust", "Link", "").unwrap();
         assert_eq!(resources.test_pending_link_count(), 0);
     }
 
@@ -2691,7 +2715,7 @@ mod tests {
 
         // 隐藏态即便被调用 enqueue/同步，也不会放行进入后台抓取队列。
         let hidden_epoch = resources.epoch();
-        super::sync_link_preview_view(&resources, hidden_epoch, 1, "", "", "");
+        super::sync_link_preview_view(&resources, hidden_epoch, 1, "", "", "").unwrap();
         resources.test_enqueue_links(&[make_link(1)]);
         assert_eq!(resources.test_pending_link_count(), 0);
 
@@ -2699,11 +2723,11 @@ mod tests {
         // 也绝不会让新入队的待抓链接被空刷清掉。
         resources.set_visible(true);
         let visible_epoch = resources.epoch();
-        super::sync_link_preview_view(&resources, visible_epoch, 1, "", "", "");
+        super::sync_link_preview_view(&resources, visible_epoch, 1, "", "", "").unwrap();
         resources.test_enqueue_links(&[make_link(1), make_link(2)]);
         assert_eq!(resources.test_pending_link_count(), 2);
 
-        super::sync_link_preview_view(&resources, visible_epoch, 2, "", "", "");
+        super::sync_link_preview_view(&resources, visible_epoch, 2, "", "", "").unwrap();
         assert_eq!(
             resources.test_pending_link_count(),
             2,

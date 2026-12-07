@@ -19,7 +19,7 @@ use crate::clipboard::db::db;
 use crate::clipboard::item::{convert_type, Item, ItemTag, ItemType, Page};
 use crate::preview_behavior::PreviewMode;
 pub(crate) use crate::preview_http::{is_previewable_domain_link, preview_http_client};
-use crate::preview_http::{PreviewHttpClient, PreviewHttpError};
+use crate::preview_http::{PreviewHttpClient, PreviewHttpError, PreviewRequestBudget};
 use crate::{app_runtime_dir, history_storage_dir, history_store, search::engine};
 
 pub(crate) mod native_removal;
@@ -119,6 +119,7 @@ const LINK_PREVIEW_CACHE_RETENTION_SECS: u64 = 96 * 60 * 60;
 const LINK_PREVIEW_HISTORY_WINDOW_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
 const LINK_PREVIEW_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const LINK_PREVIEW_CONCURRENCY: usize = 4;
+const LINK_PREVIEW_TOTAL_BUDGET: Duration = Duration::from_secs(16);
 const LINK_FALLBACK_ICON_PATHS: [&str; 5] = [
     "/favicon.ico",
     "/favicon.png",
@@ -3324,7 +3325,7 @@ fn insert_rich_text_from_app_impl(
     let preview_content: String = plain_text.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
     let (content, item_type) = if plain_text.len() > LARGE_TEXT_THRESHOLD_BYTES {
         (
-            save_to_disk(plain_text.as_bytes(), &hash),
+            save_captured_data(plain_text.as_bytes(), &hash)?,
             ItemType::TextFile,
         )
     } else if let Some(url) = link_url {
@@ -3382,10 +3383,10 @@ pub(crate) fn insert_test_room_rich_text(
     );
     let preview_content = plain_text.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
     let (content, item_type) = if plain_text.len() > LARGE_TEXT_THRESHOLD_BYTES {
-        (
-            save_to_disk(plain_text.as_bytes(), &hash),
-            ItemType::TextFile,
-        )
+        let Some(path) = save_captured_data(plain_text.as_bytes(), &hash) else {
+            return;
+        };
+        (path, ItemType::TextFile)
     } else {
         (plain_text.clone(), ItemType::Text)
     };
@@ -3431,7 +3432,10 @@ fn insert_text_from_app_impl(
     let hash = calculate_xxhash64(content.as_bytes());
     let preview_content = content.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
     let (stored_content, item_type) = if content.len() > LARGE_TEXT_THRESHOLD_BYTES {
-        (save_to_disk(content.as_bytes(), &hash), ItemType::TextFile)
+        (
+            save_captured_data(content.as_bytes(), &hash)?,
+            ItemType::TextFile,
+        )
     } else {
         (content.clone(), convert_type(&content))
     };
@@ -3523,7 +3527,7 @@ fn insert_image_with_text_and_app_impl(
         return None;
     }
     let hash = calculate_xxhash64(content);
-    let path = save_to_disk(content, &hash);
+    let path = save_captured_data(content, &hash)?;
     if let Err(err) = crate::media_resources::prepare_captured_card(&path, Some(content)) {
         error!("Failed to prepare captured image thumbnail: {err}");
     }
@@ -3768,21 +3772,22 @@ fn decode_inline_preview_image(value: &str) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
-fn read_preview_image_bytes(body: impl std::io::Read) -> Option<Vec<u8>> {
+fn read_preview_image_bytes(body: impl std::io::Read) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
 
     let mut bytes = Vec::new();
     body.take(LINK_PREVIEW_IMAGE_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (!bytes.is_empty() && bytes.len() as u64 <= LINK_PREVIEW_IMAGE_MAX_BYTES).then_some(bytes)
+        .read_to_end(&mut bytes)?;
+    Ok((!bytes.is_empty() && bytes.len() as u64 <= LINK_PREVIEW_IMAGE_MAX_BYTES).then_some(bytes))
 }
 
 fn fetch_preview_image_result(
     client: &PreviewHttpClient,
     base_url: &reqwest::Url,
     image_url: &str,
+    budget: &PreviewRequestBudget<'_>,
 ) -> Result<String, PreviewHttpError> {
+    budget.remaining()?;
     if image_url.trim().is_empty() {
         return Ok(String::new());
     }
@@ -3792,7 +3797,7 @@ fn fetch_preview_image_result(
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
     {
         return Ok(match decode_inline_preview_image(image_url) {
-            Ok(bytes) => save_to_disk(&bytes, &calculate_xxhash64(&bytes)),
+            Ok(bytes) => save_preview_image(&bytes)?,
             Err(kind) => {
                 info!(
                     "link preview image rejected: host={} stage=inline-icon kind={kind}",
@@ -3808,7 +3813,7 @@ fn fetch_preview_image_result(
     if !is_previewable_domain_link(resolved_image_url.as_str()) {
         return Ok(String::new());
     }
-    let image_response = client.get(
+    let image_response = client.get_with_budget(
         resolved_image_url,
         &[
             (
@@ -3817,6 +3822,7 @@ fn fetch_preview_image_result(
             ),
             (reqwest::header::REFERER, base_url.as_str()),
         ],
+        budget,
     )?;
     if !image_response.status().is_success()
         || image_response
@@ -3838,7 +3844,19 @@ fn fetch_preview_image_result(
                 || value.contains("octet-stream")
         })
         .unwrap_or(true);
-    let Some(bytes) = read_preview_image_bytes(image_response) else {
+    let bytes = read_preview_image_bytes(image_response).map_err(|error| {
+        let timeout = error.kind() == std::io::ErrorKind::TimedOut
+            || error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_timeout);
+        if timeout {
+            PreviewHttpError::Failed("link_preview_timeout".into())
+        } else {
+            PreviewHttpError::Failed("link_preview_network".into())
+        }
+    })?;
+    let Some(bytes) = bytes else {
         return Ok(String::new());
     };
     let inferred_image = infer::get(&bytes)
@@ -3865,72 +3883,52 @@ fn fetch_preview_image_result(
     if !content_type_image && !inferred_image && !extension_image && !svg_text && !webp_bytes {
         return Ok(String::new());
     }
-    let img_hash = calculate_xxhash64(&bytes);
-    Ok(save_to_disk(&bytes, &img_hash))
+    save_preview_image(&bytes)
 }
 
-/// 供主文档预览图（例如可能位于第三方 CDN 的 og:image）使用：非 429 错误仅记录跳过，不阻断后续站点图标探测。
+/// A failed cover may be on another origin. Let local icons use the remaining budget.
 fn fetch_preview_image(
     client: &PreviewHttpClient,
     base_url: &reqwest::Url,
     image_url: &str,
+    budget: &PreviewRequestBudget<'_>,
 ) -> Result<String, PreviewHttpError> {
-    match fetch_preview_image_result(client, base_url, image_url) {
+    match fetch_preview_image_result(client, base_url, image_url, budget) {
         Ok(path) => Ok(path),
-        Err(error @ PreviewHttpError::RateLimited(_)) => Err(error),
+        Err(error @ (PreviewHttpError::RateLimited(_) | PreviewHttpError::Storage)) => Err(error),
         Err(_) => Ok(String::new()),
     }
 }
 
-fn icon_candidate_shares_site(base_url: &reqwest::Url, candidate_url: &str) -> bool {
-    let Ok(resolved) = base_url.join(candidate_url.trim()) else {
-        return false;
-    };
-    let (Some(base_host), Some(candidate_host)) = (base_url.host_str(), resolved.host_str()) else {
-        return false;
-    };
-    if base_host.eq_ignore_ascii_case(candidate_host) {
-        return true;
-    }
-    matches!(
-        (
-            root_domain_from_host(&base_host.to_ascii_lowercase()),
-            root_domain_from_host(&candidate_host.to_ascii_lowercase())
-        ),
-        (Some(left), Some(right)) if left == right
-    )
-}
-
-/// 顺序探测站点图标候选，自动去重路径并在同站点遇到拦截/传输失败时立即提前中止。
 fn probe_icon_candidates(
     client: &PreviewHttpClient,
     base_url: &reqwest::Url,
     candidates: &[String],
-    is_current: &dyn Fn() -> bool,
+    budget: &PreviewRequestBudget<'_>,
 ) -> Result<String, PreviewHttpError> {
     let mut tried = HashSet::new();
     for icon_url in candidates {
-        if !is_current() {
-            break;
-        }
-        let key = base_url
-            .join(icon_url.trim())
-            .map(|resolved| resolved.to_string())
+        budget.remaining()?;
+        let resolved = base_url.join(icon_url.trim());
+        let key = resolved
+            .as_ref()
+            .map(ToString::to_string)
             .unwrap_or_else(|_| icon_url.trim().to_string());
         if !tried.insert(key) {
             continue;
         }
-        match fetch_preview_image_result(client, base_url, icon_url) {
+        match fetch_preview_image_result(client, base_url, icon_url, budget) {
             Ok(path) if !path.is_empty() => return Ok(path),
-            Ok(_) => continue,
-            Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+            Err(error @ (PreviewHttpError::RateLimited(_) | PreviewHttpError::Storage)) => {
+                return Err(error)
+            }
             Err(error)
                 if error.should_abort_icon_fallback()
-                    && icon_candidate_shares_site(base_url, icon_url) =>
+                    && resolved.is_ok_and(|url| url.origin() == base_url.origin()) =>
             {
-                return Err(error);
+                return Err(error)
             }
-            Err(_) => continue,
+            _ => {}
         }
     }
     Ok(String::new())
@@ -3964,24 +3962,26 @@ fn root_domain_from_host(host: &str) -> Option<String> {
     Some(parts[parts.len().saturating_sub(2)..].join("."))
 }
 
-fn fallback_icon_candidates(url: &reqwest::Url) -> Vec<String> {
-    let Some(host) = url.host_str() else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-    for base in [
-        format!("{}://{}", url.scheme(), host),
-        root_domain_from_host(host)
-            .map(|domain| format!("{}://{}", url.scheme(), domain))
-            .unwrap_or_default(),
-    ] {
-        if base.is_empty() || !seen.insert(base.clone()) {
-            continue;
-        }
-        for path in LINK_FALLBACK_ICON_PATHS {
-            candidates.push(format!("{}{}", base, path));
-        }
+fn fallback_icon_candidates(url: &reqwest::Url, path_access_denied: bool) -> Vec<String> {
+    if path_access_denied {
+        // One same-origin attempt can recover sites that protect article paths
+        // but expose the favicon. Do not probe alternate hosts in this case.
+        return vec!["/favicon.ico".into()];
+    }
+    let mut candidates: Vec<_> = LINK_FALLBACK_ICON_PATHS
+        .iter()
+        .map(|path| (*path).to_string())
+        .collect();
+    if let Some(domain) = url
+        .host_str()
+        .and_then(root_domain_from_host)
+        .filter(|_| url.port().is_none())
+    {
+        candidates.extend(
+            LINK_FALLBACK_ICON_PATHS
+                .iter()
+                .map(|path| format!("{}://{domain}{path}", url.scheme())),
+        );
     }
     candidates
 }
@@ -3990,13 +3990,21 @@ fn fallback_link_preview(
     client: &PreviewHttpClient,
     url: &reqwest::Url,
     title: &str,
-    is_current: &dyn Fn() -> bool,
+    path_access_denied: bool,
+    budget: &PreviewRequestBudget<'_>,
 ) -> Result<LinkPreviewUpdate, PreviewHttpError> {
     let mut image_path = String::new();
     let mut aborted = false;
-    match probe_icon_candidates(client, url, &fallback_icon_candidates(url), is_current) {
+    match probe_icon_candidates(
+        client,
+        url,
+        &fallback_icon_candidates(url, path_access_denied),
+        budget,
+    ) {
         Ok(path) => image_path = path,
-        Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+        Err(error @ (PreviewHttpError::RateLimited(_) | PreviewHttpError::Storage)) => {
+            return Err(error)
+        }
         Err(_) => aborted = true,
     }
     let image_kind = if !image_path.is_empty() {
@@ -4035,10 +4043,14 @@ impl NonEmptyOr for String {
 pub(crate) fn fetch_link_preview(
     url: &str,
     is_current: &dyn Fn() -> bool,
+    grace_deadline: Option<Instant>,
 ) -> Result<LinkPreviewUpdate, PreviewHttpError> {
-    if !is_current() {
-        return Err("link_preview_cancelled".into());
-    }
+    let deadline = Instant::now() + LINK_PREVIEW_TOTAL_BUDGET;
+    let budget = PreviewRequestBudget::new(
+        grace_deadline.map_or(deadline, |grace| deadline.min(grace)),
+        is_current,
+    );
+    budget.remaining()?;
     if !is_previewable_domain_link(url) {
         return Err("unsupported link".into());
     }
@@ -4047,17 +4059,15 @@ pub(crate) fn fetch_link_preview(
         10,
         true,
     )?;
-    fetch_link_preview_with_client(&client, url, is_current)
+    fetch_link_preview_with_client(&client, url, &budget)
 }
 
 fn fetch_link_preview_with_client(
     client: &PreviewHttpClient,
     url: &str,
-    is_current: &dyn Fn() -> bool,
+    budget: &PreviewRequestBudget<'_>,
 ) -> Result<LinkPreviewUpdate, PreviewHttpError> {
-    if !is_current() {
-        return Err("link_preview_cancelled".into());
-    }
+    budget.remaining()?;
     if !is_previewable_domain_link(url) {
         return Err("unsupported link".into());
     }
@@ -4069,13 +4079,13 @@ fn fetch_link_preview_with_client(
         image_kind: "request-failed".into(),
     };
 
-    let response = match client.get(preview_url.clone(), &[
+    let response = match client.get_with_budget(preview_url.clone(), &[
         (reqwest::header::ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
         (reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8"),
-    ])
+    ], budget)
     {
         Ok(response) => response,
-        Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+        Err(error @ (PreviewHttpError::RateLimited(_) | PreviewHttpError::Storage)) => return Err(error),
         Err(error) if error.should_abort_icon_fallback() => {
             info!(
                 "link preview fetch failed with non-retryable fallback error ({}); skipping icon probe",
@@ -4083,8 +4093,8 @@ fn fetch_link_preview_with_client(
             );
             return Ok(request_failed_preview());
         }
-        Err(_) => {
-            let mut fallback = fallback_link_preview(&client, &preview_url, "", is_current)?;
+        Err(error) => {
+            let mut fallback = fallback_link_preview(client, &preview_url, "", error.is_path_access_error(), budget)?;
             if fallback.image_path.is_empty() {
                 fallback.image_kind = "request-failed".into();
             }
@@ -4094,7 +4104,7 @@ fn fetch_link_preview_with_client(
     };
     if !response.status().is_success() {
         let status = response.status();
-        let mut fallback = fallback_link_preview(&client, &preview_url, "", is_current)?;
+        let mut fallback = fallback_link_preview(client, &preview_url, "", false, budget)?;
         if fallback.image_path.is_empty() {
             fallback.image_kind = "request-failed".into();
         }
@@ -4114,7 +4124,7 @@ fn fetch_link_preview_with_client(
         && !content_type.starts_with("text/html")
         && !content_type.starts_with("application/xhtml+xml")
     {
-        let fallback = fallback_link_preview(&client, &preview_url, "", is_current)?;
+        let fallback = fallback_link_preview(client, &preview_url, "", false, budget)?;
         info!(
             "link preview fetch returned non-html {}; using a local icon",
             content_type
@@ -4122,9 +4132,7 @@ fn fetch_link_preview_with_client(
         return Ok(fallback);
     }
     let final_url = response.url().clone();
-    if !is_current() {
-        return Err("link_preview_cancelled".into());
-    }
+    budget.remaining()?;
     let html = match client.text(response) {
         Ok(html) => html,
         Err(_) => {
@@ -4132,9 +4140,7 @@ fn fetch_link_preview_with_client(
             return Ok(request_failed_preview());
         }
     };
-    if !is_current() {
-        return Err("link_preview_cancelled".into());
-    }
+    budget.remaining()?;
     let document = scraper::Html::parse_document(&html);
     let title = title_from_html(&document);
     let image_url = meta_content(&document, "meta[property='og:image']")
@@ -4143,7 +4149,7 @@ fn fetch_link_preview_with_client(
         .or_else_non_empty(|| meta_content(&document, "meta[name='twitter:image:src']"));
 
     let mut image_kind = String::new();
-    let mut image_path = fetch_preview_image(&client, &final_url, &image_url)?;
+    let mut image_path = fetch_preview_image(client, &final_url, &image_url, budget)?;
     if !image_path.is_empty() {
         image_kind = if is_icon_url(&image_url) {
             "icon".to_string()
@@ -4153,15 +4159,18 @@ fn fetch_link_preview_with_client(
     } else {
         let icon_candidates = icon_hrefs_from_html(&document)
             .into_iter()
+            .take(LINK_FALLBACK_ICON_PATHS.len())
             .chain(
                 LINK_FALLBACK_ICON_PATHS
                     .iter()
                     .map(|path| (*path).to_string()),
             )
             .collect::<Vec<_>>();
-        match probe_icon_candidates(client, &final_url, &icon_candidates, is_current) {
+        match probe_icon_candidates(client, &final_url, &icon_candidates, budget) {
             Ok(path) => image_path = path,
-            Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+            Err(error @ (PreviewHttpError::RateLimited(_) | PreviewHttpError::Storage)) => {
+                return Err(error)
+            }
             Err(_) => {}
         }
         if !image_path.is_empty() {
@@ -4350,7 +4359,7 @@ pub(crate) fn refresh_link_previews_with_cancellation(
         records,
         false,
         &is_current,
-        |url| fetch_link_preview(url, &is_current),
+        |url| fetch_link_preview(url, &is_current, None),
         |_| Vec::new(),
         |_| {},
         |_, _| {},
@@ -4369,7 +4378,7 @@ pub(crate) fn refresh_loaded_link_previews(
         records,
         true,
         &is_current,
-        |url| fetch_link_preview(url, &is_current),
+        |url| fetch_link_preview(url, &is_current, None),
         related_rows,
         on_updated,
         on_rate_limited,
@@ -4586,6 +4595,7 @@ pub(crate) fn commit_link_preview_result(
                 None => Ok(LinkPreviewCommitOutcome::Unchanged),
             };
         }
+        Err(PreviewHttpError::Storage) => return Ok(LinkPreviewCommitOutcome::Unchanged),
         Err(_) => {
             info!("link preview refresh skipped after a fetch failure");
             LinkPreviewUpdate {
@@ -4887,50 +4897,35 @@ fn refresh_link_records_concurrent(
     Ok(updates)
 }
 
-pub fn save_to_disk(data: &[u8], hash: &String) -> String {
+fn save_preview_image(bytes: &[u8]) -> Result<String, PreviewHttpError> {
+    save_to_disk(bytes, &calculate_xxhash64(bytes)).map_err(|error| {
+        error!("Failed to store link preview image: {error}");
+        PreviewHttpError::Storage
+    })
+}
+
+fn save_captured_data(data: &[u8], hash: &str) -> Option<String> {
+    save_to_disk(data, hash)
+        .map_err(|error| error!("Failed to store captured clipboard file: {error}"))
+        .ok()
+}
+
+pub(crate) fn save_to_disk(data: &[u8], hash: &str) -> Result<String, String> {
     use std::io::Write;
-    static SAVE_TO_DISK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    let path = data_dir();
-    if !path.exists() {
-        match fs::create_dir_all(&path) {
-            Ok(_) => info!("文件夹创建成功"),
-            Err(e) => error!("创建文件夹时出错: {}", e),
-        }
-    }
-    let file_path = path.join(hash);
-
-    if !file_path.exists() {
-        // 先写独立临时文件再 rename，避免多并发抓取同一图标时相互截断或触及文件锁。
-        let seq = SAVE_TO_DISK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temp_path = path.join(format!("{hash}.tmp.{seq}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(data) {
-                    error!("写入历史文件时出错: {}", e);
-                    let _ = fs::remove_file(&temp_path);
-                } else {
-                    drop(file);
-                    if !file_path.exists() {
-                        if let Err(e) = fs::rename(&temp_path, &file_path) {
-                            if !file_path.exists() {
-                                error!("写入历史文件时出错: {}", e);
-                            }
-                            let _ = fs::remove_file(&temp_path);
-                        }
-                    } else {
-                        let _ = fs::remove_file(&temp_path);
-                    }
-                }
+    let dir = data_dir();
+    let path = dir.join(hash);
+    if !path.is_file() {
+        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| error.to_string())?;
+        temp.write_all(data).map_err(|error| error.to_string())?;
+        if let Err(error) = temp.persist_noclobber(&path) {
+            if error.error.kind() != std::io::ErrorKind::AlreadyExists || !path.is_file() {
+                return Err(error.error.to_string());
             }
-            Err(e) => error!("写入历史文件时出错: {}", e),
         }
     }
-    native_path_string(&file_path)
+    Ok(native_path_string(&path))
 }
 
 #[cfg(test)]

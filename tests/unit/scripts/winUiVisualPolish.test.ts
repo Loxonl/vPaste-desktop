@@ -174,7 +174,8 @@ describe("WinUI complete native presentation", () => {
         // 切回开启态时必须重新请求已加载链接卡片详情以恢复缩略图，且能覆盖在途旧请求
         const applyBehavior = panel.slice(panel.indexOf("void ApplyBehavior("), panel.indexOf("void DismissFeedback("));
         contains(applyBehavior, "RequestCardDetails(g_hashes[index], true, true)");
-        contains(applyBehavior, "g_refreshLinksOnShow = true;");
+        contains(applyBehavior, "++g_visibleLinkPreviewSession;");
+        contains(panel, "if (visible) ScheduleVisibleLinkPreviewSync();");
 
         // 关闭态下迟到的 Bitmap 回调（含失败分支）和媒体错误不得污染卡片
         const completeBitmap = panel.slice(panel.indexOf("void CompleteCardBitmap("), panel.indexOf("void HighlightCard("));

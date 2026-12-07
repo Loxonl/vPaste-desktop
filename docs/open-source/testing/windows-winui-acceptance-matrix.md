@@ -36,6 +36,21 @@ physical acceptance; it does not authorize further product changes.
 An implemented row is not an unconditional desktop pass. The last column names
 the remaining acceptance boundary. No physical-desktop row was auto-approved.
 
+## 2026-12-07 WinUI link-preview scheduling follow-up
+
+| Evidence | Coverage and limits |
+| --- | --- |
+| **S** | Normal cards and batch synchronization capture the native history view before the background lookup. Link-only submission preserves the pending image warm batch. A search/filter change or hide/reopen retires the previous work; a same-query refresh keeps it. React WebView and AppKit retain their existing resource event and view checks. |
+| **U** | The due-429 regression failed before the fix. Rust also covers stale submissions, the preference toggle, cleanup exclusion, concurrent file publication, and expired HTTP budgets. The WinUI run passed 646 main tests and 15 example tests with the Windows clipboard-listener module filtered out; 1,001 frontend tests passed after excluding the release-upload fixture, which requires `jq`. |
+| **X** | Stage 2018 failed with a delayed card reply before the fix and passed afterward. It covers the reply arriving after reveal, retained rows under a changed search, an old batch reply arriving after a retry, warm reopen without a new query, and no resubmission of an already-visible cover or a non-link row. It uses a recording callback and fabricated history, not live Tauri IPC. |
+| **A** | Pending isolated actual-app verification across the native bridge and database. |
+| **M** | Pending physical desktop verification of live copy, short open/paste/hide, and reopen; macOS runtime behavior was not exercised. |
+
+A link lookup has a 16-second shared HTTP budget. A task first launched in the
+six-second hidden grace interval also inherits the grace deadline. A blocking
+request already underway cannot be interrupted on hide; a usable cover that was
+already read may still be committed if the database record has not changed.
+
 ## 2026-12-03 WinUI history interactions and tray placement
 
 | Evidence | Local result |

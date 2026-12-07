@@ -98,10 +98,11 @@ website write needs its own credential. Without it, the publish step fails and
 the website manifest stays unchanged.
 
 1. Create a fine-grained token limited to `Loxonl/vPaste-website` with
-   **Contents: read and write** and nothing else. Store it as the `release`
-   environment secret `VPASTE_WEBSITE_RELEASE_TOKEN` in this repository. It is
-   passed only to the publish step and only sent to `api.github.com`; never
-   place it in source, artifacts, or logs. Replace it before it expires.
+   **Contents: read and write** and nothing else. Store it as the repository
+   Actions secret `VPASTE_WEBSITE_RELEASE_TOKEN` under **Settings → Secrets and
+   variables → Actions → Repository secrets**. It is passed only to the publish
+   step and only sent to `api.github.com`. Never place it in source, artifacts,
+   or logs. Replace it before it expires.
 2. The token's owner must be allowed to push directly to the website's `main`
    branch (no rule that requires a pull request for that path).
 3. Confirm how `Loxonl/vPaste-website` is deployed (it previously served

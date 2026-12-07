@@ -181,6 +181,7 @@ constexpr UINT kGetLayout = WM_APP + 18;
 constexpr UINT kSetPreviewLayout = WM_APP + 19;
 constexpr UINT kSetSizePreview = WM_APP + 20;
 constexpr UINT kDockRevealReady = WM_APP + 21;
+constexpr UINT kSyncVisibleLinkPreviews = WM_APP + 22;
 
 struct PanelLayout {
     std::int32_t x, y, width, height;
@@ -221,6 +222,7 @@ struct HistoryRowVisual {
     winrt::Microsoft::UI::Xaml::Controls::Button retryDetails{nullptr};
     winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage pendingBitmap{nullptr};
     std::uint64_t cardRequestId = 0;
+    std::uint64_t linkPreviewSyncSession = 0;
     CardDetailState detailState = CardDetailState::Idle;
     double imageWidth = 0, imageHeight = 0;
     std::uint64_t recordId = 0;
@@ -351,6 +353,7 @@ bool g_searchSubmitPlain = false, g_searchSubmitQuick = false;
 vpaste::winui::PanelBehavior g_behavior;
 bool g_altHints = false;
 bool g_refreshLinksOnShow = false;
+std::uint64_t g_visibleLinkPreviewSession = 1;
 struct HistoryViewState {
     struct Restore { double offset; std::uint64_t request; bool applied = false; };
     vpaste::winui::HistoryQuery visibleQuery, requestedQuery;
@@ -1338,6 +1341,9 @@ void ApplyBehavior(std::string const &bytes) {
             g_refreshLinksOnShow = false;
         } else if (!PanelVisible()) {
             g_refreshLinksOnShow = true;
+            ++g_visibleLinkPreviewSession;
+        } else {
+            ++g_visibleLinkPreviewSession;
         }
         for (std::size_t index = 0; index < g_panel.rows.size(); ++index) {
             auto &row = g_panel.rows[index];
@@ -1465,8 +1471,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     }
     if (wcscmp(operation, L"previewDismiss") == 0 || wcscmp(operation, L"previewClose") == 0 || wcscmp(operation, L"dismiss") == 0)
         g_latestPreviewRequestId = 0;
-    if (op == L"query" || op == L"queryMore") {
-        const auto &query = g_historyView.requestedQuery;
+    if (op == L"query" || op == L"queryMore" || op == L"syncLinkPreviews") {
+        const auto &query = op == L"syncLinkPreviews" ? g_historyView.visibleQuery : g_historyView.requestedQuery;
         request.Insert(L"query", JsonValue::CreateStringValue(query.search));
         request.Insert(L"filter", JsonValue::CreateStringValue(query.category));
         request.Insert(L"tagName", JsonValue::CreateStringValue(query.tag));
@@ -1485,7 +1491,7 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     if (wcscmp(operation, L"favorite") == 0) {
         request.Insert(L"favorite", JsonValue::CreateBooleanValue(favorite));
     }
-    if (wcscmp(operation, L"card") == 0) {
+    if (wcscmp(operation, L"card") == 0 || wcscmp(operation, L"syncLinkPreviews") == 0) {
         request.Insert(L"cardScale", JsonValue::CreateNumberValue(g_dockedLayout.screenScale * g_dockedLayout.panelScale));
     }
     if (wcscmp(operation, L"assignTag") == 0 || wcscmp(operation, L"removeTag") == 0) {
@@ -1498,7 +1504,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
         request.Insert(L"tagId", JsonValue::CreateNumberValue(static_cast<double>(tagId)));
     }
     if (wcscmp(operation, L"queueAdd") == 0 ||
-        wcscmp(operation, L"queueReorder") == 0) {
+        wcscmp(operation, L"queueReorder") == 0 ||
+        wcscmp(operation, L"syncLinkPreviews") == 0) {
         JsonArray selectedHashes;
         for (const auto &selectedHash : hashes) {
             selectedHashes.Append(JsonValue::CreateStringValue(selectedHash));
@@ -1617,8 +1624,46 @@ void RequestCardDetails(const std::wstring &hash, bool refresh, bool force) {
     if (!row || (!force && row->detailState == CardDetailState::Loading)) return;
     row->cardRequestId = SendRequest(L"card", hash, false, 0, {}, {}, 0, refresh ? L"refresh" : L"");
     row->pendingBitmap = nullptr;
+    if (row->itemType == L"Link") {
+        // 仅当面板真正可见且处于稳定当前视图时才记入已同步会话；隐藏期或加载中占位的链接必须在真正显示后补同步。
+        row->linkPreviewSyncSession =
+            PanelVisible() && !g_historyLoading && !g_panel.dockRevealTimer &&
+            g_historyView.requestedQuery == g_historyView.visibleQuery
+                ? g_visibleLinkPreviewSession
+                : 0;
+    }
     SetCardDetailState(*row, row->cardRequestId ? CardDetailState::Loading : CardDetailState::Failed,
         Text(L"暂时无法读取预览，请重试", L"Could not request this preview; retry"));
+}
+
+bool LinkRowNeedsVisiblePreviewSync(std::size_t index, HistoryRowVisual const &row) {
+    if (row.itemType != L"Link" || !g_behavior.linkAutoPreview) return false;
+    if (row.pendingBitmap || row.detailState == CardDetailState::Loading) return false;
+    if (row.image && row.image.Source() &&
+        row.image.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible) {
+        return false;
+    }
+    const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) ||
+        row.cardRequestId != 0;
+    return requested && row.linkPreviewSyncSession != g_visibleLinkPreviewSession;
+}
+
+void SyncVisibleLinkPreviews() {
+    if (!g_request || !PanelVisible() || !g_behavior.linkAutoPreview ||
+        g_historyLoading || g_panel.dockRevealTimer) {
+        return;
+    }
+    if (g_hashes.empty() || g_panel.rows.size() != g_hashes.size()) return;
+    std::vector<std::wstring> hashes;
+    for (std::size_t index = 0; index < g_panel.rows.size() && hashes.size() < 36; ++index) {
+        auto &row = g_panel.rows[index];
+        if (!LinkRowNeedsVisiblePreviewSync(index, row)) continue;
+        row.linkPreviewSyncSession = g_visibleLinkPreviewSession;
+        hashes.push_back(g_hashes[index]);
+    }
+    if (!hashes.empty()) {
+        (void)SendRequest(L"syncLinkPreviews", {}, false, 0, hashes);
+    }
 }
 
 void CompleteCardBitmap(const std::wstring &hash, std::uint64_t request,
@@ -1653,6 +1698,34 @@ void CompleteCardBitmap(const std::wstring &hash, std::uint64_t request,
             row->contentIcon.Visibility(Visibility::Collapsed);
         }
         SetCardDetailState(*row, CardDetailState::Failed, error);
+    }
+}
+
+void AttachCardBitmap(HistoryRowVisual &row, const std::wstring &hash, std::uint64_t requestId,
+                      const winrt::hstring &assetPath, int decodePixelWidth) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    try {
+        winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap;
+        bitmap.DecodePixelWidth(decodePixelWidth);
+        row.cardRequestId = requestId;
+        row.pendingBitmap = bitmap;
+        SetCardDetailState(row, CardDetailState::Loading);
+        bitmap.ImageOpened([hash, requestId](auto const &sender, auto const &) {
+            CompleteCardBitmap(hash, requestId, sender.as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>(), true);
+        });
+        bitmap.ImageFailed([hash, requestId](auto const &sender, auto const &args) {
+            CompleteCardBitmap(hash, requestId, sender.as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>(), false, args.ErrorMessage());
+        });
+        // WinUI URI decoding is demand-driven. Attach the source
+        // before waiting for its ImageOpened/ImageFailed event.
+        row.image.Source(bitmap);
+        row.image.Visibility(Visibility::Visible);
+        bitmap.UriSource(vpaste::winui::LocalAssetUri(assetPath));
+    } catch (const winrt::hresult_error &error) {
+        row.pendingBitmap = nullptr;
+        row.image.Source(nullptr);
+        row.image.Visibility(Visibility::Collapsed);
+        SetCardDetailState(row, CardDetailState::Failed, error.message());
     }
 }
 
@@ -3935,6 +4008,7 @@ void ApplyResponse(const std::string &bytes) {
                 g_recordTagsLoaded = false;
                 g_recordTagsFailed = true;
             }
+            if (operation == L"syncLinkPreviews") return;
             if (operation == L"card") {
                 for (auto &row : g_panel.rows) if (row.cardRequestId == id) {
                     row.pendingBitmap = nullptr;
@@ -4117,28 +4191,7 @@ void ApplyResponse(const std::string &bytes) {
             }
             const auto assetPath = data.GetNamedString(L"assetPath", L"");
             if (!assetPath.empty() && allowMedia) {
-                try {
-                    winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap;
-                    bitmap.DecodePixelWidth(static_cast<int>(data.GetNamedNumber(L"cardPixelWidth", 480)));
-                    row.pendingBitmap = bitmap;
-                    SetCardDetailState(row, CardDetailState::Loading);
-                    bitmap.ImageOpened([hash, id](auto const &sender, auto const &) {
-                        CompleteCardBitmap(hash, id, sender.as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>(), true);
-                    });
-                    bitmap.ImageFailed([hash, id](auto const &sender, auto const &args) {
-                        CompleteCardBitmap(hash, id, sender.as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>(), false, args.ErrorMessage());
-                    });
-                    // WinUI URI decoding is demand-driven. Attach the source
-                    // before waiting for its ImageOpened/ImageFailed event.
-                    row.image.Source(bitmap);
-                    row.image.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                    bitmap.UriSource(vpaste::winui::LocalAssetUri(assetPath));
-                } catch (const winrt::hresult_error &error) {
-                    row.pendingBitmap = nullptr;
-                    row.image.Source(nullptr);
-                    row.image.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-                    SetCardDetailState(row, CardDetailState::Failed, error.message());
-                }
+                AttachCardBitmap(row, hash, id, assetPath, static_cast<int>(data.GetNamedNumber(L"cardPixelWidth", 480)));
             } else if (allowMedia && media.GetNamedBoolean(L"previewLimited", false)) SetCardDetailState(row, CardDetailState::Limited);
             const auto mediaError = data.GetNamedString(L"mediaError", L"");
             if (allowMedia && !mediaError.empty()) {
@@ -4160,6 +4213,44 @@ void ApplyResponse(const std::string &bytes) {
             }
             HighlightCard(row);
             if (row.autoPreview) row.autoPreview->ContentChanged();
+            UpdateCardPreviewMotion();
+            return;
+        }
+        if (operation == L"syncLinkPreviews") {
+            const auto items = data.GetNamedArray(L"items", JsonArray{});
+            for (std::uint32_t index = 0; index < items.Size(); ++index) {
+                const auto item = items.GetObjectAt(index);
+                const auto hash = std::wstring(item.GetNamedString(L"hash", L""));
+                auto *row = FindCard(hash);
+                if (!row || row->itemType != L"Link") continue;
+                const auto detail = item.GetNamedString(L"displayText", L"");
+                if (!detail.empty()) UpdateCardContent(*row, detail);
+                const auto title = item.GetNamedString(L"displayTitle", L"");
+                if (!title.empty()) row->preview.Text(title);
+                const auto subtitle = item.GetNamedString(L"displaySubtitle", L"");
+                row->subtitle.Text(subtitle);
+                row->subtitle.Visibility(subtitle.empty()
+                    ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+                    : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                row->preview.MaxLines(g_behavior.linkAutoPreview ? 1 : 2);
+                row->linkIcon = item.GetNamedString(L"imageKind", L"") == L"icon";
+                const auto mediaValue = item.GetNamedValue(L"media", nullptr);
+                const auto media = mediaValue && mediaValue.ValueType() == JsonValueType::Object ? mediaValue.GetObject() : JsonObject{};
+                if (media.HasKey(L"width") || media.HasKey(L"height")) {
+                    row->imageWidth = media.GetNamedNumber(L"width", 0);
+                    row->imageHeight = media.GetNamedNumber(L"height", 0);
+                }
+                ApplyNaturalImageBounds(*row);
+                HighlightCard(*row);
+                if (row->autoPreview) row->autoPreview->ContentChanged();
+                const bool hasVisibleImage = row->image && row->image.Source() &&
+                    row->image.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible;
+                const auto assetPath = item.GetNamedString(L"assetPath", L"");
+                if (!hasVisibleImage && !assetPath.empty() && g_behavior.linkAutoPreview) {
+                    AttachCardBitmap(*row, hash, id, assetPath,
+                        static_cast<int>(item.GetNamedNumber(L"cardPixelWidth", 480)));
+                }
+            }
             UpdateCardPreviewMotion();
             return;
         }
@@ -4265,6 +4356,7 @@ void ApplyResponse(const std::string &bytes) {
             CompletePendingSubmit(id);
             if (!removedTabFallback && PanelVisible() && (selectionChanged || resetViewport || editorRestored))
                 RequestSelectedPreview(L"previewSelect");
+            SyncVisibleLinkPreviews();
             return;
         }
         g_historyView.renderedItems = operation == L"query" ? items.Stringify() : L"";
@@ -4818,6 +4910,7 @@ void ApplyResponse(const std::string &bytes) {
             RequestSelectedPreview(L"previewSelect");
         }
         if (operation == L"query") CompletePendingSubmit(id);
+        if (operation == L"query" || operation == L"queryMore") SyncVisibleLinkPreviews();
     } catch (const winrt::hresult_error &error) {
         g_updatingHistorySelection = false;
         std::fprintf(stderr, "WinUI response failed: 0x%08X %s\n", static_cast<unsigned>(error.code()), winrt::to_string(error.message()).c_str());
@@ -4892,18 +4985,7 @@ void ApplyDockVisibility(bool visible, bool entering, bool animate) {
         if (entering && !g_panel.onboarding) ScheduleHistoryFocus();
         if (entering && g_refreshLinksOnShow) {
             g_refreshLinksOnShow = false;
-            // 若在隐藏态重新开启链接自动预览，面板再次可见时对仍无缩略图的已加载链接补刷一次，触发后台解析。
-            if (g_behavior.linkAutoPreview && g_request != nullptr) {
-                for (std::size_t index = 0; index < g_panel.rows.size() && index < g_hashes.size(); ++index) {
-                    auto &row = g_panel.rows[index];
-                    const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) ||
-                        row.cardRequestId != 0;
-                    if (row.itemType == L"Link" && requested && !row.image.Source() &&
-                        row.detailState != CardDetailState::Loading) {
-                        RequestCardDetails(g_hashes[index], true, true);
-                    }
-                }
-            }
+            ++g_visibleLinkPreviewSession;
         }
         UpdateCardPreviewMotion();
     }
@@ -4933,6 +5015,7 @@ void FinishDockReveal(std::uint64_t generation, [[maybe_unused]] bool rendered) 
     }
     if (refreshHistory) PostMessageW(g_panel.window, kRefreshHistory, 0, 0);
     if (refreshTags) PostMessageW(g_panel.window, kRefreshTags, 0, 0);
+    PostMessageW(g_panel.window, kSyncVisibleLinkPreviews, static_cast<WPARAM>(g_visibleLinkPreviewSession), 0);
 }
 
 constexpr std::chrono::milliseconds kDockRevealTimeout{80};
@@ -5051,6 +5134,13 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
     }
     if (g_visibilityChanged != nullptr) {
         g_visibilityChanged(visible);
+    }
+    if (!visible || (g_panel.window != nullptr && g_panel.dockFramePresented)) {
+        // 每次隐藏或唤醒进入前切换会话号，保证跨隐藏期重开能对缺图链接补触发一次入队。
+        ++g_visibleLinkPreviewSession;
+    }
+    if (visible && g_panel.window != nullptr && !g_panel.dockRevealTimer) {
+        PostMessageW(g_panel.window, kSyncVisibleLinkPreviews, static_cast<WPARAM>(g_visibleLinkPreviewSession), 0);
     }
 }
 
@@ -5314,6 +5404,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     switch (message) {
     case kDockRevealReady:
         FinishDockReveal(wparam, true);
+        return 0;
+    case kSyncVisibleLinkPreviews:
+        if (wparam == static_cast<WPARAM>(g_visibleLinkPreviewSession)) {
+            SyncVisibleLinkPreviews();
+        }
         return 0;
     case WM_TIMER:
         if (g_panel.dockRevealTimer && wparam == g_panel.dockRevealTimer) {
@@ -6277,7 +6372,15 @@ HRESULT CreatePanel() noexcept {
             const auto itemIndex = args.ItemIndex();
             const auto index = static_cast<std::size_t>(itemIndex);
             if (index >= g_hashes.size()) return;
-            if (index >= g_panel.cardRequested.size() || g_panel.cardRequested[index]) return;
+            if (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) {
+                if (index < g_panel.rows.size() && PanelVisible() &&
+                    LinkRowNeedsVisiblePreviewSync(index, g_panel.rows[index])) {
+                    g_panel.rows[index].linkPreviewSyncSession = g_visibleLinkPreviewSession;
+                    (void)SendRequest(L"syncLinkPreviews", {}, false, 0, {g_hashes[index]});
+                }
+                return;
+            }
+            if (index >= g_panel.cardRequested.size()) return;
             g_panel.cardRequested[index] = true;
             RequestCardDetails(g_hashes[index]);
         });
@@ -6885,6 +6988,7 @@ void RunUiThread() noexcept {
     g_queueSubmittedHashes.clear();
     g_panel.rows.clear();
     g_refreshLinksOnShow = false;
+    g_visibleLinkPreviewSession = 1;
     g_tagNames.clear();
     g_highlightTerms.clear();
     g_tagIds.clear();
@@ -16185,6 +16289,181 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
                 }
             } else {
                 failures.push_back("ctx_regression_cards_missing");
+            }
+            SetVisible(false, false, false);
+        }
+
+        // 2018: 隐藏期 listen_new_clipboard 预渲染占用了 cardRequested 后，打开面板（含 preserveRenderedHistory 与 retainedRows）
+        // 仍会针对缺图 Link 卡片补发 syncLinkPreviews，且不重复闪烁已有图 Link 或非 Link 卡片。
+        stage = 2018;
+        {
+            ApplyBehavior(R"({"linkAutoPreview":true})");
+            SetVisible(false, false, false);
+            co_await NextNativeFrame();
+
+            auto hiddenQueryPayload = JsonObject::Parse(LR"({
+                "items":[
+                    {"hash":"hidden-link-pending","itemType":"Link","previewText":"https://pending.example/a","linkResource":""},
+                    {"hash":"hidden-link-ready","itemType":"Link","previewText":"https://ready.example/b","linkResource":"C:\\cache\\ready.png:preview"},
+                    {"hash":"hidden-img-keep","itemType":"Image","previewText":""}
+                ],
+                "hasMore":false
+            })");
+            auto sendHiddenQuery = [&](std::uint64_t queryId) {
+                JsonObject resp;
+                resp.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(queryId)));
+                resp.Insert(L"op", JsonValue::CreateStringValue(L"query"));
+                resp.Insert(L"data", JsonObject::Parse(hiddenQueryPayload.Stringify()));
+                ApplyResponse(winrt::to_string(resp.Stringify()));
+            };
+
+            RequestHistory(true);
+            sendHiddenQuery(g_latestHistoryRequestId);
+            co_await NextNativeFrame();
+            if (g_panel.rows.size() < 3 || g_panel.cardRequested.size() < 3) {
+                failures.push_back("hidden_link_preview_setup_rows_missing");
+            } else {
+                // 模拟隐藏期间触发了 ContainerContentChanging 发出了首次 card 请求（后端因 visible==false 丢弃入队）。
+                if (!g_panel.cardRequested[0]) {
+                    g_panel.cardRequested[0] = true;
+                    RequestCardDetails(g_hashes[0]);
+                }
+                if (!g_panel.cardRequested[1]) {
+                    g_panel.cardRequested[1] = true;
+                    RequestCardDetails(g_hashes[1]);
+                }
+                if (!g_panel.cardRequested[2]) {
+                    g_panel.cardRequested[2] = true;
+                    RequestCardDetails(g_hashes[2]);
+                }
+                // 模拟卡 0 回包尚无图，卡 1 已有图呈现。
+                SetCardDetailState(g_panel.rows[0], CardDetailState::Ready);
+                winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage readyBitmap;
+                g_panel.rows[1].image.Source(readyBitmap);
+                g_panel.rows[1].image.Visibility(Visibility::Visible);
+                SetCardDetailState(g_panel.rows[1], CardDetailState::Ready);
+                SetCardDetailState(g_panel.rows[2], CardDetailState::Ready);
+
+                if (g_panel.rows[0].linkPreviewSyncSession != 0) {
+                    failures.push_back("hidden_card_request_marked_visible_sync_session");
+                }
+
+                // 模拟带 preserveRenderedHistory 的热唤醒打开：即使热同步先让位于正在进行的 query，
+                // ApplyResponse 命中 preserveRenderedHistory 时也必须发出 syncLinkPreviews。
+                g_panel.dockFramePresented = true;
+                g_historyLoading = true;
+                const auto beforeShow = requests.size();
+                SetVisible(true, false, false);
+                co_await NextNativeFrame();
+                RequestHistory(false);
+                sendHiddenQuery(g_latestHistoryRequestId);
+                co_await NextNativeFrame();
+
+                std::vector<std::wstring> syncedHashes;
+                for (auto it = requests.begin() + beforeShow; it != requests.end(); ++it) {
+                    const auto req = JsonObject::Parse(winrt::to_hstring(*it));
+                    if (req.GetNamedString(L"op", L"") == L"syncLinkPreviews") {
+                        for (auto const &item : req.GetNamedArray(L"hashes", JsonArray{})) {
+                            syncedHashes.emplace_back(item.GetString());
+                        }
+                    }
+                }
+                if (std::find(syncedHashes.begin(), syncedHashes.end(), L"hidden-link-pending") == syncedHashes.end()) {
+                    failures.push_back("preserve_rendered_history_skipped_missing_link_sync");
+                }
+                if (std::find(syncedHashes.begin(), syncedHashes.end(), L"hidden-link-ready") != syncedHashes.end()) {
+                    failures.push_back("sync_re_requested_already_visible_link_preview");
+                }
+                if (std::find(syncedHashes.begin(), syncedHashes.end(), L"hidden-img-keep") != syncedHashes.end()) {
+                    failures.push_back("sync_requested_non_link_card");
+                }
+
+                // 回包更新标题后，同一次打开会话再次命中 preserveRenderedHistory 不应反复重发。
+                const auto syncReqId = g_requestId;
+                JsonObject syncResp;
+                syncResp.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(syncReqId)));
+                syncResp.Insert(L"op", JsonValue::CreateStringValue(L"syncLinkPreviews"));
+                syncResp.Insert(L"data", JsonObject::Parse(LR"({
+                    "items":[{
+                        "hash":"hidden-link-pending",
+                        "displayText":"Pending Title",
+                        "displayTitle":"Pending Title",
+                        "displaySubtitle":"https://pending.example/a",
+                        "imageKind":"",
+                        "cardPixelWidth":480,
+                        "assetPath":"",
+                        "dimensions":""
+                    }]
+                })"));
+                ApplyResponse(winrt::to_string(syncResp.Stringify()));
+                if (g_panel.rows[0].preview.Text() != L"Pending Title") {
+                    failures.push_back("sync_link_previews_did_not_update_card_title");
+                }
+                const auto beforeDuplicateQuery = requests.size();
+                RequestHistory(false);
+                sendHiddenQuery(g_latestHistoryRequestId);
+                co_await NextNativeFrame();
+                const bool repeatedInSameSession = std::any_of(requests.begin() + beforeDuplicateQuery, requests.end(), [](auto const &bytes) {
+                    return JsonObject::Parse(winrt::to_hstring(bytes)).GetNamedString(L"op", L"") == L"syncLinkPreviews";
+                });
+                if (repeatedInSameSession) {
+                    failures.push_back("same_session_repeated_sync_link_previews");
+                }
+
+                // 再次关闭并新插入记录触发 retainedRows 复用（hidden-link-pending 顺延到下标 1 保持 cardRequestId != 0）：
+                // 重新打开时仍必须在新会话中触发 syncLinkPreviews。
+                SetVisible(false, false, false);
+                co_await NextNativeFrame();
+                g_historyLoading = true;
+                SetVisible(true, false, false);
+                co_await NextNativeFrame();
+                RequestHistory(false);
+                const auto afterReopenBeforeQuery = requests.size();
+                JsonObject retainedResp;
+                retainedResp.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+                retainedResp.Insert(L"op", JsonValue::CreateStringValue(L"query"));
+                retainedResp.Insert(L"data", JsonObject::Parse(LR"({
+                    "items":[
+                        {"hash":"newer-text-top","itemType":"Text","previewText":"New Top"},
+                        {"hash":"hidden-link-pending","itemType":"Link","previewText":"https://pending.example/a","linkResource":""}
+                    ],
+                    "hasMore":false
+                })"));
+                ApplyResponse(winrt::to_string(retainedResp.Stringify()));
+                co_await NextNativeFrame();
+                bool retainedSynced = false;
+                for (auto it = requests.begin() + afterReopenBeforeQuery; it != requests.end(); ++it) {
+                    const auto req = JsonObject::Parse(winrt::to_hstring(*it));
+                    if (req.GetNamedString(L"op", L"") == L"syncLinkPreviews") {
+                        for (auto const &item : req.GetNamedArray(L"hashes", JsonArray{})) {
+                            if (item.GetString() == L"hidden-link-pending") retainedSynced = true;
+                        }
+                    }
+                }
+                if (!retainedSynced) {
+                    failures.push_back("retained_link_row_failed_to_sync_on_reopen");
+                }
+
+                // 最后验证无新 query 的纯热唤醒显示（仅 SetVisible(true) 投递 kSyncVisibleLinkPreviews）也能主动补抓缺图链接。
+                SetVisible(false, false, false);
+                co_await NextNativeFrame();
+                g_historyLoading = false;
+                const auto beforeHotShow = requests.size();
+                SetVisible(true, false, false);
+                co_await NextNativeFrame();
+                co_await NextNativeFrame();
+                bool hotShowSynced = false;
+                for (auto it = requests.begin() + beforeHotShow; it != requests.end(); ++it) {
+                    const auto req = JsonObject::Parse(winrt::to_hstring(*it));
+                    if (req.GetNamedString(L"op", L"") == L"syncLinkPreviews") {
+                        for (auto const &item : req.GetNamedArray(L"hashes", JsonArray{})) {
+                            if (item.GetString() == L"hidden-link-pending") hotShowSynced = true;
+                        }
+                    }
+                }
+                if (!hotShowSynced) {
+                    failures.push_back("hot_show_without_query_did_not_sync_missing_link");
+                }
             }
             SetVisible(false, false, false);
         }

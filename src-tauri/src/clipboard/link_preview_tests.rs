@@ -920,3 +920,172 @@ fn link_progress_notifies_a_loaded_snapshot_that_was_updated_before_queueing() {
     };
     assert_eq!(observed, (0, 0, 0, 1, 1));
 }
+
+#[test]
+fn failed_link_transport_does_not_probe_fallback_icon_candidates() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // 启动本地代理监听端口，记录收到的 CONNECT 次数并立即返回 502 模拟连接失败。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let attempts_server = Arc::clone(&attempts);
+    let stop_server = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !stop_server.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    attempts_server.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let client = PreviewHttpClient::new_with_proxy_matcher_for_test(
+        "vPaste-preview-test",
+        2,
+        false,
+        hyper_util::client::proxy::matcher::Matcher::builder()
+            .https(format!("http://{addr}"))
+            .build(),
+    )
+    .unwrap();
+    let preview = fetch_link_preview_with_client(
+        &client,
+        "https://sub.unreachable-preview.example/article",
+        &|| true,
+    )
+    .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    assert_eq!(preview.image_kind, "request-failed");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "连接/代理/拦截失败时不应再额外撞击 fallback_icon_candidates"
+    );
+}
+
+#[test]
+fn concurrent_link_refresh_does_not_block_fast_links_on_slow_domain_and_dedups_urls() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+    };
+
+    let observed = {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let _dir = test_store();
+        let mut records = Vec::new();
+        for (idx, url) in [
+            (1i64, "https://slow.example/blocked"),
+            (2i64, "https://fast.example/one"),
+            (3i64, "https://fast.example/two"),
+            (4i64, "https://fast.example/one"),
+        ] {
+            let hash = format!("concurrent-{idx}");
+            db().execute(
+                "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,title_color,icon) values(?1,?2,?3,?3,'Link',1,'','','')",
+                params![hash, 100 + idx, url],
+            )
+            .unwrap();
+            let row = db()
+                .query_row(
+                    "select id, hash, cast(time as integer), content from clipboard where hash = ?1",
+                    [&hash],
+                    read_link_preview_record,
+                )
+                .unwrap();
+            records.push(row);
+        }
+
+        let fast_committed = Arc::new((Mutex::new(false), Condvar::new()));
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let fast_one_calls = Arc::new(AtomicUsize::new(0));
+        let updated_order = Mutex::new(Vec::<String>::new());
+
+        let updates = refresh_link_records_concurrent(
+            records,
+            true,
+            &|| true,
+            |url| {
+                fetch_calls.fetch_add(1, Ordering::SeqCst);
+                if url == "https://slow.example/blocked" {
+                    // 仅当主线程已把快链接真实落库并回调 on_updated 后才放行慢链接，
+                    // 彻底证明并发执行流式返回且不阻塞快链接 UI 刷新。
+                    let (lock, cvar) = &*fast_committed;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        let (next, timeout) =
+                            cvar.wait_timeout(ready, Duration::from_secs(3)).unwrap();
+                        ready = next;
+                        assert!(
+                            !timeout.timed_out(),
+                            "慢链接阻塞了同批次快链接的并发抓取与通知"
+                        );
+                    }
+                    return Err(PreviewHttpError::Failed("link_preview_timeout".into()));
+                }
+                if url == "https://fast.example/one" {
+                    fast_one_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(LinkPreviewUpdate {
+                    url: url.to_string(),
+                    title: format!("Title for {url}"),
+                    image_path: String::new(),
+                    image_kind: "default-icon".into(),
+                })
+            },
+            |_| Vec::new(),
+            |url| {
+                let mut order = updated_order.lock().unwrap();
+                order.push(url.to_string());
+                if order.len() >= 3 {
+                    let (lock, cvar) = &*fast_committed;
+                    let mut ready = lock.lock().unwrap();
+                    *ready = true;
+                    cvar.notify_all();
+                }
+            },
+            |_, _| {},
+        )
+        .unwrap();
+
+        let order = updated_order.into_inner().unwrap();
+        let res = (
+            fetch_calls.load(Ordering::SeqCst),
+            fast_one_calls.load(Ordering::SeqCst),
+            updates.len(),
+            order,
+        );
+        finish_store();
+        res
+    };
+
+    assert_eq!(observed.0, 3, "同批同 URL 只能发一次抓取请求");
+    assert_eq!(observed.1, 1, "重复 URL fast.example/one 仅抓一次");
+    assert_eq!(
+        observed.2, 4,
+        "4 条记录（含同 URL 第 4 条）都应获得落库更新"
+    );
+    assert_eq!(
+        observed.3.last().map(String::as_str),
+        Some("https://slow.example/blocked"),
+        "快链接必须先于慢链接完成并立刻回调通知 UI"
+    );
+}

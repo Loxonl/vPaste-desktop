@@ -1005,12 +1005,17 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         "queryMore" => current_query_generation(),
         _ => 0,
     };
-    if op == "query" {
+    if op == "query" || op == "syncLinkPreviews" {
+        let link_generation = if op == "query" {
+            query_generation
+        } else {
+            current_query_generation()
+        };
         let resources = app.state::<crate::background_resources::BackgroundResources>();
         sync_link_preview_view(
             &resources,
             resources.epoch(),
-            query_generation,
+            link_generation,
             &request.query,
             &request.filter,
             &request.tag_name,
@@ -1226,6 +1231,9 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                     request.card_scale,
                 )
                 .await
+            }
+            "syncLinkPreviews" => {
+                sync_link_previews(app.clone(), request.hashes, request.card_scale).await
             }
             "dragPrepare" => drag::prepare(request.hash).await,
             _ => Err("Unknown WinUI panel request".to_string()),
@@ -1595,6 +1603,118 @@ fn parse_link_card_fields(content: &str, link_auto_preview: bool) -> LinkCardFie
     }
 }
 
+fn apply_resolved_media_metadata(
+    card: &mut serde_json::Value,
+    resource: Result<(crate::media_resources::MediaResource, String), String>,
+    record_error: bool,
+) {
+    match resource {
+        Ok((media, path)) => {
+            card["assetPath"] = json!(media.asset_path);
+            if media.metadata.width > 0 && media.metadata.height > 0 {
+                card["dimensions"] = json!(format!(
+                    "{} × {}",
+                    media.metadata.width, media.metadata.height
+                ));
+            }
+            card["media"] = presentation::media_details(&media.metadata, &path);
+        }
+        Err(error) => {
+            if record_error {
+                card["mediaError"] = json!(error);
+            }
+        }
+    }
+}
+
+/// 查库提取待同步的链接历史记录（去重并限制批大小），仅包含真实存在且类型为 Link 的卡片。
+fn collect_sync_link_preview_records(hashes: &[String]) -> Vec<crate::clipboard::item::Item> {
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for hash in hashes {
+        if hash.is_empty() || !seen.insert(hash.clone()) {
+            continue;
+        }
+        if let Some(item) = crate::clipboard::try_get_by_hash(hash) {
+            if item.item_type == crate::clipboard::item::ItemType::Link {
+                items.push(item);
+                if items.len() >= 36 {
+                    break;
+                }
+            }
+        }
+    }
+    items
+}
+
+/// 在面板可见时补入队缺失预览的链接卡片，并将后台已落库的最新标题与缩略图无闪烁同步回 WinUI。
+async fn sync_link_previews(
+    app: AppHandle,
+    hashes: Vec<String>,
+    scale: f64,
+) -> Result<serde_json::Value, String> {
+    if hashes.is_empty() {
+        return Ok(json!({ "items": [] }));
+    }
+    let resources = app
+        .state::<crate::background_resources::BackgroundResources>()
+        .inner()
+        .clone();
+    let resource_epoch = resources.epoch();
+    let app_for_submit = app.clone();
+    let entries = tauri::async_runtime::spawn_blocking(move || {
+        let items = collect_sync_link_preview_records(&hashes);
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let refs: Vec<&crate::clipboard::item::Item> = items.iter().collect();
+        resources.submit_refs(app_for_submit, &refs, resource_epoch, false);
+        let link_auto_preview = crate::config::get().link_auto_preview;
+        items
+            .into_iter()
+            .map(|item| {
+                let fields = parse_link_card_fields(&item.content, link_auto_preview);
+                (item.hash, fields)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let width =
+        crate::media_resources::card_width_for_scale_factor(if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        });
+    let mut synced = Vec::with_capacity(entries.len());
+    for (hash, fields) in entries {
+        let mut entry = json!({
+            "hash": hash,
+            "displayText": fields.display_text,
+            "displayTitle": fields.display_title,
+            "displaySubtitle": fields.display_subtitle,
+            "imageKind": fields.image_kind,
+            "cardPixelWidth": width,
+            "assetPath": "",
+            "dimensions": "",
+        });
+        if let Some(path) = fields.media_path {
+            let resource = crate::media_resources::resolve_for_card_width(
+                path.clone(),
+                crate::media_resources::MediaIntent::Card,
+                false,
+                width,
+            )
+            .await
+            .map(|media| (media, path));
+            apply_resolved_media_metadata(&mut entry, resource, false);
+        }
+        synced.push(entry);
+    }
+    Ok(json!({ "items": synced }))
+}
+
 async fn query_card(
     app: AppHandle,
     hash: String,
@@ -1753,19 +1873,7 @@ async fn query_card(
             .await
             .map(|media| (media, path))
         };
-        match resource {
-            Ok((media, path)) => {
-                card["assetPath"] = json!(media.asset_path);
-                if media.metadata.width > 0 && media.metadata.height > 0 {
-                    card["dimensions"] = json!(format!(
-                        "{} × {}",
-                        media.metadata.width, media.metadata.height
-                    ));
-                }
-                card["media"] = presentation::media_details(&media.metadata, &path);
-            }
-            Err(error) => card["mediaError"] = json!(error),
-        }
+        apply_resolved_media_metadata(&mut card, resource, true);
     }
     Ok(card)
 }
@@ -2558,5 +2666,95 @@ mod tests {
         let mailto = super::parse_link_card_fields("mailto:support@example.com", false);
         assert_eq!(mailto.display_title, "mailto:support@example.com");
         assert_eq!(mailto.display_subtitle, "mailto:support@example.com");
+    }
+
+    #[test]
+    fn winui_sync_link_view_keeps_pending_links_regardless_of_generation_order() {
+        let resources = crate::background_resources::BackgroundResources::default();
+        let make_link = |id: usize| crate::clipboard::item::Item {
+            id,
+            hash: format!("sync-link-{id}"),
+            content: format!("https://example.com/sync/{id}"),
+            item_type: crate::clipboard::item::ItemType::Link,
+            preview_content: String::new(),
+            text_content: String::new(),
+            rich_html: String::new(),
+            app_source: String::new(),
+            source_metadata: Default::default(),
+            app_icon_path: String::new(),
+            title_color: String::new(),
+            time: id as u64,
+            search_index: 1,
+            label: 0,
+            tags: Vec::new(),
+        };
+
+        // 隐藏态即便被调用 enqueue/同步，也不会放行进入后台抓取队列。
+        let hidden_epoch = resources.epoch();
+        super::sync_link_preview_view(&resources, hidden_epoch, 1, "", "", "");
+        resources.test_enqueue_links(&[make_link(1)]);
+        assert_eq!(resources.test_pending_link_count(), 0);
+
+        // 面板显示后，即便 syncLinkPreviews（使用 current_query_generation=1）早于随后的同视图 query（next_query_generation=2）到达，
+        // 也绝不会让新入队的待抓链接被空刷清掉。
+        resources.set_visible(true);
+        let visible_epoch = resources.epoch();
+        super::sync_link_preview_view(&resources, visible_epoch, 1, "", "", "");
+        resources.test_enqueue_links(&[make_link(1), make_link(2)]);
+        assert_eq!(resources.test_pending_link_count(), 2);
+
+        super::sync_link_preview_view(&resources, visible_epoch, 2, "", "", "");
+        assert_eq!(
+            resources.test_pending_link_count(),
+            2,
+            "syncLinkPreviews 与随后的同视图 query 不得互相抵消清空队列"
+        );
+    }
+
+    #[test]
+    fn winui_collect_sync_link_preview_records_filters_dedups_and_bounds() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        let mut hashes = Vec::new();
+        for idx in 1..=40 {
+            let hash = format!("sync-db-link-{idx}");
+            crate::clipboard::db::db()
+                .execute(
+                    "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,title_color,icon) values(?1,?2,?3,?3,'Link',1,'','','')",
+                    rusqlite::params![hash, 1000 + idx, format!("https://example.com/{idx}")],
+                )
+                .unwrap();
+            hashes.push(hash);
+        }
+        crate::clipboard::db::db()
+            .execute(
+                "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,title_color,icon) values('sync-db-text',2000,'plain text','plain text','Text',1,'','','')",
+                [],
+            )
+            .unwrap();
+
+        let mut query_hashes = vec![
+            "sync-db-text".to_string(),
+            "missing-hash".to_string(),
+            hashes[0].clone(),
+        ];
+        query_hashes.extend(hashes.iter().cloned());
+        let collected = super::collect_sync_link_preview_records(&query_hashes);
+        assert_eq!(collected.len(), 36);
+        assert_eq!(collected[0].hash, hashes[0]);
+        assert!(collected
+            .iter()
+            .all(|item| item.item_type == crate::clipboard::item::ItemType::Link));
+
+        crate::search::engine::shutdown_runtime_for_tests();
+        crate::config::save(crate::config::Config::default());
     }
 }

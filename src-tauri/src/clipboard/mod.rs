@@ -48,7 +48,7 @@ pub struct AppSourceOption {
     pub icon_path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct LinkPreviewUpdate {
     pub url: String,
     pub title: String,
@@ -118,6 +118,14 @@ const LINK_PREVIEW_FAILURE_COOLDOWN_SECS: u64 = 72 * 60 * 60;
 const LINK_PREVIEW_CACHE_RETENTION_SECS: u64 = 96 * 60 * 60;
 const LINK_PREVIEW_HISTORY_WINDOW_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
 const LINK_PREVIEW_IMAGE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const LINK_PREVIEW_CONCURRENCY: usize = 4;
+const LINK_FALLBACK_ICON_PATHS: [&str; 5] = [
+    "/favicon.ico",
+    "/favicon.png",
+    "/favicon.svg",
+    "/apple-touch-icon.png",
+    "/apple-touch-icon-precomposed.png",
+];
 const SEARCH_RESULT_DB_CHUNK_SIZE: usize = 400;
 const RICH_HTML_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const CARD_TEXT_PREVIEW_CHARS: usize = 1_800;
@@ -3770,7 +3778,7 @@ fn read_preview_image_bytes(body: impl std::io::Read) -> Option<Vec<u8>> {
     (!bytes.is_empty() && bytes.len() as u64 <= LINK_PREVIEW_IMAGE_MAX_BYTES).then_some(bytes)
 }
 
-fn fetch_preview_image(
+fn fetch_preview_image_result(
     client: &PreviewHttpClient,
     base_url: &reqwest::Url,
     image_url: &str,
@@ -3800,7 +3808,7 @@ fn fetch_preview_image(
     if !is_previewable_domain_link(resolved_image_url.as_str()) {
         return Ok(String::new());
     }
-    let image_response = match client.get(
+    let image_response = client.get(
         resolved_image_url,
         &[
             (
@@ -3809,11 +3817,7 @@ fn fetch_preview_image(
             ),
             (reqwest::header::REFERER, base_url.as_str()),
         ],
-    ) {
-        Ok(response) => response,
-        Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
-        Err(_) => return Ok(String::new()),
-    };
+    )?;
     if !image_response.status().is_success()
         || image_response
             .content_length()
@@ -3865,6 +3869,73 @@ fn fetch_preview_image(
     Ok(save_to_disk(&bytes, &img_hash))
 }
 
+/// 供主文档预览图（例如可能位于第三方 CDN 的 og:image）使用：非 429 错误仅记录跳过，不阻断后续站点图标探测。
+fn fetch_preview_image(
+    client: &PreviewHttpClient,
+    base_url: &reqwest::Url,
+    image_url: &str,
+) -> Result<String, PreviewHttpError> {
+    match fetch_preview_image_result(client, base_url, image_url) {
+        Ok(path) => Ok(path),
+        Err(error @ PreviewHttpError::RateLimited(_)) => Err(error),
+        Err(_) => Ok(String::new()),
+    }
+}
+
+fn icon_candidate_shares_site(base_url: &reqwest::Url, candidate_url: &str) -> bool {
+    let Ok(resolved) = base_url.join(candidate_url.trim()) else {
+        return false;
+    };
+    let (Some(base_host), Some(candidate_host)) = (base_url.host_str(), resolved.host_str()) else {
+        return false;
+    };
+    if base_host.eq_ignore_ascii_case(candidate_host) {
+        return true;
+    }
+    matches!(
+        (
+            root_domain_from_host(&base_host.to_ascii_lowercase()),
+            root_domain_from_host(&candidate_host.to_ascii_lowercase())
+        ),
+        (Some(left), Some(right)) if left == right
+    )
+}
+
+/// 顺序探测站点图标候选，自动去重路径并在同站点遇到拦截/传输失败时立即提前中止。
+fn probe_icon_candidates(
+    client: &PreviewHttpClient,
+    base_url: &reqwest::Url,
+    candidates: &[String],
+    is_current: &dyn Fn() -> bool,
+) -> Result<String, PreviewHttpError> {
+    let mut tried = HashSet::new();
+    for icon_url in candidates {
+        if !is_current() {
+            break;
+        }
+        let key = base_url
+            .join(icon_url.trim())
+            .map(|resolved| resolved.to_string())
+            .unwrap_or_else(|_| icon_url.trim().to_string());
+        if !tried.insert(key) {
+            continue;
+        }
+        match fetch_preview_image_result(client, base_url, icon_url) {
+            Ok(path) if !path.is_empty() => return Ok(path),
+            Ok(_) => continue,
+            Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+            Err(error)
+                if error.should_abort_icon_fallback()
+                    && icon_candidate_shares_site(base_url, icon_url) =>
+            {
+                return Err(error);
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(String::new())
+}
+
 fn is_icon_url(url: &str) -> bool {
     let lower = url
         .split(['?', '#'])
@@ -3904,25 +3975,11 @@ fn fallback_icon_candidates(url: &reqwest::Url) -> Vec<String> {
         root_domain_from_host(host)
             .map(|domain| format!("{}://{}", url.scheme(), domain))
             .unwrap_or_default(),
-        root_domain_from_host(host)
-            .map(|domain| format!("{}://www.{}", url.scheme(), domain))
-            .unwrap_or_default(),
     ] {
         if base.is_empty() || !seen.insert(base.clone()) {
             continue;
         }
-        for path in [
-            "/favicon.ico",
-            "/favicon.png",
-            "/favicon.svg",
-            "/favicon-32x32.png",
-            "/favicon-16x16.png",
-            "/apple-touch-icon.png",
-            "/apple-touch-icon-180x180.png",
-            "/apple-touch-icon-152x152.png",
-            "/apple-touch-icon-precomposed.png",
-            "/mstile-150x150.png",
-        ] {
+        for path in LINK_FALLBACK_ICON_PATHS {
             candidates.push(format!("{}{}", base, path));
         }
     }
@@ -3936,20 +3993,19 @@ fn fallback_link_preview(
     is_current: &dyn Fn() -> bool,
 ) -> Result<LinkPreviewUpdate, PreviewHttpError> {
     let mut image_path = String::new();
-    let mut image_kind = String::new();
-    for icon_url in fallback_icon_candidates(url) {
-        if !is_current() {
-            break;
-        }
-        image_path = fetch_preview_image(client, url, &icon_url)?;
-        if !image_path.is_empty() {
-            image_kind = "icon".to_string();
-            break;
-        }
+    let mut aborted = false;
+    match probe_icon_candidates(client, url, &fallback_icon_candidates(url), is_current) {
+        Ok(path) => image_path = path,
+        Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+        Err(_) => aborted = true,
     }
-    if image_path.is_empty() {
-        image_kind = "default-icon".to_string();
-    }
+    let image_kind = if !image_path.is_empty() {
+        "icon".to_string()
+    } else if aborted {
+        "request-failed".to_string()
+    } else {
+        "default-icon".to_string()
+    };
     Ok(LinkPreviewUpdate {
         url: url.as_str().to_string(),
         title: if title.trim().is_empty() {
@@ -3976,7 +4032,26 @@ impl NonEmptyOr for String {
     }
 }
 
-fn fetch_link_preview(
+pub(crate) fn fetch_link_preview(
+    url: &str,
+    is_current: &dyn Fn() -> bool,
+) -> Result<LinkPreviewUpdate, PreviewHttpError> {
+    if !is_current() {
+        return Err("link_preview_cancelled".into());
+    }
+    if !is_previewable_domain_link(url) {
+        return Err("unsupported link".into());
+    }
+    let client = preview_http_client(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36 vPaste/1.1",
+        10,
+        true,
+    )?;
+    fetch_link_preview_with_client(&client, url, is_current)
+}
+
+fn fetch_link_preview_with_client(
+    client: &PreviewHttpClient,
     url: &str,
     is_current: &dyn Fn() -> bool,
 ) -> Result<LinkPreviewUpdate, PreviewHttpError> {
@@ -3987,12 +4062,12 @@ fn fetch_link_preview(
         return Err("unsupported link".into());
     }
     let preview_url = reqwest::Url::parse(url.trim()).map_err(|err| err.to_string())?;
-
-    let client = preview_http_client(
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36 vPaste/1.1",
-        10,
-        true,
-    )?;
+    let request_failed_preview = || LinkPreviewUpdate {
+        url: url.to_string(),
+        title: fallback_title_from_url(&preview_url),
+        image_path: String::new(),
+        image_kind: "request-failed".into(),
+    };
 
     let response = match client.get(preview_url.clone(), &[
         (reqwest::header::ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"),
@@ -4001,6 +4076,13 @@ fn fetch_link_preview(
     {
         Ok(response) => response,
         Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+        Err(error) if error.should_abort_icon_fallback() => {
+            info!(
+                "link preview fetch failed with non-retryable fallback error ({}); skipping icon probe",
+                String::from(error)
+            );
+            return Ok(request_failed_preview());
+        }
         Err(_) => {
             let mut fallback = fallback_link_preview(&client, &preview_url, "", is_current)?;
             if fallback.image_path.is_empty() {
@@ -4046,11 +4128,8 @@ fn fetch_link_preview(
     let html = match client.text(response) {
         Ok(html) => html,
         Err(_) => {
-            let mut fallback = fallback_link_preview(&client, &preview_url, "", is_current)?;
-            if fallback.image_path.is_empty() {
-                fallback.image_kind = "request-failed".into();
-            }
-            return Ok(fallback);
+            info!("link preview response body failed; skipping icon probe");
+            return Ok(request_failed_preview());
         }
     };
     if !is_current() {
@@ -4074,27 +4153,16 @@ fn fetch_link_preview(
     } else {
         let icon_candidates = icon_hrefs_from_html(&document)
             .into_iter()
-            .chain([
-                "/favicon.ico".to_string(),
-                "/favicon.png".to_string(),
-                "/favicon.svg".to_string(),
-                "/favicon-32x32.png".to_string(),
-                "/favicon-16x16.png".to_string(),
-                "/apple-touch-icon.png".to_string(),
-                "/apple-touch-icon-180x180.png".to_string(),
-                "/apple-touch-icon-152x152.png".to_string(),
-                "/apple-touch-icon-precomposed.png".to_string(),
-                "/mstile-150x150.png".to_string(),
-            ])
+            .chain(
+                LINK_FALLBACK_ICON_PATHS
+                    .iter()
+                    .map(|path| (*path).to_string()),
+            )
             .collect::<Vec<_>>();
-        for icon_url in icon_candidates {
-            if !is_current() {
-                break;
-            }
-            image_path = fetch_preview_image(&client, &final_url, &icon_url)?;
-            if !image_path.is_empty() {
-                break;
-            }
+        match probe_icon_candidates(client, &final_url, &icon_candidates, is_current) {
+            Ok(path) => image_path = path,
+            Err(error @ PreviewHttpError::RateLimited(_)) => return Err(error),
+            Err(_) => {}
         }
         if !image_path.is_empty() {
             image_kind = "icon".to_string();
@@ -4265,7 +4333,7 @@ pub fn refresh_link_previews(urls: Vec<String>) -> Result<Vec<LinkPreviewUpdate>
 
 pub(crate) fn refresh_link_previews_with_cancellation(
     urls: Vec<String>,
-    is_current: impl Fn() -> bool,
+    is_current: impl Fn() -> bool + Sync,
 ) -> Result<Vec<LinkPreviewUpdate>, String> {
     let mut records = Vec::new();
     for url in urls.into_iter().take(10) {
@@ -4278,19 +4346,26 @@ pub(crate) fn refresh_link_previews_with_cancellation(
             }
         }
     }
-    refresh_link_records_with(records, false, &is_current, |url| {
-        fetch_link_preview(url, &is_current)
-    })
+    refresh_link_records_concurrent(
+        records,
+        false,
+        &is_current,
+        |url| fetch_link_preview(url, &is_current),
+        |_| Vec::new(),
+        |_| {},
+        |_, _| {},
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn refresh_loaded_link_previews(
     records: Vec<LinkPreviewRecord>,
-    is_current: impl Fn() -> bool,
+    is_current: impl Fn() -> bool + Sync,
     related_rows: impl Fn(&str) -> Vec<u64>,
     on_updated: impl FnMut(&str),
     on_rate_limited: impl FnMut(LinkPreviewRecord, Instant),
 ) -> Result<Vec<LinkPreviewUpdate>, String> {
-    refresh_link_records_with_updates(
+    refresh_link_records_concurrent(
         records,
         true,
         &is_current,
@@ -4325,6 +4400,7 @@ fn link_preview_needs_refresh(
             && (kind == "default-icon" || usable))
 }
 
+#[cfg(test)]
 fn refresh_link_records_with(
     records: Vec<LinkPreviewRecord>,
     allow_old_missing: bool,
@@ -4398,6 +4474,211 @@ fn same_day_link_preview_from_loaded_rows(
     fallback
 }
 
+#[derive(Clone)]
+pub(crate) struct PreparedLinkPreview {
+    pub(crate) record: LinkPreviewRecord,
+    pub(crate) url: String,
+    pub(crate) cached_image_path: String,
+    pub(crate) cached_image_kind: String,
+}
+
+pub(crate) enum PreparedLinkTask {
+    Skip {
+        notify_url: Option<String>,
+    },
+    Fetch(PreparedLinkPreview),
+    CommitCached {
+        prepared: PreparedLinkPreview,
+        update: LinkPreviewUpdate,
+    },
+}
+
+pub(crate) enum LinkPreviewCommitOutcome {
+    Updated(LinkPreviewUpdate),
+    Unchanged,
+    Cancelled,
+    RateLimited(LinkPreviewRecord, Instant),
+}
+
+/// 校验记录仍存在于库且未过时，识别是否可直接复用同日同行封面或需执行抓取。
+pub(crate) fn prepare_link_preview_task(
+    candidate: &LinkPreviewRecord,
+    allow_old_missing: bool,
+    local_day: &str,
+    now_millis: u64,
+    related_rows: &[u64],
+) -> Result<PreparedLinkTask, String> {
+    let url = link_url_from_content(&candidate.content);
+    if url.is_empty() || !is_previewable_domain_link(&url) {
+        return Ok(PreparedLinkTask::Skip { notify_url: None });
+    }
+    let Some(record) = db()
+        .query_row(
+            "select id, hash, cast(time as integer), content from clipboard
+             where id = ?1 and hash = ?2 and item_type = 'Link'",
+            rusqlite::params![candidate.id, candidate.hash],
+            read_link_preview_record,
+        )
+        .optional()
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(PreparedLinkTask::Skip { notify_url: None });
+    };
+    if link_url_from_content(&record.content) != url {
+        return Ok(PreparedLinkTask::Skip { notify_url: None });
+    }
+    let needs_refresh =
+        link_preview_needs_refresh(&record, local_day, now_millis, allow_old_missing);
+    let cached_image_path = link_record_cached_image_path(&record);
+    let reusable = if !related_rows.is_empty()
+        && (needs_refresh || !cached_link_image_is_usable(&cached_image_path))
+    {
+        same_day_link_preview_from_loaded_rows(&url, local_day, record.id, related_rows.to_vec())
+    } else {
+        None
+    };
+    if !needs_refresh
+        && reusable
+            .as_ref()
+            .is_none_or(|update| update.image_path.is_empty())
+    {
+        // Completion can race with the search snapshot before it enters the queue.
+        let notify_url = (record.content != candidate.content).then_some(url);
+        return Ok(PreparedLinkTask::Skip { notify_url });
+    }
+    let prepared = PreparedLinkPreview {
+        cached_image_kind: link_record_cached_image_kind(&record),
+        record,
+        url,
+        cached_image_path,
+    };
+    if let Some(update) = reusable {
+        Ok(PreparedLinkTask::CommitCached { prepared, update })
+    } else {
+        Ok(PreparedLinkTask::Fetch(prepared))
+    }
+}
+
+/// 将单条抓取结果安全落库并同步搜索索引，保留已有有效缓存图片及取消边界策略。
+pub(crate) fn commit_link_preview_result(
+    prepared: PreparedLinkPreview,
+    fetched: Result<LinkPreviewUpdate, PreviewHttpError>,
+    local_day: &str,
+    is_current: &dyn Fn() -> bool,
+) -> Result<LinkPreviewCommitOutcome, String> {
+    let PreparedLinkPreview {
+        record,
+        url,
+        cached_image_path,
+        cached_image_kind,
+    } = prepared;
+    let completed_image = fetched
+        .as_ref()
+        .is_ok_and(|update| cached_link_image_is_usable(&update.image_path));
+    if !is_current() && !completed_image {
+        return Ok(LinkPreviewCommitOutcome::Cancelled);
+    }
+    let mut update = match fetched {
+        Ok(update) => update,
+        Err(PreviewHttpError::RateLimited(retry_at)) => {
+            return match retry_at {
+                Some(retry_at) => Ok(LinkPreviewCommitOutcome::RateLimited(record, retry_at)),
+                None => Ok(LinkPreviewCommitOutcome::Unchanged),
+            };
+        }
+        Err(_) => {
+            info!("link preview refresh skipped after a fetch failure");
+            LinkPreviewUpdate {
+                url: url.clone(),
+                title: String::new(),
+                image_path: String::new(),
+                image_kind: "request-failed".into(),
+            }
+        }
+    };
+    let request_failed = update.image_kind == "request-failed";
+    let host = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let outcome = if update.image_kind == "request-failed" {
+        "request-failed"
+    } else if update.image_path.is_empty() {
+        "no-image"
+    } else if update.image_kind == "icon" {
+        "icon"
+    } else {
+        "preview"
+    };
+    info!("link preview result: host={host} stage=metadata outcome={outcome}");
+    if update.image_path.is_empty() && cached_link_image_is_usable(&cached_image_path) {
+        update.image_path = cached_image_path;
+        update.image_kind = cached_image_kind;
+        update.title = record
+            .content
+            .split("|||")
+            .nth(2)
+            .unwrap_or_default()
+            .to_string();
+    }
+    let sanitized_title = update.title.replace("|||", " ").trim().to_string();
+    let sanitized_title = if sanitized_title.is_empty() {
+        host
+    } else {
+        sanitized_title
+    };
+    let sanitized_image_path = update.image_path.replace("|||", " ");
+    let sanitized_image_kind = update.image_kind.replace("|||", " ");
+
+    let next_content = format!(
+        "{}|||{}|||{}|||{}|||{}",
+        url, sanitized_image_path, sanitized_title, sanitized_image_kind, local_day
+    );
+    if record.content == next_content {
+        return Ok(LinkPreviewCommitOutcome::Unchanged);
+    }
+    let stored_next_content = next_content.clone();
+
+    if !is_current() && !completed_image {
+        return Ok(LinkPreviewCommitOutcome::Cancelled);
+    }
+    let changed = db()
+        .execute(
+            "update clipboard set content = ?1, search_index = 0
+             where id = ?2 and hash = ?3 and item_type = 'Link' and content = ?4",
+            rusqlite::params![stored_next_content, record.id, record.hash, record.content],
+        )
+        .map_err(|err| err.to_string())?;
+    if changed == 0 {
+        return Ok(LinkPreviewCommitOutcome::Unchanged);
+    }
+    remember_link_preview_attempt(&url, request_failed);
+    if let Some(stored) = db()
+        .query_row(
+            "select * from clipboard where hash = ?1",
+            [&record.hash],
+            read_stored_item,
+        )
+        .optional()
+        .map_err(|err| err.to_string())?
+    {
+        engine::insert(
+            &stored_item_search_content(&stored),
+            &record.hash,
+            &record.id,
+            stored.time,
+        );
+    }
+
+    Ok(LinkPreviewCommitOutcome::Updated(LinkPreviewUpdate {
+        url,
+        title: sanitized_title,
+        image_path: sanitized_image_path,
+        image_kind: sanitized_image_kind,
+    }))
+}
+
+#[cfg(test)]
 fn refresh_link_records_with_updates(
     records: Vec<LinkPreviewRecord>,
     allow_old_missing: bool,
@@ -4415,165 +4696,201 @@ fn refresh_link_records_with_updates(
         if !is_current() {
             break;
         }
+        if !seen.insert(candidate.id) {
+            continue;
+        }
         let url = link_url_from_content(&candidate.content);
-        if url.is_empty() || !seen.insert(candidate.id) || !is_previewable_domain_link(&url) {
-            continue;
-        }
-        let Some(record) = db()
-            .query_row(
-                "select id, hash, cast(time as integer), content from clipboard
-             where id = ?1 and hash = ?2 and item_type = 'Link'",
-                rusqlite::params![candidate.id, candidate.hash],
-                read_link_preview_record,
-            )
-            .optional()
-            .map_err(|err| err.to_string())?
-        else {
-            continue;
-        };
-        if link_url_from_content(&record.content) != url {
-            continue;
-        }
-        let needs_refresh = link_preview_needs_refresh(
-            &record,
+        let siblings = related_rows(&url);
+        let (prepared, fetched) = match prepare_link_preview_task(
+            &candidate,
+            allow_old_missing,
             &local_day,
             current_timestamp_millis(),
-            allow_old_missing,
-        );
-        let cached_image_path = link_record_cached_image_path(&record);
-        let siblings = related_rows(&url);
-        let reusable = if !siblings.is_empty()
-            && (needs_refresh || !cached_link_image_is_usable(&cached_image_path))
-        {
-            same_day_link_preview_from_loaded_rows(&url, &local_day, record.id, siblings)
-        } else {
-            None
-        };
-        if !needs_refresh
-            && reusable
-                .as_ref()
-                .is_none_or(|update| update.image_path.is_empty())
-        {
-            // Completion can race with the search snapshot before it enters the queue.
-            if record.content != candidate.content {
-                on_updated(&url);
-            }
-            continue;
-        }
-        let cached_image_kind = link_record_cached_image_kind(&record);
-
-        let fetched = reusable.map(Ok).unwrap_or_else(|| fetch(&url));
-        let completed_image = fetched
-            .as_ref()
-            .is_ok_and(|update| cached_link_image_is_usable(&update.image_path));
-        if !is_current() && !completed_image {
-            break;
-        }
-        let mut update = match fetched {
-            Ok(update) => update,
-            Err(PreviewHttpError::RateLimited(retry_at)) => {
-                if let Some(retry_at) = retry_at {
-                    on_rate_limited(record, retry_at);
+            &siblings,
+        )? {
+            PreparedLinkTask::Skip { notify_url } => {
+                if let Some(url) = notify_url {
+                    on_updated(&url);
                 }
                 continue;
             }
-            Err(_) => {
-                info!("link preview refresh skipped after a fetch failure");
-                LinkPreviewUpdate {
-                    url: url.clone(),
-                    title: String::new(),
-                    image_path: String::new(),
-                    image_kind: "request-failed".into(),
-                }
+            PreparedLinkTask::CommitCached { prepared, update } => (prepared, Ok(update)),
+            PreparedLinkTask::Fetch(prepared) => {
+                let fetched = fetch(&prepared.url);
+                (prepared, fetched)
             }
         };
-        let request_failed = update.image_kind == "request-failed";
-        let host = reqwest::Url::parse(&url)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_string))
-            .unwrap_or_default();
-        let outcome = if update.image_kind == "request-failed" {
-            "request-failed"
-        } else if update.image_path.is_empty() {
-            "no-image"
-        } else if update.image_kind == "icon" {
-            "icon"
-        } else {
-            "preview"
-        };
-        info!("link preview result: host={host} stage=metadata outcome={outcome}");
-        if update.image_path.is_empty() && cached_link_image_is_usable(&cached_image_path) {
-            update.image_path = cached_image_path;
-            update.image_kind = cached_image_kind;
-            update.title = record
-                .content
-                .split("|||")
-                .nth(2)
-                .unwrap_or_default()
-                .to_string();
+        match commit_link_preview_result(prepared, fetched, &local_day, is_current)? {
+            LinkPreviewCommitOutcome::Updated(update) => {
+                on_updated(&update.url);
+                updates.push(update);
+            }
+            LinkPreviewCommitOutcome::Unchanged => {}
+            LinkPreviewCommitOutcome::Cancelled => break,
+            LinkPreviewCommitOutcome::RateLimited(record, retry_at) => {
+                on_rate_limited(record, retry_at);
+            }
         }
-        let sanitized_title = update.title.replace("|||", " ").trim().to_string();
-        let sanitized_title = if sanitized_title.is_empty() {
-            host
-        } else {
-            sanitized_title
-        };
-        let sanitized_image_path = update.image_path.replace("|||", " ");
-        let sanitized_image_kind = update.image_kind.replace("|||", " ");
+    }
+    Ok(updates)
+}
 
-        let next_content = format!(
-            "{}|||{}|||{}|||{}|||{}",
-            url, sanitized_image_path, sanitized_title, sanitized_image_kind, local_day
-        );
-        if record.content == next_content {
-            continue;
-        }
-        let stored_next_content = next_content.clone();
+/// 以受控小并发抓取一批链接并按唯一 URL 去重：任意快链接完成即刻落库并触发 UI 刷新，不被慢链接阻塞。
+fn refresh_link_records_concurrent(
+    records: Vec<LinkPreviewRecord>,
+    allow_old_missing: bool,
+    is_current: &(impl Fn() -> bool + Sync),
+    fetch: impl Fn(&str) -> Result<LinkPreviewUpdate, PreviewHttpError> + Sync,
+    related_rows: impl Fn(&str) -> Vec<u64>,
+    mut on_updated: impl FnMut(&str),
+    mut on_rate_limited: impl FnMut(LinkPreviewRecord, Instant),
+) -> Result<Vec<LinkPreviewUpdate>, String> {
+    struct UniqueFetchGroup {
+        primary: PreparedLinkPreview,
+        followers: Vec<PreparedLinkPreview>,
+    }
 
-        if !is_current() && !completed_image {
+    let _cleanup = crate::auto_cleanup::pause();
+    let mut updates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let local_day = Local::now().format("%Y-%m-%d").to_string();
+    let now_millis = current_timestamp_millis();
+    let mut groups: Vec<UniqueFetchGroup> = Vec::new();
+    let mut url_to_group: HashMap<String, usize> = HashMap::new();
+
+    for candidate in records {
+        if !is_current() {
             break;
         }
-        let changed = db()
-            .execute(
-                "update clipboard set content = ?1, search_index = 0
-             where id = ?2 and hash = ?3 and item_type = 'Link' and content = ?4",
-                rusqlite::params![stored_next_content, record.id, record.hash, record.content],
-            )
-            .map_err(|err| err.to_string())?;
-        if changed == 0 {
+        if !seen.insert(candidate.id) {
             continue;
         }
-        remember_link_preview_attempt(&url, request_failed);
-        if let Some(stored) = db()
-            .query_row(
-                "select * from clipboard where hash = ?1",
-                [&record.hash],
-                read_stored_item,
-            )
-            .optional()
-            .map_err(|err| err.to_string())?
-        {
-            engine::insert(
-                &stored_item_search_content(&stored),
-                &record.hash,
-                &record.id,
-                stored.time,
-            );
+        let url = link_url_from_content(&candidate.content);
+        let siblings = related_rows(&url);
+        match prepare_link_preview_task(
+            &candidate,
+            allow_old_missing,
+            &local_day,
+            now_millis,
+            &siblings,
+        )? {
+            PreparedLinkTask::Skip { notify_url } => {
+                if let Some(url) = notify_url {
+                    on_updated(&url);
+                }
+            }
+            PreparedLinkTask::CommitCached { prepared, update } => {
+                if let LinkPreviewCommitOutcome::Updated(update) =
+                    commit_link_preview_result(prepared, Ok(update), &local_day, is_current)?
+                {
+                    on_updated(&update.url);
+                    updates.push(update);
+                }
+            }
+            PreparedLinkTask::Fetch(prepared) => {
+                if let Some(&group_idx) = url_to_group.get(&prepared.url) {
+                    groups[group_idx].followers.push(prepared);
+                } else {
+                    let group_idx = groups.len();
+                    url_to_group.insert(prepared.url.clone(), group_idx);
+                    groups.push(UniqueFetchGroup {
+                        primary: prepared,
+                        followers: Vec::new(),
+                    });
+                }
+            }
         }
+    }
 
-        let update = LinkPreviewUpdate {
-            url,
-            title: sanitized_title,
-            image_path: sanitized_image_path,
-            image_kind: sanitized_image_kind,
-        };
-        on_updated(&update.url);
-        updates.push(update);
+    if groups.is_empty() || !is_current() {
+        return Ok(updates);
+    }
+
+    let mut commit_group = |group: UniqueFetchGroup,
+                            fetched: Result<LinkPreviewUpdate, PreviewHttpError>|
+     -> Result<(), String> {
+        let mut records_to_commit = Vec::with_capacity(1 + group.followers.len());
+        records_to_commit.push(group.primary);
+        records_to_commit.extend(group.followers);
+        let mut rate_limit_reported = false;
+        for prepared in records_to_commit {
+            match commit_link_preview_result(prepared, fetched.clone(), &local_day, is_current)? {
+                LinkPreviewCommitOutcome::Updated(update) => {
+                    on_updated(&update.url);
+                    updates.push(update);
+                }
+                LinkPreviewCommitOutcome::Unchanged => {}
+                LinkPreviewCommitOutcome::Cancelled => {}
+                LinkPreviewCommitOutcome::RateLimited(record, retry_at) => {
+                    if !rate_limit_reported {
+                        rate_limit_reported = true;
+                        on_rate_limited(record, retry_at);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if groups.len() == 1 {
+        let group = groups.pop().unwrap();
+        let fetched = fetch(&group.primary.url);
+        commit_group(group, fetched)?;
+        return Ok(updates);
+    }
+
+    let worker_count = groups.len().min(LINK_PREVIEW_CONCURRENCY);
+    let urls: Vec<String> = groups
+        .iter()
+        .map(|group| group.primary.url.clone())
+        .collect();
+    let mut group_slots: Vec<Option<UniqueFetchGroup>> = groups.into_iter().map(Some).collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut first_error: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let cursor = &next_idx;
+            let urls = &urls;
+            let fetch = &fetch;
+            scope.spawn(move || {
+                while is_current() {
+                    let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(url) = urls.get(idx) else {
+                        break;
+                    };
+                    let fetched = fetch(url);
+                    if tx.send((idx, fetched)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (idx, fetched) in rx {
+            let Some(group) = group_slots[idx].take() else {
+                continue;
+            };
+            if first_error.is_none() {
+                if let Err(err) = commit_group(group, fetched) {
+                    first_error = Some(err);
+                }
+            }
+        }
+    });
+
+    if let Some(err) = first_error {
+        return Err(err);
     }
     Ok(updates)
 }
 
 pub fn save_to_disk(data: &[u8], hash: &String) -> String {
+    use std::io::Write;
+    static SAVE_TO_DISK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     let path = data_dir();
     if !path.exists() {
         match fs::create_dir_all(&path) {
@@ -4584,8 +4901,33 @@ pub fn save_to_disk(data: &[u8], hash: &String) -> String {
     let file_path = path.join(hash);
 
     if !file_path.exists() {
-        if let Err(e) = history_store::write_file(&file_path, data) {
-            error!("写入历史文件时出错: {}", e);
+        // 先写独立临时文件再 rename，避免多并发抓取同一图标时相互截断或触及文件锁。
+        let seq = SAVE_TO_DISK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = path.join(format!("{hash}.tmp.{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(data) {
+                    error!("写入历史文件时出错: {}", e);
+                    let _ = fs::remove_file(&temp_path);
+                } else {
+                    drop(file);
+                    if !file_path.exists() {
+                        if let Err(e) = fs::rename(&temp_path, &file_path) {
+                            if !file_path.exists() {
+                                error!("写入历史文件时出错: {}", e);
+                            }
+                            let _ = fs::remove_file(&temp_path);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&temp_path);
+                    }
+                }
+            }
+            Err(e) => error!("写入历史文件时出错: {}", e),
         }
     }
     native_path_string(&file_path)

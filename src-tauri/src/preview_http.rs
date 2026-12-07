@@ -32,10 +32,39 @@ impl HostCooldown {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum PreviewHttpError {
     RateLimited(Option<Instant>),
+    HttpStatus { status: StatusCode, code: String },
     Failed(String),
+}
+
+impl PreviewHttpError {
+    /// 遇到明确拦截状态码（401/403/407/429/502/503/504）或传输/代理/超时/拦截失败时，
+    /// 不应再对同站点反复探测多个 fallback favicon 路径，避免成倍放大阻塞耗时。
+    pub(crate) fn should_abort_icon_fallback(&self) -> bool {
+        match self {
+            Self::RateLimited(_) => true,
+            Self::HttpStatus { status, .. } => matches!(
+                *status,
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                    | StatusCode::TOO_MANY_REQUESTS
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ),
+            Self::Failed(code) => matches!(
+                code.as_str(),
+                "link_preview_timeout"
+                    | "link_preview_network"
+                    | "link_preview_proxy_unavailable"
+                    | "link_preview_blocked"
+                    | "link_preview_redirect_limit"
+            ),
+        }
+    }
 }
 
 impl From<String> for PreviewHttpError {
@@ -54,6 +83,7 @@ impl From<PreviewHttpError> for String {
     fn from(error: PreviewHttpError) -> Self {
         match error {
             PreviewHttpError::RateLimited(_) => RATE_LIMITED.into(),
+            PreviewHttpError::HttpStatus { code, .. } => code,
             PreviewHttpError::Failed(error) => error,
         }
     }
@@ -159,6 +189,16 @@ pub(crate) fn preview_http_client(
 }
 
 impl PreviewHttpClient {
+    #[cfg(test)]
+    pub(crate) fn new_with_proxy_matcher_for_test(
+        user_agent: &str,
+        max_redirects: usize,
+        cookie_store: bool,
+        proxies: Matcher,
+    ) -> Result<Self, String> {
+        Self::new(user_agent, max_redirects, cookie_store, proxies)
+    }
+
     fn new(
         user_agent: &str,
         max_redirects: usize,
@@ -254,7 +294,7 @@ impl PreviewHttpClient {
                 .headers(headers.clone())
                 .timeout(remaining)
                 .send()
-                .map_err(|error| request_error(&url, "request", via_proxy, error))?;
+                .map_err(|error| request_error_detail(&url, "request", via_proxy, error))?;
             if response.status() == StatusCode::TOO_MANY_REQUESTS {
                 let delay =
                     rate_limit_delay(response.headers().get(RETRY_AFTER), chrono::Utc::now());
@@ -268,7 +308,7 @@ impl PreviewHttpClient {
             }
             let response = response
                 .error_for_status()
-                .map_err(|error| request_error(&url, "request", via_proxy, error))?;
+                .map_err(|error| request_error_detail(&url, "request", via_proxy, error))?;
             if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
             }
@@ -316,7 +356,12 @@ fn next_destination(url: &Url, location: &str) -> Result<Url, String> {
         .ok_or_else(|| "link_preview_blocked".to_string())
 }
 
-fn request_error(url: &Url, stage: &str, via_proxy: bool, error: reqwest::Error) -> String {
+fn request_error_detail(
+    url: &Url,
+    stage: &str,
+    via_proxy: bool,
+    error: reqwest::Error,
+) -> PreviewHttpError {
     let code = if error.is_timeout() {
         "link_preview_timeout"
     } else if error.status().is_some() {
@@ -345,7 +390,17 @@ fn request_error(url: &Url, stage: &str, via_proxy: bool, error: reqwest::Error)
         status,
         details.join(" -> ")
     );
-    code.to_string()
+    match status {
+        Some(status) => PreviewHttpError::HttpStatus {
+            status,
+            code: code.to_string(),
+        },
+        None => PreviewHttpError::Failed(code.to_string()),
+    }
+}
+
+fn request_error(url: &Url, stage: &str, via_proxy: bool, error: reqwest::Error) -> String {
+    String::from(request_error_detail(url, stage, via_proxy, error))
 }
 
 fn diagnostic_detail(detail: &str) -> String {
@@ -615,5 +670,54 @@ mod tests {
                 .unwrap();
         assert!(document_client.cookie_jar.is_none());
         assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(8));
+    }
+
+    #[test]
+    fn icon_fallback_abort_policy_handles_blocks_transport_errors_and_not_found() {
+        assert!(PreviewHttpError::RateLimited(None).should_abort_icon_fallback());
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(
+                PreviewHttpError::HttpStatus {
+                    status,
+                    code: "link_preview_http_status".into(),
+                }
+                .should_abort_icon_fallback(),
+                "status {status} 应终止同域 icon fallback 探测"
+            );
+        }
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::GONE,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(
+                !PreviewHttpError::HttpStatus {
+                    status,
+                    code: "link_preview_http_status".into(),
+                }
+                .should_abort_icon_fallback(),
+                "status {status} 允许继续探测精简的站点 icon"
+            );
+        }
+        for code in [
+            "link_preview_timeout",
+            "link_preview_network",
+            "link_preview_proxy_unavailable",
+            "link_preview_blocked",
+            "link_preview_redirect_limit",
+        ] {
+            assert!(PreviewHttpError::Failed(code.into()).should_abort_icon_fallback());
+        }
+        assert!(
+            !PreviewHttpError::Failed("link_preview_cancelled".into()).should_abort_icon_fallback()
+        );
     }
 }

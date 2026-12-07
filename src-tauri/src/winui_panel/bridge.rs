@@ -53,6 +53,8 @@ pub(super) struct Request {
     pub limit: usize,
     #[serde(default)]
     pub card_scale: f64,
+    #[serde(default)]
+    pub hashes: Vec<String>,
 }
 
 pub(super) fn request(bytes: &[u8]) -> Result<(Request, Value), String> {

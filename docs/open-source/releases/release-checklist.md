@@ -14,12 +14,12 @@ isolation check does not execute Office or establish functional acceptance.
 
 ## One-time repository setup
 
-1. Create a protected GitHub Environment named `release` with **Required reviewers** enabled for maintainer approval.
-2. Add updater secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` only to that Environment.
+1. Keep the GitHub `release` Environment limited to deployments from the `main` branch and `v*` tags, with **Required reviewers** disabled. Maintainers with release permissions can publish independently after completing the pre-publication checks. The `ProtectReleaseTags` ruleset permits new `v*` tags and blocks updates and deletion of existing `v*` tags.
+2. Configure the nine public-release secrets listed here under **Settings → Secrets and variables → Actions → Repository secrets**. The updater uses `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 3. Windows packages are currently released without Authenticode signing. Do not configure Windows certificate secrets; release notes must retain the Unknown publisher and SmartScreen warning.
-4. Add macOS certificate secrets `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, and `APPLE_KEYCHAIN_PASSWORD` when public signing is enabled. The workflow derives `APPLE_SIGNING_IDENTITY` from the imported Developer ID certificate.
-5. Add App Store Connect secrets `APPLE_API_ISSUER`, `APPLE_API_KEY`, and `APPLE_API_PRIVATE_KEY`; the tag workflow writes the private `.p8` key to the runner temporarily and exposes its path through `APPLE_API_KEY_PATH`.
-6. Add `VPASTE_WEBSITE_RELEASE_TOKEN` (fine-grained token scoped solely to `Loxonl/vPaste-website` with **Contents: read and write**) to the `release` Environment for verified channel-manifest publication.
+4. Add macOS certificate secrets `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, and `APPLE_KEYCHAIN_PASSWORD` for public signing. The workflow derives `APPLE_SIGNING_IDENTITY` from the imported Developer ID certificate.
+5. Add App Store Connect secrets `APPLE_API_ISSUER`, `APPLE_API_KEY`, and `APPLE_API_PRIVATE_KEY` for notarization. The tag workflow writes the private `.p8` key to the runner temporarily and exposes its path through `APPLE_API_KEY_PATH`.
+6. Add `VPASTE_WEBSITE_RELEASE_TOKEN` (fine-grained token scoped solely to `Loxonl/vPaste-website` with **Contents: read and write**) for verified channel-manifest publication.
 7. Verify the updater private key matches `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`, and keep an encrypted offline backup.
 8. Keep Actions tokens read-only by default. Only jobs that create private Draft Releases or upload assets may use `contents: write`.
 9. Keep immutable GitHub Releases disabled while packages are uploaded after publication; GitHub rejects asset uploads to immutable published releases.
@@ -46,20 +46,20 @@ npm run build:windows
 
 ## Build a Draft Release
 
-1. Open Actions and run `Build draft release`.
+1. Open Actions and run `Build draft release` from `main`.
 2. Enter the exact package version and full reviewed source commit SHA.
 3. Confirm the resulting Draft Release is marked unsigned and contains no public updater manifest.
-4. Add a separately reviewed signing workflow before the first public Stable release; signing secrets must be scoped only to its signing steps.
+4. Review the attached artifacts and checksums using the [runbook](windows-packaging-runbook.md#draft-release-and-publication). The separate published-release workflow uses signing and notarization secrets only in the steps that need them.
 
 The workflow creates a Draft Release only. It never creates a tag-triggered release, commits code, or opens a Bot PR.
 
 ## Build packages for a published release
 
-1. Merge the workflow and upload script before choosing the source commit. Before creating the Release, verify that the protected GitHub `release` Environment has **Required reviewers** active and all required secrets configured (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_KEYCHAIN_PASSWORD`, `APPLE_API_ISSUER`, `APPLE_API_KEY`, `APPLE_API_PRIVATE_KEY`, and `VPASTE_WEBSITE_RELEASE_TOKEN`).
+1. Merge the reviewed workflow and upload script before choosing the source commit. Before creating the Release, confirm that the `release` Environment allows the target tag and that all nine [repository Actions secrets](#one-time-repository-setup) are configured.
 2. Create a GitHub Release with a reviewed tag matching `vX.Y.Z` for Stable or `vX.Y.Z-rc.N` for RC. Set the Release title to exactly the tag (for example, `v2.0.0-rc.6` or `v2.0.0`), without a product-name prefix, and add the release notes. The notes must include the Windows Unknown publisher and SmartScreen warning (and any release-specific runtime or fallback notes such as Windows App Runtime 2.6.5+ / `--main-ui=webview`).
 3. Verify the footer links at the bottom of the Release notes before publishing: confirm `[Source / 源码]` points to the exact full 40-character commit SHA targeted by this tag, and `[Full changelog / 完整变更]` compares against this exact tag (`<previous-tag>...<this-tag>`). Do not leave an earlier RC's SHA or tag behind when iterating across consecutive RCs (for example `rc.4` → `rc.5` → `rc.6`).
-4. Publish the Release to trigger `.github/workflows/tag-release.yml`. Pushing a tag alone does not start this workflow.
-5. Approve the protected `release` Environment for platform signing and asset upload.
+4. A maintainer with release permissions publishes the Release to trigger `.github/workflows/tag-release.yml`. Pushing a tag alone does not start this workflow.
+5. In Actions, confirm the run uses the published tag and the reviewed source commit.
 6. Wait for all platform jobs to finish and attach packages to that same Release: Windows x64 (`windows-2022`, built with `--features winui`, unsigned + minisign updater signature + WinUI payload rollback) and macOS (`macos-26` with Xcode 26.5, `aarch64`, `x86_64`, and `universal`, Developer ID signed and notarized). Confirm SDK 26.5 and minimum macOS 11.0 in the macOS artifact checks for every slice, including both Universal slices. Existing assets with different contents are never replaced.
 7. Confirm the merged updater manifest contains `windows-x86_64`, `darwin-aarch64`, and `darwin-x86_64` entries with non-empty signatures. The workflow then publishes the channel manifest (`download/stable/latest.json` for `vX.Y.Z`, `download/rc/latest.json` for `vX.Y.Z-rc.N`) to the website; confirm the public URL serves the new version. See [update-feed-publication.md](update-feed-publication.md).
 8. Smoke-test the attached packages before advertising the Release and confirm anonymous users can download them. Private Release assets are not suitable for the public updater feed.

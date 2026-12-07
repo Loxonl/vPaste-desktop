@@ -36,7 +36,7 @@ The command checks the provisioning profile, signs the sandboxed app and install
 
 The [Build Mac App Store package](../../.github/workflows/mac-app-store.yml) workflow runs when a stable `vX.Y.Z` tag is pushed for a commit on `main`. It skips `-rc.N` tags because App Store release versions use three numeric components. It sets the build version from the tag, uses the `release` environment, builds the universal app on `macos-14`, and saves the signed `.pkg` as a GitHub Actions artifact for seven days. It does not upload or submit the package to App Store Connect. The existing Developer ID DMG workflow is separate.
 
-Configure these **environment secrets** under GitHub **Settings → Environments → release**:
+Configure the signing secrets under GitHub **Settings → Secrets and variables → Actions → Repository secrets**.
 
 | Name | Value |
 | --- | --- |
@@ -48,7 +48,7 @@ Configure these **environment secrets** under GitHub **Settings → Environments
 
 On macOS, `base64 -i /absolute/path/to/file.p12 | pbcopy` copies a file's Base64 contents for pasting into a secret. Run it separately for each `.p12` and the provisioning profile. Keep the original files and passwords outside the repository.
 
-Configure these **environment variables** in the same `release` environment:
+Configure these **Actions variables** in the `release` environment.
 
 | Name | Value |
 | --- | --- |

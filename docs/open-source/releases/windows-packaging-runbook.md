@@ -25,8 +25,8 @@ The following files define the packaging contract:
 | `scripts/generate-inno-assets.ps1` | Installer and uninstaller image assets |
 | `scripts/generate-winget-manifest.mjs` | Local WinGet singleton manifest |
 | `scripts/generate-updater-manifest.mjs` | Platform updater manifest |
-| `.github/workflows/tag-release.yml` | Published-release cross-platform build (`windows-2022` WinUI + `macos-15`), asset upload, and updater-feed publication |
-| `.github/workflows/release.yml` | Manually approved cross-platform Draft Release |
+| `.github/workflows/tag-release.yml` | Published-release cross-platform build (`windows-2022` WinUI + `macos-26`), asset upload, and updater-feed publication |
+| `.github/workflows/release.yml` | Manually dispatched cross-platform Draft Release |
 | `src-tauri/src/runtime_mode.rs` | Installed versus Portable runtime behavior |
 | `src-tauri/src/app_updater.rs` | Update state, download, verification, cached recovery, and restart installation |
 
@@ -280,7 +280,7 @@ record.
 
 ## Update validation
 
-Private Draft Releases keep public update delivery disabled. Publishing a new Release triggers `.github/workflows/tag-release.yml`, which builds signed updater payloads and attaches them to the existing Release after protected environment approval. After every package passes an anonymous download check, it publishes the channel's website `latest.json` (Stable or RC, from the tag); see [update-feed-publication.md](update-feed-publication.md). Never embed a GitHub token in the client; public updater delivery requires anonymously downloadable packages, not private Release assets.
+Private Draft Releases keep public update delivery disabled. Publishing a new Release triggers `.github/workflows/tag-release.yml`, which builds signed updater payloads and attaches them to the existing Release. After every package passes an anonymous download check, the workflow publishes the channel's website `latest.json` (Stable or RC, from the tag). See [update-feed-publication.md](update-feed-publication.md). Public updater delivery requires anonymously downloadable packages. Never embed a GitHub token in the client.
 
 For a debug-only local signed feed:
 
@@ -328,19 +328,20 @@ Unknown publisher and SmartScreen warning while this policy is active.
 
 ## Draft Release and publication
 
-The GitHub Actions workflow is intentionally manual:
+Run the staging workflow manually from `main`.
 
 1. Open **Actions → Build draft release**.
 2. Enter the exact version and full reviewed source commit SHA.
-3. Approve the protected `release` Environment when signing is enabled.
-4. Wait for all Windows and macOS jobs.
-5. Confirm the Draft Release is still unpublished.
-6. Download and smoke-test the actual attached artifacts.
-7. Compare every artifact with `SHA256SUMS.txt`.
-8. Review the SBOM, dependency inventory, licenses, and release notes.
-9. Keep this staging Release separate from the public Release; publishing it also triggers the package workflow and may encounter same-name assets from the staging build.
+3. Wait for all Windows and macOS jobs.
+4. Confirm the Draft Release is still unpublished.
+5. Download and smoke-test the actual attached artifacts.
+6. Compare every artifact with `SHA256SUMS.txt`.
+7. Review the SBOM, dependency inventory, licenses, and release notes.
+8. Keep this staging Release separate from the public Release. Publishing it also triggers the package workflow and may encounter same-name assets from the staging build.
 
-For the public flow, confirm the protected GitHub `release` Environment has **Required reviewers** and all required signing/updater/website secrets configured, verify that the Release notes footer `[Source / 源码]` SHA and `[Full changelog / 完整变更]` `<new-tag>` match the exact release tag being published, and then create and publish a new Release with the reviewed tag, title, and notes. The `release.published` event starts `.github/workflows/tag-release.yml` (Windows x64 WinUI on `windows-2022` and macOS `aarch64`/`x86_64`/`universal` on `macos-15`); pushing the tag alone does not. The workflow must not use `workflow_run` or `pull_request_target`, create Bot pull requests, or update the website manifest outside the verified publish step. Build jobs are read-only; only the final asset-upload job receives `contents: write`.
+For the public flow, confirm the `release` Environment allows the target tag and the nine [repository Actions secrets](release-checklist.md#one-time-repository-setup) are configured. Verify that the Release notes footer `[Source / 源码]` SHA and `[Full changelog / 完整变更]` `<new-tag>` match the exact release tag being published. A maintainer with release permissions can then create and publish a new Release with the reviewed tag, title, and notes. The `release` Environment applies its deployment rules with **Required reviewers** disabled.
+
+The `release.published` event starts `.github/workflows/tag-release.yml` (Windows x64 WinUI on `windows-2022` and macOS `aarch64`/`x86_64`/`universal` on `macos-26` with Xcode 26.5). Pushing the tag alone does not start it. The workflow must not use `workflow_run` or `pull_request_target`, create Bot pull requests, or update the website manifest outside the verified publish step. Build jobs are read-only. Only the final asset-upload job receives `contents: write`.
 
 The release should contain:
 

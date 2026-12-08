@@ -135,9 +135,15 @@ for (const reducedMotion of ["no-preference", "reduce"] as const) {
         await expect(title).toHaveCSS("color", "rgba(0, 0, 0, 0.894)");
         await expect(toolbar).toHaveCSS("border-bottom-width", "1px");
         await expect(toolbarPin).toBeVisible();
-        await expect(toolbar.getByRole("button")).toHaveCount(1);
+        const toolbarClose = toolbar.getByRole("button", { name: "Close", exact: true });
+        await expect(toolbarClose).toBeVisible();
+        await expect(toolbar.getByRole("button")).toHaveCount(2);
         const pinBounds = await toolbarPin.boundingBox();
+        const closeBounds = await toolbarClose.boundingBox();
         expect(pinBounds).toMatchObject({ width: 32, height: 32 });
+        expect(closeBounds).toMatchObject({ width: 32, height: 32 });
+        await expect(toolbarPin).toHaveCSS("border-radius", "6px");
+        await expect(toolbarClose).toHaveCSS("border-radius", "6px");
         const toolbarBounds = await toolbar.boundingBox();
         const pdfBounds = await pdf.boundingBox();
         expect(toolbarBounds!.height).toBe(40);

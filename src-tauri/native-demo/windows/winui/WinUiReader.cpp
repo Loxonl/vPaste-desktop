@@ -1,6 +1,8 @@
 #include "WinUiReader.h"
 #include "WinUiResourceProbe.h"
 #include "WinUiAppearance.h"
+#include "WinUiHeaderArtwork.h"
+#include "WinUiIconMotion.h"
 #include "WinUiMotion.h"
 #include "WinUiGeometry.h"
 #include "WinUiRichContent.h"
@@ -50,9 +52,12 @@ using namespace winrt::Microsoft::UI::Xaml;
 using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Media;
 using namespace winrt::Windows::Data::Json;
+using winrt::Windows::UI::Color;
 constexpr wchar_t ReaderClass[] = L"VPasteWinUiReader";
 constexpr UINT ReaderFrameMessage = WM_APP + 0x3F1;
 constexpr double FormHeadingInset = 12;
+constexpr auto CopyFeedbackDuration = std::chrono::milliseconds(1200);
+constexpr double ImageToolsRestOpacity = 0.58;
 // DWMWA_SYSTEMBACKDROP_TYPE was added after our minimum SDK. Use it as a
 // capability check: below it the browser fallback can only use a solid fill.
 constexpr DWORD ReaderBackdropAttribute = 38;
@@ -64,6 +69,80 @@ TextBlock ReaderText(winrt::hstring const &text, double size = 14) {
     block.TextWrapping(TextWrapping::Wrap);
     ApplyStyle(block, L"VPaste.Body"); block.FontSize(size);
     return block;
+}
+
+FontIcon ReaderGlyph(wchar_t const *glyph) {
+    FontIcon icon;
+    icon.FontFamily(FontFamily{L"Segoe Fluent Icons, Segoe MDL2 Assets"});
+    icon.FontSize(CompactIconSize);
+    icon.Glyph(glyph);
+    return icon;
+}
+
+void BindReaderPinMotion(Primitives::ToggleButton const &button, FontIcon const &icon) {
+    icon.IsHitTestVisible(false);
+    const auto update = [weak = winrt::make_weak(icon)](IconInteraction interaction) {
+        if (const auto glyph = weak.get()) SetGlyphInteraction(glyph, interaction);
+    };
+    const auto pointer = [&](RoutedEvent const &event, Input::PointerEventHandler const &handler) {
+        button.AddHandler(event, winrt::box_value(handler), true);
+    };
+    pointer(UIElement::PointerEnteredEvent(), [update](auto const &, auto const &args) {
+        if (args.Pointer().PointerDeviceType() != winrt::Microsoft::UI::Input::PointerDeviceType::Touch)
+            update(IconInteraction::PointerOver);
+    });
+    pointer(UIElement::PointerPressedEvent(), [update](auto const &sender, auto const &args) {
+        if (args.GetCurrentPoint(sender.template as<UIElement>()).Properties().IsLeftButtonPressed())
+            update(IconInteraction::Pressed);
+    });
+    const Input::PointerEventHandler reset{[update](auto const &, auto const &) { update(IconInteraction::Normal); }};
+    pointer(UIElement::PointerReleasedEvent(), reset);
+    pointer(UIElement::PointerExitedEvent(), reset);
+    pointer(UIElement::PointerCanceledEvent(), reset);
+    pointer(UIElement::PointerCaptureLostEvent(), reset);
+    const auto key = [](Input::KeyRoutedEventArgs const &args) {
+        using winrt::Windows::System::VirtualKey;
+        return args.Key() == VirtualKey::Space || args.Key() == VirtualKey::Enter;
+    };
+    button.AddHandler(UIElement::KeyDownEvent(), winrt::box_value(Input::KeyEventHandler{
+        [update, key](auto const &, auto const &args) {
+            if (key(args) && !args.KeyStatus().WasKeyDown) update(IconInteraction::Pressed);
+        }}), true);
+    button.AddHandler(UIElement::KeyUpEvent(), winrt::box_value(Input::KeyEventHandler{
+        [update, key](auto const &, auto const &args) { if (key(args)) update(IconInteraction::Normal); }}), true);
+    button.LostFocus([update](auto const &, auto const &) { update(IconInteraction::Reset); });
+    button.Unloaded([update](auto const &, auto const &) { update(IconInteraction::Reset); });
+    button.RegisterPropertyChangedCallback(Control::IsEnabledProperty(), [update](auto const &sender, auto const &) {
+        if (!sender.template as<Control>().IsEnabled()) update(IconInteraction::Reset);
+    });
+}
+
+struct ReaderCopyButton {
+    FontIcon icon{nullptr};
+    TextBlock label{nullptr};
+
+    void Attach(Button const &button) {
+        icon = ReaderGlyph(L"\uE8C8");
+        label = ReaderText(L"", 13);
+        label.VerticalAlignment(VerticalAlignment::Center);
+        label.ClearValue(FrameworkElement::StyleProperty());
+        StackPanel content;
+        content.Orientation(Orientation::Horizontal); content.Spacing(5);
+        content.Children().Append(icon); content.Children().Append(label);
+        button.Content(content);
+        BindIconMotion(button, icon);
+    }
+
+    void Set(Button const &button, winrt::hstring const &text, bool copied) const {
+        icon.Glyph(copied ? L"\uE73E" : L"\uE8C8");
+        label.Text(text);
+        Automation::AutomationProperties::SetName(button, text);
+    }
+};
+
+Color ReaderSystemColor(int index) {
+    const auto color = GetSysColor(index);
+    return {255, GetRValue(color), GetGValue(color), GetBValue(color)};
 }
 
 Canvas ReaderTransparencyMatte() {
@@ -89,6 +168,117 @@ Canvas ReaderTransparencyMatte() {
     matte.ActualThemeChanged([paint](auto const &sender, auto const &) { paint(sender.as<Canvas>()); });
     return matte;
 }
+
+struct ReaderImagePane {
+    Grid root, viewport, frame;
+    ScrollViewer scroll;
+    Image image;
+    Canvas matte{nullptr};
+    Border tools;
+    Button zoomOut{nullptr}, zoomReset, zoomIn{nullptr}, copy{nullptr}, ocr{nullptr};
+    InfoBar error{nullptr};
+    ReaderCopyButton copyContent;
+    TextBlock zoomLabel;
+    double naturalWidth = 0, naturalHeight = 0;
+    std::optional<double> zoom;
+    bool pointerInside = false, focusInside = false, contrast = false, english = false;
+    XamlRoot::Changed_revoker rootChanged;
+
+    double PixelScale() const { return root.XamlRoot() ? root.XamlRoot().RasterizationScale() : 1.0; }
+
+    double FitZoom() const {
+        if (naturalWidth <= 0 || naturalHeight <= 0) return 1;
+        const auto raster = PixelScale();
+        return std::min({raster, scroll.ActualWidth() * raster / naturalWidth, scroll.ActualHeight() * raster / naturalHeight});
+    }
+
+    void SizeImage() const {
+        const auto fit = FitZoom();
+        if (fit <= 0 || naturalWidth <= 0 || naturalHeight <= 0) return;
+        const auto scale = zoom.value_or(fit) / PixelScale();
+        const auto width = scale * naturalWidth, height = scale * naturalHeight;
+        frame.Width(width); frame.Height(height);
+        if (matte) {
+            matte.Width(std::min(width, scroll.ActualWidth()));
+            matte.Height(std::min(height, scroll.ActualHeight()));
+        }
+    }
+
+    void Localize(bool useEnglish) {
+        english = useEnglish;
+        NameIconButton(zoomOut, english ? L"Zoom out" : L"缩小");
+        NameIconButton(zoomIn, english ? L"Zoom in" : L"放大");
+        if (ocr) NameIconButton(ocr, english ? L"Recognize text" : L"文字识别");
+        if (error) error.Message(english ? L"Copy failed. Try again." : L"复制失败，请重试");
+        UpdateZoomLabel();
+    }
+
+    void UpdateZoomLabel() const {
+        const auto label = zoom ? winrt::to_hstring(static_cast<int>(std::lround(*zoom * 100))) + L"%"
+            : winrt::hstring{english ? L"Fit" : L"适应"};
+        zoomLabel.Text(label);
+        NameIconButton(zoomReset, zoom ? english ? L"Fit to window" : L"适应窗口"
+            : english ? L"Actual size (100%)" : L"实际大小（100%）");
+    }
+
+    void SetZoom(std::optional<double> next) {
+        if (FitZoom() <= 0 || naturalWidth <= 0 || naturalHeight <= 0) return;
+        const auto center = [](double offset, double extent, double viewport) {
+            return extent > viewport ? (offset + viewport / 2) / extent : 0.5;
+        };
+        const auto x = center(scroll.HorizontalOffset(), frame.ActualWidth(), scroll.ViewportWidth());
+        const auto y = center(scroll.VerticalOffset(), frame.ActualHeight(), scroll.ViewportHeight());
+        zoom = next;
+        SizeImage(); UpdateZoomLabel();
+        // 仅在用户放大时提高解码分辨率，初次显示仍保留窗口尺寸的解码预算。
+        if (const auto bitmap = image.Source().try_as<Imaging::BitmapImage>(); bitmap && bitmap.DecodePixelWidth() > 0) {
+            const auto decodeScale = std::min({1.0, zoom.value_or(FitZoom()), 4096.0 / std::max(naturalWidth, naturalHeight)});
+            const auto desired = ComputeBoundedDecodePixelWidth(static_cast<LONG>(naturalWidth),
+                static_cast<LONG>(naturalHeight), static_cast<LONG>(std::ceil(naturalWidth * decodeScale)));
+            if (desired > bitmap.DecodePixelWidth()) bitmap.DecodePixelWidth(desired);
+        }
+        scroll.UpdateLayout();
+        const auto offset = [](double center, double extent, double viewport, double limit) {
+            return winrt::box_value(std::clamp(center * extent - viewport / 2, 0.0, limit))
+                .as<winrt::Windows::Foundation::IReference<double>>();
+        };
+        scroll.ChangeView(offset(x, frame.ActualWidth(), scroll.ViewportWidth(), scroll.ScrollableWidth()),
+            offset(y, frame.ActualHeight(), scroll.ViewportHeight(), scroll.ScrollableHeight()), nullptr, true);
+    }
+
+    void StepZoom(double factor) {
+        SetZoom(std::clamp(zoom.value_or(FitZoom()) * factor, std::min(0.1, FitZoom()), 4.0));
+    }
+
+    void ToggleZoom() { SetZoom(zoom ? std::nullopt : std::optional<double>{1}); }
+
+    void SetToolsOpacity(bool animate) const {
+        if (animate && !contrast) {
+            if (!tools.OpacityTransition()) {
+                ScalarTransition fade;
+                fade.Duration(std::chrono::milliseconds(150));
+                tools.OpacityTransition(fade);
+            }
+        } else if (tools.OpacityTransition()) tools.OpacityTransition(nullptr);
+        tools.Opacity(contrast || pointerInside || focusInside ? 1 : ImageToolsRestOpacity);
+    }
+
+    void SetTheme(bool dark, bool highContrast, bool animate) {
+        contrast = highContrast;
+        if (contrast) {
+            tools.Background(SolidColorBrush{ReaderSystemColor(COLOR_WINDOW)});
+            tools.BorderBrush(SolidColorBrush{ReaderSystemColor(COLOR_WINDOWTEXT)});
+        } else {
+            AcrylicBrush acrylic;
+            acrylic.TintColor(dark ? Color{255, 44, 47, 53} : Color{255, 247, 248, 252});
+            acrylic.TintOpacity(0.76);
+            acrylic.FallbackColor(dark ? Color{255, 47, 50, 56} : Color{255, 248, 249, 252});
+            tools.Background(acrylic);
+            tools.BorderBrush(SolidColorBrush{dark ? Color{255, 84, 89, 99} : Color{255, 214, 219, 229}});
+        }
+        SetToolsOpacity(animate);
+    }
+};
 
 winrt::hstring NormalizedLines(winrt::hstring const &input) {
     // TextBox uses CR in some editing operations; textarea.value uses LF.
@@ -119,6 +309,8 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     ContentControl contentFocus{nullptr};
     FrameworkElement pending{nullptr}, displayed{nullptr}, outgoing{nullptr};
     winrt::Microsoft::UI::Composition::ScalarKeyFrameAnimation contentEnter{nullptr}, contentExit{nullptr};
+    winrt::Microsoft::UI::Composition::Vector3KeyFrameAnimation contentEnterOffset{nullptr}, contentExitOffset{nullptr};
+    std::shared_ptr<ReaderImagePane> pendingImage, displayedImage;
     Controls::Primitives::ToggleButton pin{nullptr};
     Button windowClose{nullptr};
     Grid captionBar{nullptr};
@@ -136,12 +328,15 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         TextBlock imageTitle{nullptr}, resultTitle{nullptr}, imageMessage{nullptr}, workLabel{nullptr};
         StackPanel workStatus{nullptr};
         ContentDialog discard{nullptr};
+        ReaderCopyButton copyContent;
         winrt::hstring original, statusKey;
         std::uint64_t action = 0, copyAll = 0;
         bool edited = false, initializing = false, composing = false, imageMissing = false, hasRecord = false;
     };
     std::optional<Form> form;
-    DispatcherTimer loadTimeout{nullptr};
+    DispatcherTimer loadTimeout{nullptr}, copyFeedbackTimer{nullptr};
+    std::uint64_t previewCopyRequest = 0;
+    bool copyConfirmed = false;
     std::jthread movement;
     std::atomic<bool> framePosted{false};
     std::uint64_t latest = 0, committed = 0;
@@ -153,6 +348,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     std::chrono::steady_clock::time_point started;
 #ifdef _DEBUG
     std::vector<std::chrono::steady_clock::time_point> movementFrames;
+    std::optional<bool> testAnimations;
 #endif
 
     ~Impl() {
@@ -163,6 +359,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         FinishContentTransition();
         StopMovement();
         if (loadTimeout) loadTimeout.Stop();
+        if (copyFeedbackTimer) copyFeedbackTimer.Stop();
         if (!editorWindow) publishedWindow.store(nullptr, std::memory_order_release);
         if (source) { source.SystemBackdrop(nullptr); source.Content(nullptr); source.Close(); }
         if (window) { SetWindowLongPtrW(window, GWLP_USERDATA, 0); DestroyWindow(window); }
@@ -178,18 +375,35 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     }
 
     HWND ZOrder() const {
-        return !editorWindow && form && !(pin.IsChecked() && pin.IsChecked().Value())
+        return form && !(pin.IsChecked() && pin.IsChecked().Value())
             ? HWND_NOTOPMOST : HWND_TOPMOST;
+    }
+
+    bool AnimationsEnabled() const {
+#ifdef _DEBUG
+        if (testAnimations) return *testAnimations;
+#endif
+        return NativeAnimationsEnabled();
+    }
+
+    void RequestClose() {
+        if (form) CloseForm();
+        else if (!editorWindow) Send(L"nativeReaderClose");
     }
 
     bool HandleKey(unsigned key, bool repeated, bool control, bool shift, bool alt, bool composing,
         winrt::Windows::Foundation::IInspectable const &origin = nullptr) {
         if (composing || alt || (form && form->composing)) return false;
+        if (key == VK_F6 && !control && !shift && displayedImage &&
+            displayedImage->tools.Visibility() == Visibility::Visible && (!form || !form->discard)) {
+            if (!repeated) displayedImage->zoomOut.Focus(FocusState::Keyboard);
+            return true;
+        }
         if (form) {
             if (form->discard) return false;
             if (key == VK_F2 && editorWindow) return true;
             if (key != VK_ESCAPE || control || shift) return false;
-            if (!repeated) CloseForm();
+            if (!repeated) RequestClose();
             return true;
         }
         // Toolbar controls own their activation and focus-navigation keys.
@@ -201,7 +415,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             }
         }
         if (!control && !shift && (key == VK_SPACE || key == VK_ESCAPE)) {
-            if (!repeated) Send(L"nativeReaderClose");
+            if (!repeated) RequestClose();
             return true;
         }
         if (key != VK_TAB && (control || shift || (key != VK_LEFT && key != VK_RIGHT))) return false;
@@ -243,8 +457,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             case WM_ERASEBKGND: return 1;
             case WM_SIZE: self->Resize(); return 0;
             case WM_CLOSE:
-                if (self->form) self->CloseForm();
-                else if (!self->editorWindow) self->Send(L"nativeReaderClose");
+                self->RequestClose();
                 return 0;
             case WM_ACTIVATE:
                 if (self->acrylicBackdrop) self->acrylicBackdrop->OnWindowActivation(wparam);
@@ -299,21 +512,24 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         RowDefinition heading; heading.Height(GridLength{40, GridUnitType::Pixel});
         root.RowDefinitions().Append(heading); root.RowDefinitions().Append(RowDefinition{});
         pin = Controls::Primitives::ToggleButton();
-        FontIcon pinGlyph;
-        pinGlyph.FontFamily(FontFamily{L"Segoe Fluent Icons, Segoe MDL2 Assets"});
-        pinGlyph.FontSize(CompactIconSize);
+        const auto pinGlyph = ReaderGlyph(L"\uE718");
         pin.Content(pinGlyph);
         pin.Width(CompactActionSize); pin.Height(CompactActionSize); pin.Padding(Thickness{0});
         pin.CornerRadius(UniformRadius(6));
         pin.HorizontalAlignment(HorizontalAlignment::Right); pin.VerticalAlignment(VerticalAlignment::Center);
         const auto transparent = SolidColorBrush{winrt::Windows::UI::Colors::Transparent()};
-        pin.Background(transparent); pin.BorderBrush(transparent);
+        pin.BorderBrush(transparent);
+        Automation::AutomationProperties::SetAutomationId(pin, L"reader-pin");
+        BindReaderPinMotion(pin, pinGlyph);
         formTitle = ReaderText(L"", 16);
         windowClose = AuxiliaryClose(Text(L"关闭", L"Close"));
+        windowClose.Content(ReaderGlyph(L"\uE8BB"));
+        BindIconMotion(windowClose);
         StackPanel commands; commands.Orientation(Orientation::Horizontal);
         commands.Spacing(4); commands.VerticalAlignment(VerticalAlignment::Center);
         commands.Children().Append(pin); commands.Children().Append(windowClose);
-        captionIcon = editorWindow ? Glyph(L"\uE70F").as<IconElement>() : MakeImageTextIcon().as<IconElement>();
+        const auto editIcon = std::wstring{CardArtwork::Edit.base} + CardArtwork::Edit.accent;
+        captionIcon = editorWindow ? HeaderIcon(editIcon.c_str()).as<IconElement>() : MakeImageTextIcon().as<IconElement>();
         captionBar = AuxiliaryCaption(formTitle, commands, captionIcon);
         captionBar.Background(transparent);
         captionBar.Margin(Thickness{AuxiliaryInset, 0, editorWindow ? AuxiliaryInset : AuxiliaryGap, 0});
@@ -327,8 +543,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         contentFocus.VerticalContentAlignment(VerticalAlignment::Stretch);
         Grid::SetRow(contentFocus, 1); root.Children().Append(contentFocus);
         const auto weak = weak_from_this();
-        windowClose.Click([weak](auto const &, auto const &) { if (auto self = weak.lock()) self->CloseForm(); });
-        if (editorWindow) pin.Visibility(Visibility::Collapsed);
+        windowClose.Click([weak](auto const &, auto const &) { if (auto self = weak.lock()) self->RequestClose(); });
         captionBar.PointerPressed([weak](auto const &, Input::PointerRoutedEventArgs const &args) {
             auto self = weak.lock();
             if (!self || !self->form || self->form->discard || self->captionPointer ||
@@ -364,8 +579,9 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         captionBar.PointerCaptureLost(releaseCaption);
         pin.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock(); self && self->committed == self->latest) {
-                self->Send(self->pin.IsChecked() && self->pin.IsChecked().Value() ? L"nativeReaderPin" : L"nativeReaderUnpin");
-                if (self->form && !self->editorWindow)
+                if (!self->editorWindow)
+                    self->Send(self->pin.IsChecked() && self->pin.IsChecked().Value() ? L"nativeReaderPin" : L"nativeReaderUnpin");
+                if (self->form)
                     SetWindowPos(self->window, self->ZOrder(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 self->ApplyAppearance();
             }
@@ -386,6 +602,8 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         loadTimeout.Tick([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) { self->loadTimeout.Stop(); self->ImageError(self->latest); }
         });
+        copyFeedbackTimer = DispatcherTimer(); copyFeedbackTimer.Interval(CopyFeedbackDuration);
+        copyFeedbackTimer.Tick([weak](auto const &, auto const &) { if (const auto self = weak.lock()) self->ResetCopyFeedback(); });
         source.Content(root);
         const auto corners = DWMWCP_ROUND;
         systemCorners = SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners)));
@@ -402,12 +620,14 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (!root) return;
         root.RequestedTheme(theme);
         const BOOL dark = ResolveDarkTheme(theme, root.ActualTheme());
+        const bool contrast = HighContrastEnabled();
+        if (!AnimationsEnabled()) FinishContentTransition();
         (void)DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         // A lifted XAML Island is not guaranteed to expose its parent's
         // backdrop. Use the supported island backdrop slot here and the
         // equivalent DWM material in the browser host, one per surface.
         DWORD systemBackdrop{};
-        const bool material = !HighContrastEnabled() &&
+        const bool material = !contrast &&
             SUCCEEDED(DwmGetWindowAttribute(window, ReaderBackdropAttribute, &systemBackdrop, sizeof(systemBackdrop)));
         if (ConfigureIslandAcrylic(source, window, material, acrylicBackdrop))
             root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
@@ -417,9 +637,14 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         SetWindowTextW(window, (L"vPaste — " + title).c_str());
         formTitle.Text(title);
         captionIcon.Visibility(form ? Visibility::Visible : Visibility::Collapsed);
-        windowClose.Visibility(form ? Visibility::Visible : Visibility::Collapsed);
         NameIconButton(windowClose, Text(L"关闭", L"Close"));
         Automation::AutomationProperties::SetName(contentFocus, form ? title : Text(L"预览内容", L"Preview content"));
+        Automation::AutomationProperties::SetHelpText(contentFocus, displayedImage
+            ? Text(L"按 F6 转到图片工具", L"Press F6 for image tools") : winrt::hstring{});
+        if (displayedImage) {
+            displayedImage->Localize(english);
+            displayedImage->SetTheme(dark != FALSE, contrast, AnimationsEnabled());
+        }
         // The window owns the material. A form's fields and groups provide
         // their own boundaries; only a reader without fields needs a surface.
         const bool isForm = editorWindow || form.has_value();
@@ -432,7 +657,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             const auto fieldLabel = editorWindow ? Text(L"文字内容", L"Text content") : Text(L"识别结果", L"Recognized text");
             form->resultTitle.Text(fieldLabel);
             Automation::AutomationProperties::SetName(form->field, fieldLabel);
-            form->primary.Content(winrt::box_value(editorWindow ? Text(L"保存", L"Save") : Text(L"复制全部", L"Copy all")));
+            if (editorWindow) form->primary.Content(winrt::box_value(Text(L"保存", L"Save")));
             if (editorWindow) form->cancel.Content(winrt::box_value(Text(L"取消", L"Cancel")));
             if (form->image) {
                 form->imageTitle.Text(Text(L"原始图片", L"Original image"));
@@ -442,10 +667,47 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             }
             ApplyFormStatus();
         }
+        UpdateCopyLabel();
         const auto pinned = pin.IsChecked() && pin.IsChecked().Value();
-        // Match the Segoe Pin and PinnedFill glyphs used in Preview.tsx.
         pin.Content().as<FontIcon>().Glyph(pinned ? L"\uE842" : L"\uE718");
-        const auto label = pinned ? Text(L"取消固定", L"Unpin preview") : Text(L"固定预览", L"Pin preview");
+        using namespace winrt::Windows::UI::ViewManagement;
+        const UISettings colors;
+        const auto ink = SolidColorBrush{colors.GetColorValue(dark ? UIColorType::AccentLight3 : UIColorType::AccentDark3)};
+        auto tint = colors.GetColorValue(UIColorType::Accent);
+        tint.A = dark ? 62 : 31;
+        const auto fill = SolidColorBrush{tint};
+        const auto transparent = SolidColorBrush{winrt::Windows::UI::Colors::Transparent()};
+        for (const auto state : {L"Checked", L"CheckedPointerOver", L"CheckedPressed"}) {
+            const auto fg = winrt::box_value(winrt::hstring{L"ToggleButtonForeground"} + state);
+            const auto bg = winrt::box_value(winrt::hstring{L"ToggleButtonBackground"} + state);
+            const auto border = winrt::box_value(winrt::hstring{L"ToggleButtonBorderBrush"} + state);
+            if (contrast) {
+                if (pin.Resources().HasKey(fg)) pin.Resources().Remove(fg);
+                if (pin.Resources().HasKey(bg)) pin.Resources().Remove(bg);
+                if (pin.Resources().HasKey(border)) pin.Resources().Remove(border);
+            } else {
+                pin.Resources().Insert(fg, ink);
+                pin.Resources().Insert(bg, fill);
+                // 非高对比度下将 Checked 各态边框刷置透明，消除 1px 默认下底边以与无框关闭按钮保持一致。
+                pin.Resources().Insert(border, transparent);
+            }
+        }
+        // 非高对比度下移除置顶按钮边框厚度；高对比度模式恢复系统默认边框以便清晰辨识。
+        if (contrast) {
+            pin.ClearValue(Control::BorderBrushProperty());
+            pin.ClearValue(Control::BorderThicknessProperty());
+        } else {
+            pin.BorderBrush(transparent);
+            pin.BorderThickness(UniformThickness(0));
+        }
+        if (pinned && !contrast) {
+            pin.Foreground(ink); pin.Background(fill);
+        } else {
+            pin.ClearValue(Control::ForegroundProperty());
+            pin.Background(transparent);
+        }
+        const auto label = editorWindow ? (pinned ? Text(L"取消置顶", L"Unpin editor") : Text(L"置顶编辑器", L"Pin editor"))
+            : pinned ? Text(L"取消固定", L"Unpin preview") : Text(L"固定预览", L"Pin preview");
         Automation::AutomationProperties::SetName(pin, label);
         ToolTipService::SetToolTip(pin, winrt::box_value(label));
     }
@@ -533,19 +795,25 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     }
 
     void FinishContentTransition() {
-        if (displayed) { if (contentEnter) displayed.StopAnimation(contentEnter); displayed.Opacity(1); }
+        if (displayed) {
+            if (contentEnter) displayed.StopAnimation(contentEnter);
+            if (contentEnterOffset) displayed.StopAnimation(contentEnterOffset);
+            displayed.Opacity(1); displayed.Translation({0, 0, 0});
+        }
         if (outgoing) {
             if (contentExit) outgoing.StopAnimation(contentExit);
+            if (contentExitOffset) outgoing.StopAnimation(contentExitOffset);
             std::uint32_t index = 0;
             if (body.Children().IndexOf(outgoing, index)) body.Children().RemoveAt(index);
         }
         outgoing = nullptr; contentEnter = nullptr; contentExit = nullptr;
+        contentEnterOffset = nullptr; contentExitOffset = nullptr;
     }
 
     void StartContentTransition(std::uint64_t generation, bool enabled) {
         if (generation != committed || !outgoing) return;
         displayed.Opacity(1);
-        if (!enabled || !NativeAnimationsEnabled()) { FinishContentTransition(); return; }
+        if (!enabled || !AnimationsEnabled()) { FinishContentTransition(); return; }
         const auto compositor = CompositionTarget::GetCompositorForCurrentThread();
         const auto &timing = CachedMotionTiming();
         const auto &curve = timing.easingEnter;
@@ -557,7 +825,17 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         contentEnter.InsertKeyFrame(0, 0); contentEnter.InsertKeyFrame(1, 1, contentEasing); contentEnter.Duration(duration);
         contentExit = compositor.CreateScalarKeyFrameAnimation(); contentExit.Target(L"Opacity");
         contentExit.InsertKeyFrame(0, 1); contentExit.InsertKeyFrame(1, 0, contentEasing); contentExit.Duration(duration);
+        const auto offset = [&](float start, float end) {
+            const auto animation = compositor.CreateVector3KeyFrameAnimation();
+            animation.Target(L"Translation");
+            animation.InsertKeyFrame(0, {0, start, 0});
+            animation.InsertKeyFrame(1, {0, end, 0}, contentEasing);
+            animation.Duration(duration);
+            return animation;
+        };
+        contentEnterOffset = offset(5, 0); contentExitOffset = offset(0, -5);
         displayed.StartAnimation(contentEnter); outgoing.StartAnimation(contentExit);
+        displayed.StartAnimation(contentEnterOffset); outgoing.StartAnimation(contentExitOffset);
         batch.Completed([weak = weak_from_this(), generation](auto const &, auto const &) {
             if (auto self = weak.lock(); self && self->committed == generation) self->FinishContentTransition();
         });
@@ -582,6 +860,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         const bool visible = IsWindowVisible(window) != FALSE;
         FinishContentTransition(); outgoing = displayed;
         displayed = pending; pending = nullptr; displayed.IsHitTestVisible(true);
+        displayedImage = std::exchange(pendingImage, nullptr);
         std::uint32_t index = 0;
         if (!body.Children().IndexOf(displayed, index)) body.Children().Append(displayed);
         committed = generation; pin.IsEnabled(true);
@@ -589,7 +868,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (outgoing) {
             outgoing.IsHitTestVisible(false);
             Automation::AutomationProperties::SetAccessibilityView(outgoing, Automation::Peers::AccessibilityView::Raw);
-            const bool animate = visible && durationMs > 0 && NativeAnimationsEnabled();
+            const bool animate = visible && durationMs > 0 && AnimationsEnabled();
             displayed.Opacity(animate ? 0 : 1);
             if (!animate || displayed.IsLoaded()) StartContentTransition(generation, animate);
             else displayed.Loaded([weak = weak_from_this(), generation](auto const &sender, auto const &) {
@@ -617,6 +896,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     void ImageError(std::uint64_t generation) {
         if (generation != latest || committed == generation) return;
         if (pending) { std::uint32_t index = 0; if (body.Children().IndexOf(pending, index)) body.Children().RemoveAt(index); }
+        pendingImage.reset();
         pending = ReaderText(Text(L"暂时无法预览此内容", L"This content cannot be previewed"));
         Commit(generation);
     }
@@ -626,11 +906,14 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         EndCaptionDrag();
         latest = generation;
         retired = false;
+        previewCopyRequest = 0;
+        ResetCopyFeedback();
         // A slow next image must not freeze the previous accepted resize.
         FinishContentTransition();
         if (loadTimeout) loadTimeout.Stop();
         if (pending && body) { std::uint32_t index = 0; if (body.Children().IndexOf(pending, index)) body.Children().RemoveAt(index); }
         pending = nullptr;
+        pendingImage.reset();
         if (pin) pin.IsEnabled(false);
     }
 
@@ -640,9 +923,12 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         EndCaptionDrag();
         StopMovement();
         if (loadTimeout) loadTimeout.Stop();
+        previewCopyRequest = 0;
+        ResetCopyFeedback();
         FinishContentTransition();
         if (contentFocus) ResetFeedbackOpacity(contentFocus);
         pending = nullptr; displayed = nullptr;
+        pendingImage.reset(); displayedImage.reset();
         if (form && form->discard) std::exchange(form->discard, nullptr).Hide();
         form.reset();
         if (body) body.Children().Clear();
@@ -710,9 +996,46 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         }
     }
 
+    void UpdateCopyLabel() const {
+        const auto copied = Text(L"已复制", L"Copied");
+        if (form && !editorWindow) {
+            const auto label = copyConfirmed ? copied : Text(L"复制全部", L"Copy all");
+            form->copyContent.Set(form->primary, label, copyConfirmed);
+        } else if (displayedImage && displayedImage->copy) {
+            const auto label = copyConfirmed ? copied : Text(L"复制", L"Copy");
+            displayedImage->copyContent.Set(displayedImage->copy, label, copyConfirmed);
+            NameIconButton(displayedImage->copy, copyConfirmed ? copied : Text(L"复制图片", L"Copy image"));
+        }
+    }
+
+    void ResetCopyFeedback() {
+        if (copyFeedbackTimer) copyFeedbackTimer.Stop();
+        if (!std::exchange(copyConfirmed, false)) return;
+        UpdateCopyLabel();
+    }
+
+    void ShowCopyFeedback(ReaderCopyButton const &content) {
+        copyConfirmed = true;
+        UpdateCopyLabel();
+        SetGlyphInteraction(content.icon, IconInteraction::PointerOver, AnimationsEnabled());
+        if (const auto peer = Automation::Peers::FrameworkElementAutomationPeer::FromElement(content.label))
+            peer.RaiseAutomationEvent(Automation::Peers::AutomationEvents::LiveRegionChanged);
+        copyFeedbackTimer.Stop(); copyFeedbackTimer.Start();
+    }
+
+    void CopyPreviewImage() {
+        if (latest != committed || previewCopyRequest || !displayedImage || !displayedImage->copy) return;
+        ResetCopyFeedback();
+        previewCopyRequest = Send(L"nativeReaderCopy");
+        displayedImage->error.IsOpen(!previewCopyRequest);
+    }
+
     void CopyOcr(winrt::hstring const &value, bool all) {
         if (value.empty() || (all && form->copyAll)) return;
-        if (all) windowClose.Focus(FocusState::Programmatic);
+        if (all) {
+            ResetCopyFeedback();
+            windowClose.Focus(FocusState::Programmatic);
+        }
         form->copyError.IsOpen(false);
         form->action = Send(L"nativeOcrCopy", NormalizedLines(value));
         if (all) form->copyAll = form->action;
@@ -730,11 +1053,22 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     }
 
     void FormActionResult(winrt::hstring const &operation, JsonObject const &response) {
-        if (!form || latest != committed) return;
+        if (latest != committed) return;
         const auto id = static_cast<std::uint64_t>(response.GetNamedNumber(L"id", 0));
         if (!id) return;
+        if (operation == L"nativeOcrCopy" && !form && displayedImage && id == previewCopyRequest) {
+            previewCopyRequest = 0;
+            const bool failed = response.HasKey(L"error");
+            displayedImage->error.IsOpen(failed);
+            if (!failed) ShowCopyFeedback(displayedImage->copyContent);
+            return;
+        }
+        if (!form) return;
         if (operation == L"nativeOcrCopy" && !editorWindow) {
-            if (id == form->copyAll) form->copyAll = 0;
+            if (id == form->copyAll) {
+                form->copyAll = 0;
+                if (!response.HasKey(L"error")) ShowCopyFeedback(form->copyContent);
+            }
             if (id == form->action) form->copyError.IsOpen(response.HasKey(L"error"));
             UpdateFormActions();
         } else if (operation == L"nativeEditorSave" && editorWindow && id == form->action && response.HasKey(L"error")) {
@@ -779,6 +1113,135 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (NormalizedLines(form->field.Text()) != form->original) ConfirmDiscard(std::move(discardAction));
         else if (discardAction) discardAction();
         else Send(editorWindow ? L"nativeEditorClose" : L"nativeReaderClose");
+    }
+
+    std::shared_ptr<ReaderImagePane> BuildImagePane(std::uint64_t generation, bool preview, bool checkerboard, bool canOcr) {
+        const auto pane = std::make_shared<ReaderImagePane>();
+        const auto weakPane = std::weak_ptr{pane};
+        const auto weak = weak_from_this();
+        pane->root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
+        pane->root.RowDefinitions().Append(RowDefinition{});
+        RowDefinition toolsRow;
+        toolsRow.Height(GridLength{1, GridUnitType::Auto});
+        pane->root.RowDefinitions().Append(toolsRow);
+        pane->root.Children().Append(pane->viewport);
+        pane->frame.HorizontalAlignment(HorizontalAlignment::Center);
+        pane->frame.VerticalAlignment(VerticalAlignment::Center);
+        pane->frame.CornerRadius(UniformRadius(8));
+        if (checkerboard) {
+            pane->matte = ReaderTransparencyMatte();
+            pane->matte.HorizontalAlignment(HorizontalAlignment::Center);
+            pane->matte.VerticalAlignment(VerticalAlignment::Center);
+            pane->viewport.Children().Append(pane->matte);
+        }
+        pane->image.Stretch(Stretch::Uniform);
+        pane->frame.Children().Append(pane->image);
+        pane->scroll.Content(pane->frame);
+        pane->scroll.HorizontalScrollMode(ScrollMode::Enabled);
+        pane->scroll.VerticalScrollMode(ScrollMode::Enabled);
+        pane->scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Auto);
+        pane->scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+        pane->scroll.HorizontalContentAlignment(HorizontalAlignment::Center);
+        pane->scroll.VerticalContentAlignment(VerticalAlignment::Center);
+        pane->viewport.Children().Append(pane->scroll);
+        pane->scroll.SizeChanged([weakPane](auto const &, auto const &) { if (const auto p = weakPane.lock()) p->SizeImage(); });
+        pane->root.Loaded([weakPane](auto const &, auto const &) {
+            if (const auto p = weakPane.lock()) {
+                p->rootChanged = p->root.XamlRoot().Changed(winrt::auto_revoke, [weakPane](auto const &, auto const &) {
+                    if (const auto current = weakPane.lock()) current->SizeImage();
+                });
+            }
+        });
+        pane->root.Unloaded([weakPane](auto const &, auto const &) {
+            if (const auto p = weakPane.lock()) p->rootChanged.revoke();
+        });
+        const auto wheel = [weakPane](auto const &sender, Input::PointerRoutedEventArgs const &args) {
+            if (const auto p = weakPane.lock()) {
+                const auto delta = args.GetCurrentPoint(sender.template as<UIElement>()).Properties().MouseWheelDelta();
+                if (!delta) return;
+                p->StepZoom(std::pow(1.2, delta / static_cast<double>(WHEEL_DELTA)));
+                args.Handled(true);
+            }
+        };
+        pane->frame.PointerWheelChanged(wheel);
+        pane->viewport.PointerWheelChanged(wheel);
+        pane->viewport.DoubleTapped([weakPane](auto const &, Input::DoubleTappedRoutedEventArgs const &args) {
+            if (const auto p = weakPane.lock()) { p->ToggleZoom(); args.Handled(true); }
+        });
+
+        StackPanel commands;
+        commands.Orientation(Orientation::Horizontal); commands.Spacing(2);
+        const auto tool = [](IconElement const &icon, wchar_t const *id) {
+            auto button = NamedIconButton(icon, L"");
+            button.Width(30); button.Height(32); button.CornerRadius(UniformRadius(7));
+            Automation::AutomationProperties::SetAutomationId(button, id);
+            BindIconMotion(button);
+            return button;
+        };
+        pane->zoomOut = tool(ReaderGlyph(L"\uE738"), L"reader-zoom-out");
+        pane->zoomOut.Click([weakPane](auto const &, auto const &) { if (const auto p = weakPane.lock()) p->StepZoom(1.0 / 1.2); });
+        pane->zoomIn = tool(ReaderGlyph(L"\uE710"), L"reader-zoom-in");
+        pane->zoomIn.Click([weakPane](auto const &, auto const &) { if (const auto p = weakPane.lock()) p->StepZoom(1.2); });
+        ApplyStyle(pane->zoomReset, L"VPaste.IconButton");
+        pane->zoomReset.MinWidth(47); pane->zoomReset.MinHeight(32); pane->zoomReset.Padding(Thickness{5, 0, 5, 0});
+        pane->zoomLabel = ReaderText(L"", 12);
+        pane->zoomLabel.TextWrapping(TextWrapping::NoWrap);
+        pane->zoomReset.Content(pane->zoomLabel);
+        Automation::AutomationProperties::SetAutomationId(pane->zoomReset, L"reader-zoom-reset");
+        pane->zoomReset.Click([weakPane](auto const &, auto const &) { if (const auto p = weakPane.lock()) p->ToggleZoom(); });
+        commands.Children().Append(pane->zoomOut); commands.Children().Append(pane->zoomReset); commands.Children().Append(pane->zoomIn);
+        if (preview) {
+            pane->copy = Button{};
+            ApplyStyle(pane->copy, L"VPaste.IconButton");
+            pane->copy.MinHeight(32); pane->copy.MinWidth(76); pane->copy.Padding(Thickness{6, 0, 6, 0});
+            pane->copyContent.Attach(pane->copy);
+            Automation::AutomationProperties::SetAutomationId(pane->copy, L"reader-copy-image");
+            Automation::AutomationProperties::SetLiveSetting(pane->copyContent.label, Automation::Peers::AutomationLiveSetting::Polite);
+            pane->copy.Click([weak, generation](auto const &, auto const &) {
+                if (const auto self = weak.lock(); self && self->committed == generation) self->CopyPreviewImage();
+            });
+            commands.Children().Append(pane->copy);
+            if (canOcr) {
+                pane->ocr = tool(MakeImageTextIcon(), L"reader-image-ocr");
+                pane->ocr.Click([weak, generation](auto const &, auto const &) {
+                    if (const auto self = weak.lock(); self && self->committed == generation && self->latest == generation)
+                        self->Send(L"nativeReaderImageText");
+                });
+                commands.Children().Append(pane->ocr);
+            }
+            RowDefinition errorRow;
+            errorRow.Height(GridLength{1, GridUnitType::Auto});
+            pane->root.RowDefinitions().Append(errorRow);
+            pane->error = InfoBar{};
+            pane->error.Severity(InfoBarSeverity::Error); pane->error.IsClosable(false);
+            Automation::AutomationProperties::SetLiveSetting(pane->error, Automation::Peers::AutomationLiveSetting::Assertive);
+            Grid::SetRow(pane->error, 2); pane->root.Children().Append(pane->error);
+        }
+        pane->tools.HorizontalAlignment(HorizontalAlignment::Center);
+        pane->tools.VerticalAlignment(VerticalAlignment::Center);
+        pane->tools.Padding(UniformThickness(3)); pane->tools.Margin(Thickness{0, 6, 0, 7});
+        pane->tools.BorderThickness(UniformThickness(1)); pane->tools.CornerRadius(UniformRadius(12));
+        pane->tools.Child(commands);
+        pane->tools.Opacity(ImageToolsRestOpacity);
+        Automation::AutomationProperties::SetAutomationId(pane->tools, L"reader-image-tools");
+        Grid::SetRow(pane->tools, 1); pane->root.Children().Append(pane->tools);
+        const auto showTools = [weak, weakPane](bool inside, bool pointerInput) {
+            const auto self = weak.lock(); const auto p = weakPane.lock();
+            if (!self || !p) return;
+            if (pointerInput) p->pointerInside = inside;
+            else p->focusInside = inside;
+            p->SetToolsOpacity(self->AnimationsEnabled());
+        };
+        pane->root.PointerEntered([showTools](auto const &, auto const &) { showTools(true, true); });
+        pane->root.PointerExited([showTools](auto const &, auto const &) { showTools(false, true); });
+        pane->tools.GotFocus([showTools](auto const &, auto const &) { showTools(true, false); });
+        pane->tools.LosingFocus([showTools](auto const &sender, Input::LosingFocusEventArgs const &args) {
+            for (auto next = args.NewFocusedElement().try_as<DependencyObject>(); next; next = VisualTreeHelper::GetParent(next)) {
+                if (next == sender) return;
+            }
+            showTools(false, false);
+        });
+        return pane;
     }
 
     Grid BuildForm(JsonObject const &data, std::uint64_t generation) {
@@ -833,10 +1296,12 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             ApplyStyle(form->imageTitle, L"VPaste.CompactTitle");
             Grid::SetColumn(form->resultTitle, 1);
             workspace.Children().Append(form->imageTitle);
-            Grid picture;
+            pendingImage = BuildImagePane(generation, false, false, false);
+            pendingImage->tools.Visibility(Visibility::Collapsed);
+            const auto picture = pendingImage->root;
             auto imagePane = AuxiliaryGroup(picture);
             Grid::SetRow(imagePane, 1); workspace.Children().Append(imagePane);
-            form->image = Image(); form->image.Stretch(Stretch::Uniform); picture.Children().Append(form->image);
+            form->image = pendingImage->image;
             StackPanel imageStatus; imageStatus.Spacing(8);
             imageStatus.HorizontalAlignment(HorizontalAlignment::Center); imageStatus.VerticalAlignment(VerticalAlignment::Center);
             form->imageProgress = ProgressRing(); form->imageProgress.Width(20); form->imageProgress.Height(20);
@@ -858,6 +1323,9 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             feedback.Children().Append(form->copyError);
             form->field.Visibility(Visibility::Collapsed);
             form->statusKey = L"recognizing";
+            form->copyContent.Attach(form->primary);
+            Automation::AutomationProperties::SetAutomationId(form->primary, L"reader-copy-ocr");
+            Automation::AutomationProperties::SetLiveSetting(form->copyContent.label, Automation::Peers::AutomationLiveSetting::Polite);
         }
         workspace.Children().Append(form->field);
         actions.Children().Append(form->primary);
@@ -937,14 +1405,29 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         form->imageMissing = failed;
         form->imageMessage.Text(Message(L"image_missing"));
         form->imageMessage.Visibility(failed ? Visibility::Visible : Visibility::Collapsed);
+        // 防御性判空：仅当图片面板已挂载时同步切换工具条可见性。
+        if (displayedImage) displayedImage->tools.Visibility(failed ? Visibility::Collapsed : Visibility::Visible);
     }
 
     void SetOcrImage(JsonObject const &data, std::uint64_t generation) {
         const auto path = data.GetNamedString(L"path");
         if (path.empty()) { OcrImageReady(true); return; }
         const auto weak = weak_from_this();
-        form->image.ImageOpened([weak, generation](auto const &, auto const &) {
-            if (auto self = weak.lock(); self && self->committed == generation && self->form) self->OcrImageReady(false);
+        // 防御性判空：避免图片面板未初始化或已清理时解引用空指针。
+        if (displayedImage) {
+            displayedImage->naturalWidth = data.GetNamedNumber(L"imageWidth", 0);
+            displayedImage->naturalHeight = data.GetNamedNumber(L"imageHeight", 0);
+        }
+        form->image.ImageOpened([weak, generation](auto const &sender, auto const &) {
+            if (auto self = weak.lock(); self && self->committed == generation && self->form) {
+                const auto pane = self->displayedImage;
+                if (pane && (pane->naturalWidth <= 0 || pane->naturalHeight <= 0)) {
+                    const auto bitmap = sender.template as<Image>().Source().template as<Imaging::BitmapImage>();
+                    pane->naturalWidth = bitmap.PixelWidth(); pane->naturalHeight = bitmap.PixelHeight();
+                }
+                self->OcrImageReady(false);
+                if (pane) pane->SizeImage();
+            }
         });
         form->image.ImageFailed([weak, generation](auto const &, auto const &) {
             if (auto self = weak.lock(); self && self->committed == generation && self->form) self->OcrImageReady(true);
@@ -1003,32 +1486,24 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         }
         form.reset();
         if (kind == L"ocr" || kind == L"editor") {
-            pin.IsChecked(false);
+            pin.IsChecked(editorWindow);
             pending = BuildForm(data, generation);
             Commit(generation);
             return;
         }
         if (kind == L"image") {
-            Grid stage, frame;
-            frame.HorizontalAlignment(HorizontalAlignment::Center); frame.VerticalAlignment(VerticalAlignment::Center);
-            frame.CornerRadius(UniformRadius(8));
-            if (data.GetNamedBoolean(L"checkerboard", true)) frame.Children().Append(ReaderTransparencyMatte());
-            Image image; image.Stretch(Stretch::Uniform);
-            frame.Children().Append(image); stage.Children().Append(frame); content.Children().Append(stage);
-            const auto natural = std::make_shared<winrt::Windows::Foundation::Size>(winrt::Windows::Foundation::Size{
-                static_cast<float>(data.GetNamedNumber(L"imageWidth", 0)), static_cast<float>(data.GetNamedNumber(L"imageHeight", 0))});
-            const auto fit = [natural, weakFrame = winrt::make_weak(frame)](Grid const &area) {
-                if (const auto target = weakFrame.get(); target && natural->Width > 0 && natural->Height > 0 &&
-                    area.ActualWidth() > 0 && area.ActualHeight() > 0) {
-                    const auto scale = std::min({1.0, area.ActualWidth() / natural->Width, area.ActualHeight() / natural->Height});
-                    target.Width(natural->Width * scale); target.Height(natural->Height * scale);
-                }
-            };
-            stage.SizeChanged([fit](auto const &sender, auto const &) { fit(sender.as<Grid>()); });
+            const auto pane = BuildImagePane(generation, true, data.GetNamedBoolean(L"checkerboard", true),
+                data.GetNamedBoolean(L"canOcr", false));
+            pendingImage = pane;
+            pane->naturalWidth = data.GetNamedNumber(L"imageWidth", 0);
+            pane->naturalHeight = data.GetNamedNumber(L"imageHeight", 0);
+            content.Children().Append(pane->root);
+            const auto image = pane->image;
             pending = content; pending.Opacity(0); pending.IsHitTestVisible(false);
             body.Children().Append(pending);
             const auto assetPath = data.GetNamedString(L"imagePath");
             const auto weak = weak_from_this();
+            const auto weakPane = std::weak_ptr{pane};
             if (IsSvgImagePath(assetPath)) {
                 try {
                     Imaging::SvgImageSource svg;
@@ -1036,10 +1511,10 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                         static_cast<double>(std::max<LONG>(width, height)), 64.0, 2048.0);
                     svg.RasterizePixelWidth(targetSide);
                     svg.RasterizePixelHeight(targetSide);
-                    svg.Opened([weak, generation, natural, fit, weakStage = winrt::make_weak(stage)](auto const &, auto const &) {
-                        if (const auto area = weakStage.get()) {
-                            if (natural->Width <= 0 || natural->Height <= 0) *natural = {256.0f, 256.0f};
-                            fit(area);
+                    svg.Opened([weak, generation, weakPane](auto const &, auto const &) {
+                        if (const auto p = weakPane.lock()) {
+                            if (p->naturalWidth <= 0 || p->naturalHeight <= 0) p->naturalWidth = p->naturalHeight = 256;
+                            p->SizeImage();
                         }
                         if (auto self = weak.lock()) self->Commit(generation);
                     });
@@ -1051,13 +1526,13 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 } catch (winrt::hresult_error const &) { ImageError(generation); }
                 return;
             }
-            image.ImageOpened([weak, generation, natural, fit, weakStage = winrt::make_weak(stage)](auto const &sender, auto const &) {
-                if (const auto area = weakStage.get()) {
-                    if (const auto bitmap = sender.as<Image>().Source().try_as<Imaging::BitmapImage>()) {
-                        if (natural->Width <= 0 || natural->Height <= 0)
-                            *natural = {static_cast<float>(bitmap.PixelWidth()), static_cast<float>(bitmap.PixelHeight())};
+            image.ImageOpened([weak, generation, weakPane](auto const &sender, auto const &) {
+                if (const auto p = weakPane.lock()) {
+                    if (const auto bitmap = sender.as<Image>().Source().try_as<Imaging::BitmapImage>();
+                        bitmap && (p->naturalWidth <= 0 || p->naturalHeight <= 0)) {
+                        p->naturalWidth = bitmap.PixelWidth(); p->naturalHeight = bitmap.PixelHeight();
                     }
-                    fit(area);
+                    p->SizeImage();
                 }
                 if (auto self = weak.lock()) self->Commit(generation);
             });
@@ -1065,8 +1540,8 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             try {
                 Imaging::BitmapImage bitmap;
                 bitmap.DecodePixelWidth(ComputeBoundedDecodePixelWidth(
-                    static_cast<LONG>(std::lround(natural->Width)),
-                    static_cast<LONG>(std::lround(natural->Height)),
+                    static_cast<LONG>(std::lround(pane->naturalWidth)),
+                    static_cast<LONG>(std::lround(pane->naturalHeight)),
                     width));
                 bitmap.UriSource(LocalAssetUri(assetPath));
                 image.Source(bitmap); loadTimeout.Start();
@@ -1226,32 +1701,59 @@ winrt::Windows::Foundation::IAsyncAction TestBatch2ReaderControls(std::vector<st
         CloseHandle(handle);
     }
 
-    Reader reader([](auto const &, auto, auto const &) -> std::uint64_t { return 1; });
-    auto openSvg = JsonObject::Parse(LR"({"op":"nativeReader","data":{"generation":1,"kind":"image","imageWidth":64,"imageHeight":64,"rect":{"x":120,"y":120,"width":400,"height":320},"durationMs":0,"easing":[0.22,1,0.36,1]}})");
+    std::vector<std::wstring> requests;
+    Reader reader([&](auto const &op, auto, auto const &) -> std::uint64_t { requests.emplace_back(op); return requests.size(); });
+    auto openSvg = JsonObject::Parse(LR"({"op":"nativeReader","data":{"generation":1,"kind":"image","imageWidth":64,"imageHeight":64,"canOcr":true,"rect":{"x":120,"y":120,"width":400,"height":320},"durationMs":0,"easing":[0.22,1,0.36,1]}})");
     openSvg.GetNamedObject(L"data").Insert(L"imagePath", JsonValue::CreateStringValue(svgPath));
     reader.Receive(openSvg);
     for (int frame = 0; frame < 30 && reader.Generation() == 0; ++frame) co_await NextNativeFrame();
 
     const auto state = reader.impl_;
-    bool svgLoaded = false;
-    if (state->displayed) {
-        if (const auto stageGrid = state->displayed.try_as<Grid>()) {
-            // 寻找内层 Image 并确认源为 SvgImageSource 而非 ImageError 退化文本。
-            for (auto const &child : stageGrid.Children()) {
-                if (const auto innerStage = child.try_as<Grid>(); innerStage && innerStage.Children().Size() > 0) {
-                    if (const auto frame = innerStage.Children().GetAt(0).try_as<Grid>(); frame && frame.Children().Size() > 0) {
-                        for (auto const &item : frame.Children()) {
-                            if (const auto img = item.try_as<Image>(); img && img.Source().try_as<Imaging::SvgImageSource>()) {
-                                svgLoaded = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (!svgLoaded) {
+    const auto pane = state->displayedImage;
+    if (!pane || !pane->image.Source().try_as<Imaging::SvgImageSource>()) {
         failures.push_back("reader_svg_preview_failed");
+    } else {
+        const auto invoke = [](Button const &button) {
+            Automation::Peers::ButtonAutomationPeer(button).GetPattern(Automation::Peers::PatternInterface::Invoke)
+                .as<Automation::Provider::IInvokeProvider>().Invoke();
+        };
+        reader.SetAppearance(true, ElementTheme::Light);
+        co_await NextNativeFrame(); state->root.UpdateLayout();
+        const auto toolbar = pane->tools.TransformToVisual(pane->root).TransformPoint({0, 0});
+        if (toolbar.Y < pane->viewport.ActualHeight() || pane->tools.ActualHeight() < 32 ||
+            toolbar.X < 0 || toolbar.X + pane->tools.ActualWidth() > pane->root.ActualWidth() + 1 ||
+            pane->zoomLabel.Text() != L"Fit") failures.push_back("reader_image_tools_layout");
+        invoke(pane->zoomReset); co_await NextNativeFrame();
+        if (pane->zoomLabel.Text() != L"100%" || std::abs(pane->frame.Width() * pane->PixelScale() - 64) > 0.5)
+            failures.push_back("reader_image_actual_size");
+        invoke(pane->zoomIn); co_await NextNativeFrame();
+        if (pane->zoomLabel.Text() != L"120%") failures.push_back("reader_image_zoom_in");
+        invoke(pane->zoomOut); co_await NextNativeFrame();
+        invoke(pane->zoomReset); co_await NextNativeFrame();
+        if (pane->zoomLabel.Text() != L"Fit" || pane->zoom) failures.push_back("reader_image_fit_reset");
+        pane->focusInside = true; pane->SetToolsOpacity(true);
+        if (!HighContrastEnabled() && (pane->tools.Opacity() != 1 || !pane->tools.OpacityTransition() ||
+            pane->tools.OpacityTransition().Duration() != std::chrono::milliseconds(150)))
+            failures.push_back("reader_image_tools_fade");
+        pane->focusInside = false; pane->SetToolsOpacity(false);
+        if (pane->tools.OpacityTransition()) failures.push_back("reader_image_tools_reduced_motion");
+        pane->SetTheme(true, true, true);
+        if (pane->tools.Opacity() != 1 || !pane->tools.Background().try_as<SolidColorBrush>())
+            failures.push_back("reader_image_tools_high_contrast");
+        state->ApplyAppearance();
+        invoke(pane->copy); co_await NextNativeFrame();
+        const auto result = JsonObject::Parse(LR"({"op":"nativeOcrCopy","data":{"generation":1}})");
+        const auto id = state->previewCopyRequest;
+        result.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(id)));
+        reader.Receive(result);
+        if (!id || requests[id - 1] != L"nativeReaderCopy" || pane->copyContent.label.Text() != L"Copied" ||
+            pane->copyContent.icon.Glyph() != L"\uE73E" || pane->error.IsOpen()) failures.push_back("reader_copy_check_feedback");
+        const auto expiry = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (state->copyConfirmed && std::chrono::steady_clock::now() < expiry) co_await NextNativeFrame();
+        if (pane->copyContent.label.Text() != L"Copy") failures.push_back("reader_copy_feedback_did_not_expire");
+        invoke(pane->ocr); co_await NextNativeFrame();
+        if (std::find(requests.begin(), requests.end(), L"nativeReaderImageText") == requests.end())
+            failures.push_back("reader_image_ocr_command");
     }
 
     // 验证 SetAppearance(Dark <-> Light) 后无需等待下一个布局帧就能同步刷新 DWM 暗色标题栏标志。
@@ -1267,6 +1769,36 @@ winrt::Windows::Foundation::IAsyncAction TestBatch2ReaderControls(std::vector<st
     if (!state->window || FAILED(DwmGetWindowAttribute(state->window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(darkAttr))) || !darkAttr) {
         failures.push_back("reader_theme_dwm_sync_stale");
     }
+    const auto toggle = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(state->pin)
+        .GetPattern(Automation::Peers::PatternInterface::Toggle).as<Automation::Provider::IToggleProvider>();
+    toggle.Toggle(); co_await NextNativeFrame();
+    if (!state->pin.IsChecked().Value() || state->pin.Content().as<FontIcon>().Glyph() != L"\uE842" ||
+        (!HighContrastEnabled() && state->pin.Background().as<SolidColorBrush>().Color().A == 0))
+        failures.push_back("reader_pin_checked_appearance");
+    state->testAnimations = true;
+    auto replacement = JsonObject::Parse(LR"({"op":"nativeReader","data":{"generation":2,"kind":"text","text":"Next card","rect":{"x":120,"y":120,"width":400,"height":320},"durationMs":240,"easing":[0.22,1,0.36,1]}})");
+    reader.Receive(replacement);
+    for (int frame = 0; frame < 12 && state->outgoing && !state->contentEnterOffset; ++frame) co_await NextNativeFrame();
+    if (NativeAnimationsEnabled() && (!state->contentEnterOffset || !state->contentExitOffset ||
+        !state->outgoing || state->outgoing.IsHitTestVisible())) failures.push_back("reader_crossfade_enter_exit_offset");
+    state->testAnimations = false;
+    replacement.GetNamedObject(L"data").Insert(L"generation", JsonValue::CreateNumberValue(3));
+    reader.Receive(replacement);
+    if (state->outgoing || state->contentEnterOffset || state->displayed.Opacity() != 1)
+        failures.push_back("reader_reduced_motion_left_outgoing_content");
+
+    reader.Receive(JsonObject::Parse(LR"({"op":"nativeReader","data":{"generation":4,"kind":"ocr","rect":{"x":120,"y":120,"width":640,"height":420},"durationMs":0,"easing":[0.22,1,0.36,1]}})"));
+    reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":4,"record":{"status":"complete","text":"Synthetic OCR result","error":null}}})"));
+    co_await NextNativeFrame();
+    Automation::Peers::ButtonAutomationPeer(state->form->primary).GetPattern(Automation::Peers::PatternInterface::Invoke)
+        .as<Automation::Provider::IInvokeProvider>().Invoke();
+    co_await NextNativeFrame();
+    const auto ocrResult = JsonObject::Parse(LR"({"op":"nativeOcrCopy","data":{"generation":4}})");
+    const auto ocrRequest = state->form->copyAll;
+    ocrResult.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(ocrRequest)));
+    reader.Receive(ocrResult);
+    if (!ocrRequest || requests[ocrRequest - 1] != L"nativeOcrCopy" || state->form->copyContent.label.Text() != L"已复制" ||
+        !state->form->primary.IsEnabled() || state->form->copyError.IsOpen()) failures.push_back("reader_ocr_copy_check_feedback");
     DeleteFileW(svgPath.c_str());
 }
 
@@ -1312,7 +1844,9 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     winrt::check_hresult(selected.IsTextSelectionEnabled() ? S_OK : E_FAIL);
     selected.SelectAll();
     winrt::check_hresult(selected.SelectedText() == selected.Text() ? S_OK : E_FAIL);
-    reader.Receive(text(3, L"New selection")); co_await NextNativeFrame();
+    std::wstring longText;
+    for (int line = 0; line < 120; ++line) longText += L"New selection\n";
+    reader.Receive(text(3, longText.c_str())); co_await NextNativeFrame();
     reader.Receive(text(1, L"Old selection"));
     winrt::check_hresult(state->window == handle && state->committed == 3 ? S_OK : E_FAIL);
 
@@ -1351,12 +1885,15 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         return state->HandleKey(value, false, false, false, false, false, origin);
     };
     const auto pinGlyph = state->pin.Content().as<FontIcon>();
+    const auto closeGlyph = state->windowClose.Content().as<FontIcon>();
     winrt::check_hresult(state->root.Children().Size() == 2 && state->formTitle.Text() == state->Text(L"预览", L"Preview") &&
-        state->windowClose.Visibility() == Visibility::Collapsed && state->body.Background() &&
+        state->windowClose.Visibility() == Visibility::Visible && state->windowClose.IsEnabled() &&
+        state->windowClose.ActualWidth() == CompactActionSize && state->windowClose.ActualHeight() == CompactActionSize &&
+        closeGlyph.Glyph() == L"\uE8BB" && state->body.Background() &&
         state->captionIcon.Visibility() == Visibility::Collapsed &&
         state->pin.ActualWidth() == CompactActionSize && state->pin.ActualHeight() == CompactActionSize &&
         pinGlyph.Glyph() == L"\uE718" ? S_OK : E_FAIL);
-    for (auto const &origin : std::array<FrameworkElement, 2>{state->pin, pinGlyph}) {
+    for (auto const &origin : std::array<FrameworkElement, 4>{state->pin, pinGlyph, state->windowClose, closeGlyph}) {
         for (auto value : {VK_SPACE, VK_TAB, VK_LEFT, VK_RIGHT, VK_RETURN}) {
             winrt::check_hresult(!toolbarKey(value, origin) && events.size() == count ? S_OK : E_FAIL);
         }
@@ -1390,6 +1927,18 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         std::fprintf(stderr, "WinUI reader focus target: physical foreground assertion skipped\n");
     }
     winrt::check_hresult(toolbarKey(VK_RIGHT, contentFocus) && events.back().first == L"readerNext" ? S_OK : E_FAIL);
+    stage = 11821;
+    const auto closePosition = state->windowClose.TransformToVisual(state->root).TransformPoint({0, 0});
+    winrt::check_hresult(textScroll.ScrollableHeight() > 80 && textScroll.ChangeView(nullptr, 80.0, nullptr, true) ? S_OK : E_FAIL);
+    for (int frame = 0; frame < 10 && textScroll.VerticalOffset() < 79; ++frame) co_await NextNativeFrame();
+    winrt::check_hresult(textScroll.VerticalOffset() >= 79 &&
+        state->windowClose.TransformToVisual(state->root).TransformPoint({0, 0}) == closePosition ? S_OK : E_FAIL);
+    const auto beforeClose = events.size();
+    Peers::FrameworkElementAutomationPeer::CreatePeerForElement(state->windowClose)
+        .GetPattern(Peers::PatternInterface::Invoke).as<Provider::IInvokeProvider>().Invoke();
+    co_await NextNativeFrame();
+    winrt::check_hresult(events.size() == beforeClose + 1 &&
+        events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeReaderClose", 3} ? S_OK : E_FAIL);
 
     stage = 119;
     reader.SetAppearance(true, ElementTheme::Dark); co_await NextNativeFrame();
@@ -1527,13 +2076,12 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     for (int frame = 0; frame < 180 && state->committed != 11; ++frame) co_await NextNativeFrame();
     winrt::check_hresult(state->committed == 11 && state->window == handle &&
         state->displayed.as<Grid>().Children().GetAt(0).as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"图片 #100%.bmp" &&
-        state->displayed.as<Grid>().Children().GetAt(1).as<Grid>().Children().GetAt(0).as<Grid>()
-            .Children().GetAt(1).try_as<Image>() ? S_OK : E_FAIL);
-    const auto imageFrame = state->displayed.as<Grid>().Children().GetAt(1).as<Grid>().Children().GetAt(0).as<Grid>();
+        state->displayedImage && state->displayedImage->image.Source() ? S_OK : E_FAIL);
     co_await NextNativeFrame();
+    const auto &pane = state->displayedImage;
     winrt::check_hresult(belowCaption(state->body, state->root, 8) &&
-        imageFrame.Width() == 2 && imageFrame.Height() == 2 &&
-        imageFrame.Children().GetAt(0).try_as<Canvas>() ? S_OK : E_FAIL);
+        std::abs(pane->frame.Width() - 2) < 0.01 &&
+        std::abs(pane->frame.Height() - 2) < 0.01 && pane->matte ? S_OK : E_FAIL);
     // A large image needs repeated tiles, not a centered 256-DIP patch. Verify
     // pixels across tile boundaries, separately from the image's own alpha.
     for (const auto appearance : {ElementTheme::Light, ElementTheme::Dark}) {
@@ -1614,12 +2162,15 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     winrt::check_hresult(state->window == handle && IsWindowVisible(handle) &&
         state->displayed && state->body.Children().Size() >= 1 && state->body.Children().Size() <= 2 ? S_OK : E_FAIL);
     if (NativeAnimationsEnabled()) winrt::check_hresult(state->outgoing == oldContent && !oldContent.IsHitTestVisible() ? S_OK : E_FAIL);
+    bool displacementStarted = false;
     for (int frame = 0; frame < 90 && state->outgoing; ++frame) {
         co_await NextNativeFrame();
+        displacementStarted = displacementStarted || (state->contentEnterOffset && state->contentExitOffset);
         winrt::check_hresult(IsWindowVisible(handle) && state->body.Children().Size() >= 1 &&
             state->body.Children().Size() <= 2 ? S_OK : E_FAIL);
     }
-    winrt::check_hresult(!state->outgoing && state->body.Children().Size() == 1 && state->displayed.Opacity() == 1 ? S_OK : E_FAIL);
+    winrt::check_hresult(!state->outgoing && state->body.Children().Size() == 1 && state->displayed.Opacity() == 1 &&
+        state->displayed.Translation().y == 0 && (displacementStarted || !NativeAnimationsEnabled()) ? S_OK : E_FAIL);
     const auto accepted = state->displayed;
     reader.Receive(message(L"nativeReaderBegin", 27)); co_await NextNativeFrame();
     winrt::check_hresult(state->displayed == accepted && accepted.Opacity() == 1 && IsWindowVisible(handle) ? S_OK : E_FAIL);
@@ -1736,8 +2287,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     winrt::check_hresult(!state->form->imageProgress.IsActive() && !state->form->imageMissing ? S_OK : E_FAIL);
     const auto alignedOcrPanes = [&] {
         state->root.UpdateLayout();
-        const auto picture = VisualTreeHelper::GetParent(state->form->image);
-        const auto imagePane = VisualTreeHelper::GetParent(picture).as<FrameworkElement>();
+        const auto imagePane = VisualTreeHelper::GetParent(state->displayedImage->root).as<FrameworkElement>();
         const auto imageTop = imagePane.TransformToVisual(state->root).TransformPoint({0, 0}).Y;
         const auto resultTop = field.TransformToVisual(state->root).TransformPoint({0, 0}).Y;
         const auto imageTitle = state->form->imageTitle;
@@ -1747,7 +2297,9 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
             !field.Header() && imagePane.ActualHeight() > 0 &&
             std::abs(imageTop - resultTop) < 1 && std::abs(imagePane.ActualHeight() - field.ActualHeight()) < 1;
     };
-    winrt::check_hresult(alignedOcrPanes() ? S_OK : E_FAIL);
+    state->displayedImage->SetZoom(2);
+    winrt::check_hresult(alignedOcrPanes() && state->displayedImage->tools.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+    state->displayedImage->SetZoom(std::nullopt);
     const auto captionMovesWithoutModalTracking = [](auto const &reader) {
         RECT before{}, after{};
         POINT cursor{};
@@ -1807,6 +2359,12 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     winrt::check_hresult(state->form->copyError.IsOpen() && state->form->primary.IsEnabled() ? S_OK : E_FAIL);
     co_await NextNativeFrame();
     winrt::check_hresult(alignedOcrPanes() ? S_OK : E_FAIL);
+    Peers::ButtonAutomationPeer(state->form->primary).GetPattern(Peers::PatternInterface::Invoke).as<Provider::IInvokeProvider>().Invoke();
+    co_await NextNativeFrame();
+    auto success = JsonObject::Parse(LR"({"op":"nativeOcrCopy","data":{"generation":205}})");
+    success.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(writeRequest)));
+    reader.Receive(success);
+    winrt::check_hresult(state->form->copyContent.label.Text() == L"已复制" && !state->form->copyError.IsOpen() ? S_OK : E_FAIL);
     stage = 12455;
     SendMessageW(handle, WM_CLOSE, 0, 0);
     const auto discard = state->form->discard;
@@ -1846,7 +2404,8 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
             edit->form->resultTitle.Text() == L"文字内容" &&
             edit->form->field.TransformToVisual(edit->form->resultTitle).TransformPoint({0, 0}).Y >=
                 edit->form->resultTitle.ActualHeight() + 7 &&
-            edit->captionIcon.Visibility() == Visibility::Visible && edit->captionIcon.try_as<FontIcon>() &&
+            edit->captionIcon.Visibility() == Visibility::Visible && edit->captionIcon.try_as<PathIcon>() &&
+            edit->pin.Visibility() == Visibility::Visible && edit->pin.IsChecked().Value() &&
             edit->windowClose.Visibility() == Visibility::Visible && footer.BorderThickness().Top == 1 &&
             edit->form->primary.Style() == accent &&
             edit->form->cancel.ReadLocalValue(FrameworkElement::StyleProperty()) == DependencyProperty::UnsetValue() &&
@@ -1908,8 +2467,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         reader.Receive(gif);
         for (int frame = 0; frame < 180 && state->committed != 207; ++frame) co_await NextNativeFrame();
         winrt::check_hresult(state->committed == 207 ? S_OK : E_FAIL);
-        const auto control = state->displayed.as<Grid>().Children().GetAt(0).as<Grid>().Children().GetAt(0)
-            .as<Grid>().Children().GetAt(1).as<Image>();
+        const auto control = state->displayedImage->image;
         const auto bitmap = control.Source().as<Imaging::BitmapImage>();
         winrt::check_hresult(bitmap.IsAnimatedBitmap() && (!NativeAnimationsEnabled() || bitmap.IsPlaying()) ? S_OK : E_FAIL);
         reader.Receive(message(L"nativeReaderHide", 208));

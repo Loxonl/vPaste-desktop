@@ -200,6 +200,17 @@ require a native rebuild rather than frontend hot reload.
   per-launch fallback). The DEV-only command for opening an AppKit preview from
   the WebView remains gated to Debug + `--dev-mode`.
 
+## Developer material preview
+
+On macOS, run `npm run dev:debug` and open the native main panel. In the expanded
+DEV toolbar, choose **Force compatibility material** (**强制使用兼容材质**) between
+the theme and Test Room buttons. The button is highlighted when enabled and
+the narrow toolbar's **More DEV tools** menu shows a checkmark. The panel
+rebuilds with its existing compatibility material and restores the current
+history view (and updates an open native paste queue window in place). Toggle
+again to use the material available to the SDK and system. The override lasts
+for the current Debug process and has no effect in Release builds.
+
 ## Isolated interactive verification
 
 The existing memory fixture can be used without the user's history or clipboard
@@ -1262,3 +1273,55 @@ queue discards its temporary entries and undo.
 
 Undo is held for the running session. Force-quitting can leave an unreferenced
 attachment on disk if the process exits before cleanup.
+
+### Native history card drag-out
+
+The 60% drag preview keeps the original grab point under the pointer, including
+after horizontal scrolling. The main panel hides as soon as the drag leaves its
+window frame. The AppKit session keeps the source and payload alive until drop
+or cancellation. A drag completed inside the panel leaves it visible. After a
+drag-out, the next ordinary invocation opens the panel again.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | Traced the AppKit source callbacks, React drag reference, and shared Rust payload route. The boundary behavior applies to AppKit history cards. |
+| U | Failing-first Swift regressions cover grab-point geometry at four corners and the center, scrolling, and deferred dismissal after a boundary crossing. |
+| X | Windows XAML is outside this change. |
+| A | Isolated AppKit sessions with synthetic history verified preview and payload retention after hiding, cancellation, and reopening. Internal and independent targets read the payload through controlled callbacks. |
+| M | A manual macOS drag-out successfully dropped after the panel hid. Mixed DPI and other drop targets remain unverified. |
+
+### Native history card context menus
+
+The AppKit menu groups paste, preview/editing, record actions, and deletion.
+The same contextual popup path serves regular and docked positions with
+unchanged item order. Menus use light 13 pt system-symbol templates with
+macOS 11 fallbacks. The native color submenu copies HEX, RGB, HSL, and CMYK,
+with a shared swatch across all four rows. The WebView and WinUI color menus
+continue to use the three-format converter.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | Traced the WebView reference, AppKit menu routing, and shared Rust actions. The AppKit popup keeps the existing docked anchor and uses native key equivalents. |
+| U | Rust covers configured plain-text paste shortcuts and collisions, compatible three-format conversion, and CMYK color and black/white values. |
+| X | AppKit XCTest covers card types, paste queue, section boundaries, labels, template icons and fallbacks, key equivalents, native submenu navigation, and color swatch pixels. |
+| A | Isolated synthetic histories exercise regular and upward menus, menu focus, search marked text, color copy through a named pasteboard, and light and dark rendering at 2×. |
+| M | Older macOS, 1× displays, physical mouse and keyboard, an active IME, and system-wide higher contrast and reduced transparency remain unverified. |
+
+### macOS native panel review follow-up for PR #466
+
+The updater appears to the right of Settings when an action is available.
+Update and restart uses an AppKit confirmation sheet and checks the update
+revision again on confirmation. The App Store link can be reopened after its
+request completes. Both toolbars coordinate the search icon with the capsule
+transition. The tab strip uses a translucent selection capsule on its
+shared glass surface and tints fixed tab icons with the label color. Text cards
+validate the TextKit range before applying the fade, update the mask without
+implicit animation, and use a stronger outline in increased contrast. The card
+menu preserves modified custom shortcuts and restores Return when highlighting
+clears.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | The revision was prepared on Windows. All 9 review items were traced against the WebView reference, AppKit/SwiftUI toolbars, and shared Rust updater guard. |
+| U | Local Windows checks (`cargo fmt --check`, `cargo check --locked --all-targets`, `npm run check:styles`, and `tests/unit/scripts/nativePanelBuild.test.ts`) and GitHub Actions `Rust checks (macOS)` Swift 5 / macOS 11.0 deployment-target production build passed. A temporary `macos-15` CI XCTest run verified the revised native panel tests (updater confirmation/retry, search collapse transition, card fade/high-contrast border, and context-menu shortcut/highlight behavior) and exposed two fixture issues (`testUpdateControlInLegacyToolbarOccupiesOneSlotRightOfSettings` width clamping and `testEmptySearchWithoutCancelButtonStillLaysOutTheFieldEditor` non-editable replacement cell / non-key window), both now fixed; the temporary CI workflow modification and script were reverted to keep the repository's original CI configuration. |
+| A/M | Re-running the two fixed XCTest fixtures locally on macOS, live updater installation, App Store launch, macOS 11 runtime behavior, and macOS 26 Liquid Glass rendering, focus, and motion require a Mac. |

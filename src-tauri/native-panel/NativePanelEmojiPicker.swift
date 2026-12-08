@@ -40,8 +40,11 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
     root.addSubview(search)
 
     clear.frame = NSRect(x: 12, y: 232, width: 264, height: 28)
+    clear.cell = ClearChoiceCell(textCell: "")
     clear.title = local("No emoji", "不使用图标")
     clear.alignment = .left
+    clear.image = PanelSymbol.image("nosign", fallback: "xmark.circle", pointSize: 13, weight: .light, scale: .small)
+    clear.imagePosition = .imageLeading
     configure(clear, selected: selected.isEmpty)
     clear.action = #selector(clearSelection)
     root.addSubview(clear)
@@ -64,6 +67,9 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   override func viewDidAppear() {
     super.viewDidAppear()
     view.window?.makeFirstResponder(search)
+    if let selectedButton = grid.subviews.compactMap({ $0 as? NSButton }).first(where: { $0.state == .on }) {
+      selectedButton.scrollToVisible(selectedButton.bounds)
+    }
   }
 
   override func cancelOperation(_ sender: Any?) { dismiss() }
@@ -121,7 +127,7 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   }
 
   private func configure(_ button: NSButton, selected: Bool) {
-    button.bezelStyle = .regularSquare
+    button.isBordered = false
     button.setButtonType(.pushOnPushOff)
     button.state = selected ? .on : .off
     button.target = self
@@ -148,9 +154,47 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
     }
   }
 
-  private final class ChoiceButton: NSButton {
+  private final class ClearChoiceCell: NSButtonCell {
+    override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
+      // 只内缩图标和文字，保留整行的圆角底、点击和悬停区域。
+      super.drawInterior(withFrame: cellFrame.insetBy(dx: 7, dy: 0), in: controlView)
+    }
+  }
+
+  private final class ChoiceButton: PanelPointerButton {
     weak var previousChoice: NSView?
     override var acceptsFirstResponder: Bool { isEnabled }
+
+    private var tracking: NSTrackingArea?
+    private var hovering = false
+    override var state: NSControl.StateValue { didSet { needsDisplay = true } }
+
+    override func updateTrackingAreas() {
+      super.updateTrackingAreas()
+      if let tracking { removeTrackingArea(tracking) }
+      let area = NSTrackingArea(rect: .zero,
+        options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+      addTrackingArea(area)
+      tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+      let rounded = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6)
+      if hovering && isEnabled {
+        PanelToolbarIcon.hover(dark: PanelStyle.dark(self)).setFill()
+        rounded.fill()
+      }
+      if state == .on {
+        let increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        PanelStyle.accent(self).setStroke()
+        rounded.lineWidth = increasedContrast ? 2 : 1
+        rounded.stroke()
+      }
+      super.draw(dirtyRect)
+    }
 
     override func becomeFirstResponder() -> Bool {
       guard super.becomeFirstResponder() else { return false }

@@ -6,6 +6,61 @@ const native = (name: string) => readFileSync(resolve("src-tauri/native-demo/win
 const contains = (source: string, token: string) => expect(source.includes(token), token).toBe(true);
 
 describe("WinUI complete native presentation", () => {
+    it("drives both tab indicator edges from one interruptible Composition animation", () => {
+        const indicator = native("WinUiTabIndicator.h");
+        contains(indicator, "CreateVector2KeyFrameAnimation()");
+        contains(indicator, "this.StartingValue");
+        contains(indicator, 'line.StartAnimation(L"Offset"');
+        contains(indicator, 'line.StartAnimation(L"Size"');
+        expect(indicator).not.toContain("SelectionSpring");
+    });
+
+    it("uses native search animations and gives settings and tag commands a shared hover scale", () => {
+        const panel = native("WinUiPanel.cpp");
+        const tags = native("WinUiTagManager.cpp");
+        for (const [source, visual] of [
+            [panel, "AnimatedSettingsVisualSource"], [panel, "AnimatedFindVisualSource"],
+            [tags, "AnimatedBackVisualSource"], [tags, "AnimatedAcceptVisualSource"],
+        ]) contains(source, visual);
+        const motion = native("WinUiIconMotion.h");
+        contains(motion, "FallbackIconSource(");
+        contains(motion, "NativeAnimationsEnabled()");
+        contains(motion, "else if (!scaleHost &&");
+        contains(motion, "scaleHost.Children().Append(icon)");
+        contains(motion, 'interaction == IconInteraction::Pressed) state = L"Pressed"');
+        contains(motion, "interaction == IconInteraction::Pressed ? IconInteraction::Normal : interaction");
+        contains(panel, "BindAnimatedIcon(g_panel.settings, vpaste::winui::AnimatedIconHover::Scale)");
+        const search = panel.slice(panel.indexOf("AnimatedFindVisualSource{}"), panel.indexOf("g_panel.searchButton.Click("));
+        contains(search, "BindAnimatedIcon(button);");
+        for (const button of ["closeButton", "save"])
+            contains(tags, "BindAnimatedIcon(" + button + ", AnimatedIconHover::Scale)");
+        for (const marker of ["NormalToPressed_Start", "NormalToPressed_End", "PressedToNormal_Start", "PressedToNormal_End"])
+            contains(tags, 'L"' + marker + '"');
+        expect(motion).not.toContain("GetElementVisual");
+    });
+
+    it("binds icon-only actions and tracks the current glyph when the artwork changes", () => {
+        const panel = native("WinUiPanel.cpp");
+        const tags = native("WinUiTagManager.cpp");
+        for (const button of ["queueOpen", "addTag", "undoDelete", "cancelSelection"])
+            contains(panel, "BindIconMotion(g_panel." + button + ")");
+        for (const button of ["favoriteButton", "retryDetails"]) contains(panel, "BindIconMotion(" + button + ")");
+        for (const button of ["rename", "cancel", "remove"]) contains(tags, "BindIconMotion(" + button + ")");
+        const queue = native("WinUiQueueView.cpp");
+        for (const button of ["undoRemoval", "reverse", "clear", "closeButton", "remove"])
+            contains(queue, "BindIconMotion(" + button + ")");
+        contains(queue, "BindIconMotion(undo, undoGlyph)");
+        const card = native("WinUiCardActions.cpp");
+        const shortcut = card.slice(card.indexOf("Button MakeCardShortcut("), card.indexOf("MenuFlyoutItem MakeCardShortcutRow("));
+        contains(shortcut, "BindIconMotion(button)");
+        contains(panel, "SetCardShortcutIcon(button, favoriteArtwork(*favoriteIntent));");
+        const motion = native("WinUiIconMotion.h");
+        contains(motion, "ContentControl::ContentProperty()");
+        contains(motion, "resolveGlyph(current)) SetGlyphInteraction(glyph, interaction)");
+        contains(motion, "{1.08f, 1.08f, 1}");
+        contains(motion, "{0.92f, 0.92f, 1}");
+    });
+
     it("uses the shipping WebView composition rather than a generic Windows card", () => {
         const panel = native("WinUiPanel.cpp");
         contains(panel, "constexpr double kCardHeaderHeight = 48");
@@ -119,7 +174,8 @@ describe("WinUI complete native presentation", () => {
         // 切回开启态时必须重新请求已加载链接卡片详情以恢复缩略图，且能覆盖在途旧请求
         const applyBehavior = panel.slice(panel.indexOf("void ApplyBehavior("), panel.indexOf("void DismissFeedback("));
         contains(applyBehavior, "RequestCardDetails(g_hashes[index], true, true)");
-        contains(applyBehavior, "g_refreshLinksOnShow = true;");
+        contains(applyBehavior, "++g_visibleLinkPreviewSession;");
+        contains(panel, "if (visible) ScheduleVisibleLinkPreviewSync();");
 
         // 关闭态下迟到的 Bitmap 回调（含失败分支）和媒体错误不得污染卡片
         const completeBitmap = panel.slice(panel.indexOf("void CompleteCardBitmap("), panel.indexOf("void HighlightCard("));

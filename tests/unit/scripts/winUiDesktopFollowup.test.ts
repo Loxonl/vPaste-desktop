@@ -27,14 +27,15 @@ it("uses one live WinUI editor for search text rather than a deferred suggestion
     expect(panel).toContain("g_panel.search.TextCompositionEnded(");
 });
 
-it("uses explicit reference toolbar spacing and the shipped Material update artwork", () => {
+it("uses explicit reference toolbar spacing and the Fluent update artwork with InfoBadge", () => {
     expect(reference.match(/\.header-actions\s*\{([^}]+)\}/)?.[1]).toContain("gap: 8px");
     expect(panel).toContain("g_panel.commands.Spacing(8)");
-    const syncPath = readFileSync("node_modules/@mui/icons-material/SyncRounded.js", "utf8").match(/d: "([^"]+)"/)?.[1];
-    const artwork = readFileSync(native + "WinUiHeaderArtwork.h", "utf8");
-    expect(syncPath).toBeTruthy();
-    expect(artwork).toContain(syncPath);
-    expect(appActions).toContain("HeaderArtwork::SyncRounded");
+    const cardArtwork = readFileSync(native + "WinUiCardArtwork.h", "utf8");
+    expect(cardArtwork).toContain("inline constexpr DualLayerGlyph Update{");
+    expect(appActions).toContain("CardArtwork::Update");
+    expect(appActions).toContain("InfoBadge updateBadge");
+    expect(appActions).toContain('updateBadge.Name(L"UpdateReadyBadge")');
+    expect(appActions).not.toContain("HeaderArtwork::SyncRounded");
 });
 
 it("bounds offscreen history prefetch and reuses live file icon sources", () => {

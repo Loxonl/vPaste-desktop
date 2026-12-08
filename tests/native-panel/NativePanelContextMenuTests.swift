@@ -6,13 +6,14 @@ final class NativePanelContextMenuTests: XCTestCase {
   private let types = ["Text", "TextFile", "Color", "Image", "Link", "File"]
 
   private func card(
-    _ type: String, favorite: Bool = false, tags: [PanelTag] = [], exportImage: Bool = false
+    _ type: String, favorite: Bool = false, tags: [PanelTag] = [], exportImage: Bool = false,
+    rich: [PanelBlock] = []
   ) -> PanelCard {
     PanelCard(
       hash: "hash-\(type)", itemType: type, text: "", source: "", sourceIcon: "", remote: false,
       time: 0, color: "", favorite: favorite, tags: tags, assetPath: "", animationPath: "",
       dimensions: "", mediaWidth: 0, mediaHeight: 0, displayTitle: "", displaySubtitle: "",
-      displaySymbol: "", fileFormat: "", isGif: false, rich: [], exportImage: exportImage)
+      displaySymbol: "", fileFormat: "", isGif: false, rich: rich, exportImage: exportImage)
   }
 
   private func options(
@@ -24,18 +25,19 @@ final class NativePanelContextMenuTests: XCTestCase {
   func testOffersImageTextOnlyForImagesAfterPreview() {
     for type in types {
       let menu = options(card(type))
+      let preview = menu.firstIndex { $0.action == .preview }!
       let index = menu.firstIndex { $0.action == .viewImageText }
-      XCTAssertEqual(index, type == "Image" ? 2 : nil, type)
+      XCTAssertEqual(index, type == "Image" ? preview + 1 : nil, type)
     }
   }
 
   func testBaseActionsKeepExplicitFavoriteIntentAndSeparateDelete() {
     let menu = options(card("Text", favorite: true))
     XCTAssertEqual(menu.map(\.title), [
-      "Copy and paste", "Paste as plain text", "Preview", "Edit text", "Remove favorite", "Tags", "", "Delete record",
+      "Copy and paste", "Paste as plain text", "", "Preview", "Edit text", "", "Remove favorite", "Tags", "", "Delete record",
     ])
     XCTAssertEqual(menu.map(\.action), [
-      .copyAndPaste, .pastePlainText, .preview, .editText, .favorite(false), nil, nil, .delete,
+      .copyAndPaste, .pastePlainText, nil, .preview, .editText, nil, .favorite(false), nil, nil, .delete,
     ])
     XCTAssertTrue(options(card("Text")).contains { $0.action == .favorite(true) })
     XCTAssertTrue(menu.dropLast().last?.isSeparator == true)
@@ -67,11 +69,134 @@ final class NativePanelContextMenuTests: XCTestCase {
     }
   }
 
-  func testQueueMenuKeepsPreviewFirstWithoutOfferingCopyAndPaste() {
+  func testQueueMenuKeepsPlainTextVisibleButDisabledWithoutOfferingCopyAndPaste() {
     let menu = PanelContextMenu.options(card: card("Text"), tags: .loaded([]), colors: nil,
       chinese: false, queueActive: true)
-    XCTAssertEqual(menu.first?.action, .preview)
+    XCTAssertEqual(menu.first?.action, .pastePlainText)
+    let handler = PanelMenuHandler { _ in XCTFail("Disabled Queue paste ran") }
+    let item = PanelContextMenu.menu(menu, handler: handler).items[0]
+    XCTAssertFalse(item.isEnabled)
+    XCTAssertEqual(item.keyEquivalent, "")
     XCTAssertFalse(menu.contains { $0.action == .copyAndPaste })
+  }
+
+  func testNativeSectionsAndSymbolsForAllRecordTypes() throws {
+    let handler = PanelMenuHandler { _ in }
+    let rich = card("Text", rich: [PanelBlock(runs: [], rows: [])])
+    let cards = types.map { card($0, exportImage: $0 == "Image") } + [rich]
+    let tag = PanelTag(id: 1, name: "Available")
+
+    for card in cards {
+      for queue in [false, true] {
+        let options = PanelContextMenu.options(card: card, tags: .loaded([tag]), colors: nil,
+          chinese: false, queueActive: queue)
+        let menu = PanelContextMenu.menu(options, handler: handler)
+        let sections = menu.items.split(omittingEmptySubsequences: false, whereSeparator: \.isSeparatorItem)
+        XCTAssertEqual(sections.count, queue && !PanelContextMenu.isTextLike(card.itemType) ? 3 : 4)
+        XCTAssertTrue(sections.allSatisfy { !$0.isEmpty })
+        XCTAssertEqual(sections.dropLast(2).last?.first?.title, "Preview")
+        XCTAssertEqual(sections.dropLast().last?.first?.title, "Add favorite")
+        XCTAssertEqual(sections.last?.map(\.title), ["Delete record"])
+        XCTAssertTrue(menu.items.filter { !$0.isSeparatorItem }.allSatisfy { $0.image?.isTemplate == true })
+        XCTAssertEqual(menu.item(withTitle: "Tags")?.submenu?.items.map { $0.image?.isTemplate }, [true, true])
+      }
+    }
+
+    let menus = [card("Text"), card("File"), card("Color")].map {
+      PanelContextMenu.menu(options($0), handler: handler)
+    }
+    let images = try [(0, "Copy and paste"), (0, "Paste as plain text"), (1, "Copy containing folder"),
+      (2, "Copy color as")].map { index, title in
+      try XCTUnwrap(menus[index].item(withTitle: title)?.image?.tiffRepresentation)
+    }
+    XCTAssertEqual(Set(images).count, images.count)
+    let delete = try XCTUnwrap(menus[0].items.last?.attributedTitle)
+    XCTAssertEqual(delete.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, .systemRed)
+  }
+
+  func testMenuSymbolKeepsSmallMetricsAndTemplateTint() throws {
+    let symbol = try XCTUnwrap(NSImage(systemSymbolName: "eye", accessibilityDescription: "Preview"))
+    let light = try XCTUnwrap(symbol.withSymbolConfiguration(.init(pointSize: 13, weight: .light, scale: .small)))
+    let icon = try XCTUnwrap(PanelContextMenu.symbolImage("eye", description: "Preview"))
+    XCTAssertEqual(icon.size, light.size)
+    XCTAssertEqual(icon.alignmentRect, light.alignmentRect)
+    XCTAssertEqual(icon.accessibilityDescription, "Preview")
+    XCTAssertTrue(icon.isTemplate)
+    if #available(macOS 12.0, *) { XCTAssertEqual(icon.symbolConfiguration, symbol.symbolConfiguration) }
+  }
+
+  func testSymbolFallbackAndTabIcons() throws {
+    let fallback = try XCTUnwrap(PanelContextMenu.symbolImage("vpaste.nonexistent", fallback: "tag", description: "Tag"))
+    let tag = try XCTUnwrap(PanelContextMenu.symbolImage("tag", description: "Tag"))
+    XCTAssertTrue(fallback.isTemplate)
+    XCTAssertEqual(fallback.tiffRepresentation, tag.tiffRepresentation)
+    let fallbackFilter = try XCTUnwrap(PanelContextMenu.symbolImage(
+      "vpaste.nonexistent", fallback: "line.horizontal.3.decrease.circle", description: "Filter Tag"))
+    XCTAssertTrue(fallbackFilter.isTemplate)
+    XCTAssertNotEqual(fallbackFilter.tiffRepresentation, tag.tiffRepresentation)
+    let tab = PanelTabMenuHandler { _ in }
+    let kind = PanelTabKindHandler { _ in }
+    for menu in [PanelContextMenu.tabMenu(chinese: false, handler: tab),
+      PanelContextMenu.tabKindMenu(chinese: false, handler: kind)] {
+      let actions = menu.items.filter { !$0.isSeparatorItem }
+      XCTAssertEqual(actions.count, 2)
+      XCTAssertTrue(actions.allSatisfy { $0.image?.isTemplate == true })
+      XCTAssertNotEqual(actions.first?.image?.tiffRepresentation, actions.last?.image?.tiffRepresentation)
+    }
+  }
+
+  func testMenuShortcutBindingsAndConflicts() throws {
+    let handler = PanelMenuHandler { _ in }
+    let options = options(card("Text"))
+    let menu = PanelContextMenu.menu(options, handler: handler,
+      plainTextShortcut: PanelMenuShortcut(key: "\r", shift: true))
+    for (title, key, modifiers): (String, String, NSEvent.ModifierFlags) in [
+      ("Copy and paste", "\r", []), ("Paste as plain text", "\r", [.shift]),
+      ("Preview", " ", []), ("Delete record", "\u{8}", []), ("Edit text", "", []),
+    ] {
+      let item = try XCTUnwrap(menu.item(withTitle: title))
+      XCTAssertEqual(item.keyEquivalent, key)
+      if !key.isEmpty { XCTAssertEqual(item.keyEquivalentModifierMask, modifiers) }
+    }
+    let custom = PanelContextMenu.menu(options, handler: handler,
+      plainTextShortcut: PanelMenuShortcut(key: "j", command: true, control: true, option: true, shift: true))
+    let item = try XCTUnwrap(custom.item(withTitle: "Paste as plain text"))
+    XCTAssertEqual(item.keyEquivalent, "j")
+    XCTAssertEqual(item.keyEquivalentModifierMask, [.command, .control, .option, .shift])
+    for shortcut in [nil, PanelMenuShortcut(key: "\r"), PanelMenuShortcut(key: "c", command: true)] {
+      let menu = PanelContextMenu.menu(options, handler: handler, plainTextShortcut: shortcut)
+      XCTAssertEqual(menu.item(withTitle: "Paste as plain text")?.keyEquivalent, "")
+    }
+    for shortcut in [PanelMenuShortcut(key: "c", command: true, shift: true),
+      PanelMenuShortcut(key: "f", command: true, option: true)] {
+      let menu = PanelContextMenu.menu(options, handler: handler, plainTextShortcut: shortcut)
+      let item = try XCTUnwrap(menu.item(withTitle: "Paste as plain text"))
+      XCTAssertEqual(item.keyEquivalent, shortcut.key)
+      XCTAssertEqual(item.keyEquivalentModifierMask, shortcut.modifiers)
+    }
+    let editing = PanelContextMenu.menu(options, handler: handler,
+      plainTextShortcut: PanelMenuShortcut(key: "\r", shift: true), shortcutsEnabled: false)
+    XCTAssertTrue(editing.items.allSatisfy { $0.keyEquivalent.isEmpty })
+    XCTAssertTrue(editing.item(withTitle: "Copy and paste")?.isEnabled == true)
+  }
+
+  func testReturnYieldsToNativeHighlightedRowsAndSubmenus() throws {
+    let handler = PanelMenuHandler { _ in }
+    let menu = PanelContextMenu.menu(options(card("Text")), handler: handler)
+    let paste = try XCTUnwrap(menu.item(withTitle: "Copy and paste"))
+    let tags = try XCTUnwrap(menu.item(withTitle: "Tags"))
+    XCTAssertEqual(paste.keyEquivalent, "\r")
+    menu.delegate?.menu?(menu, willHighlight: tags)
+    XCTAssertEqual(paste.keyEquivalent, "")
+    menu.delegate?.menu?(menu, willHighlight: nil)
+    XCTAssertEqual(paste.keyEquivalent, "\r")
+    menu.delegate?.menu?(menu, willHighlight: tags)
+    menu.delegate?.menu?(menu, willHighlight: paste)
+    XCTAssertEqual(paste.keyEquivalent, "\r")
+    menu.delegate?.menu?(menu, willHighlight: tags)
+    paste.isEnabled = false
+    menu.delegate?.menu?(menu, willHighlight: nil)
+    XCTAssertEqual(paste.keyEquivalent, "")
   }
 
   func testMouseMenuCanAnchorFullyAboveThePointerWhenItCannotFitBelow() {
@@ -135,20 +260,42 @@ final class NativePanelContextMenuTests: XCTestCase {
 
   func testAddsExportAndFolderActionsForASingleImageFile() {
     XCTAssertEqual(options(card("File", exportImage: true)).map(\.action), [
-      .copyAndPaste, .preview, .favorite(true), nil, .exportImage, .copyFolder, .openFolder, nil, .delete,
+      .copyAndPaste, nil, .preview, nil, .favorite(true), nil, .exportImage, .copyFolder, .openFolder, nil, .delete,
     ])
     XCTAssertFalse(options(card("File")).contains { $0.action == .exportImage })
     XCTAssertTrue(options(card("Image", exportImage: true)).contains { $0.action == .exportImage })
   }
 
-  func testBuildsColorConversionChildren() throws {
-    let menu = options(card("Color"), colors: [
-      PanelColorOption(format: "HEX", value: "#3366FF"),
-      PanelColorOption(format: "RGB", value: "rgb(51, 102, 255)"),
-    ])
-    let conversions = try XCTUnwrap(menu.first { $0.title == "Copy color as" }).children
-    XCTAssertEqual(conversions.map(\.title), ["HEX #3366FF", "RGB rgb(51, 102, 255)"])
-    XCTAssertEqual(conversions[1].action, .copyColor("rgb(51, 102, 255)"))
+  func testColorVariantsKeepCopiedValuesAndRenderSolidTwelvePointSwatches() throws {
+    let colors = [
+      PanelColorOption(format: "HEX", value: "#3366FF40"),
+      PanelColorOption(format: "RGB", value: "rgba(51, 102, 255, 0.251)"),
+      PanelColorOption(format: "HSL", value: "hsla(225, 100%, 60%, 0.251)"),
+      PanelColorOption(format: "CMYK", value: "cmyk(80%, 60%, 0%, 0%)"),
+    ]
+    var chosen: [PanelMenuAction] = []
+    let handler = PanelMenuHandler { chosen.append($0) }
+    let menu = PanelContextMenu.menu(options(card("Color"), colors: colors), handler: handler)
+    let items = try XCTUnwrap(menu.item(withTitle: "Copy color as")?.submenu?.items)
+    XCTAssertEqual(items.map(\.title), colors.map { "\($0.format) \($0.value)" })
+    for item in items {
+      let image = try XCTUnwrap(item.image)
+      XCTAssertFalse(image.isTemplate)
+      XCTAssertEqual(image.size, NSSize(width: 12, height: 12))
+      let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+      let context = try XCTUnwrap(CGContext(data: nil, width: 12, height: 12, bitsPerComponent: 8,
+        bytesPerRow: 48, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+      image.draw(in: NSRect(origin: .zero, size: image.size))
+      NSGraphicsContext.restoreGraphicsState()
+      let pixels = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+      let center = 6 * 48 + 6 * 4
+      XCTAssertEqual(Array(UnsafeBufferPointer(start: pixels + center, count: 4)), [51, 102, 255, 255])
+      XCTAssertLessThan(pixels[3], 255, "The corner is rounded")
+      handler.select(item)
+    }
+    XCTAssertEqual(chosen, colors.map { .copyColor($0.value) })
   }
 
   func testShowsUnsupportedColorEntryWhenConversionsAreUnavailable() throws {

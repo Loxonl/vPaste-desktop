@@ -12,11 +12,35 @@ enum PanelMenuTags {
   case loading, failed, loaded([PanelTag])
 }
 
+enum PanelMenuIcon: Equatable {
+  case symbol(String, fallback: String? = nil)
+  case swatch(NSColor)
+}
+
+struct PanelMenuShortcut: Decodable, Equatable {
+  let key: String
+  var command = false
+  var control = false
+  var option = false
+  var shift = false
+
+  var modifiers: NSEvent.ModifierFlags {
+    var flags: NSEvent.ModifierFlags = []
+    if command { flags.insert(.command) }
+    if control { flags.insert(.control) }
+    if option { flags.insert(.option) }
+    if shift { flags.insert(.shift) }
+    return flags
+  }
+}
+
 struct PanelMenuOption: Equatable {
   let title: String
   // nil for a submenu parent or an inert placeholder.
   var action: PanelMenuAction?
   var children: [PanelMenuOption] = []
+  var icon: PanelMenuIcon?
+  var enabled = true
   var danger = false
   var checked = false
   var isSeparator = false
@@ -72,6 +96,65 @@ enum PanelContextMenu {
   }
 
   @MainActor
+  static func popUp(_ menu: NSMenu, for view: NSView, location: NSPoint, fromPointer: Bool) {
+    guard let window = view.window else { return }
+    let screenPoint = window.convertPoint(toScreen: location)
+    let screen = NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? window.screen
+    let anchor: NSPoint
+    if fromPointer, let screen, let origin = upwardOrigin(at: screenPoint,
+      menuHeight: menu.size.height, screen: screen.visibleFrame) {
+      anchor = window.convertPoint(fromScreen: origin)
+    } else {
+      anchor = location
+    }
+    if let event = NSEvent.mouseEvent(with: .rightMouseDown, location: anchor, modifierFlags: [],
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+      NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+  }
+
+  static func symbolImage(_ name: String, fallback: String? = nil, description: String) -> NSImage? {
+    guard let configured = PanelSymbol.image(name, fallback: fallback, pointSize: 13,
+      weight: .light, scale: .small) else { return nil }
+    // AppKit applies its own weight to menu symbols; draw the lighter glyph into a template.
+    let template = NSImage(size: configured.size, flipped: false) { rect in
+      configured.draw(in: rect)
+      return true
+    }
+    template.alignmentRect = configured.alignmentRect
+    template.accessibilityDescription = description
+    template.isTemplate = true
+    return template
+  }
+
+  static func ensureImageVisible(on item: NSMenuItem) {
+    if #available(macOS 27.0, *), item.responds(to: NSSelectorFromString("setPreferredImageVisibility:")) {
+      // 通过选择器兼容旧 SDK。1 对应 NSMenuItem.ImageVisibility.visible。
+      item.setValue(1, forKey: "preferredImageVisibility")
+    }
+  }
+
+  private static func setImage(_ icon: PanelMenuIcon?, on item: NSMenuItem) {
+    switch icon {
+    case .symbol(let name, let fallback):
+      item.image = symbolImage(name, fallback: fallback, description: item.title)
+    case .swatch(let color):
+      item.image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
+        let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.25, dy: 0.25), xRadius: 2, yRadius: 2)
+        color.setFill()
+        path.fill()
+        NSColor(white: 0.5, alpha: 0.5).setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
+        return true
+      }
+    case nil: return
+    }
+    ensureImageVisible(on: item)
+  }
+
+  @MainActor
   static func tabKindMenu(chinese: Bool, handler: PanelTabKindHandler) -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
@@ -79,12 +162,19 @@ enum PanelContextMenu {
       ? [("筛选型标签", "按筛选条件自动归类"), ("记录型标签", "手动添加到粘贴项")]
       : [("Filter Tag", "Auto-grouped by filters"), ("Record Tag", "Manually added to items")]
     for (index, choice) in choices.enumerated() {
-      let title = NSMutableAttributedString(string: choice.0 + "\n",
-        attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)])
-      title.append(NSAttributedString(string: choice.1,
-        attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
       let item = NSMenuItem(title: choice.0, action: #selector(PanelTabKindHandler.select(_:)), keyEquivalent: "")
-      item.attributedTitle = title
+      if #available(macOS 14.4, *) {
+        item.subtitle = choice.1
+      } else {
+        let title = NSMutableAttributedString(string: choice.0 + "\n",
+          attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold)])
+        title.append(NSAttributedString(string: choice.1,
+          attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
+        item.attributedTitle = title
+      }
+      setImage(index == 0
+        ? .symbol("line.3.horizontal.decrease.circle", fallback: "line.horizontal.3.decrease.circle")
+        : .symbol("tag"), on: item)
       item.target = handler
       item.tag = index
       menu.addItem(item)
@@ -101,7 +191,9 @@ enum PanelContextMenu {
       let item = NSMenuItem(title: title, action: #selector(PanelTabMenuHandler.select(_:)), keyEquivalent: "")
       item.target = handler
       item.tag = index
+      setImage(.symbol(index == 0 ? "pencil" : "trash"), on: item)
       if index == 1 {
+        menu.addItem(.separator())
         item.attributedTitle = NSAttributedString(string: title,
           attributes: [.foregroundColor: NSColor.systemRed, .font: NSFont.menuFont(ofSize: 0)])
       }
@@ -118,19 +210,27 @@ enum PanelContextMenu {
   ) -> [PanelMenuOption] {
     func l(_ key: String) -> String { label(key, chinese: chinese) }
 
-    var options: [PanelMenuOption] = []
+    var paste: [PanelMenuOption] = []
     if !queueActive {
-      options.append(PanelMenuOption(title: l("copyAndPaste"), action: .copyAndPaste))
+      paste.append(PanelMenuOption(title: l("copyAndPaste"), action: .copyAndPaste,
+        icon: .symbol("doc.on.clipboard")))
     }
-    options.append(PanelMenuOption(title: l("preview"), action: .preview))
+    if isTextLike(card.itemType) {
+      paste.append(PanelMenuOption(title: l("pastePlainText"), action: .pastePlainText,
+        icon: .symbol("doc.plaintext"), enabled: !queueActive))
+    }
+
+    var inspect = [PanelMenuOption(title: l("preview"), action: .preview, icon: .symbol("eye"))]
     if isEditableText(card.itemType) {
-      options.append(PanelMenuOption(title: l("editText"), action: .editText))
+      inspect.append(PanelMenuOption(title: l("editText"), action: .editText, icon: .symbol("pencil")))
     }
     if card.itemType == "Image" {
-      options.append(PanelMenuOption(title: l("imageText"), action: .viewImageText))
+      inspect.append(PanelMenuOption(title: l("imageText"), action: .viewImageText,
+        icon: .symbol("text.viewfinder", fallback: "doc.text.viewfinder")))
     }
-    options.append(PanelMenuOption(
-      title: l(card.favorite ? "removeFavorite" : "addFavorite"), action: .favorite(!card.favorite)))
+
+    var organize = [PanelMenuOption(title: l(card.favorite ? "removeFavorite" : "addFavorite"),
+      action: .favorite(!card.favorite), icon: .symbol(card.favorite ? "star.slash" : "star"))]
 
     let tagOptions: [PanelMenuOption]
     switch tags {
@@ -138,54 +238,64 @@ enum PanelContextMenu {
       tagOptions = [PanelMenuOption(title: l("tagsLoading"))]
     case .failed:
       tagOptions = [PanelMenuOption(title: l("tagsFailed")),
-        PanelMenuOption(title: l("retryTags"), action: .retryTags)]
+        PanelMenuOption(title: l("retryTags"), action: .retryTags, icon: .symbol("arrow.clockwise"))]
     case .loaded(let available):
       let assigned = Set(card.tags.map(\.id))
       let assignments = available.map { tag in
         let checked = assigned.contains(tag.id)
         return PanelMenuOption(title: tag.name, action: checked ? .removeTag(tag) : .assignTag(tag),
-          checked: checked)
+          icon: .symbol("tag"), checked: checked)
       }
-      var children = [PanelMenuOption(title: l("createRecord"), action: .createTag)] + assignments
+      var children = [PanelMenuOption(title: l("createRecord"), action: .createTag,
+        icon: .symbol("plus.circle"))] + assignments
       if assignments.isEmpty { children.append(PanelMenuOption(title: l("tagsEmpty"))) }
       else if assignments.allSatisfy(\.checked) { children.append(PanelMenuOption(title: l("allAssigned"))) }
       if assignments.contains(where: \.checked) {
-        children += [.separator, PanelMenuOption(title: l("removeAllTags"), action: .removeAllTags, danger: true)]
+        children += [.separator, PanelMenuOption(title: l("removeAllTags"), action: .removeAllTags,
+          icon: .symbol("tag.slash", fallback: "xmark.circle"), danger: true)]
       }
       tagOptions = children
     }
-    options.append(PanelMenuOption(title: l("tags"), children: tagOptions))
+    organize.append(PanelMenuOption(title: l("tags"), children: tagOptions, icon: .symbol("tag")))
     if card.exportImage {
-      options.append(PanelMenuOption(title: l("exportImage"), action: .exportImage))
+      organize.append(PanelMenuOption(title: l("exportImage"), action: .exportImage,
+        icon: .symbol("square.and.arrow.up")))
     }
     if card.itemType == "File" {
-      options.append(PanelMenuOption(title: l("copyFolder"), action: .copyFolder))
-      options.append(PanelMenuOption(title: l("openFolder"), action: .openFolder))
+      organize.append(PanelMenuOption(title: l("copyFolder"), action: .copyFolder,
+        icon: .symbol("folder.badge.plus", fallback: "doc.on.doc")))
+      organize.append(PanelMenuOption(title: l("openFolder"), action: .openFolder, icon: .symbol("folder")))
     }
     if card.itemType == "Color" {
+      // The shared converter always returns canonical #RRGGBB[AA]. Use its RGB
+      // channels for a solid swatch even when the copied value has transparency.
+      let swatch = colors?.first { $0.format == "HEX" }
+        .flatMap { panelColor(String($0.value.prefix(7))) }
       let entries = colors?.map {
-        PanelMenuOption(title: "\($0.format) \($0.value)", action: .copyColor($0.value))
+        PanelMenuOption(title: "\($0.format) \($0.value)", action: .copyColor($0.value),
+          icon: swatch.map { .swatch($0) })
       } ?? []
-      options.append(PanelMenuOption(title: l("convertColor"), children: entries.isEmpty
+      organize.append(PanelMenuOption(title: l("convertColor"), children: entries.isEmpty
         ? [PanelMenuOption(title: l(colors == nil ? "colorLoading" : "colorUnsupported"))]
-        : entries))
+        : entries, icon: .symbol("paintpalette")))
     }
-    if isTextLike(card.itemType) {
-      options.insert(PanelMenuOption(title: l("pastePlainText"), action: .pastePlainText),
-        at: queueActive ? options.count : 1)
-    }
-    options += [.separator, PanelMenuOption(title: l("deleteRecord"), action: .delete, danger: true)]
-    return options
+    let remove = [PanelMenuOption(title: l("deleteRecord"), action: .delete,
+      icon: .symbol("trash"), danger: true)]
+    return Array([paste, inspect, organize, remove].filter { !$0.isEmpty }.joined(separator: [.separator]))
   }
 
   @MainActor
-  static func menu(_ options: [PanelMenuOption], handler: PanelMenuHandler) -> NSMenu {
+  static func menu(
+    _ options: [PanelMenuOption], handler: PanelMenuHandler,
+    plainTextShortcut: PanelMenuShortcut? = nil, shortcutsEnabled: Bool = true
+  ) -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
     for option in options {
       if option.isSeparator { menu.addItem(.separator()); continue }
       let item = NSMenuItem(title: option.title, action: nil, keyEquivalent: "")
       item.state = option.checked ? .on : .off
+      setImage(option.icon, on: item)
       if option.danger {
         item.attributedTitle = NSAttributedString(
           string: option.title,
@@ -197,12 +307,36 @@ enum PanelContextMenu {
         item.action = #selector(PanelMenuHandler.select(_:))
         item.target = handler
         item.representedObject = PanelMenuActionBox(action)
+        item.isEnabled = option.enabled
+        if item.isEnabled, shortcutsEnabled,
+          let shortcut = shortcut(for: action, plainText: plainTextShortcut) {
+          item.keyEquivalent = shortcut.key
+          item.keyEquivalentModifierMask = shortcut.modifiers
+          if action == .copyAndPaste { menu.delegate = handler }
+        }
       } else {
         item.isEnabled = false
       }
       menu.addItem(item)
     }
+    if menu.delegate != nil { menu.minimumWidth = menu.size.width }
     return menu
+  }
+
+  private static func shortcut(for action: PanelMenuAction, plainText: PanelMenuShortcut?) -> PanelMenuShortcut? {
+    switch action {
+    case .copyAndPaste: return PanelMenuShortcut(key: "\r")
+    case .preview: return PanelMenuShortcut(key: " ")
+    case .delete: return PanelMenuShortcut(key: "\u{8}")
+    case .pastePlainText:
+      guard let plainText else { return nil }
+      if plainText.modifiers.isEmpty, ["\r", "\u{3}", " ", "\u{8}", "\u{7f}", "\u{f728}"].contains(plainText.key) {
+        return nil
+      }
+      if plainText.modifiers == .command, ["c", "f", "r", "z"].contains(plainText.key) { return nil }
+      return plainText
+    default: return nil
+    }
   }
 }
 
@@ -213,9 +347,18 @@ final class PanelMenuActionBox: NSObject {
 
 // NSMenuItem.target is weak; the caller keeps this alive while the menu runs.
 @MainActor
-final class PanelMenuHandler: NSObject {
+final class PanelMenuHandler: NSObject, NSMenuDelegate {
   private let chosen: (PanelMenuAction) -> Void
   init(_ chosen: @escaping (PanelMenuAction) -> Void) { self.chosen = chosen }
+  func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+    // Return should activate the highlighted row, including inside a submenu.
+    guard let paste = menu.items.first(where: {
+      ($0.representedObject as? PanelMenuActionBox)?.action == .copyAndPaste
+    }), paste.isEnabled else { return }
+    let key = item == nil || item === paste ? "\r" : ""
+    if paste.keyEquivalent != key { paste.keyEquivalent = key }
+  }
+
   @objc func select(_ item: NSMenuItem) {
     if let box = item.representedObject as? PanelMenuActionBox { chosen(box.action) }
   }

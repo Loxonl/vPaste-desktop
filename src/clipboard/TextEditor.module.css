@@ -55,7 +55,83 @@
 .window[data-chrome="winui"] .header button {
   -webkit-app-region: no-drag;
   app-region: no-drag;
-  color: inherit;
+}
+
+.headerActions {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+  flex-shrink: 0;
+}
+
+.window[data-chrome="winui"] .headerAction {
+  flex-shrink: 0;
+  width: var(--ui-control-height);
+  height: var(--ui-control-height);
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-winui-aux-action-radius);
+  box-shadow: none;
+  background: transparent;
+  color: var(--ui-winui-aux-text);
+  transition:
+    background var(--motion-duration-quick) var(--motion-ease-standard),
+    color var(--motion-duration-quick) var(--motion-ease-standard);
+}
+
+.window[data-chrome="winui"] .headerAction:hover {
+  background: var(--ui-winui-aux-subtle-hover);
+  color: var(--ui-winui-aux-text);
+}
+
+.window[data-chrome="winui"] .headerAction:active {
+  background: var(--ui-winui-aux-subtle-pressed);
+}
+
+.window[data-chrome="winui"] .headerAction.pinned,
+.window[data-chrome="winui"] .headerAction.pinned:hover,
+.window[data-chrome="winui"] .headerAction.pinned:active {
+  border: 0;
+  box-shadow: none;
+  background: var(--ui-winui-aux-pin-active-bg);
+  color: var(--ui-winui-aux-pin-active-fg);
+}
+
+.window[data-chrome="winui"] .headerAction:disabled {
+  color: var(--ui-winui-aux-disabled-text);
+  background: transparent;
+}
+
+.titleIcon {
+  width: var(--ui-space-4);
+  height: var(--ui-space-4);
+  flex-shrink: 0;
+  display: block;
+}
+
+.actionIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transform-origin: center;
+  transition: transform var(--motion-duration-quick) var(--motion-ease-enter);
+}
+
+@keyframes winuiIconBounce {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .window[data-chrome="winui"] .headerAction:hover:not(:disabled):not(:active) .actionIcon {
+    animation: winuiIconBounce var(--motion-duration-fast) var(--motion-ease-enter);
+  }
+
+  .window[data-chrome="winui"] .headerAction:active:not(:disabled) .actionIcon {
+    transform: scale(0.92);
+  }
 }
 
 .title {
@@ -144,14 +220,28 @@
   color: var(--ui-winui-aux-light-document-text);
 }
 
+.window[data-chrome="winui"] .rich:focus,
 .window[data-chrome="winui"] .rich:focus-visible {
   outline: none;
-  box-shadow: inset 0 -2px var(--ui-winui-aux-accent);
+  box-shadow: var(--ui-winui-aux-focus-bottom-shadow);
 }
 
 @media (forced-colors: active) {
   .window[data-chrome="winui"] .panel { background: Canvas; }
-  .window[data-chrome="winui"] .rich:focus-visible { outline: 2px solid Highlight; }
+  .window[data-chrome="winui"] .headerAction {
+    border: 1px solid ButtonText;
+    color: ButtonText;
+    background: ButtonFace;
+  }
+  .window[data-chrome="winui"] .headerAction.pinned,
+  .window[data-chrome="winui"] .headerAction.pinned:hover,
+  .window[data-chrome="winui"] .headerAction.pinned:active {
+    border: 1px solid Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+  .window[data-chrome="winui"] .rich:focus,
+  .window[data-chrome="winui"] .rich:focus-visible { outline: 2px solid Highlight; box-shadow: none; }
 }
 
 .rich {

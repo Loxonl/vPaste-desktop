@@ -1,7 +1,7 @@
 //! Projection for the Windows native tray view. The Tauri tray icon and all
 //! commands keep their shared owners in main.rs and app_updater.rs.
 use serde_json::{json, Value};
-use tauri::{AppHandle, PhysicalPosition, Rect};
+use tauri::{AppHandle, PhysicalPosition, PhysicalSize, Rect};
 
 enum Action {
     Pause,
@@ -24,6 +24,40 @@ impl Action {
     }
 }
 
+/// 将配置中的全局快捷键格式化为托盘菜单右侧展示的简洁提示（如 "Alt+V"），无配置返回空串。
+fn format_tray_shortcut(raw: Option<&str>) -> String {
+    let Some(text) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return String::new();
+    };
+    text.split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let trimmed = part
+                .strip_prefix("Key")
+                .or_else(|| part.strip_prefix("Digit"))
+                .unwrap_or(part);
+            match trimmed.to_ascii_lowercase().as_str() {
+                "commandorcontrol" | "cmdorctrl" | "control" | "ctrl" => "Ctrl".to_string(),
+                "super" | "meta" | "win" | "windows" | "command" | "cmd" => "Win".to_string(),
+                "alt" | "option" => "Alt".to_string(),
+                "shift" => "Shift".to_string(),
+                "space" => "Space".to_string(),
+                "return" | "enter" => "Enter".to_string(),
+                _ if trimmed.len() == 1 => trimmed.to_ascii_uppercase(),
+                _ => {
+                    let mut chars = trimmed.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn snapshot(app: &AppHandle) -> Value {
     let config = crate::config::get();
     json!({
@@ -32,6 +66,7 @@ fn snapshot(app: &AppHandle) -> Value {
         "english": config.multilingual.to_ascii_lowercase().starts_with("en"),
         "theme": config.theme_mode,
         "textScale": crate::ui_text_scale::current(),
+        "mainShortcut": format_tray_shortcut(config.shortcut_keys.main_window.as_deref()),
     })
 }
 
@@ -39,34 +74,42 @@ pub(super) fn refresh(app: &AppHandle) {
     super::send_response(0, "nativeTrayState", Ok(snapshot(app)));
 }
 
+fn bounds(position: PhysicalPosition<i32>, size: PhysicalSize<u32>) -> [i64; 4] {
+    let (x, y) = (i64::from(position.x), i64::from(position.y));
+    [x, y, x + i64::from(size.width), y + i64::from(size.height)]
+}
+
+fn clicked_icon_bounds(icon: Rect, click: PhysicalPosition<i32>, scale: f64) -> [i64; 4] {
+    let position = icon.position.to_physical(scale);
+    let [left, top, right, bottom] = bounds(position, icon.size.to_physical(scale));
+    let (x, y) = (i64::from(click.x), i64::from(click.y));
+    // 折叠托盘可能报告另一个位置。使用与这次点击一致的图标矩形，否则贴住点击点。
+    if left < right && top < bottom && (left..right).contains(&x) && (top..bottom).contains(&y) {
+        [left, top, right, bottom]
+    } else {
+        [x, y, x, y]
+    }
+}
+
 pub(crate) async fn open(
     app: &AppHandle,
     icon: Rect,
-    cursor: Option<PhysicalPosition<i32>>,
+    click: PhysicalPosition<i32>,
 ) -> Result<(), String> {
     let owner = app.clone();
     crate::auxiliary_windows::on_main_thread(app.clone(), move || {
-        let lookup = cursor.unwrap_or_else(|| icon.position.to_physical(1.0));
         let monitor = owner
-            .monitor_from_point(f64::from(lookup.x), f64::from(lookup.y))
+            .monitor_from_point(f64::from(click.x), f64::from(click.y))
             .ok()
             .flatten()
             .or_else(|| owner.primary_monitor().ok().flatten())
             .ok_or("The tray monitor is unavailable")?;
         let scale = monitor.scale_factor();
-        let anchor = cursor.unwrap_or_else(|| {
-            let pos = icon.position.to_physical::<i32>(scale);
-            let size = icon.size.to_physical::<u32>(scale);
-            PhysicalPosition::new(pos.x + size.width as i32 / 2, pos.y + size.height as i32)
-        });
         let work = monitor.work_area();
         let mut data = snapshot(&owner);
-        data["anchor"] = json!({"x": anchor.x, "y": anchor.y, "cursor": cursor.is_some()});
-        data["workArea"] = json!({
-            "left": work.position.x, "top": work.position.y,
-            "right": i64::from(work.position.x) + i64::from(work.size.width),
-            "bottom": i64::from(work.position.y) + i64::from(work.size.height),
-        });
+        data["anchor"] = json!(clicked_icon_bounds(icon, click, scale));
+        data["workArea"] = json!(bounds(work.position, work.size));
+        data["monitorArea"] = json!(bounds(*monitor.position(), *monitor.size()));
         data["dpiScale"] = json!(scale);
         super::api()?;
         super::send_response(0, "nativeTrayShow", Ok(data));
@@ -99,4 +142,40 @@ pub(super) async fn dispatch(app: AppHandle, name: &str, payload: &Value) -> Res
         Action::Quit => crate::quit_app(app),
     }
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_click_uses_physical_icon_bounds_or_overflow_click() {
+        let icon = Rect {
+            position: PhysicalPosition::new(-42, 1006).into(),
+            size: PhysicalSize::new(24, 24).into(),
+        };
+        let bounds = [-42, 1006, -18, 1030];
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            assert_eq!(
+                clicked_icon_bounds(icon, PhysicalPosition::new(-30, 1016), scale),
+                bounds
+            );
+            assert_eq!(
+                clicked_icon_bounds(icon, PhysicalPosition::new(-100, 980), scale),
+                [-100, 980, -100, 980]
+            );
+        }
+    }
+
+    #[test]
+    fn formats_main_window_shortcut_for_tray_menu() {
+        assert_eq!(format_tray_shortcut(Some("Alt+V")), "Alt+V");
+        assert_eq!(
+            format_tray_shortcut(Some("CommandOrControl+Shift+KeyV")),
+            "Ctrl+Shift+V"
+        );
+        assert_eq!(format_tray_shortcut(Some("Super+Alt+v")), "Win+Alt+V");
+        assert_eq!(format_tray_shortcut(Some("   ")), "");
+        assert_eq!(format_tray_shortcut(None), "");
+    }
 }

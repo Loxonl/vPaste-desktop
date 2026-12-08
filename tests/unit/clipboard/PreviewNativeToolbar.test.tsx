@@ -38,7 +38,7 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("WinUI fallback preview toolbar", () => {
-    it("places the shared Preview title and single pin above the PDF toolbar", async () => {
+    it("places the shared Preview title with pin and close actions above the PDF toolbar", async () => {
         const { container } = open();
         emit({ request_id: 1, item_type: "File", content: '["C:/fixture.pdf"]', native_toolbar: true });
         const pdf = await screen.findByTitle("fixture.pdf");
@@ -49,9 +49,13 @@ describe("WinUI fallback preview toolbar", () => {
         expect(toolbar).not.toContainElement(pdf);
         expect(toolbar?.nextElementSibling).toContainElement(pdf);
         const pin = screen.getByRole("button", { name: "preview.pin" });
+        const close = screen.getByRole("button", { name: "common.close" });
         expect(pin).toHaveAttribute("aria-pressed", "false");
         expect(pin).toHaveTextContent("\uE718");
-        expect(screen.queryByRole("button", { name: "common.close" })).not.toBeInTheDocument();
+        expect(toolbar).toContainElement(close);
+        expect(close.querySelector("svg")).not.toBeNull();
+        fireEvent.click(close);
+        expect(tauri.invoke).toHaveBeenCalledWith("hide_preview_window");
     });
 
     it("opens OCR unpinned in the same toolbar and keeps edit, copy, and Escape available", async () => {
@@ -62,7 +66,7 @@ describe("WinUI fallback preview toolbar", () => {
         const pin = screen.getByRole("button", { name: "preview.pin" });
         expect(pin.closest("[data-preview-toolbar]")).not.toBeNull();
         expect(pin).toHaveAttribute("aria-pressed", "false");
-        expect(screen.queryByRole("button", { name: "common.close" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "common.close" }).closest("[data-preview-toolbar]")).not.toBeNull();
         const user = userEvent.setup();
         fireEvent.change(editor, { target: { value: "Edited OCR text" } });
         await user.click(screen.getByRole("button", { name: "ocr.copy" }));
@@ -103,7 +107,7 @@ describe("WinUI fallback preview toolbar", () => {
         emit({ request_id: 2, item_type: "Color", content: "#123456", native_toolbar: true });
         await waitFor(() => expect(screen.getByText("#123456").closest("[data-preview-phase]")).toHaveAttribute("data-preview-phase", "current"));
         expect(screen.getByRole("button", { name: "preview.pin" })).toBe(pin);
-        expect(screen.queryByRole("button", { name: "common.close" })).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "common.close" }).closest("[data-preview-toolbar]")).not.toBeNull();
         emit({ request_id: 3, item_type: "Image", content: "late.png", preview_asset_path: "late.png", native_toolbar: true });
         await waitFor(() => expect(container.querySelector('img[src="asset://late.png"]')).not.toBeNull());
         const image = container.querySelector('img[src="asset://late.png"]')!;

@@ -12,6 +12,7 @@
   "scriptMotion": {},
   "legacyWebAnimations": {},
   "tokenizedCss": [
+    "src/changelog/ChangelogPanel.module.css",
     "src/clipboard/Clipboard.module.css",
     "src/clipboard/EmojiPicker.module.css",
     "src/clipboard/FileTypePresentation.module.css",

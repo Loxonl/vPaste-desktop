@@ -309,6 +309,8 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiNameEmoji.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardArtwork.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/icons/card-icons.json");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHistoryViewport.cpp");
@@ -339,6 +341,7 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMotion.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiDockMotion.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiTabIndicator.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiIconMotion.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiGeometry.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMotion.rc");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiBridge.h");
@@ -644,6 +647,7 @@ fn swift_runtime_library_paths(json: &str) -> Vec<String> {
 fn main() {
     println!("cargo:rerun-if-env-changed=VPASTE_PUBLIC_UPDATE_FEED");
     println!("cargo:rerun-if-env-changed=VPASTE_UPDATE_CHANNEL");
+    println!("cargo:rerun-if-env-changed=VPASTE_CHANGELOG_SNAPSHOT");
     println!("cargo:rerun-if-env-changed=VPASTE_APP_STORE_ID");
     println!("cargo:rerun-if-env-changed=VPASTE_WINDOWS_INTERNAL_RC_VERSION");
     if env::var_os("CARGO_FEATURE_WINUI_RC").is_some() {
@@ -679,6 +683,15 @@ fn main() {
                 && item_id.bytes().all(|byte| byte.is_ascii_digit()),
             "VPASTE_APP_STORE_ID must be a numeric App Store item ID"
         );
+    }
+    let snapshot = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"))
+        .join("changelog-snapshot.json");
+    if let Some(source) = env::var_os("VPASTE_CHANGELOG_SNAPSHOT") {
+        let source = PathBuf::from(source);
+        println!("cargo:rerun-if-changed={}", source.display());
+        fs::copy(source, snapshot).expect("copy packaged changelog snapshot");
+    } else {
+        fs::write(snapshot, b"").expect("initialize empty changelog snapshot");
     }
     generate_tray_icon_mask();
     build_swift_macos();

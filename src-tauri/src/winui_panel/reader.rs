@@ -2,6 +2,7 @@
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 use windows::Win32::{
     Foundation::{HWND, RECT},
@@ -11,6 +12,52 @@ use windows::Win32::{
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static NATIVE: AtomicU64 = AtomicU64::new(0);
 static FOCUS_MAIN: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_IMAGE: Mutex<Option<(u64, ImageTarget)>> = Mutex::new(None);
+
+#[derive(Clone)]
+enum ImageTarget {
+    History(String),
+    File(String),
+}
+
+fn publish_image_target(generation: u64, target: Option<ImageTarget>) {
+    *ACTIVE_IMAGE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = target.map(|target| (generation, target));
+}
+
+fn image_target(generation: u64) -> Option<ImageTarget> {
+    let active = ACTIVE_IMAGE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (published, target) = active.as_ref()?;
+    (*published == generation && current(generation)).then(|| target.clone())
+}
+
+pub(super) fn image_ocr_target(argument: &str) -> Option<(u64, String)> {
+    let generation = argument.parse().ok()?;
+    match image_target(generation)? {
+        ImageTarget::History(hash) => Some((generation, hash)),
+        ImageTarget::File(_) => None,
+    }
+}
+
+pub(super) async fn copy_image(app: tauri::AppHandle, argument: &str) -> Result<Value, String> {
+    let generation = argument.parse().unwrap_or_default();
+    let target = image_target(generation).ok_or("The image preview is no longer current")?;
+    let _guard = super::ClipboardActionGuard::acquire()?;
+    match target {
+        ImageTarget::History(hash) => crate::copy_history_record(app, hash, false).await?,
+        ImageTarget::File(path) => {
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::copy(app, path, "Image".into(), None)
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        }
+    }
+    Ok(json!({"generation":generation}))
+}
 
 fn native_body(item_type: &str, rich_html: &str, has_rich_format: bool, text_bytes: usize) -> bool {
     matches!(item_type, "Text" | "TextFile" | "Image" | "Color" | "File")
@@ -66,7 +113,7 @@ pub(super) fn prepare(
                 &item.content
             };
             let asset = crate::image_preview_asset_path(source)?;
-            json!({"kind":"image", "imagePath":asset})
+            json!({"kind":"image", "imagePath":asset, "copyHash":hash, "canOcr":true})
         }
         "Color" => {
             let Some(color) = super::native_color(&item.content) else {
@@ -90,7 +137,7 @@ pub(super) fn prepare(
                 }
                 "single-preview" if !info.preview_path.is_empty() => {
                     let asset = crate::image_preview_asset_path(&info.preview_path)?;
-                    json!({"kind":"image", "imagePath":asset,
+                    json!({"kind":"image", "imagePath":asset, "copyPath":info.preview_path,
                         "caption": file_name, "detail":info.display_path})
                 }
                 _ => json!({"kind":"files", "text":info.paths.join("\n"),
@@ -142,6 +189,7 @@ pub(super) fn begin(request: u64) {
     crate::PREVIEW_WINDOW_GENERATION.fetch_add(1, Ordering::SeqCst);
     EPOCH.store(request, Ordering::Release);
     NATIVE.store(0, Ordering::Release);
+    publish_image_target(request, None);
     super::send_response(0, "nativeReaderBegin", Ok(json!({"generation":request})));
 }
 
@@ -175,6 +223,21 @@ pub(super) fn show(
         crate::begin_preview_focus_handoff();
     }
     NATIVE.store(request, Ordering::Release);
+    // 操作绑定后端已经接受的图片，原始路径和记录 ID 无需回传自界面。
+    let copy_hash = body
+        .as_object_mut()
+        .and_then(|data| data.remove("copyHash"));
+    let copy_path = body
+        .as_object_mut()
+        .and_then(|data| data.remove("copyPath"));
+    publish_image_target(
+        request,
+        match (copy_hash, copy_path) {
+            (Some(Value::String(hash)), _) => Some(ImageTarget::History(hash)),
+            (_, Some(Value::String(path))) => Some(ImageTarget::File(path)),
+            _ => None,
+        },
+    );
     body["generation"] = json!(request);
     if let Some(window) = handoff_window {
         body["handoffWindow"] = json!(window.0 as usize);
@@ -215,12 +278,14 @@ pub(super) fn hide(request: u64) {
     crate::PREVIEW_WINDOW_GENERATION.fetch_add(1, Ordering::SeqCst);
     EPOCH.store(request, Ordering::Release);
     NATIVE.store(0, Ordering::Release);
+    publish_image_target(request, None);
     super::send_response(0, "nativeReaderHide", Ok(json!({"generation":request})));
 }
 
 pub(super) fn retire() {
     crate::PREVIEW_WINDOW_GENERATION.fetch_add(1, Ordering::SeqCst);
     NATIVE.store(0, Ordering::Release);
+    publish_image_target(0, None);
     super::send_response(
         0,
         "nativeReaderHide",
@@ -509,6 +574,11 @@ mod tests {
                     rusqlite::params![kind, content, hash],
                 )
                 .unwrap();
+            if kind == "Image" {
+                let preview_dir = directory.path().join("data");
+                std::fs::create_dir_all(&preview_dir).unwrap();
+                std::fs::copy(&path, preview_dir.join(&hash)).unwrap();
+            }
             let body = prepare(&hash, area, crate::PreviewMode::Manual)
                 .unwrap()
                 .unwrap();
@@ -517,6 +587,18 @@ mod tests {
             assert_eq!(body["imageWidth"], width);
             assert_eq!(body["imageHeight"], height);
             assert_eq!(body["checkerboard"], true);
+            if kind == "Image" {
+                assert_eq!(body["canOcr"], true);
+                assert_eq!(body["copyHash"], hash);
+                assert!(body["copyPath"].is_null());
+            } else {
+                assert!(body["canOcr"].is_null());
+                assert!(body["copyHash"].is_null());
+                assert_eq!(
+                    std::fs::canonicalize(body["copyPath"].as_str().unwrap()).unwrap(),
+                    path.canonicalize().unwrap()
+                );
+            }
         }
     }
 

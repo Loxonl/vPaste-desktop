@@ -2,6 +2,7 @@
 #undef GetCurrentTime
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
+#include "WinUiIconMotion.h"
 #include "WinUiMenuFocus.h"
 #include "WinUiRichContent.h"
 #include "WinUiMotion.h"
@@ -30,6 +31,7 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Text.h>
+#include <winrt/Windows.UI.ViewManagement.h>
 #include <winrt/Windows.System.h>
 #ifdef _DEBUG
 #include <cstdio>
@@ -48,6 +50,40 @@ using namespace winrt::Windows::Data::Json;
 using winrt::Windows::UI::Color;
 constexpr double QueueCommandSize = 40;
 constexpr double QueueRowSpacing = 4;
+
+FontIcon QueueGlyph(wchar_t const *glyph) {
+    FontIcon icon;
+    icon.FontFamily(FontFamily{L"Segoe Fluent Icons, Segoe MDL2 Assets"});
+    icon.FontSize(CompactIconSize);
+    icon.Glyph(glyph);
+    return icon;
+}
+
+PathIcon QueueGrip() {
+    GeometryGroup dots;
+    for (float y : {2.5f, 7.0f, 11.5f}) {
+        for (float x : {2.0f, 7.0f}) {
+            EllipseGeometry dot;
+            dot.Center({x, y}); dot.RadiusX(1.35); dot.RadiusY(1.35);
+            dots.Children().Append(dot);
+        }
+    }
+    PathIcon grip;
+    grip.Width(9); grip.Height(14);
+    grip.Data(dots);
+    grip.IsHitTestVisible(false);
+    return grip;
+}
+
+Color QueueSystemColor(int index) {
+    const auto color = GetSysColor(index);
+    return {255, GetRValue(color), GetGValue(color), GetBValue(color)};
+}
+
+bool FocusWithin(DependencyObject node, FrameworkElement const &area) {
+    for (; node; node = VisualTreeHelper::GetParent(node)) if (node == area) return true;
+    return false;
+}
 
 TextBlock MakeText(const winrt::hstring &text, double size, bool bold = false) {
     TextBlock block;
@@ -68,6 +104,7 @@ struct QueueItem {
     winrt::hstring previewText;
     winrt::hstring appSource;
     winrt::hstring imagePath;
+    winrt::hstring imageSource;
 };
 
 winrt::hstring FileName(const winrt::hstring &path) {
@@ -93,6 +130,9 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     StackPanel emptyState{nullptr};
     TextBlock title{nullptr};
     TextBlock count{nullptr};
+    Border countChip{nullptr};
+    std::size_t capacity = 100;
+    SolidColorBrush nextInk{nullptr}, nextFill{nullptr}, liftStroke{nullptr};
     TextBlock status{nullptr};
     InfoBar feedback{nullptr};
     StackPanel errorActions{nullptr};
@@ -117,6 +157,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         QueueItem item;
         bool english;
         Border surface{nullptr};
+        Border nextBadge{nullptr}, nextRail{nullptr};
         TextBlock type{nullptr};
         Button paste{nullptr}, remove{nullptr}, handle{nullptr};
         MenuFlyoutItem up{nullptr}, down{nullptr};
@@ -248,15 +289,21 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
 
         StackPanel heading;
         heading.Orientation(Orientation::Vertical);
-        heading.Spacing(0);
+        heading.Spacing(3);
         heading.HorizontalAlignment(HorizontalAlignment::Center);
         heading.VerticalAlignment(VerticalAlignment::Center);
         title = MakeText(L"", 14, true);
         title.HorizontalAlignment(HorizontalAlignment::Center);
-        title.TextWrapping(TextWrapping::NoWrap);
+        title.TextAlignment(TextAlignment::Center);
         ApplyStyle(title, L"VPaste.CompactTitle");
-        count = MakeText(L"0 / 100", 12);
-        count.FontSize(10.5); count.HorizontalAlignment(HorizontalAlignment::Center);
+        count = MakeText(L"0 / 100", 11, true);
+        count.FontSize(11); count.FontFamily(FontFamily{L"Consolas"});
+        count.HorizontalAlignment(HorizontalAlignment::Center);
+        count.TextWrapping(TextWrapping::NoWrap);
+        Automation::AutomationProperties::SetAutomationId(count, L"queue-count");
+        countChip = Border{};
+        countChip.CornerRadius(UniformRadius(10));
+        countChip.BorderThickness(UniformThickness(1));
         heading.Children().Append(title);
         heading.Children().Append(count);
         Grid::SetColumn(heading, 1);
@@ -266,17 +313,20 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         toolbar.Orientation(Orientation::Horizontal);
         toolbar.HorizontalAlignment(HorizontalAlignment::Right);
         toolbar.VerticalAlignment(VerticalAlignment::Center);
-        undoRemoval = NamedIconButton(SymbolIcon{Symbol::Undo}, L"");
+        undoRemoval = NamedIconButton(QueueGlyph(L"\uE7A7"), L"");
+        BindIconMotion(undoRemoval);
         undoRemoval.Visibility(Visibility::Collapsed);
         undoRemoval.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->UndoRemoval();
         });
-        reverse = NamedIconButton(SymbolIcon{Symbol::Switch}, L"");
+        reverse = NamedIconButton(QueueGlyph(L"\uE8CB"), L"");
+        BindIconMotion(reverse);
         reverse.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->Send(L"queueReverse");
         });
 
-        clear = NamedIconButton(SymbolIcon{Symbol::Delete}, L"");
+        clear = NamedIconButton(QueueGlyph(L"\uE74D"), L"");
+        BindIconMotion(clear);
         clear.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->ConfirmClear();
         });
@@ -293,10 +343,12 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         Automation::AutomationProperties::SetAutomationId(undo, L"queue-undo");
         StackPanel undoAction;
         undoAction.Orientation(Orientation::Horizontal); undoAction.Spacing(4);
-        undoAction.Children().Append(CompactSymbol(Symbol::Undo));
+        const auto undoGlyph = QueueGlyph(L"\uE7A7");
+        undoAction.Children().Append(undoGlyph);
         undoLabel = MakeText(L"", 12);
         undoAction.Children().Append(undoLabel);
         undo.Content(undoAction);
+        BindIconMotion(undo, undoGlyph);
         undo.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) {
                 self->UpdateUndo();
@@ -312,7 +364,9 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         undoToast.Child(undoContent);
         undoToast.Margin(Thickness{0, 8, 0, 0});
         undoToast.Visibility(Visibility::Collapsed);
-        closeButton = NamedIconButton(SymbolIcon{Symbol::Cancel}, L"");
+        closeButton = NamedIconButton(QueueGlyph(L"\uE8BB"), L"");
+        Automation::AutomationProperties::SetAutomationId(closeButton, L"queue-close");
+        BindIconMotion(closeButton);
         closeButton.HorizontalAlignment(HorizontalAlignment::Left);
         closeButton.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) {
@@ -322,6 +376,25 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         header.Children().Append(closeButton);
         Grid::SetColumn(toolbar, 2);
         header.Children().Append(toolbar);
+        // 背板随计数的实际文字尺寸定位，保留标题与计数的原有输入和自动化节点。
+        Canvas countPlate;
+        countPlate.IsHitTestVisible(false);
+        countPlate.Children().Append(countChip);
+        Grid::SetColumn(countPlate, 1);
+        Canvas::SetZIndex(countPlate, -1);
+        header.Children().Append(countPlate);
+        heading.LayoutUpdated([weakCount = winrt::make_weak(count), weakPlate = winrt::make_weak(countPlate),
+                                  weakChip = winrt::make_weak(countChip)](auto const &, auto const &) {
+            const auto text = weakCount.get(); const auto plate = weakPlate.get(); const auto chip = weakChip.get();
+            if (!text || !text.IsLoaded() || !plate || !plate.IsLoaded() || !chip) return;
+            const auto position = text.TransformToVisual(plate).TransformPoint({0, 0});
+            const auto width = text.ActualWidth() + 16, height = text.ActualHeight() + 4;
+            const auto left = position.X - 8, top = position.Y - 2;
+            if (chip.Width() != width) chip.Width(width);
+            if (chip.Height() != height) chip.Height(height);
+            if (Canvas::GetLeft(chip) != left) Canvas::SetLeft(chip, left);
+            if (Canvas::GetTop(chip) != top) Canvas::SetTop(chip, top);
+        });
         Grid::SetRow(header, 0);
         root.Children().Append(header);
 
@@ -333,7 +406,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
 
         rows = StackPanel{};
         rows.Spacing(QueueRowSpacing);
-        rows.Margin(Thickness{0, QueueRowSpacing, 0, QueueRowSpacing});
+        rows.Margin(Thickness{4, QueueRowSpacing, 4, QueueRowSpacing});
         list.Content(rows);
         list.ViewChanged([weak](auto const &, auto const &) {
             if (const auto self = weak.lock(); self && !self->dragMetrics.empty()) self->MovePointerReorder(self->pointerY);
@@ -438,9 +511,37 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
 
     bool Confirming() const { return confirmingClear; }
 
+    void SetBarVisible(Border const &bar, bool show) const {
+        constexpr wchar_t slideResource[] = L"VPaste.QueueBarSlide";
+        const auto visibility = show ? Visibility::Visible : Visibility::Collapsed;
+        const bool changed = bar.Visibility() != visibility;
+        const bool animate = AnimateRows() && !suspended;
+        if (!changed && animate) return;
+        const auto key = winrt::box_value(slideResource);
+        if (const auto slide = bar.Resources().TryLookup(key)) {
+            bar.StopAnimation(slide.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
+            bar.Resources().Remove(key);
+        }
+        // 停止或取消滑入动画后归零平移偏移，防止中途打断或切换减少动画时残留纵向位移。
+        bar.Translation({0, 0, 0});
+        ResetFeedbackOpacity(bar);
+        bar.Visibility(visibility);
+        if (!show || !FadeFeedback(bar, animate)) return;
+        const auto compositor = CompositionTarget::GetCompositorForCurrentThread();
+        const auto &timing = CachedMotionTiming();
+        const auto &curve = timing.easingEnter;
+        const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+        const auto slide = compositor.CreateVector3KeyFrameAnimation();
+        slide.Target(L"Translation");
+        slide.InsertKeyFrame(0, {0, 6, 0}); slide.InsertKeyFrame(1, {0, 0, 0}, easing);
+        slide.Duration(std::chrono::milliseconds(180));
+        bar.StartAnimation(slide);
+        bar.Resources().Insert(key, slide);
+    }
+
     void DismissConfirmation() {
         confirmingClear = false;
-        if (clearConfirmBar) clearConfirmBar.Visibility(Visibility::Collapsed);
+        if (clearConfirmBar) SetBarVisible(clearConfirmBar, false);
     }
 
     void CancelClearConfirmation() {
@@ -461,7 +562,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         confirmingClear = true;
         LocalizeConfirmation();
         // WS_EX_NOACTIVATE 悬浮窗不抢系统前台激活，改用内联确认条避免 ContentDialog 拦截键盘失效。
-        if (clearConfirmBar) clearConfirmBar.Visibility(Visibility::Visible);
+        SetBarVisible(clearConfirmBar, true);
         RenderItems();
     }
 
@@ -546,9 +647,9 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         const double deadline = value && value.ValueType() == JsonValueType::Number ? value.GetNumber() : 0;
         const bool live = hash && hash.ValueType() == JsonValueType::String && !hash.GetString().empty() &&
             std::isfinite(deadline) && deadline > static_cast<double>(now);
-        const bool showUndo = live && !Confirming();
+        const bool showUndo = live && !Confirming() && !suspended;
         undo.Visibility(showUndo ? Visibility::Visible : Visibility::Collapsed);
-        undoToast.Visibility(showUndo ? Visibility::Visible : Visibility::Collapsed);
+        SetBarVisible(undoToast, showUndo);
         undo.IsEnabled(showUndo && !busy);
         if (live && root.IsLoaded() && !suspended) {
             // Only the Undo affordance changes at expiry; keep rows and focus intact.
@@ -590,9 +691,9 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
                 if (visual.surface.Translation().y != 0) visual.surface.Translation({0, 0, 0});
                 if (index == dragFrom) {
                     Canvas::SetZIndex(visual.surface, 0);
-                    visual.surface.Opacity(1);
+                    SetRowLift(visual, false);
                 }
-                visual.type.Text(index == 0 ? Text(L"下一项", L"Next") : TypeLabel(visual.item.itemType, english));
+                SetNext(visual, index == 0);
             }
         }
         dragMetrics.clear(); dragSourceOrder.clear(); dragTransition = nullptr;
@@ -632,7 +733,9 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             dragTransition.Duration(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
                 std::chrono::duration<double>{CachedMotionTiming().durationFast}));
         }
-        Canvas::SetZIndex(rowVisuals.at(hash).surface, 2);
+        const auto &source = rowVisuals.at(hash);
+        Canvas::SetZIndex(source.surface, 2);
+        SetRowLift(source, true);
         MovePointerReorder(y);
         return true;
     }
@@ -651,9 +754,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         const double slot = source.height + QueueRowSpacing;
         const auto firstRow = [&](std::size_t destination) { return destination == 0 ? dragFrom : dragFrom == 0 ? 1 : 0; };
         if (const auto previousFirst = firstRow(dragTo); previousFirst != firstRow(to)) {
-            auto const &previous = rowVisuals.at(dragSourceOrder[previousFirst]);
-            previous.type.Text(TypeLabel(previous.item.itemType, english));
-            rowVisuals.at(dragSourceOrder[firstRow(to)]).type.Text(Text(L"下一项", L"Next"));
+            SetNext(rowVisuals.at(dragSourceOrder[previousFirst]), false);
+            SetNext(rowVisuals.at(dragSourceOrder[firstRow(to)]), true);
         }
         dragTo = to;
         // Preview order with transforms only. Keep the live rows and pointer
@@ -738,6 +840,53 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         return NativeAnimationsEnabled();
     }
 
+    void SetRowActionsVisible(Button const &remove, bool visible) const {
+        if (AnimateRows() && !suspended) {
+            if (!remove.OpacityTransition()) {
+                ScalarTransition fade;
+                fade.Duration(std::chrono::milliseconds(120));
+                remove.OpacityTransition(fade);
+            }
+        } else if (remove.OpacityTransition()) remove.OpacityTransition(nullptr);
+        remove.Opacity(visible ? 1 : 0);
+    }
+
+    void SetRowLift(RowVisual const &visual, bool lifted) const {
+        const auto inner = visual.surface.Child().as<Grid>();
+        const bool animate = AnimateRows() && !suspended;
+        if (animate && !inner.ScaleTransition()) {
+            Vector3Transition transition;
+            transition.Duration(std::chrono::milliseconds(160));
+            inner.ScaleTransition(transition);
+        } else if (!animate) inner.ScaleTransition(nullptr);
+        inner.CenterPoint({static_cast<float>(inner.ActualWidth() / 2), static_cast<float>(inner.ActualHeight() / 2), 0});
+        const auto scale = lifted && animate ? 1.02f : 1.0f;
+        inner.Scale({scale, scale, 1});
+        if (lifted) visual.surface.BorderBrush(liftStroke);
+        else visual.surface.ClearValue(Border::BorderBrushProperty());
+    }
+
+    void ApplyNextTheme(RowVisual const &visual) const {
+        visual.nextRail.Background(nextInk);
+        visual.nextBadge.Background(nextFill);
+        visual.type.Foreground(nextInk);
+    }
+
+    void SetNext(RowVisual const &visual, bool next) const {
+        visual.nextRail.Visibility(next ? Visibility::Visible : Visibility::Collapsed);
+        const auto label = Text(L"下一项", L"Next");
+        visual.type.Text(next ? label : TypeLabel(visual.item.itemType, english));
+        Automation::AutomationProperties::SetAutomationId(visual.type, next ? L"queue-next" : L"");
+        Automation::AutomationProperties::SetHelpText(visual.paste, next ? label : winrt::hstring{});
+        // 仅队首“下一项”胶囊保留左右内边距，普通行清零左右内边距以与主标题严格左对齐。
+        visual.nextBadge.Padding(next ? Thickness{6, 1, 6, 1} : Thickness{0, 1, 0, 1});
+        if (next) ApplyNextTheme(visual);
+        else {
+            visual.nextBadge.ClearValue(Border::BackgroundProperty());
+            visual.type.ClearValue(TextBlock::ForegroundProperty());
+        }
+    }
+
     void ClearExits() {
         if (exitExpiry) exitExpiry.Stop();
         if (!exitingRows) return;
@@ -784,8 +933,9 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             if (const auto found = rowVisuals.find(item.hash); found != rowVisuals.end()) {
                 auto visual = found->second;
                 if (visual.english == english && visual.item.itemType == item.itemType && visual.item.previewText == item.previewText &&
-                    visual.item.imagePath == item.imagePath && visual.item.appSource == item.appSource) {
-                    visual.type.Text(index == 0 ? Text(L"下一项", L"Next") : TypeLabel(item.itemType, english));
+                    visual.item.imagePath == item.imagePath && visual.item.imageSource == item.imageSource &&
+                    visual.item.appSource == item.appSource) {
+                    SetNext(visual, index == 0);
                     visual.paste.IsEnabled(!busy); visual.remove.IsEnabled(!busy); visual.handle.IsEnabled(!busy && !Confirming());
                     visual.up.IsEnabled(!busy && index > 0); visual.down.IsEnabled(!busy && index + 1 < items.size());
                     desired.push_back(visual.surface); nextRows.emplace(item.hash, std::move(visual)); continue;
@@ -804,8 +954,13 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             StackPanel details;
             details.Orientation(Orientation::Vertical);
             details.Spacing(2);
-            TextBlock type = MakeText(index == 0 ? Text(L"下一项", L"Next") : TypeLabel(item.itemType, english), 10.5);
+            TextBlock type = MakeText(TypeLabel(item.itemType, english), 10.5);
             type.FontSize(10.5); type.TextWrapping(TextWrapping::NoWrap); type.MaxLines(1);
+            Border nextBadge;
+            nextBadge.HorizontalAlignment(HorizontalAlignment::Left);
+            nextBadge.CornerRadius(UniformRadius(8));
+            nextBadge.Padding(Thickness{6, 1, 6, 1});
+            nextBadge.Child(type);
             TextBlock preview = MakeText(
                 item.itemType == L"Image" || item.previewText.empty()
                     ? TypeLabel(item.itemType, english) : item.previewText, 13);
@@ -814,7 +969,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             preview.MaxLines(1);
             preview.TextWrapping(TextWrapping::NoWrap);
             details.Children().Append(preview);
-            details.Children().Append(type);
+            details.Children().Append(nextBadge);
 
             auto weak = weak_from_this();
             Button paste;
@@ -884,6 +1039,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             paste.ContextFlyout(rowMenu);
 
             Button remove = NamedIconButton(SymbolIcon{Symbol::Remove}, Text(L"从队列移除", L"Remove from queue"));
+            BindIconMotion(remove);
             remove.IsEnabled(!busy);
             Automation::AutomationProperties::SetAutomationId(remove, L"queue-remove");
             remove.Click([weak, hash = item.hash](auto const &, auto const &) {
@@ -902,26 +1058,33 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             const auto glyph = Glyph(TypeGlyph(item.itemType));
             glyph.FontSize(22);
             identity.Children().Append(glyph);
-            if (!item.imagePath.empty()) {
-                try {
-                    Image image;
-                    image.Stretch(Stretch::Uniform);
-                    Media::Imaging::BitmapImage bitmap;
-                    bitmap.DecodePixelWidth(76);
-                    bitmap.UriSource(LocalAssetUri(item.imagePath));
-                    image.Source(bitmap);
-                    image.ImageOpened([glyph](auto const &, auto const &) { glyph.Visibility(Visibility::Collapsed); });
-                    image.ImageFailed([glyph](auto const &sender, auto const &) {
-                        sender.as<Image>().Visibility(Visibility::Collapsed);
-                        glyph.Visibility(Visibility::Visible);
+            if (!item.imagePath.empty() || !item.imageSource.empty()) {
+                Image image;
+                image.Stretch(Stretch::Uniform);
+                image.ImageOpened([glyph](auto const &, auto const &) { glyph.Visibility(Visibility::Collapsed); });
+                const auto load = [](const Image &target, const winrt::hstring &path) {
+                    if (path.empty()) return false;
+                    try {
+                        Media::Imaging::BitmapImage bitmap;
+                        bitmap.DecodePixelWidth(76);
+                        bitmap.UriSource(LocalAssetUri(path));
+                        target.Source(bitmap);
+                        return true;
+                    } catch (const winrt::hresult_error &) {
+                        return false;
+                    }
+                };
+                const bool previewSet = item.imagePath != item.imageSource && load(image, item.imagePath);
+                if (previewSet && !item.imageSource.empty()) {
+                    image.ImageFailed([load, source = item.imageSource](auto const &sender, auto const &) mutable {
+                        load(sender.template as<Image>(), std::exchange(source, {}));
                     });
-                    identity.Children().Append(image);
-                } catch (const winrt::hresult_error &) {
-                    // Keep the native type glyph when a stored image is missing.
                 }
+                // The type glyph stays visible until a local image decodes.
+                if (previewSet || load(image, item.imageSource)) identity.Children().Append(image);
             }
             Grid::SetColumn(details, 1); itemContent.Children().Append(identity); itemContent.Children().Append(details);
-            position.Children().Append(Glyph(L"\uE700"));
+            position.Children().Append(QueueGrip());
             Button handle; ApplyStyle(handle, L"VPaste.IconButton");
             NameIconButton(handle, Text(L"拖动调整顺序", L"Drag to reorder"));
             handle.Content(position); handle.Width(34); handle.Height(48); handle.Padding(Thickness{0});
@@ -954,6 +1117,14 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
                 }}), true);
             row.Children().Append(handle);
 
+            Border nextRail;
+            nextRail.Width(3); nextRail.Height(30);
+            nextRail.CornerRadius(UniformRadius(1.5));
+            nextRail.HorizontalAlignment(HorizontalAlignment::Left);
+            nextRail.VerticalAlignment(VerticalAlignment::Center);
+            nextRail.IsHitTestVisible(false);
+            row.Children().Append(nextRail);
+
             Border container;
             container.Tag(winrt::box_value(winrt::hstring{item.hash}));
             container.Child(row);
@@ -961,19 +1132,30 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             container.MinHeight(62);
             remove.Opacity(0);
             const auto pointerInside = std::make_shared<bool>(false);
-            container.PointerEntered([remove, pointerInside](auto const &, auto const &) { *pointerInside = true; remove.Opacity(1); });
-            container.PointerExited([remove, pointerInside, weakSurface = winrt::make_weak(container)](auto const &, auto const &) {
-                *pointerInside = false;
-                const auto surface = weakSurface.get();
-                if (!surface || !surface.XamlRoot()) return;
-                auto focused = Input::FocusManager::GetFocusedElement(surface.XamlRoot()).try_as<DependencyObject>();
-                while (focused && focused != surface) focused = VisualTreeHelper::GetParent(focused);
-                if (!focused) remove.Opacity(0);
+            container.PointerEntered([weak, remove, pointerInside](auto const &, auto const &) {
+                *pointerInside = true;
+                if (const auto self = weak.lock()) self->SetRowActionsVisible(remove, true);
             });
-            container.GotFocus([remove](auto const &, auto const &) { remove.Opacity(1); });
-            container.LostFocus([remove, pointerInside](auto const &, auto const &) { if (!*pointerInside) remove.Opacity(0); });
+            container.PointerExited([weak, remove, pointerInside](auto const &sender, auto const &) {
+                *pointerInside = false;
+                const auto self = weak.lock();
+                const auto surface = sender.template as<FrameworkElement>();
+                if (!self || !surface.XamlRoot()) return;
+                const auto focused = Input::FocusManager::GetFocusedElement(surface.XamlRoot()).try_as<DependencyObject>();
+                self->SetRowActionsVisible(remove, FocusWithin(focused, surface));
+            });
+            container.GotFocus([weak, remove](auto const &, auto const &) {
+                if (const auto self = weak.lock()) self->SetRowActionsVisible(remove, true);
+            });
+            container.LosingFocus([weak, remove, pointerInside](auto const &sender, auto const &args) {
+                if (const auto self = weak.lock(); self && !*pointerInside &&
+                    !FocusWithin(args.NewFocusedElement().template try_as<DependencyObject>(), sender.template as<FrameworkElement>()))
+                    self->SetRowActionsVisible(remove, false);
+            });
             desired.push_back(container);
-            nextRows.emplace(item.hash, RowVisual{item, english, container, type, paste, remove, handle, up, down});
+            RowVisual visual{item, english, container, nextBadge, nextRail, type, paste, remove, handle, up, down};
+            SetNext(visual, index == 0);
+            nextRows.emplace(item.hash, std::move(visual));
             if (!initial && !rowVisuals.contains(item.hash) && !suspended) {
                 container.Loaded([weak, hash = item.hash, weakRow = winrt::make_weak(container), entered = std::make_shared<bool>(false)](auto const &, auto const &) {
                     if (*entered) return;
@@ -1006,7 +1188,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         rowVisuals = std::move(nextRows);
         list.Visibility(items.empty() ? Visibility::Collapsed : Visibility::Visible);
         emptyState.Visibility(items.empty() ? Visibility::Visible : Visibility::Collapsed);
-        const auto capacity = state
+        capacity = state
                                   ? static_cast<std::size_t>(state.GetNamedNumber(L"capacity", 100))
                                   : std::size_t{100};
         count.Text(winrt::hstring{std::to_wstring(items.size()) + L" / " +
@@ -1074,8 +1256,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
                     type,
                     preview,
                     item.GetNamedString(L"appSource", L""),
-                    item.GetNamedString(L"itemType", L"") == L"Image"
-                        ? item.GetNamedString(L"previewContent", L"") : winrt::hstring{}});
+                    type == L"Image" ? item.GetNamedString(L"previewContent", L"") : winrt::hstring{},
+                    type == L"Image" ? content : winrt::hstring{}});
             }
         }
 
@@ -1134,6 +1316,43 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     void ApplyTheme() {
         if (!root) return;
         const bool dark = IsDark();
+        const bool contrast = HighContrastEnabled();
+        using namespace winrt::Windows::UI::ViewManagement;
+        const UISettings colors;
+        const auto accent = colors.GetColorValue(dark ? UIColorType::AccentLight3 : UIColorType::AccentDark3);
+        auto accentFill = colors.GetColorValue(UIColorType::Accent);
+        accentFill.A = dark ? 54 : 25;
+        nextInk = SolidColorBrush{contrast ? QueueSystemColor(COLOR_WINDOWTEXT) : accent};
+        nextFill = SolidColorBrush{contrast ? QueueSystemColor(COLOR_WINDOW) : accentFill};
+        auto stroke = accent;
+        stroke.A = 150;
+        liftStroke = SolidColorBrush{contrast ? QueueSystemColor(COLOR_HIGHLIGHT) : stroke};
+        const bool nearCapacity = capacity && items.size() >= capacity - capacity / 10;
+        countChip.Background(nearCapacity || contrast ? nextFill : SolidColorBrush{dark ? Color{255, 49, 53, 60} : Color{255, 236, 239, 244}});
+        countChip.BorderBrush(SolidColorBrush{contrast ? QueueSystemColor(COLOR_WINDOWTEXT)
+            : dark ? Color{255, 62, 67, 76} : Color{255, 218, 224, 233}});
+        if (nearCapacity || contrast) count.Foreground(nextInk);
+        else count.ClearValue(TextBlock::ForegroundProperty());
+        const auto foreground = winrt::box_value(L"ButtonForegroundPointerOver");
+        const auto background = winrt::box_value(L"ButtonBackgroundPointerOver");
+        if (!contrast) {
+            clear.Resources().Insert(foreground, SolidColorBrush{dark ? Color{255, 255, 159, 158} : Color{255, 157, 30, 45}});
+            clear.Resources().Insert(background, SolidColorBrush{dark ? Color{255, 69, 43, 48} : Color{255, 253, 232, 234}});
+        } else {
+            if (clear.Resources().HasKey(foreground)) clear.Resources().Remove(foreground);
+            if (clear.Resources().HasKey(background)) clear.Resources().Remove(background);
+        }
+        const bool animate = AnimateRows();
+        if (!animate) dragTransition = nullptr;
+        for (auto const &entry : rowVisuals) {
+            const auto &visual = entry.second;
+            if (visual.nextRail.Visibility() == Visibility::Visible) ApplyNextTheme(visual);
+            if (!animate && visual.remove.OpacityTransition()) visual.remove.OpacityTransition(nullptr);
+            if (!animate && visual.surface.TranslationTransition()) visual.surface.TranslationTransition(nullptr);
+        }
+        if (!dragSourceOrder.empty()) SetRowLift(rowVisuals.at(draggingHash), true);
+        SetBarVisible(clearConfirmBar, confirmingClear);
+        SetBarVisible(undoToast, undoToast.Visibility() == Visibility::Visible);
         if (confirmation) confirmation.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
         feedback.Severity(showError ? InfoBarSeverity::Error : InfoBarSeverity::Informational);
         feedback.Message(status.Text());
@@ -1199,6 +1418,10 @@ void QueueView::SetLanguage(bool english) {
 
 void QueueView::SetTheme(ElementTheme theme) {
     if (m_impl) m_impl->SetTheme(theme);
+}
+
+void QueueView::RefreshAppearance() {
+    if (m_impl) m_impl->ApplyTheme();
 }
 
 void QueueView::AddItems(const std::vector<std::wstring> &hashes) {
@@ -1282,7 +1505,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueuePointerReorderControls(Framewo
     const auto firstY = rowY(first), secondY = rowY(second);
     const auto typeLabel = [](Border const &surface) {
         return surface.Child().as<Grid>().Children().GetAt(0).as<Button>().Content().as<Grid>()
-            .Children().GetAt(1).as<StackPanel>().Children().GetAt(1).as<TextBlock>().Text();
+            .Children().GetAt(1).as<StackPanel>().Children().GetAt(1).as<Border>().Child().as<TextBlock>().Text();
     };
     winrt::check_hresult(queue.TestStartPointerReorder(L"a", 33) && !queue.TestStartPointerReorder(L"b", 99) ? S_OK : E_FAIL);
     queue.TestMovePointerReorder(43);
@@ -1711,6 +1934,53 @@ winrt::Windows::Foundation::IAsyncAction TestBatch2QueueControls(
     fixture.as<Border>().Child(root);
     auto state = JsonObject::Parse(LR"({"revision":1,"items":[{"hash":"a","previewText":"First"},{"hash":"b","previewText":"Second"},{"hash":"c","previewText":"Third"}]})");
     queue.SetState(state); co_await NextNativeFrame(); root.UpdateLayout();
+    const auto self = queue.m_impl;
+    self->testAnimations = true;
+    const auto &first = self->rowVisuals.at(L"a");
+    const auto grip = first.handle.Content().as<StackPanel>().Children().GetAt(0).as<PathIcon>();
+    const auto dots = grip.Data().as<GeometryGroup>().Children();
+    const auto ink = grip.Data().Bounds();
+    if (dots.Size() != 6 || grip.ActualHeight() != 14 ||
+        ink.X < 0 || ink.X + ink.Width > grip.ActualWidth() || ink.Y < 0 || ink.Y + ink.Height > grip.ActualHeight() ||
+        dots.GetAt(0).as<EllipseGeometry>().Center().X != dots.GetAt(4).as<EllipseGeometry>().Center().X ||
+        dots.GetAt(0).as<EllipseGeometry>().Center().Y != dots.GetAt(1).as<EllipseGeometry>().Center().Y) {
+        failures.push_back("queue_grip_geometry");
+    }
+    for (const auto &command : {self->closeButton, self->undoRemoval, self->reverse, self->clear}) {
+        const auto glyph = command.Content().try_as<FontIcon>();
+        if (!glyph || glyph.FontSize() != 16 || !std::wstring_view{glyph.FontFamily().Source()}.starts_with(L"Segoe Fluent Icons"))
+            failures.push_back("queue_toolbar_fluent_size");
+    }
+    if (self->countChip.ActualWidth() < self->count.ActualWidth() || self->count.Text() != L"3 / 100" ||
+        first.nextRail.Visibility() != Visibility::Visible || first.nextRail.Width() != 3 ||
+        first.nextBadge.ActualWidth() <= first.type.ActualWidth() || first.type.Text() != L"下一项") {
+        failures.push_back("queue_count_or_next_chip_layout");
+    }
+    self->SetRowActionsVisible(first.remove, true);
+    if (!first.remove.OpacityTransition() || first.remove.OpacityTransition().Duration() != std::chrono::milliseconds(120) ||
+        first.remove.Opacity() != 1) failures.push_back("queue_row_action_fade");
+    self->SetRowActionsVisible(first.remove, false);
+    if (first.remove.Opacity() != 0) failures.push_back("queue_row_action_fade_out");
+    if (!queue.TestStartPointerReorder(L"a", 33) || first.surface.Child().as<Grid>().Scale().x != 1.02f)
+        failures.push_back("queue_drag_lift");
+    queue.TestEndPointerReorder(false);
+    if (first.surface.Child().as<Grid>().Scale().x != 1 || !first.surface.Child().as<Grid>().ScaleTransition())
+        failures.push_back("queue_drag_release_lift");
+    self->testAnimations = false;
+    self->SetRowActionsVisible(first.remove, true);
+    if (first.remove.OpacityTransition() || first.remove.Opacity() != 1)
+        failures.push_back("queue_row_action_reduced_motion");
+    self->testAnimations = true;
+    const auto deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch() + std::chrono::seconds(10));
+    state.Insert(L"revision", JsonValue::CreateNumberValue(2));
+    state.Insert(L"undoHash", JsonValue::CreateStringValue(L"pasted"));
+    state.Insert(L"undoExpiresAt", JsonValue::CreateNumberValue(static_cast<double>(deadline.count())));
+    queue.SetState(state);
+    co_await NextNativeFrame();
+    if (self->undoToast.Visibility() != Visibility::Visible ||
+        !self->undoToast.Resources().HasKey(winrt::box_value(L"VPaste.QueueBarSlide")))
+        failures.push_back("queue_undo_slide_enter");
 
     // 点击清空按钮应呈现内联确认操作而不是在 WS_EX_NOACTIVATE 窗体上弹 ContentDialog。
     const auto invoke = [](FrameworkElement const &element) {
@@ -1744,6 +2014,8 @@ winrt::Windows::Foundation::IAsyncAction TestBatch2QueueControls(
         if (!confirmBtn || !confirmBtn.IsLoaded() || confirmBtn.Visibility() != Visibility::Visible) {
             failures.push_back("queue_clear_missing_inline_confirm");
         } else {
+            if (!self->clearConfirmBar.Resources().HasKey(winrt::box_value(L"VPaste.QueueBarSlide")) ||
+                self->undoToast.Visibility() != Visibility::Collapsed) failures.push_back("queue_confirm_slide_enter");
             invoke(confirmBtn);
             co_await NextNativeFrame();
             if (requests.size() <= beforeClearReq || requests.back().GetNamedString(L"op") != L"queueClear") {

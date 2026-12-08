@@ -1,5 +1,6 @@
 import AppKit
 import QuartzCore
+import UniformTypeIdentifiers
 
 final class PanelListLayout: NSCollectionViewFlowLayout {
   override init() {
@@ -90,7 +91,7 @@ final class PanelList: NSCollectionView {
   }
   override var acceptsFirstResponder: Bool { true }
 }
-final class PanelScroll: NSScrollView {
+class PanelScroll: NSScrollView {
   // NSCollectionView updates these again during layout, after documentView's
   // setter returns. Reject that automatic opt-in while retaining the document's
   // full horizontal extent for wheel/keyboard scrolling.
@@ -143,6 +144,37 @@ final class PanelCardItem: NSCollectionViewItem {
   }
 }
 
+enum PanelFileIcons {
+  private static let queue = DispatchQueue(label: "vPaste.file-icons", qos: .userInitiated)
+  private static let cache: NSCache<NSString, NSImage> = {
+    let cache = NSCache<NSString, NSImage>()
+    cache.countLimit = 64
+    return cache
+  }()
+
+  static func contentType(directory: Bool, extension suffix: String) -> UTType {
+    if directory { return .folder }
+    guard !suffix.isEmpty, let type = UTType(filenameExtension: suffix.lowercased()),
+      !type.isDynamic else { return .data }
+    return type
+  }
+
+  @MainActor
+  static func load(directory: Bool, extension suffix: String, completion: @escaping (NSImage) -> Void) {
+    let key = directory ? "folder" : "." + suffix.lowercased()
+    if let icon = cache.object(forKey: key as NSString) {
+      completion(icon)
+      return
+    }
+    queue.async {
+      let type = contentType(directory: directory, extension: suffix)
+      let icon = cache.object(forKey: key as NSString) ?? NSWorkspace.shared.icon(for: type)
+      cache.setObject(icon, forKey: key as NSString)
+      DispatchQueue.main.async { completion(icon) }
+    }
+  }
+}
+
 @MainActor
 private final class PanelCardContent: NSView {
   override var isFlipped: Bool { true }
@@ -159,6 +191,8 @@ final class PanelCardView: NSView, NSDraggingSource {
   private let dimensions = NSTextField(labelWithString: "")
   private let text = NSTextView()
   private let textScroll = NSScrollView()
+  private let textFade = CAGradientLayer()
+  private var plainTextEnd = 0
   private let formatTag = NSTextField(labelWithString: "")
   private let favoriteMark = PanelFavoriteBadge()
   private let iconCrop = NSView()
@@ -168,13 +202,24 @@ final class PanelCardView: NSView, NSDraggingSource {
   private let detailSubtitle = NSTextField(labelWithString: "")
   private var tagBadges: [NSTextField] = []
   private let selectionOutline = CAShapeLayer()
+  private var queueHovered = false
+  private var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+  private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
   private let queueCheck = NSImageView()
   private var headerGradientEnd: NSColor?
   private var richDark = false
   private var tracking: NSTrackingArea?
   private var hoverTimer: Timer?
+  private static let englishAge = ageFormatter("en_US")
+  private static let chineseAge = ageFormatter("zh_CN")
+  private static func ageFormatter(_ locale: String) -> RelativeDateTimeFormatter {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.locale = Locale(identifier: locale)
+    formatter.unitsStyle = .abbreviated
+    return formatter
+  }
   private let gif = PanelGIF()
-  private var down: NSEvent?
+  private var down: (event: NSEvent, grab: NSPoint)?
   private var dragging = false
   private var tint = NSColor.systemGreen
   private var scale: CGFloat = 1
@@ -189,12 +234,15 @@ final class PanelCardView: NSView, NSDraggingSource {
   // Point in this view's (flipped) coordinates where the menu should open.
   var requestMenu: ((NSPoint) -> Void)?
   var prepareDrag: ((@escaping ([String: Any]) -> Void) -> Void)?
+  var dragMoved: ((NSPoint) -> Void)?
   var dragEnded: (() -> Void)?
   var singleClick = false
   var queueSelectionMode = false {
     didSet {
       if oldValue != queueSelectionMode {
         window?.invalidateCursorRects(for: self)
+        queueHovered = queueSelectionMode && window?.isKeyWindow == true
+          && visibleRect.contains(convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil))
         updateQueueCheck()
       }
     }
@@ -208,12 +256,31 @@ final class PanelCardView: NSView, NSDraggingSource {
   var linkImageHidden: Bool { image.isHidden }
   var queueKeyboardFocused = false {
     didSet {
-      if oldValue != queueKeyboardFocused { selectionOutline.isHidden = !showsSelectionOutline }
+      if oldValue != queueKeyboardFocused { updateSelectionOutline() }
     }
   }
-  private var showsSelectionOutline: Bool { selected || (queueSelectionMode && queueKeyboardFocused) }
+  private func updateSelectionOutline(animated: Bool = true) {
+    let full = selected || (queueSelectionMode && queueKeyboardFocused)
+    let opacity: Float = full ? 1 : queueSelectionMode && queueHovered ? 0.35 : 0
+    let previous = selectionOutline.opacity
+    guard previous != opacity || !animated else { return }
+    let from = selectionOutline.presentation()?.opacity ?? previous
+    selectionOutline.removeAnimation(forKey: "card-selection")
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    selectionOutline.opacity = opacity
+    CATransaction.commit()
+    if animated, opacity == 1, from < 1, !reduceMotion, window?.isVisible == true {
+      let fade = CABasicAnimation(keyPath: "opacity")
+      fade.fromValue = from
+      fade.toValue = opacity
+      fade.duration = 0.11
+      fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      selectionOutline.add(fade, forKey: "card-selection")
+    }
+  }
   private func updateQueueCheck() {
-    selectionOutline.isHidden = !showsSelectionOutline
+    updateSelectionOutline()
     queueCheck.isHidden = !queueSelectionMode || !selected
     setAccessibilityValue(queueSelectionMode ? NSNumber(value: selected) : nil)
   }
@@ -235,7 +302,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     layer?.cornerRadius = PanelStyle.cardRadius
     layer?.masksToBounds = false
     selectionOutline.fillColor = NSColor.clear.cgColor
-    selectionOutline.isHidden = true
+    selectionOutline.opacity = 0
     layer?.addSublayer(selectionOutline)
     // Match WebView overflow:hidden for all content, while the outer layer
     // retains the selection outline and shadow beyond the rounded card bounds.
@@ -243,7 +310,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     content.layer?.masksToBounds = true
     content.layer?.cornerRadius = PanelStyle.cardRadius
     addSubview(content)
-    queueCheck.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)
+    queueCheck.image = PanelSymbol.image("checkmark.circle.fill", pointSize: 24 * scale)
     queueCheck.imageScaling = .scaleProportionallyDown
     queueCheck.isHidden = true
     queueCheck.wantsLayer = true
@@ -257,6 +324,8 @@ final class PanelCardView: NSView, NSDraggingSource {
     dimensions.textColor = .secondaryLabelColor
     icon.imageScaling = .scaleProportionallyUpOrDown
     image.imageScaling = .scaleProportionallyDown
+    image.wantsLayer = true
+    image.layer?.masksToBounds = true
     text.isEditable = false
     text.isSelectable = false
     text.drawsBackground = false
@@ -284,10 +353,11 @@ final class PanelCardView: NSView, NSDraggingSource {
     age.lineBreakMode = .byTruncatingTail
     detailTitle.lineBreakMode = .byTruncatingMiddle
     detailSubtitle.lineBreakMode = .byTruncatingMiddle
-    kindIcon.imageScaling = .scaleProportionallyUpOrDown
+    kindIcon.imageScaling = .scaleProportionallyDown
     textScroll.wantsLayer = true
     textScroll.layer?.cornerRadius = 7
     textScroll.layer?.masksToBounds = true
+    textFade.colors = [NSColor.black.cgColor, NSColor.clear.cgColor]
     setAccessibilityElement(true)
     setAccessibilityRole(.button)
   }
@@ -319,11 +389,79 @@ final class PanelCardView: NSView, NSDraggingSource {
     if card?.itemType == "File" { rect.size.height = max(1, rect.height - 24 * scale) }
     return rect
   }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsLayout = true
+    needsDisplay = true
+    updateBadgeColors()
+  }
+
+  func updateDisplayOptions(increasedContrast: Bool, reduceMotion: Bool) {
+    if self.increasedContrast != increasedContrast {
+      self.increasedContrast = increasedContrast
+      needsLayout = true
+    }
+    self.reduceMotion = reduceMotion
+    if reduceMotion {
+      selectionOutline.removeAnimation(forKey: "card-selection")
+      stopHoverScroll()
+    }
+  }
+
+  func clearQueueHover() {
+    guard queueHovered else { return }
+    queueHovered = false
+    updateSelectionOutline()
+  }
+
+  private func updateBadgeColors() {
+    let dark = PanelStyle.dark(self)
+    formatTag.textColor = dark ? .white : tint
+    formatTag.layer?.backgroundColor = (dark ? NSColor.black.withAlphaComponent(0.42)
+      : NSColor.white.withAlphaComponent(0.82)).cgColor
+    let tagText = PanelStyle.rgb(dark ? 0x93c5fd : 0x114f9e)
+    let tagBackground = (dark ? PanelStyle.rgb(0x161b22, 0.88)
+      : NSColor.white.withAlphaComponent(0.9)).cgColor
+    let tagBorder = dark ? NSColor.white.withAlphaComponent(0.14).cgColor : nil
+    for badge in tagBadges {
+      badge.textColor = tagText
+      badge.layer?.backgroundColor = tagBackground
+      badge.layer?.borderColor = tagBorder
+      badge.layer?.borderWidth = dark ? 0.5 * scale : 0
+    }
+  }
+
+  private func updateTextFade() {
+    guard plainTextEnd > 0, !textScroll.isHidden, let layout = text.layoutManager,
+      let container = text.textContainer, let layer = textScroll.layer else { return }
+    let storageLength = text.textStorage?.length ?? 0
+    guard plainTextEnd <= storageLength else { layer.mask = nil; return }
+    let visible = textScroll.contentView.bounds
+    guard visible.width > 0, visible.height > 0 else { return }
+    layout.ensureLayout(for: container)
+    let glyphs = layout.glyphRange(forBoundingRect: visible, in: container)
+    let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+    let lastGlyph = layout.glyphIndexForCharacter(at: plainTextEnd - 1)
+    // Keep the last readable line intact even when the text ends with blank lines.
+    let overflow = NSMaxRange(characters) < plainTextEnd
+      || (lastGlyph < layout.numberOfGlyphs
+        && layout.lineFragmentUsedRect(forGlyphAt: lastGlyph, effectiveRange: nil).maxY > visible.maxY)
+    if overflow {
+      if layer.mask !== textFade { layer.mask = textFade }
+    } else if layer.mask != nil {
+      layer.mask = nil
+    }
+  }
+
   override func layout() {
     super.layout()
     let radius = PanelStyle.cardRadius * scale
     content.frame = bounds
     content.layer?.cornerRadius = radius
+    content.layer?.borderWidth = (increasedContrast ? 1 : 0.5) * scale
+    content.layer?.borderColor = (PanelStyle.dark(self)
+      ? NSColor.white.withAlphaComponent(increasedContrast ? 0.35 : 0.12)
+      : NSColor.black.withAlphaComponent(increasedContrast ? 0.25 : 0.07)).cgColor
     layer?.cornerRadius = radius
     // AppKit can restore outer clipping while laying out a scaled card.
     if #available(macOS 14.0, *) { clipsToBounds = false }
@@ -339,8 +477,7 @@ final class PanelCardView: NSView, NSDraggingSource {
       roundedRect: bounds.insetBy(dx: -3 * scale, dy: -3 * scale), cornerWidth: radius + 3 * scale,
       cornerHeight: radius + 3 * scale, transform: nil)
     selectionOutline.lineWidth = 2 * scale
-    selectionOutline.strokeColor =
-      (PanelStyle.dark(self) ? PanelStyle.accent(self) : PanelStyle.rgb(0x1976d2)).cgColor
+    selectionOutline.strokeColor = PanelStyle.accent(self).cgColor
     queueCheck.frame = NSRect(x: bounds.width - 34 * scale, y: bounds.height - 34 * scale,
       width: 24 * scale, height: 24 * scale)
     queueCheck.layer?.cornerRadius = 12 * scale
@@ -369,19 +506,38 @@ final class PanelCardView: NSView, NSDraggingSource {
       x: bounds.width - (hasIcon ? 76 : 28) * scale, y: 16 * scale, width: 18 * scale,
       height: 18 * scale)
     image.frame = mediaRect
-    if let card, card.mediaWidth > 0, card.mediaHeight > 0 {
-      let width = CGFloat(card.mediaWidth) * scale
-      let height = CGFloat(card.mediaHeight) * scale
-      let factor = min(1, mediaRect.width / width, mediaRect.height / height)
-      image.frame = NSRect(
-        x: mediaRect.midX - width * factor / 2, y: mediaRect.midY - height * factor / 2,
-        width: width * factor, height: height * factor)
+    let intrinsic = image.image?.size ?? .zero
+    if let card, card.mediaWidth > 0 || intrinsic.width > 0 {
+      let width = card.mediaWidth > 0 ? CGFloat(card.mediaWidth) * scale : intrinsic.width
+      let height = card.mediaHeight > 0 ? CGFloat(card.mediaHeight) * scale : intrinsic.height
+      if width > 0, height > 0 {
+        let ratio = intrinsic.width > 0 && intrinsic.height > 0 ? intrinsic.height / intrinsic.width : height / width
+        let fittingWidth = min(width, height / ratio, mediaRect.width, mediaRect.height / ratio)
+        image.frame = NSRect(x: mediaRect.midX - fittingWidth / 2,
+          y: mediaRect.midY - fittingWidth * ratio / 2, width: fittingWidth, height: fittingWidth * ratio)
+      }
     }
+    image.layer?.cornerRadius = 6 * scale
+    image.layer?.borderWidth = image.image == nil ? 0 : 0.5
+    image.layer?.borderColor = (PanelStyle.dark(self) ? NSColor.white.withAlphaComponent(0.10)
+      : NSColor.black.withAlphaComponent(0.07)).cgColor
     textScroll.frame = bodyRect
     text.frame = NSRect(origin: .zero, size: bodyRect.size)
     text.textContainer?.containerSize = NSSize(
       width: bodyRect.width - (card?.rich.isEmpty == false ? 16 * scale : 0),
       height: .greatestFiniteMagnitude)
+    let textHeight = textScroll.bounds.height
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    textFade.frame = textScroll.bounds
+    textFade.startPoint = CGPoint(x: 0.5, y: textScroll.isFlipped ? 0 : 1)
+    textFade.endPoint = CGPoint(x: 0.5, y: textScroll.isFlipped ? 1 : 0)
+    if textHeight > 0 {
+      let fadeStart: CGFloat = max(0, 1 - 18 * scale / textHeight)
+      textFade.locations = [NSNumber(value: Double(fadeStart)), 1]
+    }
+    updateTextFade()
+    CATransaction.commit()
     let dimensionWidth = min(
       bodyRect.width - 16 * scale,
       (dimensions.stringValue as NSString).size(withAttributes: [.font: dimensions.font!]).width
@@ -458,25 +614,30 @@ final class PanelCardView: NSView, NSDraggingSource {
     }
     NSGraphicsContext.restoreGraphicsState()
     if card?.itemType == "Color", let color = panelColor(card?.text ?? "") {
+      let rect = bodyRect
+      let swatch = NSBezierPath(roundedRect: rect, xRadius: 6 * scale, yRadius: 6 * scale)
+      if color.alphaComponent < 0.99 {
+        NSGraphicsContext.saveGraphicsState()
+        swatch.addClip()
+        let dark = PanelStyle.dark(self)
+        PanelStyle.rgb(dark ? 0x343840 : 0xf5f5f5).setFill()
+        rect.fill()
+        let side = 6 * scale
+        let checks = NSBezierPath()
+        for (row, y) in stride(from: rect.minY, to: rect.maxY, by: side).enumerated() {
+          for x in stride(from: rect.minX + CGFloat(row % 2) * side, to: rect.maxX, by: 2 * side) {
+            checks.appendRect(NSRect(x: x, y: y, width: side, height: side))
+          }
+        }
+        PanelStyle.rgb(dark ? 0x292d34 : 0xe7e9ec).setFill()
+        checks.fill()
+        NSGraphicsContext.restoreGraphicsState()
+      }
       color.setFill()
-      NSBezierPath(roundedRect: bodyRect, xRadius: 6 * scale, yRadius: 6 * scale).fill()
+      swatch.fill()
     } else if card?.itemType == "File", card?.assetPath.isEmpty == true {
       (PanelStyle.dark(self) ? PanelStyle.rgb(0x0f1217, 0.72) : NSColor.white).setFill()
       NSBezierPath(roundedRect: mediaRect, xRadius: 8 * scale, yRadius: 8 * scale).fill()
-      if let card, let tile = fileTile(card.fileFormat) {
-        let rect = kindIcon.frame.insetBy(dx: 3 * scale, dy: 3 * scale)
-        PanelStyle.rgb(tile.0).setFill()
-        rect.fill()
-        let label = tile.1 as NSString
-        let font = NSFont.systemFont(ofSize: (label.length > 2 ? 16 : 24) * scale, weight: .bold)
-        label.draw(
-          in: NSRect(
-            x: rect.minX + 3 * scale, y: rect.midY - 2 * scale, width: rect.width - 6 * scale,
-            height: rect.height / 2 + 2 * scale),
-          withAttributes: [
-            .font: font, .foregroundColor: card.fileFormat == "JS" ? NSColor.black : NSColor.white,
-          ])
-      }
     } else if showsLinkMedia {
       let color = PanelStyle.accent(self).withAlphaComponent(0.12)
       NSGradient(
@@ -487,26 +648,18 @@ final class PanelCardView: NSView, NSDraggingSource {
           angle: -45)
     }
   }
-  private func fileTile(_ format: String) -> (UInt32, String)? {
-    switch format {
-    case "TS", "TSX": return (0x0288d1, "TS")
-    case "JS", "JSX": return (0xf7df1e, "JS")
-    case "JSON": return (0xf5a623, "{}")
-    case "PDF": return (0xe53935, "PDF")
-    case "DOC", "DOCX": return (0x2b579a, "W")
-    case "XLS", "XLSX": return (0x217346, "X")
-    case "PPT", "PPTX": return (0xd24726, "P")
-    default: return nil
-    }
-  }
   func configure(
     _ card: PanelCard?, placeholder: String, media: PanelMedia, scale: CGFloat,
     chinese: Bool, query: String, selected: Bool, linkAutoPreview: Bool = true
   ) {
+    stopHoverScroll()
     let previous = self.card?.hash
     if previous != card?.hash { releaseContent() }
     self.card = card
     if previous != card?.hash { window?.invalidateCursorRects(for: self) }
+    if self.scale != scale {
+      queueCheck.image = PanelSymbol.image("checkmark.circle.fill", pointSize: 24 * scale)
+    }
     self.scale = scale
     self.chinese = chinese
     self.media = media
@@ -517,7 +670,6 @@ final class PanelCardView: NSView, NSDraggingSource {
     age.font = .systemFont(ofSize: 11 * scale, weight: .medium)
     formatTag.font = .systemFont(ofSize: 10 * scale, weight: .semibold)
     formatTag.layer?.cornerRadius = 8 * scale
-    formatTag.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.82).cgColor
     favoriteMark.scale = scale
     dimensions.font = .systemFont(ofSize: 11 * scale)
     dimensions.textColor =
@@ -546,6 +698,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     for badge in tagBadges { badge.removeFromSuperview() }
     tagBadges.removeAll()
     self.selected = selected
+    if previous != card?.hash { updateSelectionOutline(animated: false) }
     guard let card else {
       title.stringValue = placeholder
       age.stringValue = ""
@@ -574,10 +727,8 @@ final class PanelCardView: NSView, NSDraggingSource {
     favoriteMark.isHidden = !card.favorite
     let date = Date(
       timeIntervalSince1970: Double(card.time) / (card.time > 100_000_000_000 ? 1000 : 1))
-    let formatter = RelativeDateTimeFormatter()
-    formatter.locale = Locale(identifier: chinese ? "zh_CN" : "en_US")
-    formatter.unitsStyle = .abbreviated
-    age.stringValue = formatter.localizedString(for: date, relativeTo: Date())
+    age.stringValue = (chinese ? Self.chineseAge : Self.englishAge)
+      .localizedString(for: date, relativeTo: Date())
     let defaults: [String: UInt32] = [
       "Image": 0xff9800, "Text": 0x4caf50, "TextFile": 0x4caf50, "Link": 0x2f6fed, "File": 0x00bcd4,
       "Color": 0x2196f3,
@@ -595,21 +746,30 @@ final class PanelCardView: NSView, NSDraggingSource {
         headerGradientEnd = PanelStyle.headerContrast(PanelStyle.rgb(0x66c2ff))
       }
     }
-    formatTag.textColor = tint
     dimensions.stringValue = card.dimensions
     dimensions.isHidden = card.dimensions.isEmpty || card.itemType == "Link"
-    kindIcon.image = NSImage(
-      systemSymbolName: card.displaySymbol.isEmpty ? "doc.fill" : card.displaySymbol,
-      accessibilityDescription: nil)
-    kindIcon.contentTintColor =
-      card.itemType == "Link"
-      ? PanelStyle.accent(self)
-      : (PanelStyle.dark(self) ? PanelStyle.rgb(0xd7deea) : PanelStyle.rgb(0x7b8794))
     let hasVisibleAsset = !card.assetPath.isEmpty && (card.itemType != "Link" || linkAutoPreview)
     let compactLink = card.itemType == "Link" && !linkAutoPreview
-    kindIcon.isHidden =
-      !(card.itemType == "File" || showsLinkMedia) || hasVisibleAsset
-      || (card.itemType == "File" && fileTile(card.fileFormat) != nil)
+    let finderIcon = card.itemType == "File" && card.displaySymbol != "doc.on.doc"
+    kindIcon.isHidden = !(card.itemType == "File" || showsLinkMedia) || hasVisibleAsset
+    kindIcon.imageScaling = finderIcon ? .scaleProportionallyUpOrDown : .scaleProportionallyDown
+    if finderIcon && !kindIcon.isHidden {
+      let suffix = (card.displayTitle as NSString).pathExtension
+      kindIcon.contentTintColor = nil
+      if previous != card.hash { kindIcon.image = nil }
+      PanelFileIcons.load(directory: card.displaySymbol == "folder.fill",
+        extension: suffix.isEmpty ? card.fileFormat : suffix) { [weak self] image in
+        guard let self, self.card?.hash == card.hash, self.card?.displaySymbol == card.displaySymbol,
+          !self.kindIcon.isHidden else { return }
+        self.kindIcon.image = image
+      }
+    } else {
+      let kindSymbol = card.displaySymbol.isEmpty ? "doc.fill" : card.displaySymbol
+      kindIcon.image = PanelSymbol.image(kindSymbol, fallback: "doc.fill",
+        pointSize: (card.itemType == "Link" ? 42 : 54) * scale)
+      kindIcon.contentTintColor = card.itemType == "Link" ? PanelStyle.accent(self)
+        : PanelStyle.rgb(PanelStyle.dark(self) ? 0xd7deea : 0x7b8794)
+    }
     detailTitle.stringValue = card.displayTitle
     detailSubtitle.stringValue = card.displaySubtitle
     detailTitle.usesSingleLineMode = !compactLink
@@ -638,34 +798,42 @@ final class PanelCardView: NSView, NSDraggingSource {
     for name in tagNames {
       let badge = NSTextField(labelWithString: name)
       badge.font = .systemFont(ofSize: 11 * scale, weight: .semibold)
-      badge.textColor = PanelStyle.rgb(0x114f9e)
       badge.alignment = .center
       badge.lineBreakMode = .byTruncatingTail
       badge.wantsLayer = true
       badge.layer?.cornerRadius = 9 * scale
-      badge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.9).cgColor
       badge.toolTip = card.tags.map(\.name).joined(separator: ", ")
       content.addSubview(badge)
       tagBadges.append(badge)
     }
+    updateBadgeColors()
     toolTip = card.source.isEmpty ? nil : card.source
     setAccessibilityLabel("\(title.stringValue), \(card.source), \(String(card.text.prefix(180)))")
     let hash = card.hash
-    icon.image =
-      card.remote
-      ? NSImage(
-        systemSymbolName: "laptopcomputer.and.iphone", accessibilityDescription: "Remote clipboard")
-      : nil
+    icon.imageScaling = card.remote ? .scaleProportionallyDown : .scaleProportionallyUpOrDown
+    icon.image = card.remote ? PanelSymbol.image("laptopcomputer.and.iphone",
+      fallback: "laptopcomputer", pointSize: 72 * scale) : nil
+    icon.image?.accessibilityDescription = "Remote clipboard"
     if !card.sourceIcon.isEmpty {
       media.load(card.sourceIcon, pixels: 96) { [weak self] value in
         guard self?.card?.hash == hash else { return }
-        if let value { self?.icon.image = value }
+        if let value {
+          self?.icon.imageScaling = .scaleProportionallyUpOrDown
+          self?.icon.image = value
+        }
       }
     }
     image.isHidden = !hasVisibleAsset
     if !hasVisibleAsset { image.image = nil }
     textScroll.isHidden =
       hasVisibleAsset || ["Color", "File", "Link"].contains(card.itemType)
+    plainTextEnd = 0
+    if !textScroll.isHidden && card.rich.isEmpty {
+      let last = (card.text as NSString).rangeOfCharacter(
+        from: .whitespacesAndNewlines.inverted, options: .backwards)
+      if last.location != NSNotFound { plainTextEnd = NSMaxRange(last) }
+    }
+    if plainTextEnd == 0 { textScroll.layer?.mask = nil }
     let runs = card.rich.flatMap { $0.runs + $0.rows.flatMap { $0.flatMap { $0 } } }
     richDark = runs.contains { run in
       (!run.color.isEmpty && run.background.isEmpty
@@ -673,8 +841,9 @@ final class PanelCardView: NSView, NSDraggingSource {
         || (run.color.isEmpty
           && panelColor(run.background).map { PanelStyle.luminance($0) < 0.15 } == true)
     }
-    textScroll.layer?.backgroundColor =
-      card.rich.isEmpty ? NSColor.clear.cgColor : PanelStyle.previewCanvas(richDark).cgColor
+    // AppKit reapplies the clip-view background when accessibility display options change.
+    textScroll.backgroundColor = PanelStyle.previewCanvas(richDark)
+    textScroll.drawsBackground = !card.rich.isEmpty
     text.textContainerInset =
       card.rich.isEmpty ? .zero : NSSize(width: 8 * scale, height: 8 * scale)
     if hasVisibleAsset {
@@ -683,6 +852,7 @@ final class PanelCardView: NSView, NSDraggingSource {
           card.itemType != "Link" || self.linkAutoPreview
         else { return }
         self.image.image = value
+        self.needsLayout = true
       }
     } else {
       text.textStorage?.setAttributedString(attributed(card, media: media))
@@ -757,7 +927,8 @@ final class PanelCardView: NSView, NSDraggingSource {
                 table: table, startingRow: rowIndex, rowSpan: 1, startingColumn: colIndex,
                 columnSpan: 1)
               cell.setWidth(0.5, type: .absoluteValueType, for: .border)
-              cell.setBorderColor(.separatorColor)
+              cell.setBorderColor(richDark ? NSColor.white.withAlphaComponent(0.18)
+                : NSColor.black.withAlphaComponent(0.12))
               cell.setWidth(5, type: .absoluteValueType, for: .padding)
               let paragraph = NSMutableParagraphStyle()
               paragraph.textBlocks = [cell]
@@ -829,20 +1000,24 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   func releaseContent() {
     resetFilterEntryAnimation()
+    queueHovered = false
     selected = false
     queueSelectionMode = false
     queueKeyboardFocused = false
+    updateSelectionOutline(animated: false)
+    plainTextEnd = 0
+    textScroll.layer?.mask = nil
     hoverLeft?()
     hoverEntered = nil
     hoverLeft = nil
     gif.stop()
-    hoverTimer?.invalidate()
-    hoverTimer = nil
+    stopHoverScroll()
     card = nil
     window?.invalidateCursorRects(for: self)
     image.image = nil
     icon.image = nil
     text.string = ""
+    textScroll.drawsBackground = false
     dimensions.stringValue = ""
     for badge in tagBadges { badge.removeFromSuperview() }
     tagBadges.removeAll()
@@ -863,14 +1038,24 @@ final class PanelCardView: NSView, NSDraggingSource {
     super.updateTrackingAreas()
   }
   override func mouseMoved(with event: NSEvent) {
-    guard !queueSelectionMode else { return }
+    if queueSelectionMode {
+      if !queueHovered {
+        queueHovered = true
+        updateSelectionOutline()
+      }
+      return
+    }
     select?()
     hoverEntered?()
   }
   override func mouseEntered(with event: NSEvent) {
-    if !queueSelectionMode { hoverEntered?() }
-    hoverTimer?.invalidate()
-    hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
+    if queueSelectionMode {
+      queueHovered = true
+      updateSelectionOutline()
+    } else { hoverEntered?() }
+    stopHoverScroll()
+    guard !reduceMotion, let card, !textScroll.isHidden else { return }
+    let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, !self.textScroll.isHidden, let layout = self.text.layoutManager,
           let container = self.text.textContainer
@@ -884,17 +1069,29 @@ final class PanelCardView: NSView, NSDraggingSource {
         let maxY = max(0, height - self.textScroll.contentView.bounds.height)
         let y = min(maxY, self.textScroll.contentView.bounds.minY + 0.7)
         self.textScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+        self.updateTextFade()
+        if y >= maxY { self.stopHoverScroll() }
       }
     }
+    timer.fireDate = Date(timeIntervalSinceNow: card.rich.isEmpty ? 0.35 : 0.06)
+    hoverTimer = timer
+    RunLoop.main.add(timer, forMode: .default)
   }
-  override func mouseExited(with event: NSEvent) {
-    hoverLeft?()
+
+  func stopHoverScroll() {
     hoverTimer?.invalidate()
     hoverTimer = nil
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    clearQueueHover()
+    hoverLeft?()
+    stopHoverScroll()
     textScroll.contentView.scroll(to: .zero)
+    updateTextFade()
   }
   override func mouseDown(with event: NSEvent) {
-    down = event
+    down = (event, convert(event.locationInWindow, from: nil))
     dragging = false
     select?()
   }
@@ -924,11 +1121,18 @@ final class PanelCardView: NSView, NSDraggingSource {
     image.addRepresentation(rep)
     return image
   }
+  func dragPreviewFrame(size: NSSize, grab: NSPoint, at pointer: NSPoint) -> NSRect {
+    let location = convert(pointer, from: nil)
+    return NSRect(
+      x: location.x - (grab.x - bounds.minX) / bounds.width * size.width,
+      y: location.y - (grab.y - bounds.minY) / bounds.height * size.height,
+      width: size.width, height: size.height)
+  }
   override func mouseDragged(with event: NSEvent) {
     guard !dragging, let down,
       hypot(
-        event.locationInWindow.x - down.locationInWindow.x,
-        event.locationInWindow.y - down.locationInWindow.y) > 5
+        event.locationInWindow.x - down.event.locationInWindow.x,
+        event.locationInWindow.y - down.event.locationInWindow.y) > 5
     else { return }
     dragging = true
     if queueSelectionMode { return }
@@ -936,7 +1140,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     NSCursor.closedHand.set()
     prepareDrag? { [weak self] payload in
       guard let self else { return }
-      guard self.window != nil, NSEvent.pressedMouseButtons & 1 != 0 else {
+      guard let window = self.window, NSEvent.pressedMouseButtons & 1 != 0 else {
         self.dragging = false
         self.restoreDragCursor()
         self.dragEnded?()
@@ -958,13 +1162,16 @@ final class PanelCardView: NSView, NSDraggingSource {
         items.append(NSDraggingItem(pasteboardWriter: item))
       }
       let preview = self.dragPreviewImage()
-      let origin = self.convert(down.locationInWindow, from: nil)
+      // AppKit uses the initiating event's location even if the pointer moved while preparing the payload.
+      let start = NSEvent.mouseEvent(
+        with: .leftMouseDown, location: window.mouseLocationOutsideOfEventStream,
+        modifierFlags: down.event.modifierFlags, timestamp: down.event.timestamp,
+        windowNumber: down.event.windowNumber, context: nil, eventNumber: down.event.eventNumber,
+        clickCount: down.event.clickCount, pressure: down.event.pressure) ?? down.event
       for (index, item) in items.enumerated() {
         if index == 0, let preview {
           item.setDraggingFrame(
-            NSRect(
-              x: origin.x + 18 * self.scale, y: origin.y + 18 * self.scale,
-              width: preview.size.width, height: preview.size.height),
+            self.dragPreviewFrame(size: preview.size, grab: down.grab, at: start.locationInWindow),
             contents: preview)
         } else {
           // One card thumbnail represents the whole drag, as in the WebView.
@@ -973,12 +1180,18 @@ final class PanelCardView: NSView, NSDraggingSource {
             contents: NSImage(size: NSSize(width: 1, height: 1)))
         }
       }
-      self.beginDraggingSession(with: items, event: down, source: self)
+      self.beginDraggingSession(with: items, event: start, source: self)
     }
   }
   func draggingSession(
     _ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext
   ) -> NSDragOperation { .copy }
+  func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+    dragMoved?(screenPoint)
+  }
+  func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
+    dragMoved?(screenPoint)
+  }
   func draggingSession(
     _ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation
   ) {

@@ -4,7 +4,7 @@
 
 macOS is a supported desktop platform targeting **macOS 11 Big Sur or newer** across Apple silicon (`aarch64`), Intel (`x86_64`), and Universal direct-download DMGs, plus a separate Mac App Store build path (macOS 13+).
 
-In v2.0 RC / `main`, macOS defaults to the native **AppKit / SwiftUI main panel** (using Liquid Glass on macOS 26+ when built with a compatible SDK and `NSVisualEffectView` frosted glass on earlier versions), a **native menu bar menu**, and a **native tab editor**, while retaining `--main-ui=webview` as a per-launch fallback. See [macOS native main panel](../testing/native-main-panel.md) for detailed architecture and behavior notes.
+Starting with v2.0.0, macOS defaults to the native **AppKit / SwiftUI main panel** (using Liquid Glass on macOS 26+ when built with a compatible SDK and `NSVisualEffectView` frosted glass on macOS 11–15), a **native menu bar menu**, a **native paste queue**, and a **native tab editor**, while retaining `--main-ui=webview` as a per-launch fallback. See [macOS native main panel](../testing/native-main-panel.md) for detailed architecture and behavior notes.
 
 The macOS implementation uses native platform APIs where required instead of forcing Windows clipboard or tray assumptions into shared code.
 
@@ -75,6 +75,14 @@ Validate global shortcut behavior with macOS accessibility/security constraints.
 
 When the main panel is shown from a global shortcut or menu-bar/tray action, vPaste should activate the macOS app, make the panel the key window, and keep clipboard cards clickable with the mouse immediately after wake.
 
+### History Card Context Menus
+
+The native history card menu groups paste, preview and editing, record actions,
+and deletion. It keeps the same order when opening above a bottom-docked card.
+Menu shortcuts include Return for Copy and Paste, Space for Preview, Backspace
+for Delete Record, and the configured plain-text paste shortcut where supported.
+Color records offer HEX, RGB, HSL, and CMYK copy values with matching swatches.
+
 ### Menu Bar
 
 macOS should use a menu bar item instead of Windows tray assumptions. Menu item labels and actions should map to:
@@ -91,7 +99,7 @@ Use a macOS-safe launch-at-login mechanism. Avoid Windows startup registry assum
 
 Public macOS releases target macOS 11 Big Sur or newer. Apple silicon support starts at macOS 11, and Intel/universal release builds use the same `MACOSX_DEPLOYMENT_TARGET=11.0` baseline unless a separate legacy Intel build is explicitly created and tested.
 
-Local ad-hoc `.app` / `.dmg` packaging is available through `npm run build:macos`. The public Release workflow (`.github/workflows/tag-release.yml`, running on `macos-15`) signs, notarizes, staples, and verifies every DMG and updater archive using credentials stored in the protected GitHub `release` environment:
+Local ad-hoc `.app` / `.dmg` packaging is available through `npm run build:macos`. The public Release workflow (`.github/workflows/tag-release.yml`, running on `macos-26` with Xcode 26.5 / SDK 26.5 and `MACOSX_DEPLOYMENT_TARGET=11.0`) signs, notarizes, staples, and verifies every DMG and updater archive using credentials stored in the protected GitHub `release` environment:
 
 - Apple Developer account.
 - Developer ID Application certificate.

@@ -1,6 +1,9 @@
 #include "WinUiTrayWindow.h"
 #include "WinUiAppearance.h"
+#include "WinUiCardArtwork.h"
 #include "WinUiGeometry.h"
+#include "WinUiHeaderArtwork.h"
+#include "WinUiMotion.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <array>
@@ -36,40 +39,111 @@ using winrt::Windows::Data::Json::JsonObject;
 constexpr wchar_t TrayClass[] = L"VPasteWinUiTrayWindow";
 constexpr UINT_PTR OutsideClickTimer = 1;
 constexpr UINT OutsideClickIntervalMs = 30;
-// TrayMenu.module.css is the reference. DWM now owns the shadow; still
-// reserve its old 8-DIP fit/placement margin around the visible surface.
-constexpr double ContentWidth = 200, Inset = 5, Spacing = 2, StatusHeight = 36, RowHeight = 34, Gutter = 8;
-constexpr double MenuFontSize = 13, StatusFontSize = 12.5, BadgeFontSize = 10;
-constexpr LONG CursorGap = 8;
+constexpr double ContentWidth = 228, Inset = 5, Spacing = 2, StatusHeight = 44, RowHeight = 34;
+constexpr double SeparatorHeight = 7;
+constexpr double MenuFontSize = 13, StatusFontSize = 12.5, StatusSubtitleFontSize = 10.5, ShortcutFontSize = 11.5;
+constexpr double SwitchTrackWidth = 34, SwitchTrackHeight = 18, SwitchThumbSize = 12;
+constexpr float SwitchThumbOnX = 16.0f;
+constexpr double IconGap = 2;
 constexpr std::array Commands{
-    L"pause", L"update", L"showMain", L"settings", L"quit",
+    L"pause", L"showMain", L"settings", L"update", L"quit",
 };
-constexpr std::size_t Status = 0, UpdateRow = 1, Main = 2, Settings = 3, Quit = 4;
+constexpr std::size_t Status = 0, Main = 1, Settings = 2, UpdateRow = 3, Quit = 4;
 
-double ContentHeight(bool update) {
-    return Inset * 2 + StatusHeight + (RowHeight + Spacing) * (update ? 4 : 3);
+constexpr double ContentHeight(bool update) {
+    return Inset * 2 + StatusHeight + SeparatorHeight + Spacing + (RowHeight + Spacing) * (update ? 4 : 3);
+}
+
+// 为托盘菜单构建 16 DIP 风格统一的 Fluent 24 Regular 双层图标，高对比度下由 ApplyAppearance 统一切为单色。
+Grid MakeTrayIcon(CardArtwork::DualLayerGlyph const &glyph) {
+    const HeaderIconMetrics metrics{CompactIconSize, glyph.opticalScale, glyph.offsetX, glyph.offsetY};
+    Grid container;
+    container.Width(CompactIconSize);
+    container.Height(CompactIconSize);
+    container.HorizontalAlignment(HorizontalAlignment::Center);
+    container.VerticalAlignment(VerticalAlignment::Center);
+    container.IsHitTestVisible(false);
+
+    auto baseLayer = HeaderIconLayer(glyph.base, metrics, nullptr);
+    baseLayer.Name(L"TrayIconBase");
+    baseLayer.IsHitTestVisible(false);
+    container.Children().Append(baseLayer);
+
+    if (glyph.accent && glyph.accent[0] != L'\0') {
+        auto accentLayer = HeaderIconLayer(glyph.accent, metrics, nullptr);
+        accentLayer.Name(L"TrayIconAccent");
+        accentLayer.IsHitTestVisible(false);
+        container.Children().Append(accentLayer);
+    }
+    return container;
+}
+
+PathIcon FindTrayIconLayer(Grid const &icon, wchar_t const *name) {
+    if (!icon) return nullptr;
+    for (const auto &child : icon.Children()) {
+        if (const auto layer = child.try_as<PathIcon>(); layer && layer.Name() == name) return layer;
+    }
+    return nullptr;
 }
 
 struct Placement {
-    POINT anchor;
+    RECT anchor;
     RECT work;
+    RECT monitor;
     double dpiScale;
-    bool cursor;
 
-    RECT ClientRect(double textScale, bool update) const {
+    constexpr RECT ClientRect(double textScale, bool update) const {
         const auto scale = dpiScale * textScale;
-        const auto pixels = [scale](double dips) { return static_cast<LONG>(std::lround(dips * scale)); };
-        const auto gutter = pixels(Gutter);
-        const auto width = pixels(ContentWidth + Gutter * 2);
-        const auto height = pixels(ContentHeight(update) + Gutter * 2);
-        const auto x = cursor ? anchor.x + CursorGap : anchor.x - width / 2;
-        const auto y = cursor ? anchor.y - height - CursorGap : anchor.y;
-        const auto box = ClampToWorkArea({x, y, x + width, y + height}, work);
-        const auto marginX = std::min(gutter, (box.right - box.left - 1) / 2);
-        const auto marginY = std::min(gutter, (box.bottom - box.top - 1) / 2);
-        return {box.left + marginX, box.top + marginY, box.right - marginX, box.bottom - marginY};
+        const auto pixels = [scale](double dips) { return static_cast<LONG>(dips * scale + 0.5); };
+        const auto width = pixels(ContentWidth);
+        const auto height = pixels(ContentHeight(update));
+        const auto gap = static_cast<LONG>(IconGap * dpiScale + 0.5);
+        const auto centerX = anchor.left + (anchor.right - anchor.left) / 2;
+        const auto centerY = anchor.top + (anchor.bottom - anchor.top) / 2;
+        auto x = centerX - width / 2;
+        auto y = anchor.top - gap - height;
+        if (centerY >= work.top && centerY < work.bottom && centerX < work.left) {
+            x = anchor.right + gap;
+            y = anchor.bottom - height;
+        } else if (centerY >= work.top && centerY < work.bottom && centerX >= work.right) {
+            x = anchor.left - gap - width;
+            y = anchor.bottom - height;
+        } else {
+            const auto below = anchor.bottom + gap;
+            if ((centerY < work.top || y < monitor.top) && below + height <= monitor.bottom) y = below;
+        }
+        // 工作区用于判定任务栏方向。裁切以屏幕为界，厚任务栏上的图标也能贴边。
+        return ClampToWorkArea({x, y, x + width, y + height}, monitor);
     }
 };
+
+#ifdef _DEBUG
+constexpr bool TrayPlacementGeometry() {
+    constexpr RECT screen{-1920, -180, 0, 900};
+    for (const double scale : {1.0, 1.25, 1.5, 2.0}) {
+        const auto gap = static_cast<LONG>(2 * scale + 0.5);
+        for (const LONG thickness : {32L, 100L, 144L}) {
+            const auto bottom = Placement{{-26, 872, -2, 896}, {-1920, -180, 0, 900 - thickness}, screen, scale}.ClientRect(1, true);
+            if (bottom.right != 0 || bottom.bottom != 872 - gap || bottom.top < screen.top ||
+                bottom.right - bottom.left != static_cast<LONG>(ContentWidth * scale + 0.5) ||
+                bottom.bottom - bottom.top != static_cast<LONG>(ContentHeight(true) * scale + 0.5)) return false;
+            const auto top = Placement{{-500, -175, -476, -151}, {-1920, -180 + thickness, 0, 900}, screen, scale}.ClientRect(1, false);
+            if (top.top != -151 + gap || top.left + (top.right - top.left) / 2 != -488) return false;
+            const auto left = Placement{{-1919, 416, -1895, 440}, {-1920 + thickness, -180, 0, 900}, screen, scale}.ClientRect(1, false);
+            if (left.left != -1895 + gap || left.bottom != 440) return false;
+            const auto right = Placement{{-26, 416, -2, 440}, {-1920, -180, -thickness, 900}, screen, scale}.ClientRect(1, false);
+            if (right.right != -26 - gap || right.bottom != 440) return false;
+        }
+        const auto overflow = Placement{{-64, 730, -64, 730}, {-1920, -180, 0, 852}, screen, scale}.ClientRect(1.25, false);
+        if (overflow.right != 0 || overflow.bottom != 730 - gap ||
+            overflow.bottom - overflow.top != static_cast<LONG>(ContentHeight(false) * scale * 1.25 + 0.5)) return false;
+        const auto edge = Placement{{-1916, -176, -1916, -176}, screen, screen, scale}.ClientRect(1, false);
+        if (edge.left != screen.left || edge.top != -176 + gap) return false;
+    }
+    return true;
+}
+static_assert(TrayPlacementGeometry());
+#endif
 
 SolidColorBrush Brush(std::uint32_t rgb) {
     return SolidColorBrush{winrt::Windows::UI::Color{255, static_cast<std::uint8_t>(rgb >> 16),
@@ -91,13 +165,17 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     Grid root{nullptr};
     Viewbox viewport{nullptr};
     StackPanel list{nullptr};
-    TextBlock statusLabel{nullptr}, badgeLabel{nullptr};
-    Border dot{nullptr}, badge{nullptr};
+    TextBlock statusLabel{nullptr}, statusSubtitle{nullptr};
+    TextBlock mainShortcutLabel{nullptr};
+    Border dot{nullptr}, switchTrack{nullptr}, switchThumb{nullptr}, quitSeparator{nullptr};
     std::array<Button, Commands.size()> buttons{nullptr, nullptr, nullptr, nullptr, nullptr};
+    std::array<TextBlock, Commands.size()> rowLabels{nullptr, nullptr, nullptr, nullptr, nullptr};
+    std::array<Grid, Commands.size()> rowIcons{nullptr, nullptr, nullptr, nullptr, nullptr};
     std::array<std::uint64_t, Commands.size()> pending{};
     Placement placement{};
     double textScale = 1;
-    bool english = false, paused = false, updateReady = false, mouseWasDown = false;
+    bool english = false, paused = false, updateReady = false, mouseWasDown = false, statusInitialized = false;
+    winrt::hstring mainShortcut;
     ElementTheme theme = ElementTheme::Default;
 
     ~Impl() { Destroy(); }
@@ -163,7 +241,7 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW); type.lpszClassName = TrayClass;
         if (!RegisterClassExW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) winrt::throw_last_error();
         window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, TrayClass, L"vPaste",
-            WS_POPUP | WS_THICKFRAME | WS_SYSMENU, 0, 0, 200, 154,
+            WS_POPUP | WS_THICKFRAME | WS_SYSMENU, 0, 0, static_cast<int>(ContentWidth), static_cast<int>(ContentHeight(false)),
             nullptr, nullptr, GetModuleHandleW(nullptr), this);
         winrt::check_bool(window != nullptr);
         source = Hosting::DesktopWindowXamlSource{};
@@ -180,16 +258,28 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         viewport.Child(list);
         const auto weak = weak_from_this();
         for (std::size_t i = 0; i < buttons.size(); ++i) {
+            if (i == UpdateRow) {
+                // 在常规操作与底部系统操作（更新并重启 / 退出）之间插入柔和发丝分隔线（左右 12 DIP 缩进，1px）。
+                quitSeparator = Border();
+                quitSeparator.Height(1);
+                quitSeparator.Margin(Thickness{12, 3, 12, 3});
+                quitSeparator.HorizontalAlignment(HorizontalAlignment::Stretch);
+                quitSeparator.IsHitTestVisible(false);
+                AutomationProperties::SetAutomationId(quitSeparator, L"VPasteTray-separator");
+                AutomationProperties::SetAccessibilityView(quitSeparator, Automation::Peers::AccessibilityView::Raw);
+                list.Children().Append(quitSeparator);
+            }
             Button button;
             if (i != Status) ApplyStyle(button, L"SubtleButtonStyle");
+            else button.BorderThickness(UniformThickness(1));
             button.Height(i == Status ? StatusHeight : RowHeight);
             button.FontSize(MenuFontSize); button.FontWeight(FontWeights::Medium());
             // The viewport accounts for the host's text scale, once.
             button.IsTextScaleFactorEnabled(false);
             button.CornerRadius(UniformRadius(8));
-            button.Padding(Thickness{i == Status ? 8.0 : 10.0, 0, i == Status ? 8.0 : 10.0, 0});
+            button.Padding(Thickness{10.0, 0, 10.0, 0});
             button.HorizontalAlignment(HorizontalAlignment::Stretch);
-            button.HorizontalContentAlignment(i == Status ? HorizontalAlignment::Stretch : HorizontalAlignment::Left);
+            button.HorizontalContentAlignment(HorizontalAlignment::Stretch);
             AutomationProperties::SetAutomationId(button, L"VPasteTray-" + winrt::hstring{Commands[i]});
             button.Click([weak, i](auto const &, auto const &) {
                 if (const auto self = weak.lock()) self->Invoke(i);
@@ -198,6 +288,10 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
             buttons[i] = button;
         }
         BuildStatus();
+        BuildActionRow(Main, CardArtwork::OpenMain, true);
+        BuildActionRow(Settings, CardArtwork::Settings, false);
+        BuildActionRow(UpdateRow, CardArtwork::Update, false);
+        BuildActionRow(Quit, CardArtwork::Quit, false);
         root.PreviewKeyDown([weak](auto const &, auto const &args) {
             if (const auto self = weak.lock()) args.Handled(self->HandleKey(static_cast<unsigned>(args.Key())));
         });
@@ -215,37 +309,151 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void BuildStatus() {
+        // 方案 A：顶部整张状态卡片为单一可点击按钮，左侧固定名词主副标题 + 右侧 Win11 原生开关滑块视觉。
+        // 内部元素全部 IsHitTestVisible(false) 且 AccessibilityView::Raw，绝不嵌套子按钮抢焦点。
         Grid row;
-        row.ColumnSpacing(6);
-        ColumnDefinition leading, action, state;
-        leading.Width(GridLength{7, GridUnitType::Pixel}); state.Width(GridLength{1, GridUnitType::Auto});
-        row.ColumnDefinitions().Append(leading);
-        row.ColumnDefinitions().Append(action);
-        row.ColumnDefinitions().Append(state);
+        row.ColumnSpacing(10);
+        row.IsHitTestVisible(false);
+        ColumnDefinition infoColumn, toggleColumn;
+        infoColumn.Width(GridLength{1, GridUnitType::Star});
+        toggleColumn.Width(GridLength{1, GridUnitType::Auto});
+        row.ColumnDefinitions().Append(infoColumn);
+        row.ColumnDefinitions().Append(toggleColumn);
+
+        StackPanel infoStack;
+        infoStack.Orientation(Orientation::Vertical);
+        infoStack.Spacing(1);
+        infoStack.VerticalAlignment(VerticalAlignment::Center);
+        infoStack.IsHitTestVisible(false);
+
+        StackPanel titleRow;
+        titleRow.Orientation(Orientation::Horizontal);
+        titleRow.Spacing(6);
+        titleRow.VerticalAlignment(VerticalAlignment::Center);
+        titleRow.IsHitTestVisible(false);
+
         dot = Border();
-        dot.Width(7); dot.Height(7); dot.CornerRadius(UniformRadius(4));
+        dot.Width(7);
+        dot.Height(7);
+        dot.CornerRadius(UniformRadius(4));
         dot.VerticalAlignment(VerticalAlignment::Center);
-        row.Children().Append(dot);
+        dot.IsHitTestVisible(false);
+        AutomationProperties::SetAccessibilityView(dot, Automation::Peers::AccessibilityView::Raw);
+        BrushTransition dotTransition;
+        dotTransition.Duration(std::chrono::milliseconds(160));
+        dot.BackgroundTransition(dotTransition);
+        titleRow.Children().Append(dot);
+
         statusLabel = TextBlock();
-        statusLabel.FontSize(StatusFontSize); statusLabel.FontWeight(FontWeights::SemiBold());
+        statusLabel.FontSize(StatusFontSize);
+        statusLabel.FontWeight(FontWeights::SemiBold());
         statusLabel.IsTextScaleFactorEnabled(false);
         statusLabel.TextTrimming(TextTrimming::CharacterEllipsis);
         statusLabel.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(statusLabel, 1); row.Children().Append(statusLabel);
-        badgeLabel = TextBlock();
-        badgeLabel.FontSize(BadgeFontSize); badgeLabel.FontWeight(FontWeights::SemiBold());
-        badgeLabel.IsTextScaleFactorEnabled(false);
-        badge = Border();
-        badge.Padding(Thickness{5, 1, 5, 1}); badge.CornerRadius(UniformRadius(8));
-        badge.VerticalAlignment(VerticalAlignment::Center); badge.Child(badgeLabel);
-        Grid::SetColumn(badge, 2); row.Children().Append(badge);
-        // The native button's accessible name includes both texts.
+        statusLabel.IsHitTestVisible(false);
+        AutomationProperties::SetAccessibilityView(statusLabel, Automation::Peers::AccessibilityView::Raw);
+        titleRow.Children().Append(statusLabel);
+
+        statusSubtitle = TextBlock();
+        ApplyStyle(statusSubtitle, L"VPaste.Secondary");
+        statusSubtitle.FontSize(StatusSubtitleFontSize);
+        statusSubtitle.IsTextScaleFactorEnabled(false);
+        statusSubtitle.TextTrimming(TextTrimming::CharacterEllipsis);
+        statusSubtitle.IsHitTestVisible(false);
+        AutomationProperties::SetAccessibilityView(statusSubtitle, Automation::Peers::AccessibilityView::Raw);
+
+        infoStack.Children().Append(titleRow);
+        infoStack.Children().Append(statusSubtitle);
+        Grid::SetColumn(infoStack, 0);
+        row.Children().Append(infoStack);
+
+        switchTrack = Border();
+        switchTrack.Width(SwitchTrackWidth);
+        switchTrack.Height(SwitchTrackHeight);
+        switchTrack.CornerRadius(UniformRadius(SwitchTrackHeight / 2.0));
+        switchTrack.BorderThickness(UniformThickness(1));
+        switchTrack.VerticalAlignment(VerticalAlignment::Center);
+        switchTrack.HorizontalAlignment(HorizontalAlignment::Right);
+        switchTrack.IsHitTestVisible(false);
+        AutomationProperties::SetAutomationId(switchTrack, L"VPasteTray-pauseSwitch");
+        AutomationProperties::SetAccessibilityView(switchTrack, Automation::Peers::AccessibilityView::Raw);
+        BrushTransition trackTransition;
+        trackTransition.Duration(std::chrono::milliseconds(160));
+        switchTrack.BackgroundTransition(trackTransition);
+
+        switchThumb = Border();
+        switchThumb.Width(SwitchThumbSize);
+        switchThumb.Height(SwitchThumbSize);
+        switchThumb.CornerRadius(UniformRadius(SwitchThumbSize / 2.0));
+        switchThumb.HorizontalAlignment(HorizontalAlignment::Left);
+        switchThumb.VerticalAlignment(VerticalAlignment::Center);
+        switchThumb.Margin(Thickness{2, 0, 2, 0});
+        switchThumb.IsHitTestVisible(false);
+        AutomationProperties::SetAccessibilityView(switchThumb, Automation::Peers::AccessibilityView::Raw);
+        BrushTransition thumbTransition;
+        thumbTransition.Duration(std::chrono::milliseconds(160));
+        switchThumb.BackgroundTransition(thumbTransition);
+
+        switchTrack.Child(switchThumb);
+        Grid::SetColumn(switchTrack, 1);
+        row.Children().Append(switchTrack);
+
+        // 外层按钮的无障碍名称包含固定名词与当前开关状态说明。
         AutomationProperties::SetAccessibilityView(row, Automation::Peers::AccessibilityView::Raw);
         buttons[Status].Content(row);
     }
 
+    // 构建带 16 DIP 前置图标与可选右对齐快捷键的标准托盘操作行。
+    void BuildActionRow(std::size_t index, CardArtwork::DualLayerGlyph const &glyph, bool withShortcut) {
+        Grid row;
+        row.ColumnSpacing(10);
+        ColumnDefinition iconColumn, labelColumn;
+        iconColumn.Width(GridLength{CompactIconSize, GridUnitType::Pixel});
+        labelColumn.Width(GridLength{1, GridUnitType::Star});
+        row.ColumnDefinitions().Append(iconColumn);
+        row.ColumnDefinitions().Append(labelColumn);
+        if (withShortcut) {
+            ColumnDefinition shortcutColumn;
+            shortcutColumn.Width(GridLength{1, GridUnitType::Auto});
+            row.ColumnDefinitions().Append(shortcutColumn);
+        }
+
+        const auto icon = MakeTrayIcon(glyph);
+        rowIcons[index] = icon;
+        Grid::SetColumn(icon, 0);
+        row.Children().Append(icon);
+
+        TextBlock label;
+        label.FontSize(MenuFontSize);
+        label.FontWeight(FontWeights::Medium());
+        label.IsTextScaleFactorEnabled(false);
+        label.TextTrimming(TextTrimming::CharacterEllipsis);
+        label.VerticalAlignment(VerticalAlignment::Center);
+        rowLabels[index] = label;
+        Grid::SetColumn(label, 1);
+        row.Children().Append(label);
+
+        if (withShortcut) {
+            mainShortcutLabel = TextBlock();
+            mainShortcutLabel.FontSize(ShortcutFontSize);
+            mainShortcutLabel.IsTextScaleFactorEnabled(false);
+            mainShortcutLabel.VerticalAlignment(VerticalAlignment::Center);
+            mainShortcutLabel.HorizontalAlignment(HorizontalAlignment::Right);
+            mainShortcutLabel.TextAlignment(TextAlignment::Right);
+            mainShortcutLabel.Margin(Thickness{8, 0, 0, 0});
+            mainShortcutLabel.Visibility(Visibility::Collapsed);
+            ApplyStyle(mainShortcutLabel, L"VPaste.Secondary");
+            mainShortcutLabel.FontSize(ShortcutFontSize);
+            Grid::SetColumn(mainShortcutLabel, 2);
+            row.Children().Append(mainShortcutLabel);
+        }
+
+        AutomationProperties::SetAccessibilityView(row, Automation::Peers::AccessibilityView::Raw);
+        buttons[index].Content(row);
+    }
+
     void ApplyAppearance() {
-        if (!root || !source || !dot || !badge) return;
+        if (!root || !source || !dot || !switchTrack || !switchThumb) return;
         const bool contrast = HighContrastEnabled();
         const BOOL dark = ResolveDarkTheme(theme, root.ActualTheme());
         (void)DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
@@ -253,22 +461,144 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
             root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
         else root.ClearValue(Panel::BackgroundProperty());
 
+        const auto resolveAccentColor = [dark]() {
+            try {
+                const auto color = winrt::Windows::UI::ViewManagement::UISettings().GetColorValue(
+                    dark ? winrt::Windows::UI::ViewManagement::UIColorType::AccentLight2
+                         : winrt::Windows::UI::ViewManagement::UIColorType::Accent);
+                if (color.A > 0) return color;
+            } catch (...) {}
+            return dark ? winrt::Windows::UI::Color{255, 0x60, 0xCD, 0xFF}
+                        : winrt::Windows::UI::Color{255, 0x00, 0x5F, 0xB8};
+        };
+        const auto accentColor = resolveAccentColor();
+
+        const auto applyAccent = [contrast, dark](Grid const &icon, std::uint32_t lightRgb, std::uint32_t darkRgb) {
+            if (const auto accent = FindTrayIconLayer(icon, L"TrayIconAccent")) {
+                if (contrast) accent.ClearValue(IconElement::ForegroundProperty());
+                else accent.Foreground(Brush(dark ? darkRgb : lightRgb));
+            }
+        };
+        const auto applyThemeAccent = [contrast, dark](Grid const &icon) {
+            if (const auto accent = FindTrayIconLayer(icon, L"TrayIconAccent")) {
+                if (contrast) {
+                    accent.ClearValue(IconElement::ForegroundProperty());
+                } else {
+                    // 跟随窗口实际浅/深主题解析系统强调色，避免从根字典查到固定的系统默认浅色画刷。
+                    const auto color = winrt::Windows::UI::ViewManagement::UISettings().GetColorValue(
+                        dark ? winrt::Windows::UI::ViewManagement::UIColorType::AccentLight3
+                             : winrt::Windows::UI::ViewManagement::UIColorType::AccentDark2);
+                    accent.Foreground(SolidColorBrush{color});
+                }
+            }
+        };
+
+        if (quitSeparator) {
+            if (contrast) {
+                quitSeparator.Background(Application::Current().Resources()
+                    .Lookup(winrt::box_value(L"VPaste.TraySeparatorBrush")).as<Media::Brush>());
+            } else {
+                quitSeparator.Background(SolidColorBrush{dark
+                    ? winrt::Windows::UI::Color{31, 255, 255, 255}
+                    : winrt::Windows::UI::Color{24, 0, 0, 0}});
+            }
+        }
+
+        const auto statusResources = buttons[Status].Resources();
+        constexpr std::array StatusStateResourceKeys{
+            L"ButtonBackgroundPointerOver",
+            L"ButtonBorderBrushPointerOver",
+            L"ButtonBackgroundPressed",
+            L"ButtonBorderBrushPressed",
+        };
+        const auto clearStatusStateResources = [&]() {
+            for (const auto *key : StatusStateResourceKeys) {
+                const auto boxed = winrt::box_value(key);
+                if (statusResources.HasKey(boxed)) statusResources.Remove(boxed);
+            }
+        };
+
         if (contrast) {
+            clearStatusStateResources();
             buttons[Status].ClearValue(Control::BackgroundProperty());
             buttons[Status].ClearValue(Control::BorderBrushProperty());
             dot.Visibility(Visibility::Collapsed);
-            badge.ClearValue(Border::BackgroundProperty());
-            badgeLabel.ClearValue(TextBlock::ForegroundProperty());
+            const auto lookupBrush = [](wchar_t const *key) -> Media::Brush {
+                if (const auto value = Application::Current().Resources().TryLookup(winrt::box_value(key))) {
+                    return value.try_as<Media::Brush>();
+                }
+                return nullptr;
+            };
+            const auto fgBrush = lookupBrush(L"SystemControlForegroundBaseHighBrush");
+            const auto altBrush = lookupBrush(L"SystemControlBackgroundAltHighBrush");
+            const auto highlightBrush = lookupBrush(L"SystemControlHighlightAccentBrush");
+            if (!paused) {
+                switchTrack.Background(highlightBrush ? highlightBrush : SolidColorBrush{accentColor});
+                if (fgBrush) switchTrack.BorderBrush(fgBrush);
+                else switchTrack.ClearValue(Border::BorderBrushProperty());
+                switchThumb.Background(altBrush ? altBrush : SolidColorBrush{winrt::Windows::UI::Colors::White()});
+            } else {
+                switchTrack.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
+                if (fgBrush) {
+                    switchTrack.BorderBrush(fgBrush);
+                    switchThumb.Background(fgBrush);
+                } else {
+                    switchTrack.ClearValue(Border::BorderBrushProperty());
+                    switchThumb.ClearValue(Border::BackgroundProperty());
+                }
+            }
             buttons[UpdateRow].ClearValue(Control::ForegroundProperty());
+            applyAccent(rowIcons[UpdateRow], 0, 0);
+            applyThemeAccent(rowIcons[Main]);
+            applyThemeAccent(rowIcons[Settings]);
+            applyAccent(rowIcons[Quit], 0, 0);
             return;
         }
+
+        // 非高对比度下状态卡片保持轻盈中性底 + Hover 柔和强调描边，状态重点由左侧圆点与右侧开关清晰传达。
         dot.Visibility(Visibility::Visible);
-        buttons[Status].Background(Brush(paused ? (dark ? 0x3C282E : 0xF8EBED) : (dark ? 0x283644 : 0xE8F0F8)));
-        buttons[Status].BorderBrush(Brush(paused ? (dark ? 0x5B3D46 : 0xE7CBD0) : (dark ? 0x3C5168 : 0xC6D9E9)));
+        buttons[Status].Background(SolidColorBrush{dark
+            ? winrt::Windows::UI::Color{16, 255, 255, 255}
+            : winrt::Windows::UI::Color{156, 255, 255, 255}});
+        buttons[Status].BorderBrush(SolidColorBrush{dark
+            ? winrt::Windows::UI::Color{24, 255, 255, 255}
+            : winrt::Windows::UI::Color{22, 0, 0, 0}});
+        const winrt::Windows::UI::Color hoverBorderColor{
+            static_cast<std::uint8_t>(dark ? 136 : 118), accentColor.R, accentColor.G, accentColor.B};
+        const winrt::Windows::UI::Color pressedBorderColor{
+            static_cast<std::uint8_t>(dark ? 168 : 152), accentColor.R, accentColor.G, accentColor.B};
+        statusResources.Insert(winrt::box_value(L"ButtonBackgroundPointerOver"), SolidColorBrush{dark
+            ? winrt::Windows::UI::Color{26, 255, 255, 255}
+            : winrt::Windows::UI::Color{220, 255, 255, 255}});
+        statusResources.Insert(winrt::box_value(L"ButtonBorderBrushPointerOver"), SolidColorBrush{hoverBorderColor});
+        statusResources.Insert(winrt::box_value(L"ButtonBackgroundPressed"), SolidColorBrush{dark
+            ? winrt::Windows::UI::Color{12, 255, 255, 255}
+            : winrt::Windows::UI::Color{235, 242, 246, 250}});
+        statusResources.Insert(winrt::box_value(L"ButtonBorderBrushPressed"), SolidColorBrush{pressedBorderColor});
+
         dot.Background(Brush(paused ? (dark ? 0xFF928C : 0xB92C35) : (dark ? 0x65D9A0 : 0x16734B)));
-        badge.Background(Brush(paused ? (dark ? 0x50303B : 0xFFF5F5) : (dark ? 0x35455C : 0xF4F9FF)));
-        badgeLabel.Foreground(Brush(paused ? (dark ? 0xFFABAA : 0xA4262C) : (dark ? 0x9ACCFF : 0x005FB8)));
+        if (!paused) {
+            switchTrack.Background(SolidColorBrush{accentColor});
+            switchTrack.BorderBrush(SolidColorBrush{accentColor});
+            switchThumb.Background(Brush(dark ? 0x0E1117 : 0xFFFFFF));
+        } else {
+            switchTrack.Background(SolidColorBrush{dark
+                ? winrt::Windows::UI::Color{14, 255, 255, 255}
+                : winrt::Windows::UI::Color{10, 0, 0, 0}});
+            switchTrack.BorderBrush(SolidColorBrush{dark
+                ? winrt::Windows::UI::Color{126, 255, 255, 255}
+                : winrt::Windows::UI::Color{116, 0, 0, 0}});
+            switchThumb.Background(SolidColorBrush{dark
+                ? winrt::Windows::UI::Color{190, 255, 255, 255}
+                : winrt::Windows::UI::Color{152, 0, 0, 0}});
+        }
+
         buttons[UpdateRow].Foreground(Brush(dark ? 0x65D9A0 : 0x16734B));
+        // 更新与退出使用克制的语义点睛色，主窗口与设置使用主题强调点睛色。
+        applyAccent(rowIcons[UpdateRow], 0x16734B, 0x65D9A0);
+        applyThemeAccent(rowIcons[Main]);
+        applyThemeAccent(rowIcons[Settings]);
+        applyAccent(rowIcons[Quit], 0xC42B1C, 0xFF99A4);
     }
 
     void ResizeIsland() const {
@@ -359,37 +689,70 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     void Update(JsonObject const &data) {
         if (!window) return;
         const auto previousHeight = ContentHeight(updateReady) * textScale;
+        const bool previousPaused = paused;
+        const bool animateStatus = statusInitialized && Visible();
         english = data.GetNamedBoolean(L"english");
         paused = data.GetNamedBoolean(L"paused");
         updateReady = data.GetNamedBoolean(L"updateReady");
         textScale = data.GetNamedNumber(L"textScale");
+        mainShortcut = data.GetNamedString(L"mainShortcut", L"");
+        statusInitialized = true;
         const auto mode = data.GetNamedString(L"theme");
         theme = mode == L"dark" ? ElementTheme::Dark : mode == L"light" ? ElementTheme::Light : ElementTheme::Default;
         root.RequestedTheme(theme);
         const auto title = Text(L"vPaste 菜单", L"vPaste menu");
         SetWindowTextW(window, title.c_str()); AutomationProperties::SetName(root, title);
-        const auto action = paused ? Text(L"恢复记录", L"Resume Recording") : Text(L"暂停记录", L"Pause Recording");
-        const auto state = paused ? Text(L"已暂停", L"Paused") : Text(L"记录中", L"On");
-        statusLabel.Text(action); badgeLabel.Text(state);
-        AutomationProperties::SetName(buttons[Status], action + L", " + state);
-        buttons[UpdateRow].Content(winrt::box_value(Text(L"更新并重启", L"Update and restart")));
+        const auto statusTitle = Text(L"剪贴板记录", L"Clipboard history");
+        const auto statusDesc = paused
+            ? Text(L"已暂停监听剪贴板", L"Monitoring paused")
+            : Text(L"正在监听新复制内容", L"Monitoring clipboard");
+        statusLabel.Text(statusTitle);
+        statusSubtitle.Text(statusDesc);
+        AutomationProperties::SetName(buttons[Status], statusTitle + L", " + statusDesc);
+
+        const auto mainText = Text(L"显示主面板", L"Show main window");
+        const auto settingsText = Text(L"设置", L"Settings");
+        const auto updateText = Text(L"更新并重启", L"Update and restart");
+        const auto quitText = Text(L"退出", L"Quit");
+        rowLabels[Main].Text(mainText);
+        AutomationProperties::SetName(buttons[Main], mainText);
+        AutomationProperties::SetHelpText(buttons[Main], mainShortcut);
+        if (mainShortcutLabel) {
+            mainShortcutLabel.Text(mainShortcut);
+            mainShortcutLabel.Visibility(mainShortcut.empty() ? Visibility::Collapsed : Visibility::Visible);
+        }
+        rowLabels[Settings].Text(settingsText);
+        AutomationProperties::SetName(buttons[Settings], settingsText);
+        rowLabels[UpdateRow].Text(updateText);
+        AutomationProperties::SetName(buttons[UpdateRow], updateText);
         buttons[UpdateRow].Visibility(updateReady ? Visibility::Visible : Visibility::Collapsed);
-        buttons[Main].Content(winrt::box_value(Text(L"显示主面板", L"Show Main Panel")));
-        buttons[Settings].Content(winrt::box_value(Text(L"设置", L"Settings")));
-        buttons[Quit].Content(winrt::box_value(Text(L"退出", L"Quit")));
+        rowLabels[Quit].Text(quitText);
+        AutomationProperties::SetName(buttons[Quit], quitText);
+
         ApplyAppearance();
+        const float targetThumbX = paused ? 0.0f : SwitchThumbOnX;
+        if (animateStatus && previousPaused != paused) {
+            // 监听/暂停状态切换时，圆球通过 XAML Facade Translation 平滑左右滑动（160ms），圆点轻柔微弹。
+            const float fromThumbX = previousPaused ? 0.0f : SwitchThumbOnX;
+            AnimateTranslationX(switchThumb, fromThumbX, targetThumbX, 0.16, TraySwitchSlideResource, NativeAnimationsEnabled());
+            AnimatePulseScale(dot, 1.24f, 0.18, L"VPaste.TrayDotPulse");
+        } else {
+            StopResourceAnimation(switchThumb, TraySwitchSlideResource);
+            switchThumb.Translation({targetThumbX, 0.0f, 0.0f});
+        }
         if (Visible() && previousHeight != ContentHeight(updateReady) * textScale) Place();
     }
 
     void Show(JsonObject const &data) {
         const auto started = GetTickCount64();
         const bool cold = !window;
-        const auto anchor = data.GetNamedObject(L"anchor"), work = data.GetNamedObject(L"workArea");
-        placement = {{static_cast<LONG>(anchor.GetNamedNumber(L"x")), static_cast<LONG>(anchor.GetNamedNumber(L"y"))},
-            {static_cast<LONG>(work.GetNamedNumber(L"left")), static_cast<LONG>(work.GetNamedNumber(L"top")),
-                static_cast<LONG>(work.GetNamedNumber(L"right")), static_cast<LONG>(work.GetNamedNumber(L"bottom"))},
-            data.GetNamedNumber(L"dpiScale"), anchor.GetNamedBoolean(L"cursor")};
-        winrt::check_hresult(placement.work.right > placement.work.left && placement.work.bottom > placement.work.top &&
+        const auto readRect = [&data](const wchar_t *key) {
+            const auto array = data.GetNamedArray(key);
+            return RECT{static_cast<LONG>(array.GetNumberAt(0)), static_cast<LONG>(array.GetNumberAt(1)),
+                static_cast<LONG>(array.GetNumberAt(2)), static_cast<LONG>(array.GetNumberAt(3))};
+        };
+        placement = {readRect(L"anchor"), readRect(L"workArea"), readRect(L"monitorArea"), data.GetNamedNumber(L"dpiScale")};
+        winrt::check_hresult(placement.monitor.right > placement.monitor.left && placement.monitor.bottom > placement.monitor.top &&
             placement.dpiScale > 0 && data.GetNamedNumber(L"textScale") > 0 ? S_OK : E_INVALIDARG);
         if (cold) Build();
         // Older navigation completions must not close a newer popup.
@@ -398,6 +761,8 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         Update(data); Place(); root.UpdateLayout();
         mouseWasDown = MousePressed();
         ShowWindow(window, SW_SHOWNOACTIVATE);
+        // 弹出时对内部菜单列表做克制的轻柔上浮淡入，首帧即响应指针点击与键盘导航。
+        SlideUpFadeFeedback(list, 8.0f, NativeAnimationsEnabled(), 0.14);
         (void)ActivateWindowFromBackground(window);
         FocusFirst();
         if (Visible()) SetTimer(window, OutsideClickTimer, OutsideClickIntervalMs, nullptr);
@@ -424,42 +789,59 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
     popup.root.UpdateLayout();
     RECT bounds{};
     require(popup.Visible() && GetWindowRect(popup.window, &bounds) && !GetWindow(popup.window, GW_OWNER) &&
-        bounds.right - bounds.left == 200 && bounds.bottom - bounds.top == 154);
+        bounds.right - bounds.left == static_cast<LONG>(ContentWidth) &&
+        bounds.bottom - bounds.top == static_cast<LONG>(ContentHeight(false)) &&
+        bounds.left == 276 && bounds.bottom == 358);
     stage = 27803;
     const auto rowFits = [&popup](std::size_t i, double height, double lastEdge) {
         const auto &button = popup.buttons[i];
         const auto origin = button.TransformToVisual(popup.list).TransformPoint({0, 0});
-        return button.IsLoaded() && std::abs(button.ActualWidth() - 190) < 0.5 &&
+        return button.IsLoaded() && std::abs(button.ActualWidth() - (ContentWidth - Inset * 2)) < 0.5 &&
             std::abs(button.ActualHeight() - height) < 0.5 && origin.Y + button.ActualHeight() <= lastEdge + 0.5;
     };
-    require(rowFits(Status, 36, 41) && rowFits(Quit, 34, 149) &&
+    require(rowFits(Status, StatusHeight, 49) && rowFits(Main, RowHeight, 85) &&
+        rowFits(Settings, RowHeight, 121) && rowFits(Quit, RowHeight, 166) &&
         popup.buttons[UpdateRow].Visibility() == Visibility::Collapsed &&
-        popup.buttons[Quit].FontSize() == 13 && popup.statusLabel.Text() == L"暂停记录" &&
-        popup.badgeLabel.Text() == L"记录中" && popup.statusLabel.FontSize() == 12.5 && popup.badgeLabel.FontSize() == 10);
+        popup.buttons[Quit].FontSize() == 13 &&
+        popup.statusLabel.Text() == L"剪贴板记录" &&
+        popup.statusSubtitle.Text() == L"正在监听新复制内容" &&
+        popup.statusLabel.FontSize() == StatusFontSize &&
+        popup.statusSubtitle.FontSize() == StatusSubtitleFontSize &&
+        popup.switchTrack && popup.switchThumb &&
+        std::abs(popup.switchTrack.Width() - SwitchTrackWidth) < 0.5 &&
+        std::abs(popup.switchTrack.Height() - SwitchTrackHeight) < 0.5 &&
+        std::abs(popup.switchThumb.Translation().x - SwitchThumbOnX) < 0.1f &&
+        !popup.switchTrack.IsHitTestVisible() && !popup.switchThumb.IsHitTestVisible() &&
+        popup.quitSeparator && popup.quitSeparator.Height() == 1 &&
+        popup.quitSeparator.Margin().Left == 12 && popup.quitSeparator.Margin().Right == 12 &&
+        popup.rowIcons[UpdateRow] && popup.rowIcons[Main] && popup.rowIcons[Settings] && popup.rowIcons[Quit] &&
+        popup.mainShortcutLabel && popup.mainShortcutLabel.Visibility() == Visibility::Collapsed);
     stage = 27804;
-    const auto profile = JsonObject::Parse(LR"({"english":true,"paused":true,"updateReady":false,"theme":"dark","textScale":1})");
+    const auto profile = JsonObject::Parse(LR"({"english":true,"paused":true,"updateReady":false,"theme":"dark","textScale":1,"mainShortcut":"Alt+V"})");
     popup.Update(profile);
     RECT afterPause{};
     require(popup.Visible() && GetWindowRect(popup.window, &afterPause) && EqualRect(&bounds, &afterPause) &&
-        popup.root.RequestedTheme() == ElementTheme::Dark && popup.statusLabel.Text() == L"Resume Recording" &&
-        popup.badgeLabel.Text() == L"Paused" && AutomationProperties::GetName(popup.buttons[Status]) == L"Resume Recording, Paused");
+        popup.root.RequestedTheme() == ElementTheme::Dark &&
+        popup.statusLabel.Text() == L"Clipboard history" &&
+        popup.statusSubtitle.Text() == L"Monitoring paused" &&
+        AutomationProperties::GetName(popup.buttons[Status]) == L"Clipboard history, Monitoring paused" &&
+        std::abs(popup.switchThumb.Translation().x) < 0.1f &&
+        popup.rowLabels[Main].Text() == L"Show main window" &&
+        popup.mainShortcutLabel.Visibility() == Visibility::Visible && popup.mainShortcutLabel.Text() == L"Alt+V");
     stage = 27805;
     profile.SetNamedValue(L"updateReady", winrt::Windows::Data::Json::JsonValue::CreateBooleanValue(true));
     popup.Update(profile);
     co_await NextNativeFrame();
     popup.root.UpdateLayout();
     RECT withUpdate{};
-    require(popup.Visible() && GetWindowRect(popup.window, &withUpdate) && withUpdate.bottom - withUpdate.top == 190 &&
-        rowFits(UpdateRow, 34, 77) && rowFits(Quit, 34, 185) &&
-        winrt::unbox_value<winrt::hstring>(popup.buttons[UpdateRow].Content()) == L"Update and restart");
-    stage = 27806;
-    for (const auto scale : {1.0, 1.25, 1.5}) {
-        const Placement edge{{-4, 1020}, {-1920, 0, 0, 1020}, scale, true};
-        const auto rect = edge.ClientRect(1, true);
-        require(rect.left >= edge.work.left && rect.right < edge.work.right && rect.top >= edge.work.top &&
-            rect.bottom < edge.work.bottom && std::abs((rect.right - rect.left) - 200 * scale) <= 1 &&
-            std::abs((rect.bottom - rect.top) - 190 * scale) <= 1);
-    }
+    const auto sepY = popup.quitSeparator.TransformToVisual(popup.list).TransformPoint({0, 0}).Y;
+    const auto updateY = popup.buttons[UpdateRow].TransformToVisual(popup.list).TransformPoint({0, 0}).Y;
+    const auto quitY = popup.buttons[Quit].TransformToVisual(popup.list).TransformPoint({0, 0}).Y;
+    require(popup.Visible() && GetWindowRect(popup.window, &withUpdate) &&
+        withUpdate.bottom - withUpdate.top == static_cast<LONG>(ContentHeight(true)) &&
+        rowFits(UpdateRow, RowHeight, 166) && rowFits(Quit, RowHeight, 202) &&
+        sepY < updateY && updateY < quitY &&
+        popup.rowLabels[UpdateRow].Text() == L"Update and restart");
     stage = 27807;
     popup.ObservePress(false, {});
     popup.ObservePress(true, {withUpdate.left + 1, withUpdate.top + 1});
@@ -478,8 +860,12 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
     popup.FocusOpeningRow();
     require(Input::FocusManager::GetFocusedElement(popup.root.XamlRoot()) == first &&
         first.FocusState() == FocusState::Pointer && first.UseSystemFocusVisuals());
+    require(popup.HandleKey(VK_DOWN) && popup.buttons[Main].FocusState() == FocusState::Keyboard);
+    require(popup.HandleKey(VK_DOWN) && popup.buttons[Settings].FocusState() == FocusState::Keyboard);
     require(popup.HandleKey(VK_DOWN) && popup.buttons[UpdateRow].FocusState() == FocusState::Keyboard);
+    require(popup.HandleKey(VK_DOWN) && popup.buttons[Quit].FocusState() == FocusState::Keyboard);
     require(popup.HandleKey(VK_HOME) && first.FocusState() == FocusState::Keyboard);
+    require(popup.HandleKey(VK_END) && popup.buttons[Quit].FocusState() == FocusState::Keyboard);
     popup.Hide();
     ShowWindow(popup.window, SW_SHOWNOACTIVATE);
     popup.FocusOpeningRow();

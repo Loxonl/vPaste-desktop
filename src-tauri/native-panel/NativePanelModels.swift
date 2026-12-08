@@ -7,11 +7,26 @@ struct PanelFrame: Decodable {
   let height: Double
   var rect: NSRect { NSRect(x: x, y: y, width: width, height: height) }
 }
+enum PanelUpdateAction: String, Decodable {
+  case restart
+  case appStore = "app-store"
+
+  func title(chinese: Bool) -> String {
+    switch self {
+    case .restart: return chinese ? "更新并重启" : "Update and restart"
+    case .appStore: return chinese ? "前往 App Store 更新" : "Update in App Store"
+    }
+  }
+}
+
 struct PanelConfiguration: Decodable {
   let session: UInt64
   let pasteQueue: PanelPasteQueueStatus?
+  var updateAction: PanelUpdateAction? = nil
+  var updateRevision: UInt64? = nil
   var developerReconfigure: Bool? = nil
   var developerTools: Bool? = nil
+  var developerCompatibilityMaterial: Bool? = nil
   var editorReturnHash: String? = nil
   var onboarding: PanelOnboardingState? = nil
   let sizePreview: Bool
@@ -22,6 +37,7 @@ struct PanelConfiguration: Decodable {
   let hoverPreviewEnabled: Bool
   var linkAutoPreview: Bool? = nil
   let tabQuickSelectEnabled: Bool
+  var plainTextShortcut: PanelMenuShortcut? = nil
   let dockedFrame: PanelFrame?
   let panelHeight: Double
   let horizontalBleed: Double
@@ -92,6 +108,7 @@ struct PanelRef: Decodable {
   let label: UInt64
   let appSource: String
   let titleColor: String
+  var id: Int64? = nil
 }
 struct PanelPage: Decodable {
   let token: PanelToken
@@ -217,6 +234,60 @@ struct PanelHistoryEdits {
     self.inserted = inserted
   }
 }
+struct PanelHistoryRemovalTarget: Equatable {
+  let hash: String
+  let id: Int64?
+
+  func matches(_ ref: PanelRef) -> Bool {
+    guard hash == ref.hash else { return false }
+    if let id, let refId = ref.id { return id == refId }
+    return true
+  }
+}
+enum PanelHistoryPages {
+  static func removeItem(
+    at index: Int, from pages: [Int: [PanelRef]], count: Int
+  ) -> (pages: [Int: [PanelRef]], count: Int)? {
+    guard index >= 0, index < count else { return nil }
+    let startPage = index / 36
+    let slot = index % 36
+    guard var current = pages[startPage], slot < current.count else { return nil }
+    current.remove(at: slot)
+    var next = pages
+    next[startPage] = current
+    var page = startPage
+    while var following = next[page + 1], !following.isEmpty {
+      let first = following.removeFirst()
+      next[page, default: []].append(first)
+      if following.isEmpty {
+        next.removeValue(forKey: page + 1)
+        break
+      }
+      next[page + 1] = following
+      page += 1
+    }
+    // Drop non-contiguous pages beyond an unloaded gap whose global indices shifted by -1.
+    for key in next.keys where key > page + 1 {
+      next.removeValue(forKey: key)
+    }
+    if next[startPage]?.isEmpty == true {
+      next.removeValue(forKey: startPage)
+    }
+    return (next, max(0, count - 1))
+  }
+
+  static func index(of hash: String, in pages: [Int: [PanelRef]], count: Int) -> Int? {
+    guard count > 0 else { return nil }
+    for pageIndex in pages.keys.sorted() {
+      let start = pageIndex * 36
+      guard start < count, let items = pages[pageIndex] else { continue }
+      for (slot, item) in items.prefix(count - start).enumerated() where item.hash == hash {
+        return start + slot
+      }
+    }
+    return nil
+  }
+}
 struct PanelRun: Decodable {
   let text: String
   let bold: Bool
@@ -293,6 +364,7 @@ final class PanelBridge {
   private let callbacks: VPastePanelCallbacks
   let session: UInt64
   private var next: UInt64 = 0
+  var lastRequestId: UInt64 { next }
   private var pending: [UInt64: (Result<Any, Error>) -> Void] = [:]
   private(set) var closed = false
   var changed: (() -> Void)?
@@ -304,6 +376,15 @@ final class PanelBridge {
   @discardableResult
   func send(
     _ op: String, _ args: [String: Any] = [:], completion: ((Result<Any, Error>) -> Void)? = nil
+  ) -> UInt64? {
+    send(op, args, onAssigned: { _ in }, completion: completion)
+  }
+  @discardableResult
+  func send(
+    _ op: String,
+    _ args: [String: Any],
+    onAssigned: (UInt64) -> Void,
+    completion: ((Result<Any, Error>) -> Void)?
   ) -> UInt64? {
     guard !closed else { return nil }
     next &+= 1
@@ -323,6 +404,8 @@ final class PanelBridge {
     }
     let id = next
     if let completion { pending[id] = completion }
+    // 在底层回调派发前先通知调用方保存请求 ID，避免同步回包时闭包读到旧值或返回后写回已完成 ID。
+    onAssigned(id)
     data.withUnsafeBytes { bytes in
       callbacks.request(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
     }

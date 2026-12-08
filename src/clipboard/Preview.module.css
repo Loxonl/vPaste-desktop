@@ -93,34 +93,96 @@ body,
   font: var(--ui-winui-aux-title-font);
 }
 
-.preview-native-action {
+.preview-native-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+  flex-shrink: 0;
+}
+
+.preview-shell[data-chrome="winui"] .preview-native-action {
   flex-shrink: 0;
   width: var(--ui-control-height);
   height: var(--ui-control-height);
-  border-radius: var(--ui-preview-native-action-radius);
+  border: 0;
+  border-radius: var(--ui-winui-aux-action-radius);
+  box-shadow: none;
   padding: 0;
   background: transparent;
   color: var(--ui-winui-aux-text);
+  transition:
+    background var(--motion-duration-quick) var(--motion-ease-standard),
+    color var(--motion-duration-quick) var(--motion-ease-standard);
 }
 
-.preview-native-action:hover {
-  background: var(--ui-preview-pin-hover-surface);
-  color: var(--ui-preview-pin-hover-text);
+.preview-shell[data-chrome="winui"] .preview-native-action:hover {
+  background: var(--ui-winui-aux-subtle-hover);
+  color: var(--ui-winui-aux-text);
 }
 
-.preview-native-action.pinned {
-  background: var(--ui-preview-pin-active-surface);
-  color: var(--ui-preview-pin-active-text);
+.preview-shell[data-chrome="winui"] .preview-native-action:active {
+  background: var(--ui-winui-aux-subtle-pressed);
 }
 
-.preview-native-action:active {
-  opacity: 0.8;
+.preview-shell[data-chrome="winui"] .preview-native-action.pinned,
+.preview-shell[data-chrome="winui"] .preview-native-action.pinned:hover,
+.preview-shell[data-chrome="winui"] .preview-native-action.pinned:active {
+  border: 0;
+  box-shadow: none;
+  background: var(--ui-winui-aux-pin-active-bg);
+  color: var(--ui-winui-aux-pin-active-fg);
+}
+
+.preview-shell[data-chrome="winui"] .preview-native-action:disabled {
+  color: var(--ui-winui-aux-disabled-text);
+  background: transparent;
 }
 
 .preview-native-glyph {
   font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets";
   font-size: var(--ui-space-4);
   line-height: 1;
+}
+
+.preview-native-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transform-origin: center;
+  transition: transform var(--motion-duration-quick) var(--motion-ease-enter);
+}
+
+@keyframes previewNativeIconBounce {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.08); }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .preview-native-action:hover:not(:disabled):not(:active) .preview-native-icon {
+    animation: previewNativeIconBounce var(--motion-duration-fast) var(--motion-ease-enter);
+  }
+
+  .preview-native-action:active:not(:disabled) .preview-native-icon {
+    transform: scale(0.92);
+  }
+}
+
+@media (forced-colors: active) {
+  .preview-native-action {
+    border: 1px solid ButtonText;
+    color: ButtonText;
+    background: ButtonFace;
+  }
+
+  .preview-native-action.pinned,
+  .preview-native-action.pinned:hover,
+  .preview-native-action.pinned:active {
+    border: 1px solid Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
 }
 
 .preview-content {

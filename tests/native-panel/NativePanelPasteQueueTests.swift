@@ -3,6 +3,26 @@ import XCTest
 
 @MainActor
 final class NativePanelPasteQueueTests: XCTestCase {
+  func testQueueGlyphsUseConfiguredTemplateSymbolsWithinTheirHitAreas() throws {
+    let expected: [(PasteQueueGlyph, String)] = [
+      (.close, "xmark"), (.reverse, "arrow.up.arrow.down"), (.more, "ellipsis"),
+      (.grip, "line.3.horizontal"), (.remove, "trash"), (.undo, "arrow.uturn.backward"),
+    ]
+    for (glyph, name) in expected {
+      XCTAssertEqual(glyph.rawValue, name)
+      let image = try XCTUnwrap(glyph.image)
+      let system = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        ?? NSImage(systemSymbolName: "line.horizontal.3", accessibilityDescription: nil)
+      let styled = try XCTUnwrap(system?.withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium)))
+      XCTAssertTrue(image.isTemplate)
+      XCTAssertEqual(image.size, styled.size)
+      XCTAssertGreaterThan(image.size.width, 0)
+      XCTAssertGreaterThan(image.size.height, 0)
+      XCTAssertLessThan(image.size.width, 32)
+      XCTAssertLessThan(image.size.height, 32)
+    }
+  }
+
   func testQueueIndicatorIgnoresAnOlderInitialSnapshotAfterAnEvent() throws {
     var indicator = PanelPasteQueueIndicator()
     XCTAssertTrue(indicator.apply(active: true, revision: 12))
@@ -75,24 +95,101 @@ final class NativePanelPasteQueueTests: XCTestCase {
           bar.centerYAnchor.constraint(equalTo: host.centerYAnchor),
         ])
         var firstWidth: CGFloat = 0
-        for count in [0, 7, 100, 12345] {
+        for count in [0, 1, 7, 100, 12345] {
           bar.update(count: count, busy: false)
           host.layoutSubtreeIfNeeded()
           bar.layoutSubtreeIfNeeded()
           let views = descendants(of: bar)
           let button = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first)
           for control in views.compactMap({ $0 as? NSControl }) {
-            XCTAssertGreaterThanOrEqual(control.bounds.width + 0.5, control.fittingSize.width)
+            XCTAssertGreaterThanOrEqual(control.bounds.width, control.fittingSize.width)
             let rect = control.convert(control.bounds, to: bar)
             XCTAssertGreaterThanOrEqual(rect.minX, 8 * scale)
             XCTAssertLessThanOrEqual(rect.maxX, bar.bounds.width - 8 * scale)
           }
-          XCTAssertGreaterThanOrEqual(button.bounds.height + 0.5, button.fittingSize.height)
+          let controls = views.compactMap { $0 as? NSControl }
+            .map { $0.convert($0.bounds, to: bar) }.sorted { $0.minX < $1.minX }
+          XCTAssertEqual(controls.count, 3)
+          XCTAssertGreaterThan(controls[1].minX, controls[0].maxX)
+          XCTAssertGreaterThan(controls[2].minX, controls[1].maxX)
+          XCTAssertGreaterThanOrEqual(button.bounds.height, button.fittingSize.height)
           XCTAssertEqual(bar.frame.midX, host.bounds.midX, accuracy: 0.5)
           XCTAssertLessThanOrEqual(bar.frame.maxX, host.bounds.maxX)
           if count == 0 { firstWidth = bar.frame.width }
           if count == 12345 { XCTAssertGreaterThan(bar.frame.width, firstWidth) }
         }
+      }
+    }
+  }
+
+  func testQueueFooterSwitchesMaterialWithoutReplacingControls() throws {
+    let bar = PanelPasteQueueBar(scale: 1, chinese: false)
+    bar.reducedTransparency = false
+    bar.frame = NSRect(x: 0, y: 0, width: 320, height: bar.intrinsicContentSize.height)
+    bar.update(count: 1, busy: false)
+    bar.layoutSubtreeIfNeeded()
+    let material = try XCTUnwrap(bar.subviews.first)
+    XCTAssertEqual(material.layer?.borderWidth ?? 0, 0)
+    let add = try XCTUnwrap(descendants(of: bar).compactMap { $0 as? NSButton }.first)
+    var submitted = false
+    bar.onAdd = { submitted = true }
+
+    bar.appearance = NSAppearance(named: .aqua)
+    bar.reducedTransparency = true
+    bar.layoutSubtreeIfNeeded()
+    let opaque = try XCTUnwrap(bar.subviews.first)
+    XCTAssertFalse(opaque === material)
+    XCTAssertEqual(opaque.layer?.backgroundColor?.alpha, 1)
+    XCTAssertEqual(opaque.layer?.borderWidth, 1)
+    var expectedLightBorder: CGColor?
+    bar.effectiveAppearance.performAsCurrentDrawingAppearance {
+      expectedLightBorder = NSColor.separatorColor.cgColor
+    }
+    XCTAssertEqual(opaque.layer?.borderColor, expectedLightBorder)
+    XCTAssertTrue(add.isDescendant(of: opaque))
+    XCTAssertTrue(add.isEnabled)
+    add.performClick(nil)
+    XCTAssertTrue(submitted)
+
+    // 切换深色外观时，降低透明度模式的外描边色应同步刷新。
+    bar.appearance = NSAppearance(named: .darkAqua)
+    bar.viewDidChangeEffectiveAppearance()
+    var expectedDarkBorder: CGColor?
+    bar.effectiveAppearance.performAsCurrentDrawingAppearance {
+      expectedDarkBorder = NSColor.separatorColor.cgColor
+    }
+    XCTAssertEqual(opaque.layer?.borderColor, expectedDarkBorder)
+    XCTAssertNotEqual(expectedLightBorder, expectedDarkBorder)
+
+    bar.reducedTransparency = false
+    bar.layoutSubtreeIfNeeded()
+    let restored = try XCTUnwrap(bar.subviews.first)
+    XCTAssertFalse(restored === opaque)
+    XCTAssertTrue(type(of: restored) == type(of: material))
+    XCTAssertEqual(restored.layer?.borderWidth ?? 0, 0)
+    XCTAssertTrue(add.isDescendant(of: restored))
+  }
+
+  func testNarrowQueueFooterKeepsCountAndAddButtonFullyVisible() throws {
+    for scale: CGFloat in [0.8, 0.9, 1] {
+      let bar = PanelPasteQueueBar(scale: scale, chinese: false)
+      bar.frame = NSRect(x: 0, y: 0, width: 228, height: bar.intrinsicContentSize.height)
+      bar.reducedTransparency = true
+      for count in [0, 1, 100] {
+        bar.update(count: count, busy: false)
+        bar.layoutSubtreeIfNeeded()
+        let controls = descendants(of: bar).compactMap { $0 as? NSControl }
+        let prompt = try XCTUnwrap(controls.first { ($0 as? NSTextField)?.stringValue.contains("Select") == true })
+        let badge = try XCTUnwrap(controls.first { ($0 as? NSTextField)?.stringValue == String(count) })
+        let button = try XCTUnwrap(controls.first { $0 is NSButton })
+        XCTAssertLessThan(prompt.bounds.width, prompt.fittingSize.width)
+        for control in [badge, button] {
+          XCTAssertGreaterThanOrEqual(control.bounds.width, control.fittingSize.width)
+          XCTAssertTrue(bar.bounds.contains(control.convert(control.bounds, to: bar)))
+        }
+        let badgeFrame = badge.convert(badge.bounds, to: bar)
+        XCTAssertLessThan(prompt.convert(prompt.bounds, to: bar).maxX, badgeFrame.minX)
+        XCTAssertLessThan(badgeFrame.maxX, button.convert(button.bounds, to: bar).minX)
       }
     }
   }
@@ -268,6 +365,10 @@ final class NativePasteQueueWindowTests: XCTestCase {
     let ghost = try XCTUnwrap(preview())
     XCTAssertEqual(ghost.identifier?.rawValue, "a")
     XCTAssertNotNil(ghost.image)
+    XCTAssertEqual(ghost.layer?.cornerRadius, 8)
+    XCTAssertNotNil(ghost.layer?.shadowPath)
+    XCTAssertGreaterThan(ghost.layer?.shadowOpacity ?? 0, 0)
+    XCTAssertEqual(ghost.layer?.masksToBounds, false)
     XCTAssertGreaterThan(ghost.alphaValue, 0)
     XCTAssertLessThan(ghost.alphaValue, 1)
     XCTAssertNil(ghost.hitTest(first))
@@ -467,7 +568,7 @@ final class NativePasteQueueWindowTests: XCTestCase {
     let frame = try XCTUnwrap(root.superview)
     root.layoutSubtreeIfNeeded()
     let mask = try XCTUnwrap(frame.layer?.mask)
-    XCTAssertTrue(NSApp.sendAction(Selector("clearQueue"), to: queue, from: nil))
+    XCTAssertTrue(NSApp.sendAction(NSSelectorFromString("clearQueue"), to: queue, from: nil))
     let sheet = try XCTUnwrap(queue.window.attachedSheet)
     XCTAssertEqual(mask.frame, surface.convert(surface.bounds, to: frame))
     XCTAssertEqual(mask.cornerRadius, surface.layer?.cornerRadius)
@@ -480,7 +581,7 @@ final class NativePasteQueueWindowTests: XCTestCase {
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.5))
     XCTAssertTrue(frame.layer?.mask === mask)
 
-    XCTAssertTrue(NSApp.sendAction(Selector("clearQueue"), to: queue, from: nil))
+    XCTAssertTrue(NSApp.sendAction(NSSelectorFromString("clearQueue"), to: queue, from: nil))
     XCTAssertNotNil(queue.window.attachedSheet)
     queue.hide()
     queue.hide()
@@ -502,7 +603,7 @@ final class NativePasteQueueWindowTests: XCTestCase {
     queue.order(x: 100, y: 100, width: 360, height: 448)
     XCTAssertTrue(queue.window.isVisible)
     XCTAssertFalse(queue.window.canBecomeKey)
-    XCTAssertFalse(queue.window.hasShadow)
+    XCTAssertTrue(queue.window.hasShadow)
     XCTAssertEqual(queue.table.numberOfRows, 1)
     XCTAssertEqual(queue.window.appearance?.name, .darkAqua)
     XCTAssertEqual(queue.window.title, "粘贴队列")
@@ -517,6 +618,15 @@ final class NativePasteQueueWindowTests: XCTestCase {
     XCTAssertFalse(exit.isBordered)
     exit.performClick(nil)
     XCTAssertEqual(actions.last?["op"] as? String, "close")
+    func labels(in view: NSView) -> [NSTextField] {
+      if let label = view as? NSTextField { return [label] }
+      return view.subviews.flatMap(labels(in:))
+    }
+    let next = try XCTUnwrap(labels(in: root).first { $0.stringValue == "下一项" })
+    XCTAssertEqual(next.font, .systemFont(ofSize: 10, weight: .semibold))
+    let nextColor: NSColor = PanelDisplayOptions.system.reducedTransparency ? .labelColor : PanelStyle.accent(next)
+    XCTAssertEqual(next.textColor, nextColor)
+    XCTAssertGreaterThan(next.superview?.bounds.width ?? 0, next.fittingSize.width)
     let surface = try XCTUnwrap(root.subviews.first)
     let material = try XCTUnwrap(surface.subviews.first)
     #if VPASTE_LIQUID_GLASS_SDK
@@ -552,5 +662,52 @@ final class NativePasteQueueWindowTests: XCTestCase {
     XCTAssertEqual(actions.last?["epoch"] as? UInt64, 2)
     queue.hide()
     XCTAssertFalse(queue.window.isVisible)
+  }
+
+  func testDeveloperCompatibilityMaterialTogglesQueueSurfaceAndBarWithoutDroppingState() throws {
+    _ = NSApplication.shared
+    let bar = PanelPasteQueueBar(scale: 1, chinese: false, liquidGlass: false)
+    bar.frame = NSRect(x: 0, y: 0, width: 320, height: 48)
+    bar.reducedTransparency = false
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertEqual((bar.subviews.first as? NSVisualEffectView)?.material, .popover)
+    bar.reducedTransparency = true
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertFalse(bar.subviews.first is NSVisualEffectView)
+    XCTAssertEqual(bar.subviews.first?.layer?.borderWidth, 1)
+    bar.reducedTransparency = false
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertEqual((bar.subviews.first as? NSVisualEffectView)?.material, .popover)
+
+    let queue = NativePasteQueueWindow { _ in }
+    defer { queue.hide() }
+    var snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
+      {"active":true,"busy":false,"capacity":100,"epoch":3,"revision":2,"language":"English",
+       "theme":"light","items":[{"hash":"a","kind":"Text","title":"Keep me"}],
+       "developerCompatibilityMaterial":false}
+      """.utf8))
+    queue.apply(snapshot)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    let root = try XCTUnwrap(queue.window.contentView)
+    let surface = try XCTUnwrap(root.subviews.first)
+    for compatibility in [false, true, false] {
+      snapshot.developerCompatibilityMaterial = compatibility
+      queue.apply(snapshot)
+      root.layoutSubtreeIfNeeded()
+      #if VPASTE_NATIVE_DEBUG
+        let expectedGlass = PanelToolbarMaterial.liquidGlass && !compatibility
+      #else
+        let expectedGlass = PanelToolbarMaterial.liquidGlass
+      #endif
+      let material = try XCTUnwrap(surface.subviews.first)
+      XCTAssertEqual(material is NSVisualEffectView, !expectedGlass)
+      #if VPASTE_LIQUID_GLASS_SDK
+        if #available(macOS 26.0, *) {
+          XCTAssertEqual(material is NSGlassEffectView, expectedGlass)
+        }
+      #endif
+      XCTAssertEqual(queue.table.numberOfRows, 1)
+      XCTAssertEqual(surface.frame, NSRect(x: 10, y: 10, width: 340, height: 428))
+    }
   }
 }

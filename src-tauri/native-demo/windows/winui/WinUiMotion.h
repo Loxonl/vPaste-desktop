@@ -63,9 +63,6 @@ struct MotionTiming {
     double cardPreviewBottomPause = 0.9;
     double cardPreviewRestartPause = 1.1;
     double cardPreviewOverflowThreshold = 8.0;
-    double tabSpringStiffness = 1800.0;
-    double tabSpringDamping = 59.0;
-    double tabSpringMass = 0.65;
     std::array<float, 4> easingEnter{0.22f, 1.0f, 0.36f, 1.0f};
     std::array<float, 4> easingExit{0.4f, 0.0f, 1.0f, 1.0f};
     std::array<float, 4> easingStandard{0.4f, 0.0f, 0.2f, 1.0f};
@@ -94,7 +91,6 @@ inline MotionTiming const &CachedMotionTiming() {
         const auto stagger = tokens.GetNamedObject(L"stagger");
         const auto continuous = tokens.GetNamedObject(L"continuous");
         const auto cardPreview = tokens.GetNamedObject(L"cardPreview");
-        const auto spring = tokens.GetNamedObject(L"spring").GetNamedObject(L"tabIndicator");
         const auto easing = tokens.GetNamedObject(L"easing");
         const auto readCurve = [&](wchar_t const *name) {
             const auto curve = easing.GetNamedArray(name);
@@ -122,9 +118,6 @@ inline MotionTiming const &CachedMotionTiming() {
         timing.cardPreviewBottomPause = cardPreview.GetNamedNumber(L"bottomPause");
         timing.cardPreviewRestartPause = cardPreview.GetNamedNumber(L"restartPause");
         timing.cardPreviewOverflowThreshold = cardPreview.GetNamedNumber(L"overflowThreshold");
-        timing.tabSpringStiffness = spring.GetNamedNumber(L"stiffness");
-        timing.tabSpringDamping = spring.GetNamedNumber(L"damping");
-        timing.tabSpringMass = spring.GetNamedNumber(L"mass");
         timing.easingEnter = readCurve(L"enter");
         timing.easingExit = readCurve(L"exit");
         timing.easingStandard = readCurve(L"standard");
@@ -137,20 +130,26 @@ inline bool NativeAnimationsEnabled() {
     return winrt::Windows::UI::ViewManagement::UISettings().AnimationsEnabled();
 }
 
-inline winrt::Microsoft::UI::Composition::SpringVector2NaturalMotionAnimation SelectionSpring(
-    winrt::Microsoft::UI::Composition::Compositor const &compositor) {
-    const auto &timing = CachedMotionTiming();
-    const auto stiffness = timing.tabSpringStiffness;
-    const auto mass = timing.tabSpringMass;
-    const auto animation = compositor.CreateSpringVector2Animation();
-    animation.DampingRatio(static_cast<float>(std::min(1.0, timing.tabSpringDamping /
-        (2 * std::sqrt(stiffness * mass)))));
-    animation.Period(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
-        std::chrono::duration<double>{2 * std::acos(-1.0) * std::sqrt(mass / stiffness)}));
-    return animation;
-}
-
 inline constexpr wchar_t FeedbackAnimationResource[] = L"VPaste.FeedbackAnimation";
+inline constexpr wchar_t FeedbackSlideAnimationResource[] = L"VPaste.FeedbackSlideAnimation";
+inline constexpr wchar_t SearchMotionScaleResource[] = L"VPaste.SearchMotionScale";
+inline constexpr wchar_t SearchMotionSlideResource[] = L"VPaste.SearchMotionSlide";
+inline constexpr wchar_t FavoriteBounceResource[] = L"VPaste.FavoriteBounce";
+inline constexpr wchar_t HoverBorderOpacityResource[] = L"VPaste.HoverBorderOpacity";
+inline constexpr wchar_t TraySwitchSlideResource[] = L"VPaste.TraySwitchSlide";
+
+// 停止并移除挂在元素 Resources() 上的指定 Composition Facade 动画。
+inline void StopResourceAnimation(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                                  wchar_t const *resourceKey) {
+    if (!element) return;
+    const auto key = winrt::box_value(resourceKey);
+    const auto resources = element.Resources();
+    if (!resources.HasKey(key)) return;
+    if (const auto active = resources.TryLookup(key)) {
+        element.StopAnimation(active.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
+        resources.Remove(key);
+    }
+}
 
 // The outer frame owns list motion. Inner cards retain elevation and drag transforms.
 inline bool AnimateHistoryTranslation(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
@@ -188,12 +187,11 @@ inline bool AnimateResultItem(winrt::Microsoft::UI::Xaml::FrameworkElement const
 
 inline void ResetFeedbackOpacity(winrt::Microsoft::UI::Xaml::FrameworkElement const &element) {
     if (!element || !element.IsLoaded()) return;
-    const auto key = winrt::box_value(FeedbackAnimationResource);
-    const auto resources = element.Resources();
-    if (const auto active = resources.TryLookup(key)) {
-        element.StopAnimation(active.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
-        resources.Remove(key);
-    }
+    StopResourceAnimation(element, FeedbackAnimationResource);
+    StopResourceAnimation(element, FeedbackSlideAnimationResource);
+    const auto current = element.Translation();
+    // 保留 ThemeShadow 所依赖的 Z 轴抬升高度，仅复位平面位移与不透明度。
+    if (current.x != 0.0f || current.y != 0.0f) element.Translation({0.0f, 0.0f, current.z});
     element.Opacity(1);
 }
 
@@ -218,6 +216,218 @@ inline bool FadeFeedback(winrt::Microsoft::UI::Xaml::FrameworkElement const &ele
         std::chrono::duration<double>{timing.durationFast}));
     element.StartAnimation(animation);
     element.Resources().Insert(winrt::box_value(FeedbackAnimationResource), animation);
+    return true;
+}
+
+// 上浮渐入微动效（TranslationY -> 0 + Opacity 0 -> 1）：全程走 XAML Facade StartAnimation，
+// 绝不调用 GetElementVisual，并完整保留宿主现有的 Translation.z 阴影高度。
+inline bool SlideUpFadeFeedback(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                                float distanceY = 10.0f,
+                                bool enabled = NativeAnimationsEnabled(),
+                                double durationOverride = 0.0) {
+    if (!element || !element.IsLoaded()) return false;
+    ResetFeedbackOpacity(element);
+    if (!enabled) return false;
+    const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
+    const auto &timing = CachedMotionTiming();
+    const auto &curve = timing.easingEnter;
+    const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+    const auto duration = std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+        std::chrono::duration<double>{durationOverride > 0.0 ? durationOverride : timing.durationFast});
+    const float currentZ = element.Translation().z;
+
+    const auto opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+    opacityAnim.Target(L"Opacity");
+    opacityAnim.InsertKeyFrame(0.0f, 0.0f);
+    opacityAnim.InsertKeyFrame(1.0f, 1.0f, easing);
+    opacityAnim.Duration(duration);
+    element.StartAnimation(opacityAnim);
+    element.Resources().Insert(winrt::box_value(FeedbackAnimationResource), opacityAnim);
+
+    const auto slideAnim = compositor.CreateVector3KeyFrameAnimation();
+    slideAnim.Target(L"Translation");
+    slideAnim.InsertKeyFrame(0.0f, {0.0f, distanceY, currentZ});
+    slideAnim.InsertKeyFrame(1.0f, {0.0f, 0.0f, currentZ}, easing);
+    slideAnim.Duration(duration);
+    element.StartAnimation(slideAnim);
+    element.Resources().Insert(winrt::box_value(FeedbackSlideAnimationResource), slideAnim);
+    return true;
+}
+
+// 复位搜索框或触发按钮的横向展开/收起 Facade 动画，防止中断后残留缩放或位移。
+inline void ResetSearchMotion(winrt::Microsoft::UI::Xaml::FrameworkElement const &element) {
+    if (!element) return;
+    StopResourceAnimation(element, FeedbackAnimationResource);
+    StopResourceAnimation(element, SearchMotionScaleResource);
+    StopResourceAnimation(element, SearchMotionSlideResource);
+    element.Scale({1.0f, 1.0f, 1.0f});
+    const auto current = element.Translation();
+    if (current.x != 0.0f || current.y != 0.0f) element.Translation({0.0f, 0.0f, current.z});
+    element.Opacity(1.0);
+}
+
+// 搜索栏展开平滑过渡：从左锚点横向展开 + 淡入，不触发布局重排且保持 TextBox/IME 焦点稳定。
+inline bool AnimateSearchExpand(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                                bool enabled = NativeAnimationsEnabled()) {
+    if (!element || !element.IsLoaded()) return false;
+    ResetSearchMotion(element);
+    if (!enabled) return false;
+    const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
+    const auto &timing = CachedMotionTiming();
+    const auto &curve = timing.easingEnter;
+    const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+    const auto duration = std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+        std::chrono::duration<double>{timing.durationFast});
+    const float centerY = static_cast<float>((element.ActualHeight() > 0 ? element.ActualHeight() : 32.0) / 2.0);
+    element.CenterPoint({0.0f, centerY, 0.0f});
+    const float currentZ = element.Translation().z;
+
+    const auto scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+    scaleAnim.Target(L"Scale");
+    scaleAnim.InsertKeyFrame(0.0f, {0.42f, 1.0f, 1.0f});
+    scaleAnim.InsertKeyFrame(1.0f, {1.0f, 1.0f, 1.0f}, easing);
+    scaleAnim.Duration(duration);
+    element.StartAnimation(scaleAnim);
+    element.Resources().Insert(winrt::box_value(SearchMotionScaleResource), scaleAnim);
+
+    const auto slideAnim = compositor.CreateVector3KeyFrameAnimation();
+    slideAnim.Target(L"Translation");
+    slideAnim.InsertKeyFrame(0.0f, {-6.0f, 0.0f, currentZ});
+    slideAnim.InsertKeyFrame(1.0f, {0.0f, 0.0f, currentZ}, easing);
+    slideAnim.Duration(duration);
+    element.StartAnimation(slideAnim);
+    element.Resources().Insert(winrt::box_value(SearchMotionSlideResource), slideAnim);
+
+    const auto opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+    opacityAnim.Target(L"Opacity");
+    opacityAnim.InsertKeyFrame(0.0f, 0.0f);
+    opacityAnim.InsertKeyFrame(1.0f, 1.0f, easing);
+    opacityAnim.Duration(duration);
+    element.StartAnimation(opacityAnim);
+    element.Resources().Insert(winrt::box_value(FeedbackAnimationResource), opacityAnim);
+    return true;
+}
+
+// 搜索栏收起时放大镜触发按钮接棒平滑收拢回弹过渡，不延后隐藏输入框。
+inline bool AnimateSearchCollapseTrigger(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                                         bool enabled = NativeAnimationsEnabled()) {
+    if (!element || !element.IsLoaded()) return false;
+    ResetSearchMotion(element);
+    if (!enabled) return false;
+    const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
+    const auto &timing = CachedMotionTiming();
+    const auto &curve = timing.easingEnter;
+    const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+    const auto duration = std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+        std::chrono::duration<double>{timing.durationQuick});
+    const float centerY = static_cast<float>((element.ActualHeight() > 0 ? element.ActualHeight() : 32.0) / 2.0);
+    element.CenterPoint({0.0f, centerY, 0.0f});
+    const float currentZ = element.Translation().z;
+
+    const auto scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+    scaleAnim.Target(L"Scale");
+    scaleAnim.InsertKeyFrame(0.0f, {1.18f, 1.0f, 1.0f});
+    scaleAnim.InsertKeyFrame(1.0f, {1.0f, 1.0f, 1.0f}, easing);
+    scaleAnim.Duration(duration);
+    element.StartAnimation(scaleAnim);
+    element.Resources().Insert(winrt::box_value(SearchMotionScaleResource), scaleAnim);
+
+    const auto slideAnim = compositor.CreateVector3KeyFrameAnimation();
+    slideAnim.Target(L"Translation");
+    slideAnim.InsertKeyFrame(0.0f, {8.0f, 0.0f, currentZ});
+    slideAnim.InsertKeyFrame(1.0f, {0.0f, 0.0f, currentZ}, easing);
+    slideAnim.Duration(duration);
+    element.StartAnimation(slideAnim);
+    element.Resources().Insert(winrt::box_value(SearchMotionSlideResource), slideAnim);
+
+    const auto opacityAnim = compositor.CreateScalarKeyFrameAnimation();
+    opacityAnim.Target(L"Opacity");
+    opacityAnim.InsertKeyFrame(0.0f, 0.0f);
+    opacityAnim.InsertKeyFrame(1.0f, 1.0f, easing);
+    opacityAnim.Duration(duration);
+    element.StartAnimation(opacityAnim);
+    element.Resources().Insert(winrt::box_value(FeedbackAnimationResource), opacityAnim);
+    return true;
+}
+
+// 弹性微弹缩放（1.0 -> peakScale -> 1.0），用于收藏星标点亮（1.22x / 180ms）与托盘状态切换微弹。
+inline bool AnimatePulseScale(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                              float peakScale = 1.22f,
+                              double durationSeconds = 0.18,
+                              wchar_t const *resourceKey = FavoriteBounceResource,
+                              bool enabled = NativeAnimationsEnabled()) {
+    if (!element) return false;
+    StopResourceAnimation(element, resourceKey);
+    element.Scale({1.0f, 1.0f, 1.0f});
+    if (!enabled || !element.IsLoaded()) return false;
+    const float cx = static_cast<float>((element.ActualWidth() > 0 ? element.ActualWidth() : element.Width()) / 2.0);
+    const float cy = static_cast<float>((element.ActualHeight() > 0 ? element.ActualHeight() : element.Height()) / 2.0);
+    if (std::isfinite(cx) && std::isfinite(cy) && cx > 0.0f && cy > 0.0f) {
+        element.CenterPoint({cx, cy, 0.0f});
+    }
+    const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
+    const auto &curve = CachedMotionTiming().easingEnter;
+    const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+    const auto animation = compositor.CreateVector3KeyFrameAnimation();
+    animation.Target(L"Scale");
+    animation.InsertKeyFrame(0.0f, {1.0f, 1.0f, 1.0f});
+    animation.InsertKeyFrame(0.45f, {peakScale, peakScale, 1.0f}, easing);
+    animation.InsertKeyFrame(1.0f, {1.0f, 1.0f, 1.0f}, easing);
+    animation.Duration(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+        std::chrono::duration<double>{durationSeconds}));
+    element.StartAnimation(animation);
+    element.Resources().Insert(winrt::box_value(resourceKey), animation);
+    return true;
+}
+
+// 平滑不透明度过渡（用于卡片 1px 悬停高亮框，仅作用于不挂 ThemeShadow 的覆盖边框）。
+inline void AnimateOpacityTo(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                             float targetOpacity,
+                             double durationSeconds = 0.14,
+                             wchar_t const *resourceKey = HoverBorderOpacityResource,
+                             bool enabled = NativeAnimationsEnabled()) {
+    if (!element) return;
+    StopResourceAnimation(element, resourceKey);
+    if (!enabled || !element.IsLoaded()) {
+        element.Opacity(targetOpacity);
+        return;
+    }
+    const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
+    const auto &curve = CachedMotionTiming().easingStandard;
+    const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+    const auto animation = compositor.CreateScalarKeyFrameAnimation();
+    animation.Target(L"Opacity");
+    animation.InsertExpressionKeyFrame(0.0f, L"this.StartingValue");
+    animation.InsertKeyFrame(1.0f, targetOpacity, easing);
+    animation.Duration(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+        std::chrono::duration<double>{durationSeconds}));
+    element.StartAnimation(animation);
+    element.Resources().Insert(winrt::box_value(resourceKey), animation);
+}
+
+// 水平位移过渡（仅通过 XAML Facade Translation 驱动，零 GetElementVisual 调用），用于托盘状态开关圆球左右平滑滑动。
+inline bool AnimateTranslationX(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
+                                float fromX,
+                                float toX,
+                                double durationSeconds = 0.16,
+                                wchar_t const *resourceKey = TraySwitchSlideResource,
+                                bool enabled = NativeAnimationsEnabled()) {
+    if (!element) return false;
+    StopResourceAnimation(element, resourceKey);
+    const auto current = element.Translation();
+    element.Translation({toX, current.y, current.z});
+    if (!enabled || !element.IsLoaded() || std::abs(fromX - toX) < 0.01f) return false;
+    const auto compositor = winrt::Microsoft::UI::Xaml::Media::CompositionTarget::GetCompositorForCurrentThread();
+    const auto &curve = CachedMotionTiming().easingStandard;
+    const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+    const auto animation = compositor.CreateVector3KeyFrameAnimation();
+    animation.Target(L"Translation");
+    animation.InsertKeyFrame(0.0f, {fromX, current.y, current.z});
+    animation.InsertKeyFrame(1.0f, {toX, current.y, current.z}, easing);
+    animation.Duration(std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+        std::chrono::duration<double>{durationSeconds}));
+    element.StartAnimation(animation);
+    element.Resources().Insert(winrt::box_value(resourceKey), animation);
     return true;
 }
 }

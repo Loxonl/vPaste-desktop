@@ -1,5 +1,80 @@
 import AppKit
 
+@MainActor
+private final class PasteQueueBadge: NSView {
+  let label = NSTextField(labelWithString: "")
+  var reducedTransparency = false {
+    didSet {
+      guard oldValue != reducedTransparency else { return }
+      updateColor()
+      needsDisplay = true
+    }
+  }
+  private let followsSystemTransparency: Bool
+  private let workspaceCenter = NSWorkspace.shared.notificationCenter
+  private var displayObserver: NSObjectProtocol?
+
+  init(followsSystemTransparency: Bool = false) {
+    self.followsSystemTransparency = followsSystemTransparency
+    super.init(frame: .zero)
+    label.alignment = .center
+    label.font = .systemFont(ofSize: 10, weight: .semibold)
+    addSubview(label)
+    if followsSystemTransparency {
+      reducedTransparency = PanelDisplayOptions.system.reducedTransparency
+      displayObserver = workspaceCenter.addObserver(
+        forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+        object: NSWorkspace.shared, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.reducedTransparency = PanelDisplayOptions.system.reducedTransparency
+        }
+      }
+    }
+  }
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  deinit {
+    if let displayObserver { workspaceCenter.removeObserver(displayObserver) }
+  }
+
+  override var intrinsicContentSize: NSSize {
+    let size = label.fittingSize
+    return NSSize(width: ceil(size.width) + 12, height: ceil(size.height) + 4)
+  }
+
+  override func layout() {
+    super.layout()
+    let height = label.fittingSize.height
+    label.frame = NSRect(x: 0, y: bounds.midY - height / 2, width: bounds.width, height: height)
+  }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    updateColor()
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let accent = PanelStyle.accent(self)
+    let inset: CGFloat = reducedTransparency ? 0.5 : 0
+    let radius = bounds.height / 2 - inset
+    let capsule = NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset),
+      xRadius: radius, yRadius: radius)
+    (reducedTransparency ? NSColor.windowBackgroundColor : accent.withAlphaComponent(0.16)).setFill()
+    capsule.fill()
+    if reducedTransparency {
+      PanelStyle.secondary(self).setStroke()
+      capsule.lineWidth = 1
+      capsule.stroke()
+    }
+  }
+
+  func updateColor() {
+    // 「下一项」标签在降低透明度时用原生实底及文字色，提升浅色外观下的对比度。
+    label.textColor = followsSystemTransparency && reducedTransparency ? .labelColor : PanelStyle.accent(self)
+  }
+}
+
 // A floating action row using Liquid Glass where available. It does not
 // resize the list or keep any history/card objects alive.
 @MainActor
@@ -7,25 +82,34 @@ final class PanelPasteQueueBar: NSView {
   override var isFlipped: Bool { true }
   var onAdd: (() -> Void)?
   private let content = NSView()
-  private let row = NSStackView()
-  private var glass: NSView!
+  private var backdrop: NSView!
   private let prompt = NSTextField(labelWithString: "")
-  private let countLabel = NSTextField(labelWithString: "0")
+  private let countBadge = PasteQueueBadge()
+  var reducedTransparency: Bool {
+    get { countBadge.reducedTransparency }
+    set {
+      guard reducedTransparency != newValue else { return }
+      countBadge.reducedTransparency = newValue
+      replaceBackdrop()
+    }
+  }
   private let add = PanelPointerButton()
   private let scale: CGFloat
   private let chinese: Bool
-  init(scale: CGFloat, chinese: Bool) {
+  private let liquidGlass: Bool
+  init(scale: CGFloat, chinese: Bool, liquidGlass: Bool = PanelToolbarMaterial.liquidGlass) {
     self.scale = scale
     self.chinese = chinese
+    self.liquidGlass = liquidGlass
     super.init(frame: .zero)
     wantsLayer = true
     content.autoresizingMask = [.width, .height]
-    glass = makeGlass()
-    addSubview(glass)
+    countBadge.reducedTransparency = PanelDisplayOptions.system.reducedTransparency
+    replaceBackdrop()
     prompt.stringValue = chinese ? "选择要加入队列的项目" : "Select items to add to the queue"
     prompt.font = .systemFont(ofSize: 12 * scale, weight: .semibold)
-    countLabel.font = .systemFont(ofSize: 11 * scale)
-    countLabel.alignment = .center
+    prompt.lineBreakMode = .byTruncatingTail
+    countBadge.label.font = .systemFont(ofSize: 11 * scale, weight: .semibold)
     add.font = .systemFont(ofSize: 11.5 * scale, weight: .semibold)
     add.isBordered = true
     add.bezelStyle = .rounded
@@ -33,31 +117,29 @@ final class PanelPasteQueueBar: NSView {
     add.focusRingType = .none
     add.target = self
     add.action = #selector(submit)
-    row.orientation = .horizontal
-    row.distribution = .fill
-    row.alignment = .centerY
-    row.spacing = 9 * scale
-    row.translatesAutoresizingMaskIntoConstraints = false
-    for view in [prompt, countLabel, add] {
-      view.setContentCompressionResistancePriority(.required, for: .horizontal)
-      view.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-      row.addArrangedSubview(view)
-    }
-    content.addSubview(row)
-    NSLayoutConstraint.activate([
-      row.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20 * scale),
-      row.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20 * scale),
-      row.topAnchor.constraint(equalTo: content.topAnchor, constant: 6 * scale),
-      row.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -6 * scale),
-      countLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 24 * scale),
-      add.heightAnchor.constraint(greaterThanOrEqualToConstant: 30 * scale),
-    ])
+    for view in [prompt, countBadge, add] { content.addSubview(view) }
     update(count: 0, busy: false)
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-  private func makeGlass() -> NSView {
+  private func replaceBackdrop() {
+    content.removeFromSuperview()
+    backdrop?.removeFromSuperview()
+    backdrop = makeBackdrop()
+    addSubview(backdrop)
+    needsLayout = true
+  }
+  private func makeBackdrop() -> NSView {
+    if reducedTransparency {
+      let solid = NSView()
+      solid.wantsLayer = true
+      solid.layer?.cornerRadius = 12 * scale
+      // 实底与主面板同色时，用 1pt 描边区分两者。
+      solid.layer?.borderWidth = 1
+      solid.addSubview(content)
+      return solid
+    }
     #if VPASTE_LIQUID_GLASS_SDK
-      if #available(macOS 26.0, *) {
+      if liquidGlass, #available(macOS 26.0, *) {
         let glass = NSGlassEffectView()
         glass.style = .regular
         glass.cornerRadius = 12 * scale
@@ -76,7 +158,7 @@ final class PanelPasteQueueBar: NSView {
     return glass
   }
   func update(count: Int, busy: Bool) {
-    countLabel.stringValue = String(count)
+    countBadge.label.stringValue = String(count)
     add.title = chinese ? "加入 \(count) 项" : "Add \(count) items"
     add.setAccessibilityLabel(add.title)
     add.isEnabled = count > 0 && !busy
@@ -87,32 +169,59 @@ final class PanelPasteQueueBar: NSView {
     invalidateIntrinsicContentSize()
     needsLayout = true
   }
+  private var countWidth: CGFloat { max(24 * scale, countBadge.intrinsicContentSize.width) }
+  private var buttonSize: NSSize {
+    let size = add.fittingSize
+    return NSSize(width: ceil(size.width), height: max(30 * scale, ceil(size.height)))
+  }
   override var intrinsicContentSize: NSSize {
-    let size = row.fittingSize
-    return NSSize(width: ceil(size.width) + 40 * scale,
-      height: max(42 * scale, ceil(size.height) + 12 * scale))
+    NSSize(width: ceil(prompt.fittingSize.width + countWidth + buttonSize.width + 58 * scale),
+      height: ceil(buttonSize.height + 12 * scale))
   }
   override func layout() {
     super.layout()
-    glass.frame = bounds
+    backdrop.frame = bounds
     content.frame = bounds
-    #if VPASTE_LIQUID_GLASS_SDK
-      if #available(macOS 26.0, *), let glass = glass as? NSGlassEffectView {
-        glass.tintColor = PanelStyle.dark(self) ? nil : NSColor.white.withAlphaComponent(0.18)
-      }
-    #endif
+    // AppKit stack alignment rects can leave a text field narrower than its fitting frame.
+    let padding = 20 * scale
+    let spacing = 9 * scale
+    let button = buttonSize
+    let countHeight = countBadge.intrinsicContentSize.height
+    add.frame = NSRect(x: bounds.width - padding - button.width,
+      y: bounds.midY - button.height / 2, width: button.width, height: button.height)
+    countBadge.frame = NSRect(x: add.frame.minX - spacing - countWidth,
+      y: bounds.midY - countHeight / 2, width: countWidth, height: countHeight)
+    let promptHeight = prompt.fittingSize.height
+    prompt.frame = NSRect(x: padding, y: bounds.midY - promptHeight / 2,
+      width: max(0, countBadge.frame.minX - spacing - padding), height: promptHeight)
+    updateBackdropAppearance()
     layer?.cornerRadius = 12 * scale
     layer?.shadowColor = NSColor.black.cgColor
     layer?.shadowOpacity = PanelStyle.dark(self) ? 0.28 : 0.12
     layer?.shadowRadius = 10 * scale
     layer?.shadowOffset = NSSize(width: 0, height: -3 * scale)
     prompt.textColor = PanelStyle.text(self)
-    countLabel.textColor = PanelStyle.secondary(self)
+    countBadge.updateColor()
     add.bezelColor = PanelStyle.accent(self)
     add.contentTintColor = .white
   }
+  private func updateBackdropAppearance() {
+    guard let backdrop else { return }
+    #if VPASTE_LIQUID_GLASS_SDK
+      if #available(macOS 26.0, *), let glass = backdrop as? NSGlassEffectView {
+        glass.tintColor = PanelStyle.dark(self) ? nil : NSColor.white.withAlphaComponent(0.18)
+      }
+    #endif
+    if reducedTransparency {
+      effectiveAppearance.performAsCurrentDrawingAppearance {
+        backdrop.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        backdrop.layer?.borderColor = NSColor.separatorColor.cgColor
+      }
+    }
+  }
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
+    updateBackdropAppearance()
     needsLayout = true
   }
   @objc private func submit() { onAdd?() }
@@ -144,6 +253,7 @@ struct NativePasteQueueSnapshot: Decodable {
   let error: Failure?
   let undoExpiresAt: Double?
   var removalUndo: UInt64? = nil
+  var developerCompatibilityMaterial: Bool? = nil
 }
 
 @MainActor
@@ -170,7 +280,6 @@ private enum PasteQueueStyle {
   static let text = adaptive(0x1f242b, 0xf2f3f5)
   static let muted = adaptive(0x7f7f7f, 0xa9adb3)
   static let disabled = adaptive(0x000000, 0xffffff, lightAlpha: 0.078, darkAlpha: 0.09)
-  static let accent = adaptive(0x1e92ee, 0x4aa8ff)
   static let rowHover = adaptive(0x1f2a36, 0x000000, lightAlpha: 0.075, darkAlpha: 0.24)
   static let buttonHover = adaptive(0x1f2a36, 0xffffff, lightAlpha: 0.075, darkAlpha: 0.10)
 
@@ -194,12 +303,34 @@ private enum PasteQueueStyle {
 @MainActor
 private final class PasteQueueSurface: NSView {
   let content = NSView()
-  let material: NSView
+  private(set) var material: NSView!
+  private var liquidGlass: Bool
   private let windowMask = CALayer()
 
-  override init(frame: NSRect) {
+  init(frame: NSRect = .zero, liquidGlass: Bool = PanelToolbarMaterial.liquidGlass) {
+    self.liquidGlass = liquidGlass
+    super.init(frame: frame)
+    windowMask.backgroundColor = NSColor.black.cgColor
+    wantsLayer = true
+    layer?.cornerRadius = 14
+    layer?.borderWidth = 1
+    layer?.masksToBounds = true
+    content.autoresizingMask = [.width, .height]
+    replaceMaterial()
+  }
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  func setLiquidGlass(_ next: Bool) {
+    guard liquidGlass != next else { return }
+    liquidGlass = next
+    replaceMaterial()
+  }
+
+  private func replaceMaterial() {
+    content.removeFromSuperview()
+    material?.removeFromSuperview()
     #if VPASTE_LIQUID_GLASS_SDK
-      if #available(macOS 26.0, *) {
+      if liquidGlass, #available(macOS 26.0, *) {
         let glass = NSGlassEffectView()
         glass.style = .regular
         glass.cornerRadius = 14
@@ -211,18 +342,13 @@ private final class PasteQueueSurface: NSView {
     #else
       material = Self.frosted(content)
     #endif
-    super.init(frame: frame)
-    windowMask.backgroundColor = NSColor.black.cgColor
-    wantsLayer = true
-    layer?.cornerRadius = 14
-    layer?.borderWidth = 1
-    layer?.masksToBounds = true
+    material.frame = bounds
     material.autoresizingMask = [.width, .height]
-    content.autoresizingMask = [.width, .height]
+    content.frame = material.bounds
     addSubview(material)
     updateMaterial()
+    needsLayout = true
   }
-  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
   override func layout() {
     super.layout()
@@ -270,65 +396,19 @@ private final class PasteQueueSurface: NSView {
   }
 }
 
-private enum PasteQueueGlyph {
-  case close, reverse, more, grip, remove, undo
+enum PasteQueueGlyph: String, CaseIterable {
+  case close = "xmark"
+  case reverse = "arrow.up.arrow.down"
+  case more = "ellipsis"
+  case grip = "line.3.horizontal"
+  case remove = "trash"
+  case undo = "arrow.uturn.backward"
 
-  func draw(in bounds: NSRect, flipped: Bool, color: NSColor) {
-    guard let context = NSGraphicsContext.current?.cgContext else { return }
-    context.saveGState()
-    defer { context.restoreGState() }
-    context.translateBy(x: bounds.midX - 10, y: bounds.midY + (flipped ? -11 : 11))
-    context.scaleBy(x: 20 / 24, y: flipped ? 20 / 24 : -20 / 24)
-    context.setFillColor(color.cgColor)
-    context.setStrokeColor(color.cgColor)
-    context.setLineWidth(2)
-    context.setLineCap(.round)
-    context.setLineJoin(.round)
-    switch self {
-    case .close:
-      context.move(to: CGPoint(x: 6.4, y: 6.4)); context.addLine(to: CGPoint(x: 17.6, y: 17.6))
-      context.move(to: CGPoint(x: 6.4, y: 17.6)); context.addLine(to: CGPoint(x: 17.6, y: 6.4))
-      context.strokePath()
-    case .reverse:
-      for direction in [1.0, -1.0] {
-        context.saveGState()
-        if direction < 0 {
-          context.translateBy(x: 24, y: 24)
-          context.scaleBy(x: -1, y: -1)
-        }
-        let arrow = CGMutablePath()
-        arrow.move(to: CGPoint(x: 16, y: 17))
-        arrow.addLine(to: CGPoint(x: 16, y: 11))
-        arrow.addQuadCurve(to: CGPoint(x: 14, y: 11), control: CGPoint(x: 15, y: 9))
-        for point in [CGPoint(x: 14, y: 17), CGPoint(x: 12.2, y: 17), CGPoint(x: 15, y: 20.2),
-          CGPoint(x: 17.8, y: 17)] { arrow.addLine(to: point) }
-        arrow.closeSubpath()
-        context.addPath(arrow)
-        context.setLineWidth(0.6)
-        context.drawPath(using: .fillStroke)
-        context.restoreGState()
-      }
-    case .more:
-      for x in [4, 10, 16] { context.fillEllipse(in: CGRect(x: x, y: 10, width: 4, height: 4)) }
-    case .grip:
-      for x in [7, 13] {
-        for y in [4, 10, 16] { context.fillEllipse(in: CGRect(x: x, y: y, width: 4, height: 4)) }
-      }
-    case .undo:
-      context.move(to: CGPoint(x: 8, y: 4)); context.addLine(to: CGPoint(x: 4, y: 9))
-      context.addLine(to: CGPoint(x: 8, y: 14))
-      context.move(to: CGPoint(x: 4, y: 9)); context.addLine(to: CGPoint(x: 14, y: 9))
-      context.addQuadCurve(to: CGPoint(x: 14, y: 19), control: CGPoint(x: 25, y: 14))
-      context.addLine(to: CGPoint(x: 10, y: 19))
-      context.strokePath()
-    case .remove:
-      context.addPath(CGPath(roundedRect: CGRect(x: 7, y: 8, width: 10, height: 12),
-        cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
-      context.move(to: CGPoint(x: 6, y: 5)); context.addLine(to: CGPoint(x: 18, y: 5))
-      context.move(to: CGPoint(x: 10, y: 4)); context.addLine(to: CGPoint(x: 14, y: 4))
-      context.strokePath()
-    }
-  }
+  private static let images: [Self: NSImage] = Dictionary(uniqueKeysWithValues: allCases.compactMap { glyph in
+    PanelSymbol.image(glyph.rawValue, fallback: glyph == .grip ? "line.horizontal.3" : nil,
+      pointSize: 13.5, weight: .medium).map { (glyph, $0) }
+  })
+  var image: NSImage? { Self.images[self] }
 }
 
 @MainActor
@@ -413,11 +493,19 @@ private class PasteQueueButton: PanelPointerButton {
     let focused = window?.isKeyWindow == true && window?.firstResponder === self
     guard glyphVisible || focused else { return }
     var color = glyph == .grip ? PasteQueueStyle.muted : PasteQueueStyle.text
-    if active, glyph == .close { color = PasteQueueStyle.accent }
+    if active, glyph == .close { color = PanelStyle.accent(self) }
     if active, glyph == .close, isHighlighted { color = PasteQueueStyle.muted }
-    glyph.draw(in: bounds, flipped: isFlipped, color: isEnabled ? color : PasteQueueStyle.disabled)
+    if let image = glyph.image, let context = NSGraphicsContext.current?.cgContext {
+      let rect = NSRect(x: bounds.midX - image.size.width / 2, y: bounds.midY - image.size.height / 2,
+        width: image.size.width, height: image.size.height)
+      context.beginTransparencyLayer(auxiliaryInfo: nil)
+      image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+      (isEnabled ? color : PasteQueueStyle.disabled).setFill()
+      rect.fill(using: .sourceIn)
+      context.endTransparencyLayer()
+    }
     if focused {
-      PasteQueueStyle.accent.setStroke()
+      PanelStyle.accent(self).setStroke()
       shape.lineWidth = 2
       shape.stroke()
     }
@@ -550,6 +638,13 @@ private final class PasteQueueRoot: NSView {
 @MainActor
 private final class PasteQueueDragPreview: NSImageView {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func draw(_ dirtyRect: NSRect) {
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).addClip()
+    super.draw(dirtyRect)
+    NSGraphicsContext.restoreGraphicsState()
+  }
 }
 
 @MainActor
@@ -597,7 +692,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     panel.hidesOnDeactivate = false
     panel.isOpaque = false
     panel.backgroundColor = .clear
-    panel.hasShadow = false
+    panel.hasShadow = true
     panel.animationBehavior = .none
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
@@ -758,6 +853,12 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     let rebuild = newSession || state?.busy != next.busy || state?.language != next.language
     let focusForUndo = next.removalUndo != nil && next.removalUndo != state?.removalUndo
     state = next
+    #if VPASTE_NATIVE_DEBUG
+      let compatibilityMaterial = next.developerCompatibilityMaterial == true
+    #else
+      let compatibilityMaterial = false
+    #endif
+    surface.setLiquidGlass(PanelToolbarMaterial.liquidGlass && !compatibilityMaterial)
     panel.appearance = next.theme == "dark" ? NSAppearance(named: .darkAqua)
       : next.theme == "light" ? NSAppearance(named: .aqua) : nil
     panel.title = local("Paste Queue", "粘贴队列")
@@ -1024,7 +1125,10 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     let type = NSTextField(labelWithString: "")
     type.font = .systemFont(ofSize: 10.5)
     type.textColor = PasteQueueStyle.muted
-    let labels = stack([title, type])
+    let next = PasteQueueBadge(followsSystemTransparency: true)
+    next.label.stringValue = local("Next", "下一项")
+    next.updateColor()
+    let labels = stack([title, type, next])
     labels.spacing = 3
     let preview = PasteQueueThumbnail()
     preview.widthAnchor.constraint(equalToConstant: 38).isActive = true
@@ -1045,10 +1149,11 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     rowContent.spacing = 10
     paste.addSubview(rowContent)
     pin(rowContent, to: paste, inset: 4)
-    let next = local("Next", "下一项")
+    type.stringValue = item.kind
     cell.updatePosition = { isFirst in
-      type.stringValue = isFirst ? next : item.kind
-      paste.setAccessibilityLabel("\(title.stringValue), \(type.stringValue)")
+      type.isHidden = isFirst
+      next.isHidden = !isFirst
+      paste.setAccessibilityLabel("\(title.stringValue), \(isFirst ? next.label.stringValue : item.kind)")
     }
     cell.updatePosition?(row == 0)
     let remove = PasteQueueButton()
@@ -1148,8 +1253,16 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     panel.effectiveAppearance.performAsCurrentDrawingAppearance {
       view.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
     }
+    let shadow = NSShadow()
+    shadow.shadowColor = NSColor.black.withAlphaComponent(PanelStyle.dark(row) ? 0.36 : 0.22)
+    shadow.shadowBlurRadius = 7
+    shadow.shadowOffset = NSSize(width: 0, height: -2)
+    view.shadow = shadow
     view.alphaValue = 0.75
     root.addSubview(view, positioned: .above, relativeTo: nil)
+    view.layer?.masksToBounds = false
+    view.layer?.cornerRadius = 8
+    view.layer?.shadowPath = CGPath(roundedRect: view.bounds, cornerWidth: 8, cornerHeight: 8, transform: nil)
     let pointer = root.convert(origin, from: nil)
     dragPreview = (view, NSPoint(x: pointer.x - frame.minX, y: pointer.y - frame.minY))
     row.alphaValue = 0

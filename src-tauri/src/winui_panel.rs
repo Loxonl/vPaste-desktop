@@ -101,6 +101,7 @@ struct NativeLibraries {
 static NATIVE_LIBRARIES: OnceLock<Result<NativeLibraries, String>> = OnceLock::new();
 static NATIVE_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 static APP: OnceLock<AppHandle> = OnceLock::new();
+const WINUI_HISTORY_REMOVAL: &str = "winui-history-removal";
 static ACTION_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -482,11 +483,15 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         return Err(error);
     }
     let _ = APP.set(app.clone());
-    for event in ["listen_new_clipboard", "clipboard-resources-updated"] {
-        // Resource notifications may explicitly target the clipboard WebView,
-        // which does not exist in this backend.
-        app.listen_any(event, move |_| refresh());
-    }
+    app.listen_any("listen_new_clipboard", |event| {
+        // The native panel reconciles its own removals after draining the FIFO.
+        if serde_json::from_str::<&str>(event.payload()).ok() != Some(WINUI_HISTORY_REMOVAL) {
+            refresh();
+        }
+    });
+    // Resource notifications may explicitly target the clipboard WebView,
+    // which does not exist in this backend.
+    app.listen_any("clipboard-resources-updated", |_| refresh());
     app.listen_any("clipboard-item-edited", move |event| {
         if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload()) {
             send_response(0, "clipboardItemEdited", Ok(payload));
@@ -537,6 +542,10 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         send_response(0, "captureRejected", Ok(json!({})));
     });
     app.listen_any("clipboard-behavior-config-changed", move |_| {
+        if let Some(app) = APP.get() {
+            app.state::<crate::background_resources::BackgroundResources>()
+                .update_link_preview_preference(crate::config::get().link_auto_preview);
+        }
         app_actions::reset_preview();
         if let Err(error) = apply_behavior() {
             log::error!("Failed to update WinUI input preferences: {error}");
@@ -828,6 +837,11 @@ static PENDING_CAPTURE_SYNC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static LATEST_QUERY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// The callback is on the WinUI thread; cache the resolved query so card
+// requests do not read custom-filter storage or resend large search strings.
+static NATIVE_LINK_QUERY: std::sync::Mutex<Option<(u64, crate::history_views::HistoryQuery)>> =
+    std::sync::Mutex::new(None);
+
 fn next_query_generation() -> u64 {
     LATEST_QUERY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
@@ -840,7 +854,19 @@ fn is_query_generation_current(generation: u64) -> bool {
     LATEST_QUERY_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
 }
 
+/// 历史卡片拖出主面板自动隐藏期间（拖拽仍活跃且主面板已隐藏），
+/// 吞掉全局 show/toggle 呼出命令，避免覆盖前景应用快照、重排布局或打断拖拽会话。
+fn should_ignore_visibility_command_during_hidden_drag(dragging: bool, visible: bool) -> bool {
+    dragging && !visible
+}
+
 fn show_on_ui_thread() -> Result<(), String> {
+    if should_ignore_visibility_command_during_hidden_drag(
+        dragging(),
+        crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst),
+    ) {
+        return Ok(());
+    }
     let panel = api()?;
     if let Some(app) = APP.get() {
         layout::before_show(app)?;
@@ -866,6 +892,12 @@ pub(crate) fn current_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
 }
 
 fn toggle_on_ui_thread() -> Result<(), String> {
+    if should_ignore_visibility_command_during_hidden_drag(
+        dragging(),
+        crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst),
+    ) {
+        return Ok(());
+    }
     let panel = api()?;
     apply_behavior()?;
     apply_theme()?;
@@ -957,13 +989,23 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         return;
     }
     // SAFETY: the C++ caller keeps the JSON buffer alive for this callback.
-    let Ok((request, payload)) =
+    let Ok((mut request, payload)) =
         bridge::request(unsafe { std::slice::from_raw_parts(input, length) })
     else {
         return;
     };
     let Some(app) = APP.get().cloned() else {
         return;
+    };
+    let replace_reader = if request.op == "nativeReaderImageText" {
+        let Some((generation, hash)) = reader::image_ocr_target(&request.argument) else {
+            return;
+        };
+        request.op = "imageText".into();
+        request.hash = hash;
+        Some(generation)
+    } else {
+        None
     };
     let id = request.id;
     let op = request.op.clone();
@@ -972,17 +1014,34 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         "queryMore" => current_query_generation(),
         _ => 0,
     };
-    if op == "query" {
-        let resources = app.state::<crate::background_resources::BackgroundResources>();
-        sync_link_preview_view(
-            &resources,
-            resources.epoch(),
-            query_generation,
-            &request.query,
-            &request.filter,
-            &request.tag_name,
-        );
-    }
+    // Capture the native view before spawning work. Same-query refreshes keep
+    // the resource revision; a different query or reopen retires old lookups.
+    let (resource_epoch, link_scope) =
+        if matches!(op.as_str(), "query" | "card" | "syncLinkPreviews") {
+            let resources = app.state::<crate::background_resources::BackgroundResources>();
+            let epoch = resources.epoch();
+            let mut active = NATIVE_LINK_QUERY
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if op == "query" {
+                *active = sync_link_preview_view(
+                    &resources,
+                    epoch,
+                    query_generation,
+                    &request.query,
+                    &request.filter,
+                    &request.tag_name,
+                )
+                .map(|query| (id, query));
+            }
+            let scope = active
+                .as_ref()
+                .filter(|(view_id, _)| Some(*view_id) == request.link_view_id)
+                .and_then(|(_, query)| resources.history_link_scope(query.clone()));
+            (epoch, scope)
+        } else {
+            (0, None)
+        };
     if op == "panelBlur" {
         focus::lost(app);
         return;
@@ -1040,7 +1099,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         return;
     }
     let preview_request = if op == "imageText" {
-        Some(preview::reserve(request.id, crate::PreviewMode::Manual))
+        preview::reserve(request.id, crate::PreviewMode::Manual, replace_reader)
     } else if matches!(
         op.as_str(),
         "previewToggle" | "previewSelect" | "hoverPreview"
@@ -1057,10 +1116,13 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         ) {
             return;
         }
-        Some(preview::reserve(request.id, preview_mode))
+        preview::reserve(request.id, preview_mode, None)
     } else {
         None
     };
+    if replace_reader.is_some() && preview_request.is_none() {
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         let result = match request.op.as_str() {
             "nativeTrayAction" => tray::dispatch(app.clone(), &request.argument, &payload).await,
@@ -1167,12 +1229,13 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
             }
             "imageText" => ocr::open(app.clone(), request.hash, preview_request.unwrap()).await,
             "nativeOcrCopy" => ocr::copy(app.clone(), payload).await,
+            "nativeReaderCopy" => reader::copy_image(app.clone(), &request.argument).await,
             "openFolder" | "copyFolder" | "copyColor" | "clearTags" | "exportPrepare"
             | "exportImage" => {
                 actions::dispatch(app.clone(), op.clone(), request.hash, request.argument).await
             }
             "favorite" => update_favorite(app.clone(), request.hash, request.favorite).await,
-            "delete" => delete_history_item(request.hash).await,
+            "delete" => delete_history_item(request.hash, request.record_id).await,
             "undoDelete" => undo_history_removal(request.removal_undo).await,
             "edit" => editor::open(app.clone(), request.hash).await,
             "nativeEditorSave" => editor::save(app.clone(), payload).await,
@@ -1187,9 +1250,17 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                     request.hash,
                     request.argument == "refresh",
                     request.card_scale,
+                    resource_epoch,
+                    link_scope,
                 )
                 .await
             }
+            "syncLinkPreviews" => match link_scope {
+                Some(scope) => {
+                    sync_link_previews(app.clone(), request.hashes, request.card_scale, scope).await
+                }
+                None => Err("Link preview view expired".into()),
+            },
             "dragPrepare" => drag::prepare(request.hash).await,
             _ => Err("Unknown WinUI panel request".to_string()),
         };
@@ -1218,11 +1289,17 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
             .as_ref()
             .is_ok_and(|data| op == "delete" || (op == "undoDelete" && data["restored"] == true));
         if preview_request.is_none_or(preview::current) && query_current {
-            send_response(id, &op, result);
+            // 复用阅读器现有的复制回包出口，两种复制动作都通过请求 ID 认领结果。
+            let reply = if op == "nativeReaderCopy" {
+                "nativeOcrCopy"
+            } else {
+                &op
+            };
+            send_response(id, reply, result);
         }
         if history_changed {
             crate::paste_queue::emit_state(&app);
-            let _ = app.emit("listen_new_clipboard", ());
+            let _ = app.emit("listen_new_clipboard", WINUI_HISTORY_REMOVAL);
         }
     });
 }
@@ -1266,12 +1343,11 @@ fn sync_link_preview_view(
     query: &str,
     filter: &str,
     tag_name: &str,
-) {
-    if let Ok(history_query) =
-        resolve_history_query(query.to_string(), filter, tag_name.to_string())
-    {
-        resources.select_history_link_view(epoch, generation, history_query);
-    }
+) -> Option<crate::history_views::HistoryQuery> {
+    let history_query =
+        resolve_history_query(query.to_string(), filter, tag_name.to_string()).ok()?;
+    resources.select_history_link_view(epoch, generation, history_query.clone());
+    Some(history_query)
 }
 
 async fn query_history(
@@ -1475,10 +1551,16 @@ fn set_history_removal_state(payload: &mut serde_json::Value) {
     payload["removedHash"] = json!(pending.map(|entry| entry.1));
 }
 
-async fn delete_history_item(hash: String) -> Result<serde_json::Value, String> {
+async fn delete_history_item(
+    hash: String,
+    record_id: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let record_id = record_id
+        .filter(|&id| id > 0)
+        .ok_or("Invalid history record ID")?;
     tauri::async_runtime::spawn_blocking(move || {
         // The shared mutation holds storage and snapshot guards for its transaction.
-        let token = crate::clipboard::native_removal::remove(&hash)?;
+        let token = crate::clipboard::native_removal::remove(&hash, Some(record_id))?;
         Ok(json!({ "removalUndo": token, "removedHash": hash }))
     })
     .await
@@ -1546,25 +1628,135 @@ fn parse_link_card_fields(content: &str, link_auto_preview: bool) -> LinkCardFie
     }
 }
 
+fn apply_resolved_media_metadata(
+    card: &mut serde_json::Value,
+    resource: Result<(crate::media_resources::MediaResource, String), String>,
+    record_error: bool,
+) {
+    match resource {
+        Ok((media, path)) => {
+            card["assetPath"] = json!(media.asset_path);
+            if media.metadata.width > 0 && media.metadata.height > 0 {
+                card["dimensions"] = json!(format!(
+                    "{} × {}",
+                    media.metadata.width, media.metadata.height
+                ));
+            }
+            card["media"] = presentation::media_details(&media.metadata, &path);
+        }
+        Err(error) => {
+            if record_error {
+                card["mediaError"] = json!(error);
+            }
+        }
+    }
+}
+
+/// 查库提取待同步的链接历史记录（去重并限制批大小），仅包含真实存在且类型为 Link 的卡片。
+fn collect_sync_link_preview_records(hashes: &[String]) -> Vec<crate::clipboard::item::Item> {
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for hash in hashes {
+        if hash.is_empty() || !seen.insert(hash.clone()) {
+            continue;
+        }
+        if let Some(item) = crate::clipboard::try_get_by_hash(hash) {
+            if item.item_type == crate::clipboard::item::ItemType::Link {
+                items.push(item);
+                if items.len() >= 36 {
+                    break;
+                }
+            }
+        }
+    }
+    items
+}
+
+/// 在面板可见时补入队缺失预览的链接卡片，并将后台已落库的最新标题与缩略图无闪烁同步回 WinUI。
+async fn sync_link_previews(
+    app: AppHandle,
+    hashes: Vec<String>,
+    scale: f64,
+    scope: crate::background_resources::HistoryLinkScope,
+) -> Result<serde_json::Value, String> {
+    if hashes.is_empty() {
+        return Ok(json!({ "items": [] }));
+    }
+    let resources = app
+        .state::<crate::background_resources::BackgroundResources>()
+        .inner()
+        .clone();
+    let entries = tauri::async_runtime::spawn_blocking(move || {
+        let items = collect_sync_link_preview_records(&hashes);
+        let refs: Vec<_> = items.iter().collect();
+        if !resources.submit_scoped_link_refs(app, &refs, scope) {
+            return Err("Link preview view expired".to_string());
+        }
+        Ok(items
+            .into_iter()
+            .map(|item| (item.hash, parse_link_card_fields(&item.content, true)))
+            .collect::<Vec<_>>())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+
+    let width =
+        crate::media_resources::card_width_for_scale_factor(if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        });
+    let mut synced = Vec::with_capacity(entries.len());
+    for (hash, fields) in entries {
+        let mut entry = json!({
+            "hash": hash,
+            "displayText": fields.display_text,
+            "displayTitle": fields.display_title,
+            "displaySubtitle": fields.display_subtitle,
+            "imageKind": fields.image_kind,
+            "cardPixelWidth": width,
+            "assetPath": "",
+            "dimensions": "",
+        });
+        if let Some(path) = fields.media_path {
+            let resource = crate::media_resources::resolve_for_card_width(
+                path.clone(),
+                crate::media_resources::MediaIntent::Card,
+                false,
+                width,
+            )
+            .await
+            .map(|media| (media, path));
+            apply_resolved_media_metadata(&mut entry, resource, false);
+        }
+        synced.push(entry);
+    }
+    Ok(json!({ "items": synced }))
+}
+
 async fn query_card(
     app: AppHandle,
     hash: String,
     refresh: bool,
     scale: f64,
+    resource_epoch: u64,
+    link_scope: Option<crate::background_resources::HistoryLinkScope>,
 ) -> Result<serde_json::Value, String> {
     let resources = app
         .state::<crate::background_resources::BackgroundResources>()
         .inner()
         .clone();
-    let resource_epoch = resources.epoch();
     let summary_hash = hash.clone();
     let (mut card, media_path, original_image) = tauri::async_runtime::spawn_blocking(move || {
         let payload = crate::clipboard::history_card_payload(&summary_hash, false)?;
         let is_rich_text = presentation::is_rich_format(&payload);
         let item = payload.item;
-        // Match the shipping reader: schedule only requested/visible cards,
-        // reuse its link preference, cache, cancellation and visibility epoch.
-        resources.submit_refs(app, &[&item], resource_epoch, false);
+        let link_scheduled = if item.item_type == crate::clipboard::item::ItemType::Link {
+            link_scope.is_some_and(|scope| resources.submit_scoped_link_refs(app, &[&item], scope))
+        } else {
+            resources.submit_refs(app, &[&item], resource_epoch, false);
+            false
+        };
         let actions = actions::metadata(&item);
         let tags = item.tags.clone();
         let title_color = item.title_color.clone();
@@ -1654,6 +1846,7 @@ async fn query_card(
             json!({
                 "hash": summary_hash,
                 "itemType": item.item_type.to_string(),
+                "linkScheduled": link_scheduled,
                 "displayText": display_text,
                 "visualType": presentation::visual_type(&item.item_type.to_string(), &item.content),
                 "displayTitle": display_title,
@@ -1704,19 +1897,7 @@ async fn query_card(
             .await
             .map(|media| (media, path))
         };
-        match resource {
-            Ok((media, path)) => {
-                card["assetPath"] = json!(media.asset_path);
-                if media.metadata.width > 0 && media.metadata.height > 0 {
-                    card["dimensions"] = json!(format!(
-                        "{} × {}",
-                        media.metadata.width, media.metadata.height
-                    ));
-                }
-                card["media"] = presentation::media_details(&media.metadata, &path);
-            }
-            Err(error) => card["mediaError"] = json!(error),
-        }
+        apply_resolved_media_metadata(&mut card, resource, true);
     }
     Ok(card)
 }
@@ -2200,6 +2381,19 @@ mod tests {
         assert!(!super::should_reopen_panel_after_action_error("quickPaste"));
         assert!(!super::should_refresh_after_toggle(false));
         assert!(super::should_refresh_after_toggle(true));
+        // 拖拽且面板已因拖出自动隐藏时，忽略中途 show/toggle；其余状态均正常放行。
+        assert!(super::should_ignore_visibility_command_during_hidden_drag(
+            true, false
+        ));
+        assert!(!super::should_ignore_visibility_command_during_hidden_drag(
+            true, true
+        ));
+        assert!(!super::should_ignore_visibility_command_during_hidden_drag(
+            false, false
+        ));
+        assert!(!super::should_ignore_visibility_command_during_hidden_drag(
+            false, true
+        ));
         assert_eq!(
             super::winui_paste_permission_flow(false),
             super::WinUiPastePermissionFlow::FallbackCopyWithNotice
@@ -2408,7 +2602,7 @@ mod tests {
         let epoch = resources.epoch();
 
         // 首次查询链接视图并入队两条待抓取链接。
-        super::sync_link_preview_view(&resources, epoch, 1, "", "Link", "");
+        super::sync_link_preview_view(&resources, epoch, 1, "", "Link", "").unwrap();
         let make_link = |id: usize| crate::clipboard::item::Item {
             id,
             hash: format!("winui-link-{id}"),
@@ -2431,11 +2625,11 @@ mod tests {
 
         // 模拟首条链接预览完成触发 clipboard-resources-updated -> refresh() -> 同条件 query：
         // 队列中剩余的链接预览任务不得被清空。
-        super::sync_link_preview_view(&resources, epoch, 2, "", "Link", "");
+        super::sync_link_preview_view(&resources, epoch, 2, "", "Link", "").unwrap();
         assert_eq!(resources.test_pending_link_count(), 2);
 
         // 切换搜索词或筛选视图后，旧视图的待抓取链接队列应被立即清空。
-        super::sync_link_preview_view(&resources, epoch, 3, "rust", "Link", "");
+        super::sync_link_preview_view(&resources, epoch, 3, "rust", "Link", "").unwrap();
         assert_eq!(resources.test_pending_link_count(), 0);
     }
 
@@ -2496,5 +2690,95 @@ mod tests {
         let mailto = super::parse_link_card_fields("mailto:support@example.com", false);
         assert_eq!(mailto.display_title, "mailto:support@example.com");
         assert_eq!(mailto.display_subtitle, "mailto:support@example.com");
+    }
+
+    #[test]
+    fn winui_sync_link_view_keeps_pending_links_regardless_of_generation_order() {
+        let resources = crate::background_resources::BackgroundResources::default();
+        let make_link = |id: usize| crate::clipboard::item::Item {
+            id,
+            hash: format!("sync-link-{id}"),
+            content: format!("https://example.com/sync/{id}"),
+            item_type: crate::clipboard::item::ItemType::Link,
+            preview_content: String::new(),
+            text_content: String::new(),
+            rich_html: String::new(),
+            app_source: String::new(),
+            source_metadata: Default::default(),
+            app_icon_path: String::new(),
+            title_color: String::new(),
+            time: id as u64,
+            search_index: 1,
+            label: 0,
+            tags: Vec::new(),
+        };
+
+        // 隐藏态即便被调用 enqueue/同步，也不会放行进入后台抓取队列。
+        let hidden_epoch = resources.epoch();
+        super::sync_link_preview_view(&resources, hidden_epoch, 1, "", "", "").unwrap();
+        resources.test_enqueue_links(&[make_link(1)]);
+        assert_eq!(resources.test_pending_link_count(), 0);
+
+        // 面板显示后，即便 syncLinkPreviews（使用 current_query_generation=1）早于随后的同视图 query（next_query_generation=2）到达，
+        // 也绝不会让新入队的待抓链接被空刷清掉。
+        resources.set_visible(true);
+        let visible_epoch = resources.epoch();
+        super::sync_link_preview_view(&resources, visible_epoch, 1, "", "", "").unwrap();
+        resources.test_enqueue_links(&[make_link(1), make_link(2)]);
+        assert_eq!(resources.test_pending_link_count(), 2);
+
+        super::sync_link_preview_view(&resources, visible_epoch, 2, "", "", "").unwrap();
+        assert_eq!(
+            resources.test_pending_link_count(),
+            2,
+            "syncLinkPreviews 与随后的同视图 query 不得互相抵消清空队列"
+        );
+    }
+
+    #[test]
+    fn winui_collect_sync_link_preview_records_filters_dedups_and_bounds() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        let mut hashes = Vec::new();
+        for idx in 1..=40 {
+            let hash = format!("sync-db-link-{idx}");
+            crate::clipboard::db::db()
+                .execute(
+                    "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,title_color,icon) values(?1,?2,?3,?3,'Link',1,'','','')",
+                    rusqlite::params![hash, 1000 + idx, format!("https://example.com/{idx}")],
+                )
+                .unwrap();
+            hashes.push(hash);
+        }
+        crate::clipboard::db::db()
+            .execute(
+                "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,title_color,icon) values('sync-db-text',2000,'plain text','plain text','Text',1,'','','')",
+                [],
+            )
+            .unwrap();
+
+        let mut query_hashes = vec![
+            "sync-db-text".to_string(),
+            "missing-hash".to_string(),
+            hashes[0].clone(),
+        ];
+        query_hashes.extend(hashes.iter().cloned());
+        let collected = super::collect_sync_link_preview_records(&query_hashes);
+        assert_eq!(collected.len(), 36);
+        assert_eq!(collected[0].hash, hashes[0]);
+        assert!(collected
+            .iter()
+            .all(|item| item.item_type == crate::clipboard::item::ItemType::Link));
+
+        crate::search::engine::shutdown_runtime_for_tests();
+        crate::config::save(crate::config::Config::default());
     }
 }

@@ -42,6 +42,17 @@ test.describe("UI lab", () => {
         });
     });
 
+    test("opens changelog scenarios from the component inventory", async ({ page }) => {
+        await page.getByRole("button", { name: "English", exact: true }).click();
+        await page.getByRole("button", { name: "Changelog", exact: true }).click();
+        await expect(page).toHaveURL(/\/__ui-lab\?preview=changelog$/);
+        await expect(page.getByRole("heading", { name: "Changelog", exact: true })).toBeFocused();
+        await expect(page.getByRole("heading", { name: "Updated to v1.6.0" })).toBeVisible();
+        await page.getByRole("button", { name: "Offline fallback", exact: true }).click();
+        await expect(page.getByText("A summary for v1.6.0 is unavailable here.")).toBeVisible();
+        await expect(page.getByRole("link", { name: "Standalone preview" })).toHaveAttribute("href", /scenario=offline&lang=en/);
+    });
+
     test("switch geometry and select menu states stay aligned", async ({ page }) => {
         const switchRoot = page.locator(".MuiSwitch-root").first();
         const switchTrack = switchRoot.locator(".MuiSwitch-track");

@@ -8,6 +8,10 @@ describe("shared native name emoji catalog", () => {
         expect(picker).toContain('ItemWidth="28" ItemHeight="28"');
         expect(picker).toContain('FontSize="16"');
     });
+    it("leaves clearing a prefix to the name field in WinUI", () => {
+        const picker = readFileSync("src-tauri/native-demo/windows/winui/WinUiNameEmoji.cpp", "utf8");
+        expect(picker).not.toMatch(/L"No emoji"|L"无表情"|weakClear/);
+    });
     it("retains the shipping catalog and prefix semantics", () => {
         const catalog: string[] = JSON.parse(readFileSync("src/clipboard/name-prefix-emojis.json", "utf8"));
         expect(catalog).toEqual(NAME_PREFIX_EMOJIS);

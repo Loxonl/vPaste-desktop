@@ -2,12 +2,14 @@
 #undef GetCurrentTime
 #include "WinUiFilterEditor.h"
 #include "WinUiAppearance.h"
+#include "WinUiIconMotion.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiEditorKeys.h"
 #include "WinUiRichContent.h"
 
 #include <algorithm>
 #include <cwctype>
+#include <iterator>
 #include <set>
 #include <utility>
 #include <vector>
@@ -20,13 +22,21 @@
 #include <cstdio>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
+#include <winrt/Windows.Storage.h>
 winrt::Windows::Foundation::IAsyncAction NextNativeFrame();
+winrt::Windows::Foundation::IAsyncAction CaptureNativeView(winrt::Microsoft::UI::Xaml::FrameworkElement view,
+    winrt::Windows::Storage::StorageFolder folder, winrt::hstring name);
 #endif
 
 namespace vpaste::winui {
 using namespace winrt::Microsoft::UI::Xaml;
 using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Windows::Data::Json;
+
+#ifdef _DEBUG
+winrt::Windows::Foundation::IAsyncAction TestTagManagerRowPolish(FrameworkElement host, std::uint32_t &stage);
+winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement host, std::uint32_t &stage);
+#endif
 
 namespace {
 winrt::hstring String(const JsonObject &object, const wchar_t *key, const wchar_t *fallback = L"") {
@@ -54,6 +64,128 @@ std::wstring Lower(std::wstring value) {
     std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) { return std::towlower(c); });
     return value;
 }
+
+// 按需构建局部紧凑芯片样式（分段拼接规避 MSVC 单字面量上限，不缓存静态 WinRT 对象）。
+ResourceDictionary FilterTypeChipResources() {
+    std::wstring xaml = LR"(
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="FilterChipBg" Color="#B3FFFFFF"/>
+                    <SolidColorBrush x:Key="FilterChipBgOver" Color="#80F6F6F6"/>
+                    <SolidColorBrush x:Key="FilterChipBgPressed" Color="#4DF0F0F0"/>
+                    <SolidColorBrush x:Key="FilterChipBorder" Color="#14000000"/>
+                    <SolidColorBrush x:Key="FilterChipFg" Color="#E4000000"/>
+                    <SolidColorBrush x:Key="FilterChipFgOver" Color="#E4000000"/>
+                    <SolidColorBrush x:Key="FilterChipCheckedAccent" Color="{ThemeResource SystemAccentColorDark1}"/>
+                    <SolidColorBrush x:Key="FilterChipCheckedFg" Color="{ThemeResource SystemAccentColorDark2}"/>
+                    <x:Double x:Key="FilterChipCheckedFillOpacity">0.12</x:Double>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="FilterChipBg" Color="#10FFFFFF"/>
+                    <SolidColorBrush x:Key="FilterChipBgOver" Color="#18FFFFFF"/>
+                    <SolidColorBrush x:Key="FilterChipBgPressed" Color="#0AFFFFFF"/>
+                    <SolidColorBrush x:Key="FilterChipBorder" Color="#1CFFFFFF"/>
+                    <SolidColorBrush x:Key="FilterChipFg" Color="#FFFFFFFF"/>
+                    <SolidColorBrush x:Key="FilterChipFgOver" Color="#FFFFFFFF"/>
+                    <SolidColorBrush x:Key="FilterChipCheckedAccent" Color="{ThemeResource SystemAccentColorLight2}"/>
+                    <SolidColorBrush x:Key="FilterChipCheckedFg" Color="{ThemeResource SystemAccentColorLight3}"/>
+                    <x:Double x:Key="FilterChipCheckedFillOpacity">0.18</x:Double>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="FilterChipBg" Color="{ThemeResource SystemColorButtonFaceColor}"/>
+                    <SolidColorBrush x:Key="FilterChipBgOver" Color="{ThemeResource SystemColorHighlightColor}"/>
+                    <SolidColorBrush x:Key="FilterChipBgPressed" Color="{ThemeResource SystemColorHighlightColor}"/>
+                    <SolidColorBrush x:Key="FilterChipBorder" Color="{ThemeResource SystemColorButtonTextColor}"/>
+                    <SolidColorBrush x:Key="FilterChipFg" Color="{ThemeResource SystemColorButtonTextColor}"/>
+                    <SolidColorBrush x:Key="FilterChipFgOver" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="FilterChipCheckedAccent" Color="{ThemeResource SystemColorHighlightColor}"/>
+                    <SolidColorBrush x:Key="FilterChipCheckedFg" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <x:Double x:Key="FilterChipCheckedFillOpacity">1.0</x:Double>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>)";
+    xaml += LR"(
+            <Style x:Key="FilterTypeChipStyle" TargetType="RadioButton">
+                <Setter Property="MinWidth" Value="82"/>
+                <Setter Property="MinHeight" Value="32"/>
+                <Setter Property="Padding" Value="6,4"/>
+                <Setter Property="CornerRadius" Value="6"/>
+                <Setter Property="HorizontalAlignment" Value="Stretch"/>
+                <Setter Property="HorizontalContentAlignment" Value="Center"/>
+                <Setter Property="VerticalContentAlignment" Value="Center"/>
+                <Setter Property="UseSystemFocusVisuals" Value="True"/>
+                <Setter Property="Foreground" Value="{ThemeResource FilterChipFg}"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RadioButton">
+                            <Grid x:Name="ChipRoot" CornerRadius="{TemplateBinding CornerRadius}"
+                                  Background="{ThemeResource FilterChipBg}"
+                                  BorderBrush="{ThemeResource FilterChipBorder}"
+                                  BorderThickness="1"
+                                  Control.IsTemplateFocusTarget="True">
+                                <Border x:Name="SelectedFill" CornerRadius="{TemplateBinding CornerRadius}"
+                                        Background="{ThemeResource FilterChipCheckedAccent}"
+                                        Opacity="0" IsHitTestVisible="False"/>
+                                <ContentPresenter x:Name="ContentPresenter"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  Padding="{TemplateBinding Padding}"
+                                                  HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                  VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal"/>
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="ChipRoot.Background" Value="{ThemeResource FilterChipBgOver}"/>
+                                                <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource FilterChipFgOver}"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="ChipRoot.Background" Value="{ThemeResource FilterChipBgPressed}"/>
+                                                <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource FilterChipFgOver}"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="ChipRoot.Opacity" Value="0.45"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                    <VisualStateGroup x:Name="CheckStates">
+                                        <VisualState x:Name="Checked">
+                                            <VisualState.Setters>
+                                                <Setter Target="SelectedFill.Opacity" Value="{ThemeResource FilterChipCheckedFillOpacity}"/>
+                                                <Setter Target="ChipRoot.BorderBrush" Value="{ThemeResource FilterChipCheckedAccent}"/>
+                                                <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource FilterChipCheckedFg}"/>
+                                                <Setter Target="ContentPresenter.FontWeight" Value="SemiBold"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Unchecked"/>
+                                        <VisualState x:Name="Indeterminate"/>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>)";
+    return Markup::XamlReader::Load(winrt::hstring{xaml}).as<ResourceDictionary>();
+}
+
+struct TypeOption { const wchar_t *value; const wchar_t *emoji; const wchar_t *chinese; const wchar_t *english; };
+constexpr TypeOption TypeOptions[] = {
+    {L"", L"", L"不限", L"Any"},
+    {L"Text", L"📝", L"文本", L"Text"},
+    {L"Image", L"🖼️", L"图片", L"Image"},
+    {L"File", L"📁", L"文件", L"File"},
+    {L"Link", L"🔗", L"链接", L"Link"},
+    {L"Color", L"🎨", L"颜色", L"Color"},
+};
 // Kept in parity with appSource.ts and the shipping language packs by a unit test.
 struct AppSourceName { const wchar_t *source; const wchar_t *chinese; const wchar_t *english; };
 constexpr AppSourceName AppSourceNames[] = {
@@ -113,7 +245,8 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
     Grid root{nullptr};
     StackPanel form{nullptr}, sourceRows{nullptr}, actions{nullptr};
     TextBox name{nullptr}, amount{nullptr}, sourceSearch{nullptr};
-    ComboBox type{nullptr}, favorite{nullptr}, unit{nullptr};
+    RadioButtons type{nullptr};
+    ComboBox favorite{nullptr}, unit{nullptr};
     TextBlock title{nullptr}, nameLabel{nullptr}, sourceLabel{nullptr}, error{nullptr};
     Button emoji{nullptr}, save{nullptr}, cancel{nullptr}, close{nullptr};
     DropDownButton sourceButton{nullptr};
@@ -123,7 +256,6 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
     std::set<std::wstring> selectedSources;
     std::uint64_t pending = 0, sourcesRequest = 0;
     bool english = false, busy = false, active = false;
-    static constexpr const wchar_t *types[] = {L"", L"Text", L"Image", L"File", L"Link", L"Color"};
     static constexpr const wchar_t *units[] = {L"minute", L"hour", L"day", L"week", L"month"};
     Impl(Request r, Saved s) : request(std::move(r)), saved(std::move(s)) {}
 
@@ -141,7 +273,8 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
     void SetFormEnabled(bool value) {
         sourceButton.IsEnabled(value);
         for (const auto &input : {name, amount, sourceSearch}) input.IsEnabled(value);
-        for (const auto &choice : {type, favorite, unit}) choice.IsEnabled(value);
+        type.IsEnabled(value);
+        for (const auto &choice : {favorite, unit}) choice.IsEnabled(value);
         for (const auto &row : sourceRows.Children()) if (const auto control = row.try_as<Control>()) control.IsEnabled(value);
     }
     void SetBusy(bool value) {
@@ -168,6 +301,69 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         Automation::AutomationProperties::SetName(input, header);
         return input;
     }
+    void LocalizeTypeOptions() {
+        const auto header = Text(L"类型", L"Type");
+        type.Header(winrt::box_value(header));
+        Automation::AutomationProperties::SetName(type, header);
+        for (std::uint32_t index = 0; index < std::size(TypeOptions); ++index) {
+            const auto &option = TypeOptions[index];
+            const auto choice = type.Items().GetAt(index).as<RadioButton>();
+            const auto label = Text(option.chinese, option.english);
+            if (option.emoji[0] == L'\0') {
+                choice.Content().as<TextBlock>().Text(label);
+            } else {
+                choice.Content().as<StackPanel>().Children().GetAt(1).as<TextBlock>().Text(label);
+            }
+            Automation::AutomationProperties::SetName(choice, label);
+        }
+    }
+    void BuildTypeOptions(winrt::hstring const &selectedValue) {
+        type = RadioButtons{};
+        type.MaxColumns(3);
+        type.HorizontalAlignment(HorizontalAlignment::Stretch);
+        const auto chipResources = FilterTypeChipResources();
+        type.Resources().MergedDictionaries().Append(chipResources);
+        const auto chipStyle = chipResources.Lookup(winrt::box_value(L"FilterTypeChipStyle")).as<Style>();
+        Automation::AutomationProperties::SetAutomationId(type, L"filter-content-type");
+        int selected = 0;
+        for (std::uint32_t index = 0; index < std::size(TypeOptions); ++index) {
+            const auto &option = TypeOptions[index];
+            RadioButton choice;
+            choice.Style(chipStyle);
+            // 「不限」芯片保持清爽纯文字居中；其余 5 类内容使用彩色 Emoji 与文字水平居中排布。
+            if (option.emoji[0] == L'\0') {
+                TextBlock label;
+                label.FontSize(13);
+                label.HorizontalAlignment(HorizontalAlignment::Center);
+                label.VerticalAlignment(VerticalAlignment::Center);
+                label.TextTrimming(TextTrimming::CharacterEllipsis);
+                choice.Content(label);
+            } else {
+                StackPanel content;
+                content.Orientation(Orientation::Horizontal);
+                content.Spacing(5);
+                content.HorizontalAlignment(HorizontalAlignment::Center);
+                content.VerticalAlignment(VerticalAlignment::Center);
+                TextBlock emojiGlyph;
+                emojiGlyph.Text(option.emoji);
+                emojiGlyph.FontSize(14);
+                emojiGlyph.IsColorFontEnabled(true);
+                emojiGlyph.VerticalAlignment(VerticalAlignment::Center);
+                Automation::AutomationProperties::SetAccessibilityView(emojiGlyph, Automation::Peers::AccessibilityView::Raw);
+                content.Children().Append(emojiGlyph);
+                TextBlock label;
+                label.FontSize(13);
+                label.VerticalAlignment(VerticalAlignment::Center);
+                label.TextTrimming(TextTrimming::CharacterEllipsis);
+                content.Children().Append(label);
+                choice.Content(content);
+            }
+            type.Items().Append(choice);
+            if (selectedValue == option.value) selected = static_cast<int>(index);
+        }
+        LocalizeTypeOptions();
+        type.SelectedIndex(selected);
+    }
     winrt::hstring SourceName(std::wstring const &source) const {
         const auto first = source.find_first_not_of(L" \t\r\n\f\v\uFEFF");
         if (first == std::wstring::npos) return L"";
@@ -180,6 +376,8 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
     }
     Grid SourceIcon(std::wstring const &path) const {
         Grid icon; icon.Width(20); icon.Height(20);
+        icon.VerticalAlignment(VerticalAlignment::Center);
+        Automation::AutomationProperties::SetAccessibilityView(icon, Automation::Peers::AccessibilityView::Raw);
         auto fallback = Glyph(L"\uE7F4"); fallback.FontSize(16); icon.Children().Append(fallback);
         if (!path.empty()) {
             try {
@@ -198,16 +396,21 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             : selectedSources.size() == 1 ? SourceName(*selectedSources.begin())
             : english ? winrt::to_hstring(selectedSources.size()) + L" apps selected"
             : L"已选择 " + winrt::to_hstring(selectedSources.size()) + L" 个应用";
-        StackPanel content; content.Orientation(Orientation::Horizontal); content.Spacing(6);
-        std::size_t icons = 0;
+        Grid content; content.ColumnSpacing(6);
         for (auto const &selected : selectedSources) {
-            if (icons++ == 2) break;
+            if (content.ColumnDefinitions().Size() == 2) break;
             const auto app = std::find_if(apps.begin(), apps.end(), [&](auto const &option) { return option.source == selected; });
-            content.Children().Append(SourceIcon(app == apps.end() ? std::wstring{} : app->icon));
+            const auto icon = SourceIcon(app == apps.end() ? std::wstring{} : app->icon);
+            Grid::SetColumn(icon, content.ColumnDefinitions().Size());
+            ColumnDefinition column; column.Width(GridLength{1, GridUnitType::Auto});
+            content.ColumnDefinitions().Append(column); content.Children().Append(icon);
         }
         TextBlock label; label.Text(summary); label.FontSize(13); label.VerticalAlignment(VerticalAlignment::Center);
-        label.TextTrimming(TextTrimming::CharacterEllipsis); label.MaxWidth(260 - std::min<std::size_t>(2, selectedSources.size()) * 26);
+        label.TextTrimming(TextTrimming::CharacterEllipsis);
+        label.MaxLines(1);
         Automation::AutomationProperties::SetAutomationId(label, L"filter-source-summary");
+        Grid::SetColumn(label, content.ColumnDefinitions().Size());
+        content.ColumnDefinitions().Append(ColumnDefinition{});
         content.Children().Append(label); sourceButton.Content(content);
         Automation::AutomationProperties::SetName(sourceButton, sourceLabel.Text() + L": " + summary);
         ToolTipService::SetToolTip(sourceButton, winrt::box_value(summary));
@@ -241,15 +444,14 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             check.HorizontalContentAlignment(HorizontalAlignment::Stretch);
             check.IsChecked(selectedSources.count(app.source) > 0);
             Automation::AutomationProperties::SetName(check, displayName);
-            StackPanel content;
-            content.Orientation(Orientation::Horizontal);
-            content.Spacing(8);
+            Grid content; content.ColumnSpacing(8);
+            ColumnDefinition lead; lead.Width(GridLength{1, GridUnitType::Auto});
+            content.ColumnDefinitions().Append(lead); content.ColumnDefinitions().Append(ColumnDefinition{});
             content.Children().Append(SourceIcon(app.icon));
             auto label = Label(displayName);
             ApplyStyle(label, L"VPaste.Body"); label.FontSize(13);
-            label.MaxWidth(228);
-            label.TextWrapping(TextWrapping::NoWrap);
-            label.TextTrimming(TextTrimming::CharacterEllipsis);
+            label.VerticalAlignment(VerticalAlignment::Center);
+            Grid::SetColumn(label, 1);
             content.Children().Append(label);
             check.Content(content);
             ToolTipService::SetToolTip(check, winrt::box_value(app.source));
@@ -298,8 +500,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             for (const auto &label : labels) box.Items().Append(winrt::box_value(label));
             box.SelectedIndex(selected);
         };
-        replaceChoice(type, Text(L"类型", L"Type"),
-            {Text(L"不限", L"Any"), Text(L"文本", L"Text"), Text(L"图片", L"Image"), Text(L"文件", L"File"), Text(L"链接", L"Link"), Text(L"颜色", L"Color")});
+        LocalizeTypeOptions();
         replaceChoice(favorite, Text(L"收藏状态", L"Favorite State"),
             {Text(L"不限", L"Any"), Text(L"仅收藏", L"Favorites only"), Text(L"未收藏", L"Not favorite")});
         replaceChoice(unit, Text(L"单位", L"Unit"),
@@ -331,7 +532,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         auto next = JsonObject::Parse(draft.Stringify());
         next.Insert(L"name", JsonValue::CreateStringValue(name.Text()));
         auto filter = Object(next, L"filter");
-        filter.Insert(L"itemType", JsonValue::CreateStringValue(types[std::max(0, type.SelectedIndex())]));
+        filter.Insert(L"itemType", JsonValue::CreateStringValue(TypeOptions[std::max(0, type.SelectedIndex())].value));
         constexpr const wchar_t *favorites[] = {L"any", L"yes", L"no"};
         filter.Insert(L"favorite", JsonValue::CreateStringValue(favorites[std::max(0, favorite.SelectedIndex())]));
         filter.Insert(L"relativeAmount", JsonValue::CreateStringValue(amount.Text()));
@@ -356,16 +557,20 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         } else if (!String(filter, L"appSource").empty()) selectedSources.insert(std::wstring{String(filter, L"appSource")});
         for (const auto &source : selectedSources) apps.push_back({source, {}});
 
-        root = Grid{}; root.Width(320); root.MaxHeight(508); root.RowSpacing(8);
+        root = Grid{}; root.Width(320); root.MaxHeight(556); root.RowSpacing(8);
         for (int i = 0; i < 4; ++i) { RowDefinition row; row.Height(GridLength{1, i == 1 ? GridUnitType::Star : GridUnitType::Auto}); root.RowDefinitions().Append(row); }
         title = Label(String(draft, L"id").empty() ? Text(L"添加标签", L"Add Tab") : Text(L"编辑标签", L"Edit Tab"), true);
         const auto weak = weak_from_this();
         close = AuxiliaryClose(Text(L"关闭", L"Close"));
+        BindIconMotion(close);
         close.Click([weak](auto const &sender, auto const &) {
             if (auto self = weak.lock(); self && !self->busy && sender == self->close) self->Hide();
         });
-        root.Children().Append(AuxiliaryCaption(title, close));
-        form = StackPanel{}; form.Spacing(12);
+        auto caption = AuxiliaryCaption(title, close, Glyph(L"\uE71C"));
+        caption.Padding(Thickness{0, 0, 0, AuxiliaryGap});
+        root.Children().Append(caption);
+        title.TextWrapping(TextWrapping::Wrap);
+        form = StackPanel{}; form.Spacing(AuxiliaryGap);
         name = Input(Text(L"名称", L"Name"));
         name.MaxLength(static_cast<int>(std::max<std::size_t>(20, originalName.size()))); name.Text(originalName);
         name.Header(nullptr);
@@ -376,20 +581,18 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         ColumnDefinition emojiColumn; emojiColumn.Width(GridLength{1, GridUnitType::Auto});
         nameRow.ColumnDefinitions().Append(emojiColumn); nameRow.ColumnDefinitions().Append(ColumnDefinition{});
         emoji = NameEmojiButton(name, english);
+        BindIconMotion(emoji);
         nameRow.Children().Append(emoji);
         Grid::SetColumn(name, 1); nameRow.Children().Append(name); nameGroup.Children().Append(nameRow);
         form.Children().Append(AuxiliaryGroup(nameGroup));
         StackPanel criteria; criteria.Spacing(AuxiliaryGap);
-        Grid conditions; conditions.ColumnSpacing(12);
-        for (int i = 0; i < 2; ++i) conditions.ColumnDefinitions().Append(ColumnDefinition{});
-        int typeIndex = 0, unitIndex = 2;
-        for (int i = 0; i < 6; ++i) if (String(filter, L"itemType") == types[i]) typeIndex = i;
+        BuildTypeOptions(String(filter, L"itemType"));
+        criteria.Children().Append(type);
+        int unitIndex = 2;
         for (int i = 0; i < 5; ++i) if (String(filter, L"relativeUnit") == units[i]) unitIndex = i;
-        type = Choice(Text(L"类型", L"Type"), {Text(L"不限", L"Any"), Text(L"文本", L"Text"), Text(L"图片", L"Image"), Text(L"文件", L"File"), Text(L"链接", L"Link"), Text(L"颜色", L"Color")}, typeIndex);
         const auto fav = String(filter, L"favorite");
         favorite = Choice(Text(L"收藏状态", L"Favorite State"), {Text(L"不限", L"Any"), Text(L"仅收藏", L"Favorites only"), Text(L"未收藏", L"Not favorite")}, fav == L"yes" ? 1 : fav == L"no" ? 2 : 0);
-        conditions.Children().Append(type); Grid::SetColumn(favorite, 1); conditions.Children().Append(favorite);
-        criteria.Children().Append(conditions);
+        criteria.Children().Append(favorite);
         Grid time; time.ColumnSpacing(12);
         for (int i = 0; i < 2; ++i) time.ColumnDefinitions().Append(ColumnDefinition{});
         amount = Input(Text(L"最近", L"Recent")); amount.MaxLength(20);
@@ -420,7 +623,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         sourceFlyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
         sourceButton.Flyout(sourceFlyout); criteria.Children().Append(sourceButton);
         form.Children().Append(AuxiliaryGroup(criteria));
-        ScrollViewer scroll; scroll.MaxHeight(400); scroll.HorizontalScrollMode(ScrollMode::Disabled);
+        ScrollViewer scroll; scroll.MaxHeight(448); scroll.HorizontalScrollMode(ScrollMode::Disabled);
         scroll.VerticalScrollMode(ScrollMode::Enabled); scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
         scroll.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled); scroll.Content(form);
         scroll.Padding(Thickness{0, 0, 12, 0});
@@ -541,6 +744,10 @@ FrameworkElement FilterEditor::TestRoot() const { return m_impl->root; }
 void FilterEditor::TestSave() { m_impl->Save(); }
 
 winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkElement host, std::uint32_t &stage) {
+    if (GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH3_CHECK", nullptr, 0)) {
+        co_await TestTagManagerRowPolish(host, stage);
+        co_await TestOnboardingPager(host, stage);
+    }
     const auto fixture = host.as<Border>();
     std::vector<JsonObject> requests;
     int saved = 0;
@@ -551,7 +758,7 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
             requests.push_back(payload); return static_cast<std::uint64_t>(requests.size());
         },
         [&](JsonArray const &) { ++saved; }};
-    auto draft = JsonObject::Parse(LR"({"id":"saved","name":"Work","filter":{"appSources":["Absent app"]}})");
+    auto draft = JsonObject::Parse(LR"({"id":"saved","name":"Work","filter":{"itemType":"Text","appSources":["Absent app"]}})");
     Grid root{nullptr};
     const auto mount = [&] { root = editor.TestLoad(draft, true).as<Grid>(); fixture.Child(root); };
     const auto actions = [&] { return root.Children().GetAt(3).as<Border>().Child().as<StackPanel>(); };
@@ -616,27 +823,51 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     mount(); co_await NextNativeFrame();
     stage = 85101;
     winrt::check_hresult(actions().Children().Size() == 2 ? S_OK : E_FAIL);
+    const auto criteria = form().Children().GetAt(1).as<Border>().Child().as<StackPanel>();
+    const auto types = criteria.Children().GetAt(0).as<RadioButtons>();
+    const auto anyChip = types.Items().GetAt(0).as<RadioButton>();
+    const auto image = types.Items().GetAt(2).as<RadioButton>();
+    const auto imageEmoji = image.Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>();
+    stage = 85119;
+    winrt::check_hresult(types.IsLoaded() && types.Items().Size() == 6 && types.SelectedIndex() == 1 &&
+        anyChip.Content().try_as<TextBlock>() && anyChip.Content().as<TextBlock>().Text() == L"Any" &&
+        image.IsLoaded() && image.IsEnabled() && imageEmoji.Text() == L"🖼️" && imageEmoji.IsColorFontEnabled() &&
+        types.Items().GetAt(1).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"📝" &&
+        types.Items().GetAt(3).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"📁" &&
+        types.Items().GetAt(4).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"🔗" &&
+        types.Items().GetAt(5).as<RadioButton>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text() == L"🎨"
+        ? S_OK : E_FAIL);
+    Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(image)
+        .GetPattern(Automation::Peers::PatternInterface::SelectionItem).as<Automation::Provider::ISelectionItemProvider>().Select();
+    co_await NextNativeFrame();
+    editor.SetLanguage(false);
+    winrt::check_hresult(types.SelectedIndex() == 2 && Automation::AutomationProperties::GetName(image) == L"图片" ? S_OK : E_FAIL);
+    editor.SetLanguage(true);
     const auto source = sourceButton();
     const auto summary = [&] {
-        const auto content = source.Content().as<StackPanel>();
+        const auto content = source.Content().as<Grid>();
         return content.Children().GetAt(content.Children().Size() - 1).as<TextBlock>().Text();
     };
     stage = 85102;
     winrt::check_hresult(source.IsEnabled() && source.Flyout() &&
-        summary() == L"Absent app" && source.Content().as<StackPanel>().Children().Size() == 2 ? S_OK : E_FAIL);
-    const auto placeholder = source.Content().as<StackPanel>().Children().GetAt(0).as<Grid>();
+        summary() == L"Absent app" && source.Content().as<Grid>().Children().Size() == 2 ? S_OK : E_FAIL);
+    const auto placeholder = source.Content().as<Grid>().Children().GetAt(0).as<Grid>();
     stage = 85103;
     winrt::check_hresult(placeholder.Width() == 20 && placeholder.Height() == 20 &&
         placeholder.Children().Size() == 1 && placeholder.Children().GetAt(0).as<FontIcon>().Visibility() == Visibility::Visible ? S_OK : E_FAIL);
     const auto nameGroup = form().Children().GetAt(0).as<Border>().Child().as<StackPanel>();
     const auto emoji = nameGroup.Children().GetAt(1).as<Grid>().Children().GetAt(0).as<Button>();
+    const auto caption = root.Children().GetAt(0).as<Grid>();
+    const auto close = caption.Children().GetAt(2).as<Button>();
     stage = 85104;
-    winrt::check_hresult(emoji.IsEnabled() && emoji.Width() == 32 && emoji.Flyout() ? S_OK : E_FAIL);
+    winrt::check_hresult(emoji.IsEnabled() && emoji.Width() == 32 && emoji.Flyout() &&
+        !emoji.Content().as<FrameworkElement>().IsHitTestVisible() && !close.Content().as<FrameworkElement>().IsHitTestVisible() &&
+        Automation::AutomationProperties::GetAutomationId(close) == L"AuxiliaryClose" ? S_OK : E_FAIL);
     const auto popup = source.Flyout().as<Flyout>().Content().as<StackPanel>();
     const auto sources = popup.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
     stage = 85105;
     sources.Children().GetAt(1).as<CheckBox>().IsChecked(false);
-    winrt::check_hresult(summary() == L"Any" && source.Content().as<StackPanel>().Children().Size() == 1 &&
+    winrt::check_hresult(summary() == L"Any" && source.Content().as<Grid>().Children().Size() == 1 &&
         sources.Children().GetAt(0).as<CheckBox>().IsChecked().Value() ? S_OK : E_FAIL);
     stage = 85106;
     sources.Children().GetAt(0).as<CheckBox>().IsChecked(false);
@@ -657,16 +888,16 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     winrt::check_hresult(sources.Children().Size() == 4 ? S_OK : E_FAIL);
     stage = 85111;
     sources.Children().GetAt(1).as<CheckBox>().IsChecked(true);
-    winrt::check_hresult(summary() == L"2 apps selected" && source.Content().as<StackPanel>().Children().Size() == 3 ? S_OK : E_FAIL);
+    winrt::check_hresult(summary() == L"2 apps selected" && source.Content().as<Grid>().Children().Size() == 3 ? S_OK : E_FAIL);
     stage = 85112;
     sources.Children().GetAt(2).as<CheckBox>().IsChecked(true);
-    winrt::check_hresult(summary() == L"3 apps selected" && source.Content().as<StackPanel>().Children().Size() == 3 ? S_OK : E_FAIL);
+    winrt::check_hresult(summary() == L"3 apps selected" && source.Content().as<Grid>().Children().Size() == 3 ? S_OK : E_FAIL);
     stage = 85113;
     const auto search = popup.Children().GetAt(0).as<TextBox>();
     co_await openSources(source, search);
     co_await filterSources(search, sources, L"google", 2, L"Google Chrome");
     winrt::check_hresult(sources.Children().Size() == 2 &&
-        sources.Children().GetAt(1).as<CheckBox>().Content().as<StackPanel>().Children().GetAt(1).as<TextBlock>().Text() == L"Google Chrome" ? S_OK : E_FAIL);
+        sources.Children().GetAt(1).as<CheckBox>().Content().as<Grid>().Children().GetAt(1).as<TextBlock>().Text() == L"Google Chrome" ? S_OK : E_FAIL);
     stage = 85114;
     co_await filterSources(search, sources, L"CHROME.EXE", 2, L"Google Chrome");
     winrt::check_hresult(sources.Children().Size() == 2 &&
@@ -681,7 +912,9 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     co_await closeSources(source, search);
     editor.TestSave();
     const auto sourceSave = requests.back();
-    winrt::check_hresult(sourceSave.GetNamedObject(L"tab").GetNamedObject(L"filter").GetNamedArray(L"appSources").GetStringAt(0) == L"chrome.exe" ? S_OK : E_FAIL);
+    const auto savedFilter = sourceSave.GetNamedObject(L"tab").GetNamedObject(L"filter");
+    winrt::check_hresult(savedFilter.GetNamedArray(L"appSources").GetStringAt(0) == L"chrome.exe" &&
+        savedFilter.GetNamedString(L"itemType") == L"Image" ? S_OK : E_FAIL);
     stage = 85117;
     reply(sourceSave, L"filtersSave", L"Keep the selector open for regression coverage");
     co_await NextNativeFrame();
@@ -693,7 +926,7 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     stage = 85118;
     co_await filterSources(search, sources, L"", 4, L"");
     sources.Children().GetAt(0).as<CheckBox>().IsChecked(true);
-    winrt::check_hresult(summary() == L"Any" && source.Content().as<StackPanel>().Children().Size() == 1 ? S_OK : E_FAIL);
+    winrt::check_hresult(summary() == L"Any" && source.Content().as<Grid>().Children().Size() == 1 ? S_OK : E_FAIL);
     co_await closeSources(source, search);
     stage = 852;
     {
@@ -702,7 +935,7 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
         co_await NextNativeFrame();
         const auto localizedSource = sourceButton();
         const auto localizedSummary = [&] {
-            const auto content = localizedSource.Content().as<StackPanel>();
+            const auto content = localizedSource.Content().as<Grid>();
             return content.Children().GetAt(content.Children().Size() - 1).as<TextBlock>().Text();
         };
         stage = 85201;
@@ -778,6 +1011,45 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     editor.TestSave(); reply(requests.back(), L"filtersSave");
     winrt::check_hresult(!editor.IsOpen() && saved == 2 ? S_OK : E_FAIL);
     editor.Hide();
+    wchar_t artifactPath[MAX_PATH]{};
+    const auto artifactLength = GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH3_ARTIFACT_DIR", artifactPath, MAX_PATH);
+    if (artifactLength > 0 && artifactLength < MAX_PATH) {
+        const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(artifactPath);
+        for (const bool dark : {false, true}) {
+            const auto sampleDraft = JsonObject::Parse(dark
+                ? LR"({"id":"batch3-filter","name":"Design assets","filter":{"itemType":"Image","favorite":"yes","relativeAmount":"7","relativeUnit":"day","appSources":["chrome.exe","Code.exe"]}})"
+                : LR"({"id":"batch3-filter","name":"📌 设计素材","filter":{"itemType":"Image","favorite":"yes","relativeAmount":"7","relativeUnit":"day","appSources":["weixin.exe","explorer.exe"]}})");
+            root = editor.TestLoad(sampleDraft, dark).as<Grid>();
+            editor.SetTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            auto sampleSources = JsonObject::Parse(
+                LR"({"op":"filterSources","data":{"sources":[{"source":"weixin.exe"},{"source":"explorer.exe"},{"source":"chrome.exe"},{"source":"Code.exe"}]}})");
+            sampleSources.Insert(L"id", requests.back().GetNamedValue(L"id"));
+            editor.Receive(sampleSources);
+            Border plate;
+            plate.Width(344);
+            plate.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            plate.Background(Media::SolidColorBrush{dark ? winrt::Windows::UI::Color{255, 32, 32, 32}
+                                                         : winrt::Windows::UI::Color{255, 243, 243, 243}});
+            plate.Padding(UniformThickness(12));
+            plate.Child(root);
+            // 通过真实非受限 Flyout 弹出完整高度的筛选器编辑器，避免被 302 DIP 停靠栏高度裁剪。
+            Flyout previewFlyout;
+            previewFlyout.ShouldConstrainToRootBounds(false);
+            previewFlyout.Placement(Controls::Primitives::FlyoutPlacementMode::Full);
+            previewFlyout.Content(plate);
+            Border anchor; anchor.Width(16); anchor.Height(16);
+            fixture.Child(anchor);
+            co_await NextNativeFrame();
+            previewFlyout.ShowAt(anchor);
+            for (int frame = 0; frame < 30 && !root.IsLoaded(); ++frame) co_await NextNativeFrame();
+            co_await NextNativeFrame();
+            co_await CaptureNativeView(plate, folder, dark ? L"filter-editor-dark.png" : L"filter-editor-light.png");
+            previewFlyout.Hide();
+            co_await NextNativeFrame();
+            editor.Hide();
+            fixture.Child(nullptr);
+        }
+    }
     fixture.Child(nullptr);
 }
 #endif

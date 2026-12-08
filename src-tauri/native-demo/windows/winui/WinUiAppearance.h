@@ -91,13 +91,21 @@ inline void InstallAppearanceResources() {
     using namespace winrt::Microsoft::UI::Xaml;
     // 分段追加 XAML 文本，确保每个宽原始字面量远小于 MSVC 16380 字节上限。
     std::wstring xaml;
-    xaml.reserve(28000);
+    xaml.reserve(44000);
     xaml += LR"(<ResourceDictionary
             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
               <SolidColorBrush x:Key="SelectorBarItemForegroundSelected" Color="{ThemeResource SystemAccentColorDark1}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccent" Color="{ThemeResource SystemAccentColorDark2}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPointerOver" Color="{ThemeResource SystemAccentColorDark3}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPressed" Color="{ThemeResource SystemAccentColorDark1}"/>
+              <SolidColorBrush x:Key="VPaste.CardHoverBorderBrush" Color="#381C2321"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconUpdateAccent" Color="#16734B"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="#C42B1C"/>
+              <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="#18000000"/>
+              <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="#FFD54F"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#A3FFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1C1C2321"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#E01864D2"/>
@@ -106,6 +114,14 @@ inline void InstallAppearanceResources() {
     xaml += LR"(
             <ResourceDictionary x:Key="Dark">
               <SolidColorBrush x:Key="SelectorBarItemForegroundSelected" Color="{ThemeResource SystemAccentColorLight2}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccent" Color="{ThemeResource SystemAccentColorLight3}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPointerOver" Color="{ThemeResource SystemAccentColorLight3}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPressed" Color="{ThemeResource SystemAccentColorLight2}"/>
+              <SolidColorBrush x:Key="VPaste.CardHoverBorderBrush" Color="#4DFFFFFF"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconUpdateAccent" Color="#65D9A0"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="#FF99A4"/>
+              <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="#1FFFFFFF"/>
+              <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="#FFD54F"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#9E1A1F26"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1EFFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#EB70A6FF"/>
@@ -114,6 +130,14 @@ inline void InstallAppearanceResources() {
     xaml += LR"(
             <ResourceDictionary x:Key="HighContrast">
               <SolidColorBrush x:Key="SelectorBarItemForegroundSelected" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccent" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.CardMenuIconAccentPressed" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.CardHoverBorderBrush" Color="{ThemeResource SystemColorHighlightColor}"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconUpdateAccent" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="{ThemeResource SystemColorButtonFaceColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
@@ -233,6 +257,22 @@ inline void InstallAppearanceResources() {
           <Style x:Key="VPaste.CardOutline" TargetType="Border" BasedOn="{StaticResource VPaste.SelectedSurface}">
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="IsHitTestVisible" Value="False"/>
+          </Style>
+          <Style x:Key="VPaste.CardHoverOutline" TargetType="Border">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource VPaste.CardHoverBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
+          </Style>
+          <Style x:Key="VPaste.EmptyIconBadge" TargetType="Border">
+            <Setter Property="Width" Value="52"/>
+            <Setter Property="Height" Value="52"/>
+            <Setter Property="CornerRadius" Value="26"/>
+            <Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource ControlStrokeColorDefaultBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
           </Style>
           <Style x:Key="VPaste.CardTagSurface" TargetType="Border" BasedOn="{StaticResource VPaste.Surface}">
             <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorSecondaryBrush}"/>
@@ -376,8 +416,291 @@ inline void InstallAppearanceResources() {
           </Style>
           <Style x:Key="VPaste.ClipboardHeader" TargetType="Grid">
             <Setter Property="Background" Value="{ThemeResource SystemControlTransparentBrush}"/>
-            <Setter Property="BorderBrush" Value="{ThemeResource SystemControlTransparentBrush}"/>
-            <Setter Property="BorderThickness" Value="0,0,0,1"/>
+          </Style>)";
+    xaml += LR"(
+          <Style x:Key="VPaste.CardMenuPresenter" TargetType="MenuFlyoutPresenter">
+            <Setter Property="MinWidth" Value="220"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="0,4,0,4"/>
+          </Style>
+          <Style x:Key="VPaste.CompactMenuPresenter" TargetType="MenuFlyoutPresenter">
+            <Setter Property="MinWidth" Value="168"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="0,4,0,4"/>
+          </Style>
+          <Style x:Key="VPaste.CardMenuSeparator" TargetType="MenuFlyoutSeparator">
+            <Setter Property="Padding" Value="12,1,12,1"/>
+            <Setter Property="Background" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+          </Style>
+          <Style x:Key="VPaste.CardMenuShortcutRow" TargetType="MenuFlyoutItem">
+            <Setter Property="UseSystemFocusVisuals" Value="False"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="MenuFlyoutItem">
+                  <ContentPresenter Content="{TemplateBinding Tag}" HorizontalContentAlignment="Stretch"/>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+          <Style x:Key="VPaste.CardMenuShortcut" TargetType="Button">
+            <Setter Property="Width" Value="42"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="CornerRadius" Value="4"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="UseSystemFocusVisuals" Value="True"/>
+            <Setter Property="Foreground" Value="{ThemeResource MenuFlyoutItemForeground}"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                  <Grid>
+                    <ContentPresenter x:Name="Surface" Content="{TemplateBinding Content}"
+                                      Background="{ThemeResource SystemControlTransparentBrush}"
+                                      Foreground="{TemplateBinding Foreground}" CornerRadius="{TemplateBinding CornerRadius}"
+                                      HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                                      Control.IsTemplateFocusTarget="True"/>
+                    <TextBlock x:Name="AccentBrushHost" Width="0" Height="0" Opacity="0" IsHitTestVisible="False"
+                               AutomationProperties.AccessibilityView="Raw"
+                               Foreground="{ThemeResource VPaste.CardMenuIconAccent}"/>
+                    <VisualStateManager.VisualStateGroups>
+                      <VisualStateGroup x:Name="CommonStates">
+                        <VisualState x:Name="Normal"/>
+                        <VisualState x:Name="PointerOver">
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Background" Value="{ThemeResource MenuFlyoutItemBackgroundPointerOver}"/>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPointerOver}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource VPaste.CardMenuIconAccentPointerOver}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Pressed">
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Background" Value="{ThemeResource MenuFlyoutItemBackgroundPressed}"/>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPressed}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource VPaste.CardMenuIconAccentPressed}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Disabled">
+                          <VisualState.Setters>
+                            <Setter Target="Surface.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                      </VisualStateGroup>
+                    </VisualStateManager.VisualStateGroups>
+                  </Grid>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>)";
+    xaml += LR"(
+          <Style x:Key="VPaste.CardMenuItem" TargetType="MenuFlyoutItem" BasedOn="{StaticResource DefaultMenuFlyoutItemStyle}">
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="MenuFlyoutItem">
+                  <Grid x:Name="LayoutRoot" Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                        Margin="{StaticResource MenuFlyoutItemMargin}" CornerRadius="{TemplateBinding CornerRadius}">
+                    <VisualStateManager.VisualStateGroups>
+                      <VisualStateGroup x:Name="CommonStates">
+                        <VisualState x:Name="Normal"/>
+                        <VisualState x:Name="PointerOver">
+                          <VisualState.Setters>
+                            <Setter Target="LayoutRoot.Background" Value="{ThemeResource MenuFlyoutItemBackgroundPointerOver}"/>
+                            <Setter Target="TextBlock.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPointerOver}"/>
+                            <Setter Target="IconContent.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPointerOver}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource VPaste.CardMenuIconAccentPointerOver}"/>
+                            <Setter Target="KeyboardAcceleratorTextBlock.Foreground" Value="{ThemeResource MenuFlyoutItemKeyboardAcceleratorTextForegroundPointerOver}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Pressed">
+                          <VisualState.Setters>
+                            <Setter Target="LayoutRoot.Background" Value="{ThemeResource MenuFlyoutItemBackgroundPressed}"/>
+                            <Setter Target="TextBlock.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPressed}"/>
+                            <Setter Target="IconContent.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundPressed}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource VPaste.CardMenuIconAccentPressed}"/>
+                            <Setter Target="KeyboardAcceleratorTextBlock.Foreground" Value="{ThemeResource MenuFlyoutItemKeyboardAcceleratorTextForegroundPressed}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Disabled">
+                          <VisualState.Setters>
+                            <Setter Target="LayoutRoot.Background" Value="{ThemeResource MenuFlyoutItemBackgroundDisabled}"/>
+                            <Setter Target="TextBlock.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"/>
+                            <Setter Target="IconContent.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"/>
+                            <Setter Target="KeyboardAcceleratorTextBlock.Foreground" Value="{ThemeResource MenuFlyoutItemKeyboardAcceleratorTextForegroundDisabled}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                      </VisualStateGroup>
+                      <VisualStateGroup x:Name="CheckPlaceholderStates">)";
+    xaml += LR"(
+                        <VisualState x:Name="NoPlaceholder"/>
+                        <VisualState x:Name="CheckPlaceholder">
+                          <VisualState.Setters>
+                            <Setter Target="TextBlock.Margin" Value="{ThemeResource MenuFlyoutItemPlaceholderThemeThickness}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="IconPlaceholder">
+                          <VisualState.Setters>
+                            <Setter Target="TextBlock.Margin" Value="{ThemeResource MenuFlyoutItemPlaceholderThemeThickness}"/>
+                            <Setter Target="IconRoot.Visibility" Value="Visible"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="CheckAndIconPlaceholder">
+                          <VisualState.Setters>
+                            <Setter Target="TextBlock.Margin" Value="{ThemeResource MenuFlyoutItemDoublePlaceholderThemeThickness}"/>
+                            <Setter Target="IconRoot.Margin" Value="{ThemeResource MenuFlyoutItemPlaceholderThemeThickness}"/>
+                            <Setter Target="IconRoot.Visibility" Value="Visible"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                      </VisualStateGroup>
+                      <VisualStateGroup x:Name="PaddingSizeStates">
+                        <VisualState x:Name="DefaultPadding"/>
+                        <VisualState x:Name="NarrowPadding">
+                          <Storyboard>
+                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Padding">
+                              <DiscreteObjectKeyFrame KeyTime="0" Value="{StaticResource MenuFlyoutItemThemePaddingNarrow}"/>
+                            </ObjectAnimationUsingKeyFrames>
+                          </Storyboard>
+                        </VisualState>
+                      </VisualStateGroup>
+                      <VisualStateGroup x:Name="KeyboardAcceleratorTextVisibility">
+                        <VisualState x:Name="KeyboardAcceleratorTextCollapsed"/>
+                        <VisualState x:Name="KeyboardAcceleratorTextVisible">
+                          <VisualState.Setters>
+                            <Setter Target="KeyboardAcceleratorTextBlock.Visibility" Value="Visible"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                      </VisualStateGroup>
+                    </VisualStateManager.VisualStateGroups>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="AccentBrushHost" Width="0" Height="0" Opacity="0" IsHitTestVisible="False"
+                               AutomationProperties.AccessibilityView="Raw"
+                               Foreground="{ThemeResource VPaste.CardMenuIconAccent}"/>
+                    <Viewbox x:Name="IconRoot" HorizontalAlignment="Left" VerticalAlignment="Center" Width="16" Height="16" Visibility="Collapsed">
+                      <ContentPresenter x:Name="IconContent" Content="{TemplateBinding Tag}" Foreground="{TemplateBinding Foreground}"/>
+                    </Viewbox>
+                    <TextBlock x:Name="TextBlock" Text="{TemplateBinding Text}" TextTrimming="{ThemeResource MenuFlyoutItemTextTrimming}"
+                               Foreground="{TemplateBinding Foreground}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                               VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                    <TextBlock x:Name="KeyboardAcceleratorTextBlock" Grid.Column="1" Style="{ThemeResource CaptionTextBlockStyle}"
+                               Text="{TemplateBinding KeyboardAcceleratorTextOverride}"
+                               MinWidth="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.KeyboardAcceleratorTextMinWidth}"
+                               Margin="24,4,0,0" Foreground="{ThemeResource MenuFlyoutItemKeyboardAcceleratorTextForeground}"
+                               TextAlignment="Right" HorizontalAlignment="Right" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                               Visibility="Collapsed" AutomationProperties.AccessibilityView="Raw"/>
+                  </Grid>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>)";
+    xaml += LR"(
+          <Style x:Key="VPaste.CardMenuSubItem" TargetType="MenuFlyoutSubItem" BasedOn="{StaticResource DefaultMenuFlyoutSubItemStyle}">
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="MenuFlyoutSubItem">
+                  <Grid x:Name="LayoutRoot" Padding="{TemplateBinding Padding}" Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                        Margin="{StaticResource MenuFlyoutItemMargin}" CornerRadius="{TemplateBinding CornerRadius}">
+                    <VisualStateManager.VisualStateGroups>
+                      <VisualStateGroup x:Name="CommonStates">
+                        <VisualState x:Name="Normal"/>
+                        <VisualState x:Name="PointerOver">
+                          <VisualState.Setters>
+                            <Setter Target="LayoutRoot.Background" Value="{ThemeResource MenuFlyoutSubItemBackgroundPointerOver}"/>
+                            <Setter Target="TextBlock.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundPointerOver}"/>
+                            <Setter Target="SubItemChevron.Foreground" Value="{ThemeResource MenuFlyoutSubItemChevronPointerOver}"/>
+                            <Setter Target="IconContent.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundPointerOver}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource VPaste.CardMenuIconAccentPointerOver}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Pressed">
+                          <VisualState.Setters>
+                            <Setter Target="LayoutRoot.Background" Value="{ThemeResource MenuFlyoutSubItemBackgroundPressed}"/>
+                            <Setter Target="TextBlock.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundPressed}"/>
+                            <Setter Target="SubItemChevron.Foreground" Value="{ThemeResource MenuFlyoutSubItemChevronPressed}"/>
+                            <Setter Target="IconContent.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundPressed}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource VPaste.CardMenuIconAccentPressed}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="SubMenuOpened">
+                          <VisualState.Setters>
+                            <Setter Target="LayoutRoot.Background" Value="{ThemeResource MenuFlyoutSubItemBackgroundSubMenuOpened}"/>
+                            <Setter Target="TextBlock.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundSubMenuOpened}"/>
+                            <Setter Target="SubItemChevron.Foreground" Value="{ThemeResource MenuFlyoutSubItemChevronSubMenuOpened}"/>
+                            <Setter Target="IconContent.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundSubMenuOpened}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource VPaste.CardMenuIconAccentPointerOver}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="Disabled">
+                          <VisualState.Setters>
+                            <Setter Target="LayoutRoot.Background" Value="{ThemeResource MenuFlyoutSubItemBackgroundDisabled}"/>
+                            <Setter Target="TextBlock.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundDisabled}"/>
+                            <Setter Target="SubItemChevron.Foreground" Value="{ThemeResource MenuFlyoutSubItemChevronDisabled}"/>
+                            <Setter Target="IconContent.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundDisabled}"/>
+                            <Setter Target="AccentBrushHost.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundDisabled}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                      </VisualStateGroup>)";
+    xaml += LR"(
+                      <VisualStateGroup x:Name="CheckPlaceholderStates">
+                        <VisualState x:Name="NoPlaceholder"/>
+                        <VisualState x:Name="CheckPlaceholder">
+                          <VisualState.Setters>
+                            <Setter Target="TextBlock.Margin" Value="{ThemeResource MenuFlyoutItemPlaceholderThemeThickness}"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="IconPlaceholder">
+                          <VisualState.Setters>
+                            <Setter Target="TextBlock.Margin" Value="{ThemeResource MenuFlyoutItemPlaceholderThemeThickness}"/>
+                            <Setter Target="IconRoot.Visibility" Value="Visible"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                        <VisualState x:Name="CheckAndIconPlaceholder">
+                          <VisualState.Setters>
+                            <Setter Target="TextBlock.Margin" Value="{ThemeResource MenuFlyoutItemDoublePlaceholderThemeThickness}"/>
+                            <Setter Target="IconRoot.Margin" Value="{ThemeResource MenuFlyoutItemPlaceholderThemeThickness}"/>
+                            <Setter Target="IconRoot.Visibility" Value="Visible"/>
+                          </VisualState.Setters>
+                        </VisualState>
+                      </VisualStateGroup>
+                      <VisualStateGroup x:Name="PaddingSizeStates">
+                        <VisualState x:Name="DefaultPadding"/>
+                        <VisualState x:Name="NarrowPadding">
+                          <Storyboard>
+                            <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Padding">
+                              <DiscreteObjectKeyFrame KeyTime="0" Value="{StaticResource MenuFlyoutItemThemePaddingNarrow}"/>
+                            </ObjectAnimationUsingKeyFrames>
+                          </Storyboard>
+                        </VisualState>
+                      </VisualStateGroup>
+                    </VisualStateManager.VisualStateGroups>
+                    <Grid>
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <TextBlock x:Name="AccentBrushHost" Width="0" Height="0" Opacity="0" IsHitTestVisible="False"
+                                 AutomationProperties.AccessibilityView="Raw"
+                                 Foreground="{ThemeResource VPaste.CardMenuIconAccent}"/>
+                      <Viewbox x:Name="IconRoot" Grid.Column="0" HorizontalAlignment="Left" VerticalAlignment="Center" Width="16" Height="16" Visibility="Collapsed">
+                        <ContentPresenter x:Name="IconContent" Content="{TemplateBinding Tag}" Foreground="{TemplateBinding Foreground}"/>
+                      </Viewbox>
+                      <TextBlock x:Name="TextBlock" Grid.Column="0" Foreground="{TemplateBinding Foreground}" Text="{TemplateBinding Text}"
+                                 TextTrimming="{ThemeResource MenuFlyoutItemTextTrimming}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                 VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                      <FontIcon x:Name="SubItemChevron" Grid.Column="1" Glyph="&#xE974;" FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                                FontSize="12" AutomationProperties.AccessibilityView="Raw" Foreground="{ThemeResource MenuFlyoutSubItemChevron}"
+                                Margin="{StaticResource MenuFlyoutItemChevronMargin}" MirroredWhenRightToLeft="True"/>
+                    </Grid>
+                  </Grid>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
           </Style>
         </ResourceDictionary>)";
     Application::Current().Resources().MergedDictionaries().Append(
@@ -451,8 +774,8 @@ inline winrt::Microsoft::UI::Xaml::Controls::StackPanel EmptyState(
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     StackPanel panel;
-    panel.Spacing(8);
-    panel.MaxWidth(420);
+    panel.Spacing(6);
+    panel.MaxWidth(380);
     panel.HorizontalAlignment(HorizontalAlignment::Center);
     panel.VerticalAlignment(VerticalAlignment::Center);
     TextBlock heading;
@@ -463,14 +786,20 @@ inline winrt::Microsoft::UI::Xaml::Controls::StackPanel EmptyState(
     detail.Text(description);
     detail.TextWrapping(TextWrapping::Wrap);
     detail.TextAlignment(TextAlignment::Center);
+    detail.MaxWidth(340);
+    detail.LineHeight(19);
     ApplyStyle(detail, L"VPaste.Secondary");
+    // 使用柔和圆底徽章包裹空状态图标，保持 Children[0]=图标徽章, [1]=主标题, [2]=副文案的索引契约。
+    Border iconBadge;
+    ApplyStyle(iconBadge, L"VPaste.EmptyIconBadge");
     auto icon = Glyph(glyph);
-    icon.FontSize(32);
-    icon.Margin(Thickness{0, 0, 0, 4});
-    // Shared order: icon, title, description, then optional recovery actions.
+    icon.FontSize(22);
+    icon.HorizontalAlignment(HorizontalAlignment::Center);
+    icon.VerticalAlignment(VerticalAlignment::Center);
+    iconBadge.Child(icon);
     panel.Children().Append(heading);
     panel.Children().Append(detail);
-    panel.Children().InsertAt(0, icon);
+    panel.Children().InsertAt(0, iconBadge);
     return panel;
 }
 

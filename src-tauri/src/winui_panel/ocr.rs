@@ -53,11 +53,23 @@ pub(super) async fn open(
             .map(|media| media.asset_path)
             .unwrap_or_default()
         };
+        let (width, height) = if path.is_empty() {
+            (0, 0)
+        } else {
+            let image_path = path.clone();
+            tauri::async_runtime::spawn_blocking(move || image::image_dimensions(image_path).ok())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
         if super::reader::current(generation) {
             super::send_response(
                 0,
                 "nativeOcrImage",
-                Ok(json!({"generation":generation, "path":path})),
+                Ok(
+                    json!({"generation":generation, "path":path, "imageWidth":width, "imageHeight":height}),
+                ),
             );
         }
     });

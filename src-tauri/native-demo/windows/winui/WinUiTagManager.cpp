@@ -2,9 +2,13 @@
 #undef GetCurrentTime
 #include "WinUiTagManager.h"
 #include "WinUiAppearance.h"
+#include "WinUiCardArtwork.h"
+#include "WinUiHeaderArtwork.h"
+#include "WinUiIconMotion.h"
 #include "WinUiNameEmoji.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -19,6 +23,14 @@
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Text.h>
+#ifdef _DEBUG
+#include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
+#include <winrt/Windows.Storage.h>
+winrt::Windows::Foundation::IAsyncAction NextNativeFrame();
+winrt::Windows::Foundation::IAsyncAction CaptureNativeView(winrt::Microsoft::UI::Xaml::FrameworkElement view,
+    winrt::Windows::Storage::StorageFolder folder, winrt::hstring name);
+#endif
 
 namespace vpaste::winui {
 namespace {
@@ -28,6 +40,36 @@ using namespace winrt::Microsoft::UI::Xaml::Controls;
 using namespace winrt::Microsoft::UI::Xaml::Media;
 using namespace winrt::Windows::Data::Json;
 using winrt::Windows::UI::Color;
+
+struct TagSaveVisualSource : winrt::implements<TagSaveVisualSource, IAnimatedVisualSource2, IAnimatedVisualSource> {
+    TagSaveVisualSource() {
+        // Use the checked glyph's official press segment and play it back to
+        // its resting frame on release. The SDK source is authored for CheckBox.
+        const auto markers = source_.Markers();
+        const auto normal = markers.Lookup(L"NormalOnToPressedOn_Start");
+        const auto pressed = markers.Lookup(L"NormalOnToPressedOn_End");
+        buttonMarkers_ = winrt::single_threaded_map<winrt::hstring, double>(std::map<winrt::hstring, double>{
+            {L"Normal", normal},
+            {L"NormalToPressed_Start", normal},
+            {L"NormalToPressed_End", pressed},
+            {L"PressedToNormal_Start", pressed},
+            {L"PressedToNormal_End", normal},
+        }).GetView();
+    }
+
+    auto Markers() const { return buttonMarkers_; }
+    void SetColorProperty(winrt::hstring const &name, Color const &color) {
+        source_.SetColorProperty(name, color);
+    }
+    IAnimatedVisual TryCreateAnimatedVisual(winrt::Microsoft::UI::Composition::Compositor const &compositor,
+                                           winrt::Windows::Foundation::IInspectable &diagnostics) {
+        return source_.TryCreateAnimatedVisual(compositor, diagnostics);
+    }
+
+private:
+    AnimatedVisuals::AnimatedAcceptVisualSource source_;
+    winrt::Windows::Foundation::Collections::IMapView<winrt::hstring, double> buttonMarkers_{nullptr};
+};
 
 TextBlock MakeText(const winrt::hstring &text, double size, bool bold = false) {
     TextBlock block;
@@ -49,6 +91,87 @@ Button MakeButton(const winrt::hstring &text, double minWidth = 64) {
     button.Padding(Thickness{8, 0, 8, 0});
     button.FontSize(13);
     return button;
+}
+
+// Microsoft Fluent UI System Icons 的 Dismiss 24 Regular，与卡片图标使用同一 MIT 来源。
+constexpr wchar_t DismissArtwork[] =
+    L"M4.39705 4.55379L4.46967 4.46967C4.73594 4.2034 5.1526 4.1792 5.44621 4.39705L5.53033 4.46967L12 10.939"
+    L"L18.4697 4.46967C18.7626 4.17678 19.2374 4.17678 19.5303 4.46967C19.8232 4.76256 19.8232 5.23744 19.5303 5.53033"
+    L"L13.061 12L19.5303 18.4697C19.7966 18.7359 19.8208 19.1526 19.6029 19.4462L19.5303 19.5303"
+    L"C19.2641 19.7966 18.8474 19.8208 18.5538 19.6029L18.4697 19.5303L12 13.061L5.53033 19.5303"
+    L"C5.23744 19.8232 4.76256 19.8232 4.46967 19.5303C4.17678 19.2374 4.17678 18.7626 4.46967 18.4697"
+    L"L10.939 12L4.46967 5.53033C4.2034 5.26406 4.1792 4.8474 4.39705 4.55379L4.46967 4.46967L4.39705 4.55379Z";
+
+// 将卡片双层 Fluent 24 Regular 矢量路径合并为 16 DIP 列表图标，并复用一致的光学缩放参数。
+PathIcon TagRowIcon(CardArtwork::DualLayerGlyph const &artwork, const wchar_t *foregroundResource = nullptr) {
+    const auto path = std::wstring{artwork.base} + L" " + artwork.accent;
+    return HeaderIconLayer(path.c_str(),
+        HeaderIconMetrics{CompactIconSize, artwork.opticalScale, artwork.offsetX, artwork.offsetY},
+        foregroundResource);
+}
+
+// 为删除图标按钮配置浅/深色克制警示红悬停与按压色，高对比度回退系统高亮文字色以匹配按钮高亮底色。
+void SetDeleteHoverBrush(Button const &button) {
+    button.Resources(Markup::XamlReader::Load(LR"(
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFAE303B"/>
+                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FF92242E"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFF18C90"/>
+                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFE57378"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>)").as<ResourceDictionary>());
+}
+
+bool TagRowAnimationsEnabled() {
+#ifdef _DEBUG
+    if (GetEnvironmentVariableW(L"VPASTE_WINUI_TEST_TAG_REDUCE_MOTION", nullptr, 0)) return false;
+#endif
+    return NativeAnimationsEnabled() && !HighContrastEnabled();
+}
+
+// 仅使用 XAML 门面属性播放 140ms 淡入与微位移，不直接操作底层视觉句柄，并在卸载时安全回收动画。
+void AnimateTagRow(Border const &row, bool afterRemoval) {
+    const auto motionKey = winrt::box_value(L"VPaste.TagRowMotion");
+    row.Loaded([played = false, afterRemoval, motionKey](auto const &sender, auto const &) mutable {
+        if (std::exchange(played, true) || !TagRowAnimationsEnabled()) return;
+        const auto target = sender.as<Border>();
+        const auto compositor = CompositionTarget::GetCompositorForCurrentThread();
+        const auto &timing = CachedMotionTiming();
+        const auto &curve = timing.easingEnter;
+        const auto easing = compositor.CreateCubicBezierEasingFunction({curve[0], curve[1]}, {curve[2], curve[3]});
+        const auto duration = std::chrono::duration_cast<winrt::Windows::Foundation::TimeSpan>(
+            std::chrono::milliseconds{140});
+        auto fade = compositor.CreateScalarKeyFrameAnimation();
+        fade.Target(L"Opacity"); fade.Duration(duration);
+        fade.InsertKeyFrame(0, afterRemoval ? 0.85f : 0.35f); fade.InsertKeyFrame(1, 1, easing);
+        auto move = compositor.CreateVector3KeyFrameAnimation();
+        move.Target(L"Translation"); move.Duration(duration);
+        move.InsertKeyFrame(0, {0, afterRemoval ? 4.f : 3.f, 0}); move.InsertKeyFrame(1, {0, 0, 0}, easing);
+        auto motion = compositor.CreateAnimationGroup();
+        motion.Add(fade); motion.Add(move);
+        target.StartAnimation(motion);
+        target.Resources().Insert(motionKey, motion);
+    });
+    row.Unloaded([motionKey](auto const &sender, auto const &) {
+        const auto target = sender.as<Border>();
+        const auto resources = target.Resources();
+        if (const auto active = resources.TryLookup(motionKey)) {
+            target.StopAnimation(active.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
+            resources.Remove(motionKey);
+            target.Opacity(1);
+            target.Translation({0, 0, 0});
+        }
+    });
 }
 
 struct Tag {
@@ -131,7 +254,9 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         ApplyStyle(title, L"VPaste.AuxiliaryTitle");
         Grid::SetColumn(title, 1);
         header.Children().Append(title);
-        closeButton = NamedIconButton(SymbolIcon{Symbol::Back}, Text(L"返回剪贴板", L"Back to clipboard"));
+        closeButton = NamedIconButton(MakeAnimatedIcon(AnimatedVisuals::AnimatedBackVisualSource{}, Symbol::Back),
+            Text(L"返回剪贴板", L"Back to clipboard"));
+        BindAnimatedIcon(closeButton, AnimatedIconHover::Scale);
         auto weak = weak_from_this();
         closeButton.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) {
@@ -178,6 +303,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
             }
         });
         addEmoji = NameEmojiButton(addName, english);
+        BindIconMotion(addEmoji);
         addRow.Children().Append(addEmoji);
         Grid::SetColumn(addName, 1);
         addRow.Children().Append(addName);
@@ -232,7 +358,6 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         });
         ApplyLanguage();
         ApplyTheme();
-        RenderTags();
     }
 
     void Send(const wchar_t *operation, std::int64_t id = 0,
@@ -244,6 +369,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         error = L"";
         status.Text(Text(L"正在处理…", L"Working…"));
         UpdateEnabled();
+        RenderTags();
         try {
             if (!request(operation, id, name))
                 SetError(std::wstring{Text(L"操作未能发送，请重试", L"Could not send this action; try again")});
@@ -277,7 +403,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         focusTagId = editingId;
         editingId.reset();
         editingName.clear();
-        RenderTags();
+        RenderTags(focusTagId);
     }
 
     void LocalizeConfirmation() {
@@ -320,10 +446,9 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         if (closeButton) closeButton.IsEnabled(!busy);
         if (confirmation) confirmation.IsPrimaryButtonEnabled(!busy && confirmingDeleteId &&
             std::any_of(tags.begin(), tags.end(), [this](const auto &tag) { return tag.id == *confirmingDeleteId; }));
-        RenderTags();
     }
 
-    void RenderTags() {
+    void RenderTags(std::optional<std::int64_t> changedRow = {}, bool afterRemoval = false) {
         if (!rows) return;
         rows.Children().Clear();
         editingBox = nullptr;
@@ -345,6 +470,13 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 definition.Width(GridLength{1, column == 0 ? GridUnitType::Star : GridUnitType::Auto});
                 details.ColumnDefinitions().Append(definition);
             }
+            Border surface;
+            surface.Child(row);
+            surface.Padding(Thickness{8, 4, 8, 4});
+            surface.CornerRadius(UniformRadius(ManagementRowRadius));
+            surface.BorderThickness(Thickness{1, 1, 1, 1});
+            surface.MinHeight(42);
+            if (changedRow == tag.id) AnimateTagRow(surface, afterRemoval);
             if (editingId == tag.id) {
                 ColumnDefinition emojiColumn; emojiColumn.Width(GridLength{1, GridUnitType::Auto});
                 details.ColumnDefinitions().InsertAt(0, emojiColumn);
@@ -361,8 +493,10 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                     }
                 });
                 editName.Loaded([weak, id = tag.id](auto const &sender, auto const &) {
-                    if (auto self = weak.lock(); self && !self->busy && self->editingId == id) {
-                        sender.as<TextBox>().Focus(FocusState::Programmatic);
+                    if (auto self = weak.lock(); self && !self->busy && self->editingId == id && self->editingBox == sender) {
+                        const auto box = sender.as<TextBox>();
+                        box.Focus(FocusState::Programmatic);
+                        box.SelectAll();
                     }
                 });
                 editName.KeyDown([weak, id = tag.id](auto const &, auto const &args) {
@@ -378,17 +512,22 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                     }
                 });
                 editingBox = editName;
-                details.Children().Append(NameEmojiButton(editName, english));
+                const auto editEmoji = NameEmojiButton(editName, english);
+                BindIconMotion(editEmoji);
+                details.Children().Append(editEmoji);
                 Grid::SetColumn(editName, 1);
                 details.Children().Append(editName);
-                Button save = NamedIconButton(SymbolIcon{Symbol::Accept}, Text(L"保存标签名称", L"Save tag name"));
+                Button save = NamedIconButton(MakeAnimatedIcon(winrt::make<TagSaveVisualSource>(), Symbol::Accept),
+                    Text(L"保存标签名称", L"Save tag name"));
+                BindAnimatedIcon(save, AnimatedIconHover::Scale);
                 save.IsEnabled(!busy);
                 save.Click([weak, id = tag.id](auto const &, auto const &) {
                     if (auto self = weak.lock()) self->UpdateTag(id);
                 });
                 Grid::SetColumn(save, 2);
                 details.Children().Append(save);
-                Button cancel = NamedIconButton(SymbolIcon{Symbol::Cancel}, Text(L"取消重命名", L"Cancel rename"));
+                Button cancel = NamedIconButton(HeaderIcon(DismissArtwork), Text(L"取消重命名", L"Cancel rename"));
+                BindIconMotion(cancel);
                 cancel.IsEnabled(!busy);
                 cancel.Click([weak](auto const &, auto const &) {
                     if (auto self = weak.lock()) {
@@ -397,6 +536,9 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 });
                 Grid::SetColumn(cancel, 3);
                 details.Children().Append(cancel);
+                Grid::SetColumnSpan(details, 3);
+                row.Children().Append(details);
+                ApplyStyle(surface, L"VPaste.SelectedSurface");
             } else {
                 TextBlock name = MakeText(winrt::hstring{tag.name}, 14, true);
                 name.MaxLines(2);
@@ -405,24 +547,27 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 actions.Orientation(Orientation::Horizontal);
                 actions.Spacing(6);
                 actions.VerticalAlignment(VerticalAlignment::Center);
-                Button rename = NamedIconButton(SymbolIcon{Symbol::Edit}, Text(L"重命名标签", L"Rename tag"));
+                Button rename = NamedIconButton(TagRowIcon(CardArtwork::Edit), Text(L"重命名标签", L"Rename tag"));
+                BindIconMotion(rename);
                 rename.IsEnabled(!busy);
                 rename.Click([weak, id = tag.id, currentName = tag.name](auto const &, auto const &) {
                     if (auto self = weak.lock()) {
                         self->editingId = id;
                         self->editingName = currentName;
-                        self->RenderTags();
+                        self->RenderTags(id);
                         if (self->editingBox) self->editingBox.SelectAll();
                     }
                 });
                 rename.Loaded([weak, id = tag.id](auto const &sender, auto const &) {
-                    if (auto self = weak.lock(); self && self->focusTagId == id &&
+                    if (auto self = weak.lock(); self && !self->busy && self->focusTagId == id &&
                         sender.as<Button>().Focus(FocusState::Programmatic)) {
                         self->focusTagId.reset();
                     }
                 });
                 actions.Children().Append(rename);
-                Button remove = NamedIconButton(SymbolIcon{Symbol::Delete}, Text(L"删除标签", L"Delete tag"));
+                Button remove = NamedIconButton(TagRowIcon(CardArtwork::Delete), Text(L"删除标签", L"Delete tag"));
+                SetDeleteHoverBrush(remove);
+                BindIconMotion(remove);
                 remove.IsEnabled(!busy);
                 remove.Click([weak, id = tag.id, name = tag.name](auto const &, auto const &) {
                     if (auto self = weak.lock()) {
@@ -434,28 +579,12 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 Grid::SetColumn(actions, 2);
                 row.Children().Append(name);
                 row.Children().Append(actions);
-                row.Children().Append(Glyph(L"\uE8EC"));
-                Border surface;
-                surface.Child(row);
-                surface.Padding(Thickness{8, 4, 8, 4});
-                surface.CornerRadius(UniformRadius(ManagementRowRadius));
-                surface.BorderThickness(Thickness{1, 1, 1, 1});
-                surface.MinHeight(42);
+                const auto prefix = TagRowIcon(CardArtwork::Tag, L"TextFillColorSecondaryBrush");
+                prefix.VerticalAlignment(VerticalAlignment::Center);
+                Automation::AutomationProperties::SetAccessibilityView(prefix, Automation::Peers::AccessibilityView::Raw);
+                row.Children().Append(prefix);
                 ApplyStyle(surface, L"VPaste.Surface");
-                rows.Children().Append(surface);
-                continue;
             }
-
-            Grid::SetColumn(details, 0);
-            Grid::SetColumnSpan(details, 3);
-            row.Children().Append(details);
-            Border surface;
-            surface.Child(row);
-            surface.Padding(Thickness{8, 4, 8, 4});
-            surface.CornerRadius(UniformRadius(ManagementRowRadius));
-            surface.BorderThickness(Thickness{1, 1, 1, 1});
-            surface.MinHeight(42);
-            ApplyStyle(surface, L"VPaste.SelectedSurface");
             rows.Children().Append(surface);
         }
 
@@ -495,7 +624,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
     }
 
     void SetTags(JsonArray const &nextTags) {
-        tags.clear();
+        const auto previous = std::exchange(tags, {});
         for (std::uint32_t index = 0; index < nextTags.Size(); ++index) {
             const auto item = nextTags.GetObjectAt(index);
             const auto id = static_cast<std::int64_t>(item.GetNamedNumber(L"id", 0));
@@ -505,15 +634,28 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         busy = false;
         showError = false;
         status.Text(Text(L"", L""));
-        if (pendingOperation == L"tagsCreate") addName.Text(L"");
-        if (pendingOperation == L"tagsRename") {
+        std::optional<std::int64_t> changedRow;
+        const bool removed = pendingOperation == L"tagsDelete";
+        if (pendingOperation == L"tagsCreate") {
+            addName.Text(L"");
+            const auto added = std::find_if(tags.begin(), tags.end(), [&](const auto &tag) {
+                return std::none_of(previous.begin(), previous.end(), [&](const auto &old) { return old.id == tag.id; });
+            });
+            if (added != tags.end()) changedRow = added->id;
+        } else if (pendingOperation == L"tagsRename") {
             focusTagId = editingId;
+            changedRow = editingId;
             editingId.reset();
             editingName.clear();
+        } else if (removed && tags.size() < previous.size() && !tags.empty()) {
+            // 让移除位置后的首行轻移入位，保留其余行的静止状态。
+            std::size_t index = 0;
+            while (index < tags.size() && tags[index].id == previous[index].id) ++index;
+            changedRow = tags[std::min(index, tags.size() - 1)].id;
         }
         pendingOperation.clear();
         UpdateEnabled();
-        RenderTags();
+        RenderTags(changedRow, removed);
     }
 
     void Refresh(bool force = false) {
@@ -581,5 +723,112 @@ void TagManager::SetLanguage(bool english) {
 void TagManager::SetTheme(ElementTheme theme) {
     if (m_impl) m_impl->SetTheme(theme);
 }
+
+#ifdef _DEBUG
+winrt::Windows::Foundation::IAsyncAction TestTagManagerRowPolish(FrameworkElement host, std::uint32_t &stage) {
+    const auto fixture = host.as<Border>();
+    std::wstring operation;
+    TagManager manager([&](auto const &op, auto, auto const &) {
+        operation = op;
+        return std::uint64_t{1};
+    }, [] {});
+    manager.SetLanguage(true);
+    manager.SetTheme(ElementTheme::Light);
+    manager.SetTags(JsonArray::Parse(LR"([{"id":1,"name":"Documents"}])"));
+    const auto root = manager.Root().as<Grid>();
+    fixture.Child(root); co_await NextNativeFrame();
+    const auto group = root.Children().GetAt(2).as<Border>();
+    const auto rows = group.Child().as<ScrollViewer>().Content().as<StackPanel>();
+    const auto row = [&] { return rows.Children().GetAt(0).as<Border>().Child().as<Grid>(); };
+    const auto rowAction = [&](std::uint32_t index) { return row().Children().GetAt(1).as<StackPanel>().Children().GetAt(index).as<Button>(); };
+    const auto checkIcon = [](IconElement const &element) {
+        const auto icon = element.as<PathIcon>();
+        winrt::check_hresult(icon.IsLoaded() && icon.Width() == CompactIconSize && icon.Height() == CompactIconSize && icon.Data() ? S_OK : E_FAIL);
+    };
+    const auto invoke = [](Button const &button) {
+        Automation::Peers::ButtonAutomationPeer(button).GetPattern(Automation::Peers::PatternInterface::Invoke)
+            .as<Automation::Provider::IInvokeProvider>().Invoke();
+    };
+    const auto motionKey = winrt::box_value(L"VPaste.TagRowMotion");
+    stage = 3910;
+    checkIcon(row().Children().GetAt(2).as<IconElement>());
+    checkIcon(rowAction(0).Content().as<IconElement>());
+    const auto remove = rowAction(1);
+    const auto deleteIcon = remove.Content().as<PathIcon>();
+    checkIcon(deleteIcon);
+    for (const auto theme : {ElementTheme::Light, ElementTheme::Dark}) {
+        manager.SetTheme(theme); co_await NextNativeFrame();
+        winrt::check_hresult(VisualStateManager::GoToState(remove, L"PointerOver", false) ? S_OK : E_FAIL);
+        co_await NextNativeFrame();
+        const auto hover = deleteIcon.Foreground().as<SolidColorBrush>().Color();
+        if (HighContrastEnabled()) {
+            const auto system = GetSysColor(COLOR_HIGHLIGHTTEXT);
+            winrt::check_hresult(hover == Color{255, GetRValue(system), GetGValue(system), GetBValue(system)} ? S_OK : E_FAIL);
+        } else {
+            const auto expected = theme == ElementTheme::Light ? Color{255, 174, 48, 59} : Color{255, 241, 140, 144};
+            winrt::check_hresult(hover == expected ? S_OK : E_FAIL);
+        }
+        VisualStateManager::GoToState(remove, L"Normal", false);
+    }
+    stage = 3911;
+    const auto rename = rowAction(0);
+    rename.Focus(FocusState::Keyboard);
+    invoke(rename); co_await NextNativeFrame();
+    const auto editRow = row().Children().GetAt(0).as<Grid>();
+    const auto input = editRow.Children().GetAt(1).as<TextBox>();
+    const auto cancel = editRow.Children().GetAt(3).as<Button>();
+    checkIcon(cancel.Content().as<IconElement>());
+    winrt::check_hresult(input.Text() == L"Documents" && Input::FocusManager::GetFocusedElement(root.XamlRoot()) == input &&
+        rows.Children().GetAt(0).as<Border>().Resources().HasKey(motionKey) == TagRowAnimationsEnabled() ? S_OK : E_FAIL);
+    stage = 3912;
+    invoke(cancel); co_await NextNativeFrame();
+    winrt::check_hresult(Input::FocusManager::GetFocusedElement(root.XamlRoot()) == rowAction(0) &&
+        rows.Children().GetAt(0).as<Border>().Resources().HasKey(motionKey) == TagRowAnimationsEnabled() ? S_OK : E_FAIL);
+    manager.SetLanguage(false); co_await NextNativeFrame();
+    winrt::check_hresult(Automation::AutomationProperties::GetName(rowAction(0)) == L"重命名标签" ? S_OK : E_FAIL);
+    stage = 3913;
+    const auto addRow = root.Children().GetAt(1).as<Grid>();
+    addRow.Children().GetAt(1).as<TextBox>().Text(L"新标签"); co_await NextNativeFrame();
+    invoke(addRow.Children().GetAt(2).as<Button>()); co_await NextNativeFrame();
+    winrt::check_hresult(operation == L"tagsCreate" ? S_OK : E_FAIL);
+    manager.SetTags(JsonArray::Parse(LR"([{"id":1,"name":"Documents"},{"id":2,"name":"新标签"}])"));
+    co_await NextNativeFrame();
+    winrt::check_hresult(rows.Children().Size() == 2 &&
+        !rows.Children().GetAt(0).as<Border>().Resources().HasKey(motionKey) &&
+        rows.Children().GetAt(1).as<Border>().Resources().HasKey(motionKey) == TagRowAnimationsEnabled() ? S_OK : E_FAIL);
+    stage = 39131;
+    // 校验删除标签后，接替位置的首行触发轻移微过渡且卸载旧行不残留动画。
+    operation.clear();
+    manager.SetTags(JsonArray::Parse(LR"([{"id":1,"name":"Documents"},{"id":2,"name":"新标签"},{"id":3,"name":"归档"}])"));
+    co_await NextNativeFrame();
+    winrt::check_hresult(rows.Children().Size() == 3 ? S_OK : E_FAIL);
+    wchar_t path[MAX_PATH]{};
+    const auto length = GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH3_ARTIFACT_DIR", path, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(path);
+        fixture.Child(nullptr);
+        root.MaxWidth(520);
+        Border plate;
+        plate.Width(520);
+        plate.Child(root);
+        fixture.Child(plate);
+        manager.SetTags(JsonArray::Parse(LR"([{"id":1,"name":"Design references"},{"id":2,"name":"📌 工作"},{"id":3,"name":"稍后处理"}])"));
+        for (const bool dark : {false, true}) {
+            plate.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            plate.Background(SolidColorBrush{dark ? Color{255, 32, 32, 32} : Color{255, 243, 243, 243}});
+            manager.SetLanguage(dark);
+            manager.SetTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            co_await CaptureNativeView(plate, folder, dark ? L"tag-manager-dark.png" : L"tag-manager-light.png");
+            invoke(rowAction(0)); co_await NextNativeFrame();
+            co_await CaptureNativeView(plate, folder, dark ? L"tag-rename-dark.png" : L"tag-rename-light.png");
+            invoke(row().Children().GetAt(0).as<Grid>().Children().GetAt(3).as<Button>());
+            co_await NextNativeFrame();
+        }
+        plate.Child(nullptr);
+    }
+    fixture.Child(nullptr);
+    stage = 3914;
+}
+#endif
 
 } // namespace vpaste::winui

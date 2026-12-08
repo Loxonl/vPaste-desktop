@@ -23,6 +23,82 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, Listener, Manager};
 
+// Reuse the settings validator and parser, and translate the parsed key to AppKit.
+fn plain_text_menu_shortcut(keys: &crate::config::Shortcutkey) -> Option<Value> {
+    let shortcut = keys.paste_into_plain_text.as_deref();
+    crate::validate_paste_as_text_shortcut(shortcut).ok()?;
+    let shortcut = crate::parse_optional_shortcut(shortcut, "粘贴为文本").ok()??;
+    if [&keys.main_window, &keys.paste_queue_toggle]
+        .into_iter()
+        .filter_map(|key| key.as_deref()?.trim().parse::<crate::Shortcut>().ok())
+        .any(|global| global == shortcut)
+    {
+        return None;
+    }
+
+    menu_shortcut(shortcut)
+}
+
+pub(crate) fn menu_shortcut(shortcut: crate::Shortcut) -> Option<Value> {
+    use tauri_plugin_global_shortcut::Code;
+
+    let code = shortcut.key.to_string();
+    let key = match shortcut.key {
+        Code::Enter => "\r",
+        Code::NumpadEnter => "\u{0003}",
+        // Match the AppKit key events for the backward and forward Delete keys.
+        Code::Backspace => "\u{007f}",
+        Code::Delete => "\u{f728}",
+        Code::Backquote => "`",
+        Code::Backslash => "\\",
+        Code::BracketLeft => "[",
+        Code::BracketRight => "]",
+        Code::Comma => ",",
+        Code::Equal | Code::NumpadEqual => "=",
+        Code::Minus | Code::NumpadSubtract => "-",
+        Code::Period | Code::NumpadDecimal => ".",
+        Code::Quote => "'",
+        Code::Semicolon => ";",
+        Code::Slash | Code::NumpadDivide => "/",
+        Code::NumpadAdd => "+",
+        Code::NumpadMultiply => "*",
+        _ => {
+            if let Some(digit) = code
+                .strip_prefix("Digit")
+                .or_else(|| code.strip_prefix("Numpad"))
+                .filter(|digit| digit.len() == 1)
+            {
+                digit
+            } else if let Some(letter) = code.strip_prefix("Key").filter(|letter| letter.len() == 1)
+            {
+                return Some(menu_shortcut_value(
+                    &letter.to_ascii_lowercase(),
+                    shortcut.mods,
+                ));
+            } else {
+                let number: u32 = code.strip_prefix('F')?.parse().ok()?;
+                let key = char::from_u32(0xf703 + number)?;
+                return Some(menu_shortcut_value(&key.to_string(), shortcut.mods));
+            }
+        }
+    };
+    Some(menu_shortcut_value(key, shortcut.mods))
+}
+
+pub(crate) fn menu_shortcut_value(
+    key: &str,
+    mods: tauri_plugin_global_shortcut::Modifiers,
+) -> Value {
+    use tauri_plugin_global_shortcut::Modifiers;
+    json!({
+        "key": key,
+        "command": mods.contains(Modifiers::SUPER),
+        "control": mods.contains(Modifiers::CONTROL),
+        "option": mods.contains(Modifiers::ALT),
+        "shift": mods.contains(Modifiers::SHIFT),
+    })
+}
+
 #[repr(C)]
 struct Callbacks {
     abi_version: u32,
@@ -50,6 +126,7 @@ static CALLBACKS: Callbacks = Callbacks {
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static SESSION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(super) const NATIVE_HISTORY_REMOVAL: &str = "native-history-removal";
 static KEY: AtomicBool = AtomicBool::new(false);
 static LISTENERS: Mutex<Vec<tauri::EventId>> = Mutex::new(Vec::new());
 static ACTION: AtomicBool = AtomicBool::new(false);
@@ -121,6 +198,7 @@ fn main_docked_frame(app: &AppHandle) -> Option<Value> {
     let window = app.get_webview_window("clipboard")?;
     let native = window.ns_window().ok()? as id;
     // SAFETY: main thread; Tauri owns the live NSWindow for this scope.
+    #[allow(unexpected_cfgs)] // objc 0.2 expands a legacy cargo-clippy feature check here.
     let frame: NSRect = unsafe { msg_send![native, frame] };
     Some(json!({"x":frame.origin.x,"y":frame.origin.y,
         "width":frame.size.width,"height":frame.size.height}))
@@ -166,6 +244,13 @@ pub(crate) fn toggle(app: AppHandle) -> Result<(), String> {
         false,
         None,
     )
+}
+
+pub(crate) fn history_removal_discarded() {
+    let session = SESSION.load(Ordering::Acquire);
+    if current(session) {
+        deliver(session, json!({"event": "history-removal-discarded"}));
+    }
 }
 
 pub(crate) fn close_preview(app: &AppHandle) -> Result<(), String> {
@@ -217,8 +302,16 @@ fn present(
                 "paste-queue-state-changed",
                 "native-paste-queue-selection-changed",
                 "onboarding-permission-status-changed",
+                crate::app_updater::UPDATE_EVENT,
             ] {
                 let id = app.listen_any(name, move |event| {
+                    if name == crate::app_updater::UPDATE_EVENT {
+                        deliver(
+                            session,
+                            update_toolbar_event(&crate::app_updater::snapshot()),
+                        );
+                        return;
+                    }
                     if name == "onboarding-permission-status-changed" {
                         if let Some(state) = onboarding::snapshot() {
                             deliver(session, json!({"event":"onboarding-state", "data":state}));
@@ -276,12 +369,20 @@ fn present(
             if !preview && onboarding.is_none() {
                 LINK_PREVIEW_SESSION.store(session, Ordering::Release);
             }
+            #[cfg(debug_assertions)]
+            let compatibility_material = developer::compatibility_material();
+            #[cfg(not(debug_assertions))]
+            let compatibility_material = false;
+            let update = crate::app_updater::snapshot();
             let bytes = serde_json::to_vec(&json!({
                 "session": session,
+                "updateAction": crate::macos_tray::UpdateAction::from_state(&update),
+                "updateRevision": update.revision,
                 "pasteQueue": queue_selection::snapshot(),
                 "sizePreview": preview,
                 "developerReconfigure": reconfigure,
                 "developerTools": crate::get_developer_mode(),
+                "developerCompatibilityMaterial": compatibility_material,
                 "editorReturnHash": editor_return_hash,
                 "onboarding": onboarding,
                 "language": language,
@@ -291,6 +392,7 @@ fn present(
                 "hoverPreviewEnabled": config.hover_preview_enabled,
                 "linkAutoPreview": config.link_auto_preview,
                 "tabQuickSelectEnabled": config.tab_quick_select_enabled,
+                "plainTextShortcut": plain_text_menu_shortcut(&config.shortcut_keys),
                 "dockedFrame": main_docked_frame(&app),
                 "panelHeight": crate::CLIPBOARD_WINDOW_HEIGHT * scale,
                 "horizontalBleed": 0.0,
@@ -436,6 +538,14 @@ fn tab_editor_origin(
     )
 }
 
+fn update_toolbar_event(state: &crate::app_updater::UpdateState) -> Value {
+    json!({
+        "event": "update-state",
+        "updateAction": crate::macos_tray::UpdateAction::from_state(state),
+        "updateRevision": state.revision,
+    })
+}
+
 fn deliver(session: u64, mut value: Value) {
     let Some(app) = APP.get() else {
         return;
@@ -474,6 +584,7 @@ struct Request {
     id: u64,
     session: u64,
     op: String,
+    update_action: Option<crate::macos_tray::UpdateAction>,
     #[serde(default)]
     language: String,
     #[serde(default)]
@@ -512,6 +623,8 @@ struct Request {
     activation_epoch: u64,
     #[serde(default)]
     removal_undo: u64,
+    #[serde(default)]
+    record_id: Option<i64>,
     #[serde(default)]
     plain: bool,
     #[serde(default)]
@@ -580,6 +693,34 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
     match req.op.as_str() {
         "history-checkpoint" => {
             history::checkpoint(&req.view_id, req.checkpoint);
+            return;
+        }
+        "update-action" => {
+            tauri::async_runtime::spawn(async move {
+                if !current(req.session) {
+                    return;
+                }
+                let state = crate::app_updater::snapshot();
+                let action = crate::macos_tray::UpdateAction::from_state(&state);
+                let result = match action {
+                    Some(action)
+                        if Some(action) == req.update_action && state.revision == req.revision =>
+                    {
+                        action
+                            .perform(app, state.available_version.as_deref())
+                            .await
+                    }
+                    _ => {
+                        deliver(req.session, update_toolbar_event(&state));
+                        Ok(())
+                    }
+                };
+                let reply = match result {
+                    Ok(()) => json!({"id":req.id,"data":null}),
+                    Err(error) => json!({"id":req.id,"error":error}),
+                };
+                deliver(req.session, reply);
+            });
             return;
         }
         "paste-queue-toggle" => {
@@ -877,23 +1018,36 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             Ok(Value::Null)
         }
         "delete" => {
-            blocking(move || history::mutate_removal(|| clipboard::native_removal::remove(&hash)))
-                .await?;
+            let record_id = r.record_id.filter(|&id| id > 0);
+            let removed_hash = hash.clone();
+            let token = blocking(move || {
+                history::mutate_removal(|| {
+                    clipboard::native_removal::remove(&hash, record_id).map(|token| (token, true))
+                })
+            })
+            .await?;
             crate::paste_queue::emit_state(app);
-            let _ = app.emit("listen_new_clipboard", ());
-            Ok(Value::Null)
+            let _ = app.emit("listen_new_clipboard", NATIVE_HISTORY_REMOVAL);
+            Ok(json!({ "removalUndo": token, "removedHash": removed_hash }))
         }
         "undo-delete" => {
             let token = r.removal_undo;
-            if blocking(move || {
-                history::mutate_removal(|| clipboard::native_removal::restore(token))
+            let (restored, pending) = blocking(move || {
+                let restored = history::mutate_removal(|| {
+                    clipboard::native_removal::restore(token).map(|restored| (restored, restored))
+                })?;
+                Ok((restored, clipboard::native_removal::pending()))
             })
-            .await?
-            {
+            .await?;
+            if restored {
                 crate::paste_queue::emit_state(app);
-                let _ = app.emit("listen_new_clipboard", ());
+                let _ = app.emit("listen_new_clipboard", NATIVE_HISTORY_REMOVAL);
             }
-            Ok(Value::Null)
+            Ok(json!({
+                "restored": restored,
+                "removalUndo": pending.as_ref().map(|entry| entry.0),
+                "removedHash": pending.map(|entry| entry.1),
+            }))
         }
         "tabs" => {
             let tabs = blocking(panel_tabs).await?;
@@ -906,7 +1060,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
         "color-options" => {
             let options = blocking(move || {
                 let item = clipboard::history_action_item(&hash)?;
-                Ok(clipboard::color::color_variants(&item.content))
+                Ok(clipboard::color::native_color_variants(&item.content))
             })
             .await?;
             serde_json::to_value(options).map_err(|e| e.to_string())
@@ -1260,6 +1414,19 @@ struct Card {
 fn bounded(s: &str) -> String {
     s.chars().take(16_384).collect()
 }
+fn file_card_path(raw: &str, single_file: bool) -> (std::path::PathBuf, bool) {
+    let file_url = raw
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .and_then(|_| tauri::Url::parse(raw).ok());
+    let (path, directory_hint) = file_url
+        .and_then(|url| Some((url.to_file_path().ok()?, url.path().ends_with('/'))))
+        .unwrap_or_else(|| (std::path::PathBuf::from(raw), raw.ends_with('/')));
+    // Finder capture stores plain paths, so resolve unmarked folders on the card worker.
+    let directory = single_file && (directory_hint || path.is_dir());
+    (path, directory)
+}
+
 fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item::Item>), String> {
     let payload = clipboard::history_card_payload(hash, false)?;
     let item = payload.item;
@@ -1271,10 +1438,23 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     let mut is_gif = false;
     let mut media_width = 0;
     let mut media_height = 0;
-    let file_info = if item.item_type == ItemType::File {
-        crate::build_file_preview_info(item.content.clone()).ok()
+    let file_paths = if item.item_type == ItemType::File {
+        crate::parse_file_clipboard_content(&item.content).unwrap_or_default()
     } else {
-        None
+        Vec::new()
+    };
+    let single_file = file_paths.len() == 1;
+    let (file_path, directory) = file_paths
+        .first()
+        .map(|raw| file_card_path(raw, single_file))
+        .unwrap_or_default();
+    let file_format = if single_file && !directory {
+        file_path
+            .to_str()
+            .map(crate::file_extension)
+            .unwrap_or_default()
+    } else {
+        String::new()
     };
     let link: Vec<_> = if item.item_type == ItemType::Link {
         item.content.split("|||").collect()
@@ -1283,10 +1463,9 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     };
     let path = match item.item_type {
         ItemType::Image => Some(item.preview_content.clone()),
-        ItemType::File => file_info
-            .as_ref()
-            .filter(|v| v.kind == "single-preview")
-            .map(|v| v.preview_path.clone()),
+        ItemType::File if crate::is_image_preview_extension(&file_format) => {
+            file_path.to_str().map(str::to_owned)
+        }
         ItemType::Link => link_auto_preview
             .then(|| {
                 link.get(1)
@@ -1319,9 +1498,7 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         ItemType::TextFile => clipboard::plain_text_preview(hash)
             .map(|p| p.text)
             .unwrap_or_default(),
-        ItemType::File => crate::parse_file_clipboard_content(&item.content)
-            .unwrap_or_default()
-            .join("\n"),
+        ItemType::File => file_paths.join("\n"),
         ItemType::Link => item.content.replace("|||", "\n"),
         _ => {
             if item.text_content.is_empty() {
@@ -1332,29 +1509,23 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         }
     };
     let (display_title, display_subtitle, display_symbol, file_format) =
-        if let Some(info) = &file_info {
-            let name = info
-                .paths
-                .first()
-                .and_then(|path| std::path::Path::new(path).file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| info.display_path.clone());
+        if let Some(display_path) = file_paths.first() {
+            let name = file_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(display_path);
             (
-                name,
-                info.display_path.clone(),
-                if info.paths.len() > 1 {
+                name.to_string(),
+                display_path.clone(),
+                if file_paths.len() > 1 {
                     "doc.on.doc"
-                } else if info.contains_directories {
+                } else if directory {
                     "folder.fill"
                 } else {
                     "doc.fill"
                 }
                 .to_string(),
-                info.extension
-                    .chars()
-                    .take(8)
-                    .collect::<String>()
-                    .to_uppercase(),
+                file_format.chars().take(8).collect(),
             )
         } else if item.item_type == ItemType::Link {
             let url = link.first().copied().unwrap_or_default();
@@ -1625,6 +1796,162 @@ fn copy_generated_text(app: &AppHandle, text: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_file_card_preserves_directory_hints_and_moved_paths() {
+        let (folder, directory) = file_card_path("file:///missing/Archive%20Copy.pdf/", true);
+        assert_eq!(folder.file_name().unwrap(), "Archive Copy.pdf");
+        assert!(directory);
+        assert!(file_card_path("/missing/project/", true).1);
+        let (moved, directory) = file_card_path("/missing/moved.PDF", true);
+        assert_eq!(moved.extension().unwrap(), "PDF");
+        assert!(!directory);
+        assert!(!file_card_path("/missing/extensionless", true).1);
+    }
+
+    #[test]
+    fn native_file_card_recognizes_legacy_directory_without_trailing_slash() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("screenshots.png");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(file_card_path(directory.to_str().unwrap(), true).1);
+        assert!(!file_card_path(directory.to_str().unwrap(), false).1);
+        let regular_file = root.path().join("screenshot.png");
+        std::fs::write(&regular_file, []).unwrap();
+        assert!(!file_card_path(regular_file.to_str().unwrap(), true).1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_file_card_falls_back_after_preview_source_moves() {
+        use crate::config::{self, Config};
+
+        struct Restore(Option<String>, Option<Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = self.0.take();
+                config::replace_test_cache(self.1.take());
+            }
+        }
+
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let storage_dir = root.path().to_string_lossy().into_owned();
+        let previous_dir = crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap()
+            .replace(storage_dir.clone());
+        let previous_config = config::replace_test_cache(Some(Config {
+            storage_dir,
+            ..Default::default()
+        }));
+        let _restore = Restore(previous_dir, previous_config);
+        clipboard::db::init();
+        let source = root.path().join("screenshot.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 80, 255]))
+            .save(&source)
+            .unwrap();
+        clipboard::db::db()
+            .execute(
+                "insert into clipboard(hash,time,content,preview_content,item_type,search_index,source,app_source,app_icon_path,title_color,icon,label) values('file',1000,?1,'','File',1,'','','','','',0)",
+                [json!([source]).to_string()],
+            )
+            .unwrap();
+
+        let (before, _) = display_card("file", 480).unwrap();
+        assert!(!before.asset_path.is_empty());
+        assert_eq!(before.file_format, "PNG");
+        std::fs::rename(&source, root.path().join("moved.png")).unwrap();
+        let (after, _) = display_card("file", 480).unwrap();
+        assert!(after.asset_path.is_empty());
+        assert_eq!(after.display_title, "screenshot.png");
+        assert_eq!(after.display_symbol, "doc.fill");
+        assert_eq!(after.file_format, "PNG");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_card_renders_vpaste_source_icon_and_dominant_color() {
+        use crate::clipboard::source_metadata::SourceMetadata;
+        use crate::config::{self, Config};
+
+        struct Restore(Option<String>, Option<Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::GLOBAL_APP_DATA_DIR
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = self.0.take();
+                config::replace_test_cache(self.1.take());
+            }
+        }
+
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let storage_dir = root.path().to_string_lossy().into_owned();
+        let previous_dir = crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .replace(storage_dir.clone());
+        let previous_config = config::replace_test_cache(Some(Config {
+            storage_dir,
+            ..Default::default()
+        }));
+        let _restore = Restore(previous_dir, previous_config);
+        clipboard::db::init();
+
+        let expected_icon = clipboard::vpaste_source_icon_path().unwrap();
+        let hash = clipboard::capture_text_from_app(
+            "Screenshot or text captured while vPaste is frontmost".to_string(),
+            "vPaste",
+            &expected_icon,
+            clipboard::CaptureContext::from(false).with_source(SourceMetadata {
+                is_remote: false,
+                bundle_id: "com.loxonl.vpaste".to_string(),
+            }),
+        )
+        .expect("capture should persist item");
+
+        let (card, _) = display_card(&hash, 480).unwrap();
+        assert_eq!(card.source, "vPaste");
+        assert_eq!(card.source_icon, expected_icon);
+        assert!(std::path::Path::new(&card.source_icon).is_file());
+        assert!(card
+            .source_icon
+            .ends_with("bundled-vpaste-source-icon-v5.png"));
+        assert!(!card.remote);
+        assert!(
+            card.color.starts_with("rgb("),
+            "expected dominant rgb title_color for vPaste icon, got {:?}",
+            card.color
+        );
+    }
+
+    #[test]
+    fn plain_text_menu_shortcut_uses_valid_config_and_skips_global_conflicts() {
+        let mut keys = crate::config::Shortcutkey::default();
+        assert_eq!(
+            plain_text_menu_shortcut(&keys),
+            Some(
+                json!({"key": "\r", "command": false, "control": false, "option": false, "shift": true})
+            )
+        );
+
+        keys.paste_into_plain_text = Some("Command+Shift+J".into());
+        assert_eq!(
+            plain_text_menu_shortcut(&keys),
+            Some(
+                json!({"key": "j", "command": true, "control": false, "option": false, "shift": true})
+            )
+        );
+        keys.main_window = Some("Cmd+Shift+KeyJ".into());
+        assert!(plain_text_menu_shortcut(&keys).is_none());
+        for shortcut in ["", "Space", "Shift+Unidentified", "Alt+Shift+V"] {
+            keys.paste_into_plain_text = Some(shortcut.into());
+            assert!(plain_text_menu_shortcut(&keys).is_none(), "{shortcut}");
+        }
+    }
 
     #[test]
     fn queue_toolbar_event_forwards_only_live_metadata_not_queue_content() {

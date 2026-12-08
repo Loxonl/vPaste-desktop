@@ -319,10 +319,17 @@ pub(crate) fn focus() -> Result<(), String> {
     super::check_hresult("preview focus return", unsafe { (panel.focus_history)() })
 }
 
-pub(super) fn reserve(source_request: u64, mode: crate::PreviewMode) -> u64 {
+pub(super) fn reserve(
+    source_request: u64,
+    mode: crate::PreviewMode,
+    replace_reader: Option<u64>,
+) -> Option<u64> {
     let mut pending = crate::PREVIEW_PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if replace_reader.is_some_and(|generation| !super::reader::current(generation)) {
+        return None;
+    }
     let request = REQUESTS.begin();
     NAVIGATION_SOURCE.store(source_request, Ordering::Release);
     crate::PREVIEW_REQUESTS.begin();
@@ -330,7 +337,7 @@ pub(super) fn reserve(source_request: u64, mode: crate::PreviewMode) -> u64 {
     crate::PREVIEW_HOVER_REQUEST.fetch_add(1, Ordering::SeqCst);
     *pending = None;
     super::reader::begin(request);
-    request
+    Some(request)
 }
 
 pub(crate) fn current(request: u64) -> bool {

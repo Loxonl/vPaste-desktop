@@ -1,11 +1,16 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 use tauri::AppHandle;
 
-use crate::{app_updater, LanguagePackFile};
+use crate::{
+    app_updater,
+    native_panel::{menu_shortcut, menu_shortcut_value},
+    LanguagePackFile,
+};
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +43,32 @@ impl Serialize for Action {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum UpdateAction {
+    Restart,
+    AppStore,
+}
+
+impl UpdateAction {
+    pub(crate) fn from_state(state: &app_updater::UpdateState) -> Option<Self> {
+        if state.tray_restart_ready() {
+            Some(Self::Restart)
+        } else if state.tray_store_update_available() {
+            Some(Self::AppStore)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) async fn perform(self, app: AppHandle, version: Option<&str>) -> Result<(), String> {
+        match self {
+            Self::Restart => app_updater::install_confirmed_update(app, version).await,
+            Self::AppStore => app_updater::open_app_store_update(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Menu {
     title: String,
@@ -49,6 +80,10 @@ struct Row {
     id: Action,
     title: String,
     recording: Option<RecordingStatus>,
+    #[serde(rename = "separatorBefore")]
+    separator_before: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shortcut: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -70,13 +105,40 @@ impl Menu {
     }
 }
 
+fn main_shortcut(configured: Option<&str>) -> Option<Value> {
+    use tauri_plugin_global_shortcut::Code;
+
+    crate::validate_main_window_shortcut(configured).ok()?;
+    let shortcut = crate::parse_optional_shortcut(configured, "唤起主窗口").ok()??;
+    let native_key = match shortcut.key {
+        Code::Space => " ",
+        Code::Tab => "\t",
+        Code::Escape => "\u{001b}",
+        Code::ArrowUp => "\u{f700}",
+        Code::ArrowDown => "\u{f701}",
+        Code::ArrowLeft => "\u{f702}",
+        Code::ArrowRight => "\u{f703}",
+        Code::Home => "\u{f729}",
+        Code::End => "\u{f72b}",
+        Code::PageUp => "\u{f72c}",
+        Code::PageDown => "\u{f72d}",
+        // A native key equivalent cannot reliably distinguish these from the regular keys.
+        key if key != Code::NumpadEnter && key.to_string().starts_with("Numpad") => return None,
+        _ => return menu_shortcut(shortcut),
+    };
+    Some(menu_shortcut_value(native_key, shortcut.mods))
+}
+
 fn menu(
     paused: bool,
     update: Option<Action>,
     language: &str,
     default_language: &str,
     packs: &[LanguagePackFile],
+    configured_shortcut: Option<&str>,
 ) -> Menu {
+    use tauri_plugin_global_shortcut::Modifiers;
+
     let language = if matches!(language, "Chinese" | "English")
         || packs.iter().any(|pack| pack.code == language)
     {
@@ -114,18 +176,41 @@ fn menu(
             translate("tray.historyRecordingShort", "On", "记录中"),
         )
     };
+    // 与 WinUI 3 托盘分组保持双端一致：存在待安装更新时，更新项位于分隔线下方、「退出」正上方。
+    let has_update = matches!(update, Some(Action::Restart | Action::AppStore));
     let mut rows = Vec::new();
     let mut row = |action: Action, title, recording| {
         rows.push(Row {
             id: action,
             title,
             recording,
+            separator_before: match action {
+                Action::ShowMain | Action::Restart | Action::AppStore => true,
+                Action::Quit => !has_update,
+                _ => false,
+            },
+            shortcut: match action {
+                Action::ShowMain => main_shortcut(configured_shortcut),
+                Action::Settings => Some(menu_shortcut_value(",", Modifiers::SUPER)),
+                Action::Quit => Some(menu_shortcut_value("q", Modifiers::SUPER)),
+                _ => None,
+            },
         });
     };
     row(
         Action::Pause,
         pause_title,
         Some(RecordingStatus { paused, label }),
+    );
+    row(
+        Action::ShowMain,
+        translate("tray.showMain", "Show Main Panel", "显示主面板"),
+        None,
+    );
+    row(
+        Action::Settings,
+        translate("tray.settings", "Settings", "设置"),
+        None,
     );
     match update {
         Some(Action::Restart) => row(
@@ -144,16 +229,6 @@ fn menu(
         ),
         _ => {}
     }
-    row(
-        Action::ShowMain,
-        translate("tray.showMain", "Show Main Panel", "显示主面板"),
-        None,
-    );
-    row(
-        Action::Settings,
-        translate("tray.settings", "Settings", "设置"),
-        None,
-    );
     row(Action::Quit, translate("tray.quit", "Quit", "退出"), None);
     Menu {
         title: translate("tray.menu", "vPaste menu", "vPaste 菜单"),
@@ -197,7 +272,8 @@ pub(super) fn handle_event(tray: &TrayIcon, event: TrayIconEvent) {
 }
 
 fn current_menu(update: Option<Action>) -> Menu {
-    let language = crate::config::get().multilingual;
+    let config = crate::config::get();
+    let language = config.multilingual;
     #[cfg(debug_assertions)]
     let language = crate::native_panel::developer::preview_language().unwrap_or(language);
     let packs = crate::list_language_packs().unwrap_or_else(|error| {
@@ -210,18 +286,16 @@ fn current_menu(update: Option<Action>) -> Menu {
         &language,
         &crate::config::default_language(),
         &packs,
+        config.shortcut_keys.main_window.as_deref(),
     )
 }
 
 fn show(tray: &TrayIcon) -> Result<Option<(Action, u32)>, String> {
     let state = app_updater::get_update_state(tray.app_handle().clone());
-    let update = if state.tray_restart_ready() {
-        Some(Action::Restart)
-    } else if state.tray_store_update_available() {
-        Some(Action::AppStore)
-    } else {
-        None
-    };
+    let update = UpdateAction::from_state(&state).map(|action| match action {
+        UpdateAction::Restart => Action::Restart,
+        UpdateAction::AppStore => Action::AppStore,
+    });
     let menu = current_menu(update);
     let data = serde_json::to_vec(&menu).map_err(|error| error.to_string())?;
     let (id, display_id) = tray
@@ -249,8 +323,8 @@ fn show(tray: &TrayIcon) -> Result<Option<(Action, u32)>, String> {
 async fn dispatch(app: AppHandle, action: Action, display_id: u32) -> Result<(), String> {
     match action {
         Action::Pause => crate::toggle_clipboard_history_paused(app).map(|_| ()),
-        Action::Restart => app_updater::restart_and_install_app_update(app).await,
-        Action::AppStore => app_updater::open_app_store_update(),
+        Action::Restart => UpdateAction::Restart.perform(app, None).await,
+        Action::AppStore => UpdateAction::AppStore.perform(app, None).await,
         Action::ShowMain => crate::show_main_panel_for_app(&app),
         Action::Settings => {
             let monitor = if display_id == 0 {

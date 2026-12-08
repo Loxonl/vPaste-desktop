@@ -1,6 +1,6 @@
 [package]
 name = "vpaste-desktop"
-version = "1.6.0"
+version = "2.0.0"
 authors = ["Lox"]
 edition = "2021"
 rust-version = "1.91.1"

@@ -11,7 +11,18 @@ use tokio::sync::Notify;
 use crate::clipboard::item::{Item, ItemType};
 
 const LINK_UPDATE_COALESCE: Duration = Duration::from_millis(100);
+#[cfg(test)]
 const LINK_BATCH_SIZE: usize = 10;
+/// 后台链接抓取流式并发度：避免单个 8 秒超时或拦截站点堵死同批后续链接。
+const LINK_CONCURRENCY: usize = 4;
+/// 含已被切换视图放弃但尚未超时的滞留阻塞线程在内的硬并发上限，防止耗尽 blocking 池。
+const MAX_IN_FLIGHT_BLOCKING_TASKS: usize = 8;
+/// 用户短暂打开面板粘贴收起后，允许正在收尾的近期新链接继续完成的宽限时长。
+const RECENT_LINK_GRACE_DURATION: Duration = Duration::from_secs(6);
+/// 每次收起面板时，宽限期最多兜底接管的近期链接条数。
+const RECENT_LINK_GRACE_MAX_LINKS: usize = 3;
+/// 仅对最近 5 分钟内复制的新链接授予收起宽限资格，杜绝后台扫荡历史老链接。
+const RECENT_LINK_GRACE_WINDOW_MILLIS: u64 = 5 * 60 * 1000;
 
 #[derive(Clone)]
 struct Batch {
@@ -22,12 +33,40 @@ struct Batch {
     values: Vec<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone)]
 struct LinkBatch {
     epoch: u64,
     revision: u64,
     records: Vec<crate::clipboard::LinkPreviewRecord>,
     retry: bool,
+}
+
+#[derive(Clone)]
+struct LinkTask {
+    id: u64,
+    epoch: u64,
+    revision: u64,
+    url: String,
+    record: crate::clipboard::LinkPreviewRecord,
+    siblings: Vec<u64>,
+    from_retry: bool,
+    grace_deadline: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct InFlightLink {
+    epoch: u64,
+    revision: u64,
+    url: String,
+    record: crate::clipboard::LinkPreviewRecord,
+    from_retry: bool,
+}
+
+#[derive(Default)]
+struct LinkTaskOutcome {
+    updated_url: Option<String>,
+    rate_limited: Option<(crate::clipboard::LinkPreviewRecord, Instant)>,
 }
 
 #[derive(Default)]
@@ -42,6 +81,27 @@ struct State {
     link_retries: Vec<(Instant, crate::clipboard::LinkPreviewRecord)>,
     link_rows: HashMap<String, Vec<u64>>,
     link_update: Option<(u64, u64)>,
+    next_task_id: u64,
+    in_flight: HashMap<u64, InFlightLink>,
+    active_urls: HashSet<String>,
+    pending_same_url: HashMap<String, VecDeque<crate::clipboard::LinkPreviewRecord>>,
+    grace_deadline: Option<Instant>,
+    grace_task_ids: HashSet<u64>,
+    grace_links: VecDeque<crate::clipboard::LinkPreviewRecord>,
+    link_auto_preview: bool,
+}
+
+fn is_recent_link_record(record: &crate::clipboard::LinkPreviewRecord, now_millis: u64) -> bool {
+    record.time >= now_millis.saturating_sub(RECENT_LINK_GRACE_WINDOW_MILLIS)
+}
+
+fn link_url(content: &str) -> String {
+    content
+        .split("|||")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 impl State {
@@ -52,6 +112,8 @@ impl State {
             self.link_retries.clear();
             self.link_rows.clear();
             self.link_update = None;
+            self.active_urls.clear();
+            self.pending_same_url.clear();
         }
         if !self.visible {
             return;
@@ -79,10 +141,12 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     fn take_link_batch(&mut self) -> Option<LinkBatch> {
         self.take_link_batch_at(Instant::now())
     }
 
+    #[cfg(test)]
     fn take_link_batch_at(&mut self, now: Instant) -> Option<LinkBatch> {
         if !self.visible {
             return None;
@@ -111,8 +175,252 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     fn link_current(&self, batch: &LinkBatch) -> bool {
         self.visible && self.epoch == batch.epoch && self.link_revision == batch.revision
+    }
+
+    fn clear_grace(&mut self) {
+        self.grace_deadline = None;
+        self.grace_task_ids.clear();
+        self.grace_links.clear();
+    }
+
+    fn expire_grace_at(&mut self, now: Instant, link_enabled: bool) {
+        if !link_enabled || self.grace_deadline.is_some_and(|deadline| now >= deadline) {
+            self.clear_grace();
+        }
+    }
+
+    fn set_visible_with_policy(
+        &mut self,
+        visible: bool,
+        link_enabled: bool,
+        now: Instant,
+        now_millis: u64,
+    ) -> bool {
+        self.link_auto_preview = link_enabled;
+        if self.visible == visible {
+            return false;
+        }
+        let mut grace_task_ids = HashSet::new();
+        let mut grace_links = VecDeque::new();
+        let mut grace_urls = HashSet::new();
+        if !visible && link_enabled {
+            // 仅接管当前本次打开已进入队列且属于最近复制窗口的少量热链接，禁止扫荡历史记录。
+            let mut active_recent: Vec<_> = self
+                .in_flight
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.epoch == self.epoch
+                        && entry.revision == self.link_revision
+                        && !entry.from_retry
+                        && is_recent_link_record(&entry.record, now_millis)
+                })
+                .map(|(task_id, entry)| (*task_id, entry.record.clone(), entry.url.clone()))
+                .collect();
+            active_recent.sort_by(|a, b| b.1.time.cmp(&a.1.time).then_with(|| b.1.id.cmp(&a.1.id)));
+            for (task_id, _, url) in active_recent.into_iter().take(RECENT_LINK_GRACE_MAX_LINKS) {
+                grace_task_ids.insert(task_id);
+                grace_urls.insert(url);
+            }
+            for record in &self.links {
+                if grace_task_ids.len() + grace_links.len() >= RECENT_LINK_GRACE_MAX_LINKS {
+                    break;
+                }
+                if !is_recent_link_record(record, now_millis) {
+                    continue;
+                }
+                let url = link_url(&record.content);
+                if url.is_empty() || !grace_urls.insert(url) {
+                    continue;
+                }
+                grace_links.push_back(record.clone());
+            }
+        }
+
+        self.visible = visible;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.media_revision = self.media_revision.wrapping_add(1);
+        self.link_revision = self.link_revision.wrapping_add(1);
+        self.media = None;
+        self.history_link_view = None;
+        self.links.clear();
+        self.link_retries.clear();
+        self.link_rows.clear();
+        self.link_update = None;
+        self.active_urls.clear();
+        self.pending_same_url.clear();
+        if visible || (grace_task_ids.is_empty() && grace_links.is_empty()) {
+            self.clear_grace();
+        } else {
+            self.grace_deadline = Some(now + RECENT_LINK_GRACE_DURATION);
+            self.grace_task_ids = grace_task_ids;
+            self.grace_links = grace_links;
+        }
+        true
+    }
+
+    fn available_visible_link_slot(&self) -> bool {
+        self.in_flight.len() < MAX_IN_FLIGHT_BLOCKING_TASKS
+            && self
+                .in_flight
+                .values()
+                .filter(|entry| entry.epoch == self.epoch && entry.revision == self.link_revision)
+                .count()
+                < LINK_CONCURRENCY
+    }
+
+    fn take_ready_link_task_at(&mut self, now: Instant, link_enabled: bool) -> Option<LinkTask> {
+        if !link_enabled {
+            self.clear_grace();
+            return None;
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT_BLOCKING_TASKS {
+            return None;
+        }
+        if !self.visible {
+            self.expire_grace_at(now, link_enabled);
+            let active_grace = self
+                .in_flight
+                .keys()
+                .filter(|task_id| self.grace_task_ids.contains(task_id))
+                .count();
+            if active_grace >= LINK_CONCURRENCY {
+                return None;
+            }
+            let record = self.grace_links.pop_front()?;
+            let url = link_url(&record.content);
+            if url.is_empty() {
+                return None;
+            }
+            self.next_task_id = self.next_task_id.wrapping_add(1).max(1);
+            let task_id = self.next_task_id;
+            self.grace_task_ids.insert(task_id);
+            self.in_flight.insert(
+                task_id,
+                InFlightLink {
+                    epoch: self.epoch,
+                    revision: self.link_revision,
+                    url: url.clone(),
+                    record: record.clone(),
+                    from_retry: false,
+                },
+            );
+            return Some(LinkTask {
+                id: task_id,
+                epoch: self.epoch,
+                revision: self.link_revision,
+                url,
+                record,
+                siblings: Vec::new(),
+                from_retry: false,
+                grace_deadline: self.grace_deadline,
+            });
+        }
+
+        if !self.available_visible_link_slot() {
+            return None;
+        }
+        let mut selected = None;
+        while let Some(record) = self.links.pop_front() {
+            let url = link_url(&record.content);
+            if url.is_empty() {
+                continue;
+            }
+            if self.active_urls.contains(&url) {
+                self.pending_same_url
+                    .entry(url)
+                    .or_default()
+                    .push_back(record);
+                continue;
+            }
+            selected = Some((record, url, false));
+            break;
+        }
+        if selected.is_none() {
+            if let Some(pos) = self.link_retries.iter().position(|(retry_at, record)| {
+                *retry_at <= now && !self.active_urls.contains(&link_url(&record.content))
+            }) {
+                let (_, record) = self.link_retries.remove(pos);
+                let url = link_url(&record.content);
+                if !url.is_empty() {
+                    selected = Some((record, url, true));
+                }
+            }
+        }
+        let (record, url, from_retry) = selected?;
+        self.next_task_id = self.next_task_id.wrapping_add(1).max(1);
+        let task_id = self.next_task_id;
+        self.active_urls.insert(url.clone());
+        let siblings = self
+            .link_rows
+            .get(&url)
+            .filter(|rows| rows.len() > 1)
+            .cloned()
+            .unwrap_or_default();
+        self.in_flight.insert(
+            task_id,
+            InFlightLink {
+                epoch: self.epoch,
+                revision: self.link_revision,
+                url: url.clone(),
+                record: record.clone(),
+                from_retry,
+            },
+        );
+        Some(LinkTask {
+            id: task_id,
+            epoch: self.epoch,
+            revision: self.link_revision,
+            url,
+            record,
+            siblings,
+            from_retry,
+            grace_deadline: None,
+        })
+    }
+
+    fn is_task_current_at(&self, task: &LinkTask, now: Instant) -> bool {
+        if self.visible {
+            self.epoch == task.epoch && self.link_revision == task.revision
+        } else {
+            self.grace_task_ids.contains(&task.id)
+                && self.grace_deadline.is_some_and(|deadline| now < deadline)
+        }
+    }
+
+    fn finish_link_task(&mut self, task: &LinkTask) {
+        self.in_flight.remove(&task.id);
+        self.grace_task_ids.remove(&task.id);
+        if !self.visible && self.grace_links.is_empty() && self.grace_task_ids.is_empty() {
+            self.grace_deadline = None;
+        }
+        if self.visible && self.epoch == task.epoch && self.link_revision == task.revision {
+            self.active_urls.remove(&task.url);
+            if let Some(siblings) = self.pending_same_url.remove(&task.url) {
+                for record in siblings.into_iter().rev() {
+                    self.links.push_front(record);
+                }
+            }
+        }
+    }
+
+    fn next_link_wake_at(&self, now: Instant, link_enabled: bool) -> Option<Instant> {
+        if !link_enabled {
+            return None;
+        }
+        if !self.visible {
+            return self.grace_deadline.filter(|deadline| *deadline > now);
+        }
+        if !self.available_visible_link_slot() {
+            return None; // Completion notifies the scheduler when a slot opens.
+        }
+        self.link_retries
+            .iter()
+            .filter(|(_, record)| !self.active_urls.contains(&link_url(&record.content)))
+            .map(|(retry_at, _)| *retry_at)
+            .min()
     }
 
     fn mark_link_update(&mut self, url: &str) -> bool {
@@ -142,6 +450,13 @@ struct Inner {
 #[derive(Clone, Default)]
 pub(crate) struct BackgroundResources(Arc<Inner>, Option<&'static str>);
 
+#[cfg(all(target_os = "windows", feature = "winui"))]
+#[derive(Clone, Copy)]
+pub(crate) struct HistoryLinkScope {
+    epoch: u64,
+    revision: u64,
+}
+
 impl BackgroundResources {
     #[cfg(target_os = "macos")]
     pub(crate) fn native() -> Self {
@@ -167,25 +482,41 @@ impl BackgroundResources {
     }
 
     pub(crate) fn set_visible(&self, visible: bool) {
-        let mut state = self
+        let now = Instant::now();
+        let now_millis = crate::clipboard::current_timestamp_millis();
+        let changed = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let link_enabled = state.link_auto_preview;
+            state.set_visible_with_policy(visible, link_enabled, now, now_millis)
+        };
+        if !changed {
+            return;
+        }
+        self.0.media_wake.notify_one();
+        self.0.link_wake.notify_one();
+    }
+
+    #[cfg(test)]
+    fn set_visible_with_policy(
+        &self,
+        visible: bool,
+        link_enabled: bool,
+        now: Instant,
+        now_millis: u64,
+    ) {
+        let changed = self
             .0
             .state
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if state.visible == visible {
+            .unwrap_or_else(|error| error.into_inner())
+            .set_visible_with_policy(visible, link_enabled, now, now_millis);
+        if !changed {
             return;
         }
-        state.visible = visible;
-        state.epoch = state.epoch.wrapping_add(1);
-        state.media_revision = state.media_revision.wrapping_add(1);
-        state.link_revision = state.link_revision.wrapping_add(1);
-        state.media = None;
-        state.history_link_view = None;
-        state.links.clear();
-        state.link_retries.clear();
-        state.link_rows.clear();
-        state.link_update = None;
-        drop(state);
         self.0.media_wake.notify_one();
         self.0.link_wake.notify_one();
     }
@@ -221,6 +552,93 @@ impl BackgroundResources {
         }
     }
 
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    pub(crate) fn update_link_preview_preference(&self, enabled: bool) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.link_auto_preview == enabled {
+            return;
+        }
+        state.link_auto_preview = enabled;
+        state.clear_grace();
+        state.enqueue_links(std::iter::empty::<&Item>(), true);
+        drop(state);
+        self.0.link_wake.notify_one();
+    }
+
+    /// A hot reveal can have retained rows without issuing a new query. Bind that
+    /// view only if no query owns this epoch; a card cannot replace a newer view.
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    pub(crate) fn history_link_scope(
+        &self,
+        query: crate::history_views::HistoryQuery,
+    ) -> Option<HistoryLinkScope> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !state.visible
+            || state
+                .history_link_view
+                .as_ref()
+                .is_some_and(|(_, current)| *current != query)
+        {
+            return None;
+        }
+        state.history_link_view.get_or_insert((0, query));
+        Some(HistoryLinkScope {
+            epoch: state.epoch,
+            revision: state.link_revision,
+        })
+    }
+
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    fn enqueue_scoped_link_refs(
+        &self,
+        items: &[&Item],
+        scope: HistoryLinkScope,
+        enabled: bool,
+    ) -> Option<bool> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !state.visible
+            || state.epoch != scope.epoch
+            || state.link_revision != scope.revision
+            || !enabled
+        {
+            return None;
+        }
+        state.link_auto_preview = true;
+        state.enqueue_links(items.iter().copied(), false);
+        Some(!state.links.is_empty())
+    }
+
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    pub(crate) fn submit_scoped_link_refs(
+        &self,
+        app: tauri::AppHandle,
+        items: &[&Item],
+        scope: HistoryLinkScope,
+    ) -> bool {
+        match self.enqueue_scoped_link_refs(items, scope, crate::config::get().link_auto_preview) {
+            None => false,
+            Some(has_work) => {
+                if has_work {
+                    self.start_workers(app);
+                    self.0.link_wake.notify_one();
+                }
+                true
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_enqueue_links(&self, items: &[Item]) {
         self.0
@@ -230,7 +648,7 @@ impl BackgroundResources {
             .enqueue_links(items.iter(), false);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "winui"))]
     pub(crate) fn test_pending_link_count(&self) -> usize {
         self.0
             .state
@@ -276,6 +694,7 @@ impl BackgroundResources {
         if !state.visible || state.epoch != epoch {
             return;
         }
+        state.link_auto_preview = link_enabled;
         state.media_revision = state.media_revision.wrapping_add(1);
         state.media = if images.is_empty() {
             None
@@ -295,25 +714,32 @@ impl BackgroundResources {
         }
         let has_work = state.media.is_some() || !state.links.is_empty();
         drop(state);
-        if has_work && !self.0.started.swap(true, Ordering::SeqCst) {
-            #[cfg(target_os = "windows")]
-            {
-                let service = self.clone();
-                tauri::async_runtime::spawn(async move {
-                    service.clipboard_warm_loop().await;
-                });
-            }
-            let service = self.clone();
-            tauri::async_runtime::spawn(async move {
-                service.link_loop().await;
-            });
-            let service = self.clone();
-            tauri::async_runtime::spawn(async move {
-                service.link_update_loop(app).await;
-            });
+        if has_work {
+            self.start_workers(app);
         }
         self.0.media_wake.notify_one();
         self.0.link_wake.notify_one();
+    }
+
+    fn start_workers(&self, app: tauri::AppHandle) {
+        if self.0.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let service = self.clone();
+            tauri::async_runtime::spawn(async move {
+                service.clipboard_warm_loop().await;
+            });
+        }
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            service.link_loop().await;
+        });
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            service.link_update_loop(app).await;
+        });
     }
 
     fn current(&self, batch: &Batch, media: bool) -> bool {
@@ -352,6 +778,7 @@ impl BackgroundResources {
         }
     }
 
+    #[cfg(test)]
     fn link_current(&self, batch: &LinkBatch) -> bool {
         self.0
             .state
@@ -360,6 +787,7 @@ impl BackgroundResources {
             .link_current(batch)
     }
 
+    #[cfg(test)]
     fn defer_rate_limited_link(
         &self,
         batch: &LinkBatch,
@@ -377,23 +805,7 @@ impl BackgroundResources {
         }
     }
 
-    fn related_link_rows(&self, batch: &LinkBatch, url: &str) -> Vec<u64> {
-        let state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !state.link_current(batch) {
-            return Vec::new();
-        }
-        state
-            .link_rows
-            .get(url)
-            .filter(|rows| rows.len() > 1)
-            .cloned()
-            .unwrap_or_default()
-    }
-
+    #[cfg(test)]
     async fn next_links(&self) -> LinkBatch {
         loop {
             let notified = self.0.link_wake.notified();
@@ -427,6 +839,7 @@ impl BackgroundResources {
         }
     }
 
+    #[cfg(test)]
     fn link_record_updated(&self, url: &str) {
         let pending = self
             .0
@@ -512,28 +925,214 @@ impl BackgroundResources {
         }
     }
 
-    async fn link_loop(&self) {
-        loop {
-            let batch = self.next_links().await;
-            if !self.link_current(&batch) || !crate::config::get().link_auto_preview {
-                continue;
+    fn task_current(&self, task: &LinkTask) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_task_current_at(task, Instant::now())
+    }
+
+    fn take_ready_link_tasks(&self, link_enabled: bool) -> (Vec<LinkTask>, Option<Instant>) {
+        let now = Instant::now();
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut tasks = Vec::new();
+        while let Some(task) = state.take_ready_link_task_at(now, link_enabled) {
+            tasks.push(task);
+        }
+        let next_wake = state.next_link_wake_at(now, link_enabled);
+        (tasks, next_wake)
+    }
+
+    fn expire_grace_if_needed(&self, link_enabled: bool) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .expire_grace_at(Instant::now(), link_enabled);
+    }
+
+    fn complete_link_task(&self, task: &LinkTask, outcome: LinkTaskOutcome) {
+        let mut notify_update = false;
+        {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some((record, retry_at)) = outcome.rate_limited {
+                if !task.from_retry
+                    && task.grace_deadline.is_none()
+                    && state.visible
+                    && state.epoch == task.epoch
+                    && state.link_revision == task.revision
+                {
+                    state.link_retries.push((retry_at, record));
+                }
             }
-            let service = self.clone();
-            let request = batch.clone();
-            let result = tauri::async_runtime::spawn_blocking(move || {
-                crate::clipboard::refresh_loaded_link_previews(
-                    request.records.clone(),
-                    || service.link_current(&request) && crate::config::get().link_auto_preview,
-                    |url| service.related_link_rows(&request, url),
-                    |url| service.link_record_updated(url),
-                    |record, retry_at| service.defer_rate_limited_link(&request, record, retry_at),
-                )
-            })
-            .await;
-            if !matches!(result, Ok(Ok(_))) {
-                log::warn!("link preview batch failed: stage=refresh");
+            if let Some(ref url) = outcome.updated_url {
+                if state.mark_link_update(url) {
+                    notify_update = true;
+                }
+            }
+            state.finish_link_task(task);
+        }
+        if notify_update {
+            self.0.link_update_wake.notify_one();
+        }
+        self.0.link_wake.notify_one();
+    }
+
+    async fn link_loop(&self) {
+        self.run_link_loop_with(
+            || crate::config::get().link_auto_preview,
+            |task, is_current| async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    let grace_deadline = task.grace_deadline;
+                    execute_link_task_with(task, is_current.as_ref(), |url| {
+                        crate::clipboard::fetch_link_preview(
+                            url,
+                            is_current.as_ref(),
+                            grace_deadline,
+                        )
+                    })
+                })
+                .await;
+                match result {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => {
+                        log::warn!("link preview task failed: {error}");
+                        LinkTaskOutcome::default()
+                    }
+                    Err(error) => {
+                        log::warn!("link preview blocking task aborted: {error}");
+                        LinkTaskOutcome::default()
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    async fn run_link_loop_with<E, F, Fut>(&self, is_enabled: E, execute: F)
+    where
+        E: Fn() -> bool + Send + Sync + 'static,
+        F: Fn(LinkTask, Arc<dyn Fn() -> bool + Send + Sync>) -> Fut + Send + Sync + Clone + 'static,
+        Fut: std::future::Future<Output = LinkTaskOutcome> + Send + 'static,
+    {
+        struct InFlightGuard {
+            service: BackgroundResources,
+            task: Option<LinkTask>,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if let Some(task) = self.task.take() {
+                    self.service
+                        .complete_link_task(&task, LinkTaskOutcome::default());
+                }
             }
         }
+
+        let is_enabled = Arc::new(is_enabled);
+        loop {
+            let notified = self.0.link_wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let enabled = is_enabled();
+            let (tasks, next_wake) = self.take_ready_link_tasks(enabled);
+            for task in tasks {
+                let service = self.clone();
+                let execute = execute.clone();
+                let is_enabled = Arc::clone(&is_enabled);
+                let is_current: Arc<dyn Fn() -> bool + Send + Sync> = {
+                    let service = service.clone();
+                    let check_task = task.clone();
+                    Arc::new(move || is_enabled() && service.task_current(&check_task))
+                };
+                let _ = tokio::spawn(async move {
+                    let mut guard = InFlightGuard {
+                        service: service.clone(),
+                        task: Some(task.clone()),
+                    };
+                    let outcome = execute(task.clone(), is_current).await;
+                    guard.task = None;
+                    service.complete_link_task(&task, outcome);
+                });
+            }
+
+            if let Some(deadline) = next_wake {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        self.expire_grace_if_needed(is_enabled());
+                    }
+                    _ = notified => {},
+                }
+            } else {
+                notified.await;
+            }
+        }
+    }
+}
+
+fn execute_link_task_with(
+    task: LinkTask,
+    is_current: &dyn Fn() -> bool,
+    fetch: impl FnOnce(
+        &str,
+    ) -> Result<
+        crate::clipboard::LinkPreviewUpdate,
+        crate::preview_http::PreviewHttpError,
+    >,
+) -> Result<LinkTaskOutcome, String> {
+    if !is_current() {
+        return Ok(LinkTaskOutcome::default());
+    }
+    // Keep a reused or newly saved asset alive until its database reference is committed.
+    let _cleanup = crate::auto_cleanup::pause();
+    let local_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let now_millis = crate::clipboard::current_timestamp_millis();
+    let (prepared, fetched) = match crate::clipboard::prepare_link_preview_task(
+        &task.record,
+        true,
+        &local_day,
+        now_millis,
+        &task.siblings,
+    )? {
+        crate::clipboard::PreparedLinkTask::Skip { notify_url } => {
+            return Ok(LinkTaskOutcome {
+                updated_url: notify_url,
+                rate_limited: None,
+            });
+        }
+        crate::clipboard::PreparedLinkTask::CommitCached { prepared, update } => {
+            (prepared, Ok(update))
+        }
+        crate::clipboard::PreparedLinkTask::Fetch(prepared) => {
+            if !is_current() {
+                return Ok(LinkTaskOutcome::default());
+            }
+            let fetched = fetch(&prepared.url);
+            (prepared, fetched)
+        }
+    };
+    match crate::clipboard::commit_link_preview_result(prepared, fetched, &local_day, is_current)? {
+        crate::clipboard::LinkPreviewCommitOutcome::Updated(update) => Ok(LinkTaskOutcome {
+            updated_url: Some(update.url),
+            rate_limited: None,
+        }),
+        crate::clipboard::LinkPreviewCommitOutcome::RateLimited(record, retry_at) => {
+            Ok(LinkTaskOutcome {
+                updated_url: None,
+                rate_limited: Some((record, retry_at)),
+            })
+        }
+        crate::clipboard::LinkPreviewCommitOutcome::Unchanged
+        | crate::clipboard::LinkPreviewCommitOutcome::Cancelled => Ok(LinkTaskOutcome::default()),
     }
 }
 
@@ -895,5 +1494,315 @@ mod tests {
         let epoch = service.0.state.lock().unwrap().take_link_update().unwrap();
         assert_eq!(epoch, service.epoch());
         assert_ne!(epoch, old_epoch);
+    }
+
+    #[tokio::test]
+    async fn streaming_link_loop_unblocks_fast_links_while_slow_link_is_in_flight() {
+        let service = BackgroundResources::default();
+        service.set_visible_with_policy(true, true, Instant::now(), 1_000_000);
+        {
+            let mut state = service.0.state.lock().unwrap();
+            state.enqueue_links(&[link(1), link(2), link(3)], true);
+        }
+
+        let release_slow = Arc::new(Notify::new());
+        let slow_started = Arc::new(Notify::new());
+        let fast_notified = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let worker_service = service.clone();
+        let release_for_exec = Arc::clone(&release_slow);
+        let started_for_exec = Arc::clone(&slow_started);
+        let loop_handle = tokio::spawn(async move {
+            worker_service
+                .run_link_loop_with(
+                    || true,
+                    move |task, _is_current| {
+                        let release_for_exec = Arc::clone(&release_for_exec);
+                        let started_for_exec = Arc::clone(&started_for_exec);
+                        async move {
+                            if task.record.id == 1 {
+                                started_for_exec.notify_one();
+                                release_for_exec.notified().await;
+                                return LinkTaskOutcome::default();
+                            }
+                            LinkTaskOutcome {
+                                updated_url: Some(task.url),
+                                rate_limited: None,
+                            }
+                        }
+                    },
+                )
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), slow_started.notified())
+            .await
+            .expect("慢链接应第一时间开始抓取");
+
+        // 此时慢链接（id=1）被挂起，后续快链接（id=2, id=3）必须在另一批并发槽位立刻完成并产出界面刷新信号。
+        let updated_epoch =
+            tokio::time::timeout(Duration::from_secs(3), service.next_link_update())
+                .await
+                .expect("慢链接挂起期间，同批快链接必须完成并立刻刷新界面");
+        fast_notified.lock().unwrap().push(updated_epoch);
+
+        release_slow.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        loop_handle.abort();
+        assert_eq!(fast_notified.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    #[test]
+    fn scoped_winui_submissions_leave_media_intact_and_reject_old_views() {
+        let service = BackgroundResources::default();
+        let now = Instant::now();
+        let original = crate::history_views::HistoryQuery {
+            keywords: String::new(),
+            label: String::new(),
+        };
+        let other = crate::history_views::HistoryQuery {
+            keywords: "new search".into(),
+            ..original.clone()
+        };
+        let item = link(1);
+        assert!(service.history_link_scope(original.clone()).is_none());
+        service.set_visible_with_policy(true, true, now, 100);
+        let epoch = service.epoch();
+        let first = service.history_link_scope(original.clone()).unwrap();
+        {
+            let mut state = service.0.state.lock().unwrap();
+            state.media_revision = 7;
+            state.media = Some(Batch {
+                epoch,
+                revision: 7,
+                queued_at: now,
+                values: vec!["image".into()],
+            });
+        }
+        service.select_history_link_view(epoch, 1, original.clone());
+        assert_eq!(
+            service.enqueue_scoped_link_refs(&[&item], first, true),
+            Some(true)
+        );
+        assert_eq!(
+            service
+                .0
+                .state
+                .lock()
+                .unwrap()
+                .media
+                .as_ref()
+                .unwrap()
+                .revision,
+            7
+        );
+        service.select_history_link_view(epoch, 2, other.clone());
+        assert!(service.history_link_scope(original.clone()).is_none());
+        assert_eq!(
+            service.enqueue_scoped_link_refs(&[&item], first, true),
+            None
+        );
+        let second = service.history_link_scope(other.clone()).unwrap();
+        assert_eq!(
+            service.enqueue_scoped_link_refs(&[&item], second, true),
+            Some(true)
+        );
+        service.set_visible_with_policy(false, true, now, 100);
+        service.set_visible_with_policy(true, true, now, 100);
+        assert_eq!(
+            service.enqueue_scoped_link_refs(&[&item], second, true),
+            None
+        );
+        assert_eq!(service.test_pending_link_count(), 0);
+        let reopened = service.history_link_scope(other.clone()).unwrap();
+        assert_eq!(
+            service.enqueue_scoped_link_refs(&[&item], reopened, true),
+            Some(true)
+        );
+        service.update_link_preview_preference(false);
+        service.update_link_preview_preference(true);
+        assert_eq!(
+            service.enqueue_scoped_link_refs(&[&item], reopened, true),
+            None
+        );
+        let reenabled = service.history_link_scope(other).unwrap();
+        assert_eq!(
+            service.enqueue_scoped_link_refs(&[&item], reenabled, true),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn background_link_fetch_holds_cleanup_guard_through_commit() {
+        let _test_guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().to_string_lossy().into_owned();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(storage.clone());
+        crate::config::save(crate::config::Config {
+            storage_dir: storage,
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+        let mut item = link(1);
+        item.time = crate::clipboard::current_timestamp_millis();
+        crate::clipboard::db::db().execute(
+            "INSERT INTO clipboard(id,hash,time,content,preview_content,item_type,search_index,source,title_color,icon) VALUES(?1,?2,?3,?4,?4,'Link',1,'','','')",
+            rusqlite::params![item.id, item.hash, item.time, item.content],
+        ).unwrap();
+        let mut state = State {
+            visible: true,
+            ..Default::default()
+        };
+        state.enqueue_links([&item], false);
+        let task = state.take_ready_link_task_at(Instant::now(), true).unwrap();
+        let outcome = execute_link_task_with(task, &|| true, |url| {
+            assert!(crate::auto_cleanup::run_once().unwrap().is_none());
+            Ok(crate::clipboard::LinkPreviewUpdate {
+                url: url.into(),
+                title: "Preview title".into(),
+                image_path: String::new(),
+                image_kind: "default-icon".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(outcome.updated_url.as_deref(), Some(item.content.as_str()));
+        assert!(crate::auto_cleanup::run_once().unwrap().is_some());
+        crate::search::engine::shutdown_runtime_for_tests();
+        crate::config::save(crate::config::Config::default());
+    }
+
+    #[test]
+    fn expired_retry_waits_for_a_slot_or_its_active_url() {
+        let service = BackgroundResources::default();
+        let now = Instant::now();
+        service.set_visible_with_policy(true, true, now, 100);
+        let items: Vec<_> = (1..=5).map(link).collect();
+        service.test_enqueue_links(&items);
+        let (running, _) = service.take_ready_link_tasks(true);
+        assert_eq!(running.len(), LINK_CONCURRENCY);
+        {
+            let mut state = service.0.state.lock().unwrap();
+            state.links.clear();
+            state.link_retries.push((now, running[0].record.clone()));
+        }
+        assert!(
+            service.take_ready_link_tasks(true).1.is_none(),
+            "full slots must wait for notification"
+        );
+        service.complete_link_task(&running[1], LinkTaskOutcome::default());
+        assert!(
+            service.take_ready_link_tasks(true).1.is_none(),
+            "active URL must wait for notification"
+        );
+        assert!(
+            service.take_ready_link_tasks(false).1.is_none(),
+            "disabled scheduler must not arm a retry timer"
+        );
+        service.complete_link_task(&running[0], LinkTaskOutcome::default());
+        let (retries, wake) = service.take_ready_link_tasks(true);
+        assert_eq!(retries.len(), 1);
+        assert!(retries[0].from_retry);
+        assert!(wake.is_none());
+    }
+
+    #[test]
+    fn hidden_clipboard_links_never_trigger_fetches_without_opening_panel() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let now_millis = 1_000_000_000;
+        let mut recent = link(1);
+        recent.time = now_millis;
+        state.enqueue_links(&[recent], false);
+        assert!(!state.set_visible_with_policy(false, true, now, now_millis));
+        assert!(
+            state.take_ready_link_task_at(now, true).is_none(),
+            "从未打开面板时绝对不能偷跑后台链接请求"
+        );
+    }
+
+    #[test]
+    fn brief_open_and_close_grants_bounded_grace_for_recent_links_only() {
+        let now = Instant::now();
+        let now_millis = 1_000_000_000u64;
+        let mut state = State::default();
+        assert!(state.set_visible_with_policy(true, true, now, now_millis));
+
+        let mut items = Vec::new();
+        for id in 1..=4 {
+            let mut item = link(id);
+            item.time = now_millis - (id as u64) * 1000;
+            items.push(item);
+        }
+        let mut old_item = link(5);
+        old_item.time = now_millis - RECENT_LINK_GRACE_WINDOW_MILLIS - 10_000;
+        items.push(old_item);
+        state.enqueue_links(&items, true);
+
+        // id=1 正在抓取，用户随即粘贴关闭（仅短暂打开后立即 set_visible(false)）。
+        let in_flight_recent = state
+            .take_ready_link_task_at(now, true)
+            .expect("第 1 条最近复制链接应开始抓取");
+        assert!(state.set_visible_with_policy(false, true, now, now_millis));
+
+        // 正在抓的第 1 条近期链接在宽限窗口内保持有效；额外只保留 id=2, id=3（凑满最多 3 条）。
+        assert!(state.is_task_current_at(&in_flight_recent, now + Duration::from_secs(1)));
+        let grace2 = state
+            .take_ready_link_task_at(now + Duration::from_secs(1), true)
+            .expect("第 2 条近期链接应进入收起宽限抓取");
+        assert_eq!(grace2.record.id, 2);
+        let grace3 = state
+            .take_ready_link_task_at(now + Duration::from_secs(1), true)
+            .expect("第 3 条近期链接应进入收起宽限抓取");
+        assert_eq!(grace3.record.id, 3);
+        assert!(
+            state
+                .take_ready_link_task_at(now + Duration::from_secs(1), true)
+                .is_none(),
+            "超出配额的 id=4 与过时老记录 id=5 绝不能在收起后继续抓取"
+        );
+
+        // 超过宽限时长立刻失效。
+        let expired = now + RECENT_LINK_GRACE_DURATION + Duration::from_millis(1);
+        assert!(!state.is_task_current_at(&in_flight_recent, expired));
+        assert!(state.take_ready_link_task_at(expired, true).is_none());
+
+        // 若未到期前再次打开面板，旧宽限立刻清空，彻底让位新视图。
+        let mut reopen_state = State::default();
+        reopen_state.set_visible_with_policy(true, true, now, now_millis);
+        reopen_state.enqueue_links(&items[..2], true);
+        reopen_state.set_visible_with_policy(false, true, now, now_millis);
+        reopen_state.set_visible_with_policy(true, true, now, now_millis);
+        assert!(reopen_state.grace_links.is_empty());
+        assert!(reopen_state.grace_deadline.is_none());
+    }
+
+    #[test]
+    fn same_url_rows_in_flight_dedup_and_resume_sibling_without_duplicate_fetch() {
+        let now = Instant::now();
+        let mut state = State {
+            visible: true,
+            ..Default::default()
+        };
+        let row1 = link(1);
+        let mut row2 = link(2);
+        row2.content = row1.content.clone();
+        let row3 = link(3);
+        state.enqueue_links(&[row1, row2, row3], true);
+
+        let task1 = state.take_ready_link_task_at(now, true).unwrap();
+        assert_eq!(task1.record.id, 1);
+
+        // 队头 row2 与在飞的 task1 同 URL，应先跳过 row2 去拉取不冲突的 row3。
+        let task3 = state.take_ready_link_task_at(now, true).unwrap();
+        assert_eq!(task3.record.id, 3);
+
+        // task1 释放前不会重复抓取同 URL。
+        assert!(state.take_ready_link_task_at(now, true).is_none());
+
+        // task1 完成并移除后，被暂存的 row2 回到队头准备复用落库。
+        state.finish_link_task(&task1);
+        let task2 = state.take_ready_link_task_at(now, true).unwrap();
+        assert_eq!(task2.record.id, 2);
     }
 }

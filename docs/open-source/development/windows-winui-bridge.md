@@ -15,7 +15,7 @@ fails. Ordinary Windows `npm run dev:debug` still defaults to WebView unless
 ## Initialization and messages
 
 Rust loads the adjacent DLL and checks `vpaste_winui_protocol_version` before
-initialization. Version 8 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
+initialization. Version 12 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
 A missing or incompatible version is a startup error with a rebuild instruction;
 an old DLL must not silently run against a new Rust host.
 
@@ -36,11 +36,19 @@ presentation. Windows-only helpers must not be moved into shared business code
 merely to reuse UI types. Keep the existing request IDs, query/reader generations
 and queue revisions authoritative over late responses.
 
+History Delete includes the visible record's `hash` and `recordId`. WinUI accepts
+additional input while a deletion is in flight and submits one mutation at a
+time. Rust verifies both identifiers in the delete transaction. The toolbar
+Undo takes the token from the latest successful deletion.
+
 The WinUI tray popup is independent of the dock HWND. Rust projects the same
 capture, update and preference state as the legacy menu using
 `nativeTrayShow`/`nativeTrayState`; `nativeTrayAction` returns to the existing
 commands. No tray WebView is prewarmed in this renderer. The popup is created
 on first use, and its outside-click timer runs only while visible.
+The show message carries the anchor, work area and monitor bounds in physical
+pixels. The popup uses a 2-DIP gap at the icon edge. Clicks outside the reported
+icon rectangle use the click coordinates to cover the overflow tray.
 The tray click enters the first row with pointer focus, not a remembered
 keyboard cue. Subsequent Tab and arrow navigation keep system focus visuals.
 
@@ -539,6 +547,34 @@ Primary references:
 - [Files AppSystemBackdrop at 754c991](https://github.com/files-community/Files/blob/754c99145e9cee89eb9005a7dd1d86a0705c08b8/src/Files.App/Helpers/UI/AppSystemBackdrop.cs)
 - [Microsoft Acrylic material](https://learn.microsoft.com/en-us/windows/apps/design/style/acrylic)
 - [Microsoft DesktopAcrylicBackdrop](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.xaml.media.desktopacrylicbackdrop)
+
+### Native icon policy and Plan C duotone card icons
+
+Keep icon families scoped by surface so native Windows and macOS chrome stay visually coherent without mixing ad-hoc glyphs:
+
+| Surface | Icon family & rendering rule |
+| --- | --- |
+| WinUI header animated controls (Settings, Search, Tag Manager Back/Save) | Official WinUI `AnimatedIcon` (`AnimatedVisuals`) with `FallbackIconSource`. Do not replace with static custom paths. |
+| WinUI header Paste Queue button | `Segoe Fluent Icons` `ClipboardList` (`U+F0E3`). |
+| WinUI top category/tag strip glyphs & auxiliary titles | Existing monochrome `HeaderIcon` / `FontIcon` tokens (`WinUiHeaderArtwork.h`, `WinUiAppearance.h`). |
+| WinUI card context menu (14 actions: 18-DIP bottom shortcut row + 16-DIP list rows) | **Plan C duotone (`Base` + `Accent`)** driven from `src-tauri/native-demo/windows/winui/icons/card-icons.json` and rendered via `MakeCardIcon` / `SetCardShortcutIcon` / `SetCardMenuItemIcon` / `SetCardMenuSubItemIcon`. Never mix bare `SymbolIcon` or `FontIcon` into card context menu items. |
+| React WebView settings & fallback panels | Existing MUI `@mui/icons-material` icons. |
+| macOS native panel | Existing AppKit/SwiftUI SF Symbols (`NativePanelStyle.swift`, `NativePanelContextMenu.swift`). |
+
+#### Five hard rules for Plan C duotone card icons
+
+1. **Single MIT 24-unit source of truth**: Every card-menu icon originates from 24×24 Regular (1.5 px stroke) MIT-licensed Microsoft Fluent UI System Icons stored in `src-tauri/native-demo/windows/winui/icons/card-icons.json`. Never edit `WinUiCardArtwork.h` by hand.
+2. **Restrained semantic layering**: Keep structural outlines/containers on `base` and place only the primary action or focal detail on `accent` (`accentRole: "action-accent"`). Minimal symmetric primitives without a meaningful focal sub-shape (such as `Add`) MUST stay monochrome (`accentRole: "none"`, `accent: ""`, single layer in the visual tree).
+3. **Native four-state base inheritance**: `baseLayer` leaves `IconElement::ForegroundProperty` unset so it inherits the exact native `MenuFlyoutItemForeground*` / `MenuFlyoutSubItemForeground*` four-state brushes across Light, Dark, and High Contrast.
+4. **Accessible accent state & fallback**: In Light and Dark non-high-contrast themes, `accentLayer` binds through `VPaste.CardMenuIconAccent*` (matching WinUI `AccentTextFillColorPrimaryBrush` / `Secondary` / `Tertiary` system accent ramps). In `Disabled` state it MUST fall back to `MenuFlyoutItemForegroundDisabled` / `MenuFlyoutSubItemForegroundDisabled` (identical RGBA to `baseLayer`), and in `HighContrast` it MUST fall back to system high-contrast text brushes (`SystemColorButtonTextColor` / `SystemColorHighlightTextColor` / `SystemColorGrayTextColor`).
+5. **Isolated icon motion & single popup**: `WinUiIconMotion` targets only the inner `Grid` icon container (`18×18`) so both layers scale together without ever touching shadowed outer containers or splitting the single `MenuFlyout`.
+
+#### Workflow for adding or updating a card-menu icon
+
+1. Update `src-tauri/native-demo/windows/winui/icons/card-icons.json` with `id`, `slot`, `source` (citing MIT), `accentRole`, optical metrics, `base`, and `accent`.
+2. Run `npm run generate:winui-card-artwork` to regenerate `src-tauri/native-demo/windows/winui/WinUiCardArtwork.h`.
+3. Optionally run `node scripts/generate-winui-card-artwork.mjs --preview <tmp.html>` to inspect Light, Dark, and High Contrast grids side by side.
+4. Run `npm run check:winui-card-artwork`, `npm run test:unit`, and the WinUI native XAML card-menu probe; update `docs/open-source/third-party-notices.md` if a new upstream icon name is introduced.
 
 ### Retired standalone sample
 

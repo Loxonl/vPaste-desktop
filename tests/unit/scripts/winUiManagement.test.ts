@@ -38,4 +38,16 @@ describe("WinUI management surfaces", () => {
         expect(tags.includes("VirtualKey::Enter")).toBe(true);
         expect(tags.includes("VirtualKey::Escape")).toBe(true);
     });
+
+    it("shares the Fluent row artwork and keeps the official animated header and save icons", () => {
+        const tags = native("WinUiTagManager.cpp");
+        for (const artwork of ["Edit", "Delete", "Tag"]) expect(tags).toContain(`CardArtwork::${artwork}`);
+        for (const symbol of ["Edit", "Delete", "Cancel"]) expect(tags).not.toContain(`Symbol::${symbol}`);
+        expect(tags).toContain("AnimatedBackVisualSource");
+        expect(tags).toContain("AnimatedAcceptVisualSource");
+        expect(tags).toContain("ButtonForegroundPointerOver");
+        expect(tags).toContain("SystemColorHighlightTextColor");
+        expect(tags).toContain("NativeAnimationsEnabled()");
+        expect(tags).not.toContain("GetElementVisual");
+    });
 });

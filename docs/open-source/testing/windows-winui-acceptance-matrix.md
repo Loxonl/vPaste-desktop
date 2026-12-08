@@ -36,6 +36,98 @@ physical acceptance; it does not authorize further product changes.
 An implemented row is not an unconditional desktop pass. The last column names
 the remaining acceptance boundary. No physical-desktop row was auto-approved.
 
+## 2026-12-07 WinUI link-preview scheduling follow-up
+
+| Evidence | Coverage and limits |
+| --- | --- |
+| **S** | Normal cards and batch synchronization capture the native history view before the background lookup. Link-only submission preserves the pending image warm batch. A search/filter change or hide/reopen retires the previous work; a same-query refresh keeps it. React WebView and AppKit retain their existing resource event and view checks. |
+| **U** | The due-429 regression failed before the fix. Rust also covers stale submissions, the preference toggle, cleanup exclusion, concurrent file publication, and expired HTTP budgets. The WinUI run passed 646 main tests and 15 example tests with the Windows clipboard-listener module filtered out; 1,001 frontend tests passed after excluding the release-upload fixture, which requires `jq`. |
+| **X** | Stage 2018 failed with a delayed card reply before the fix and passed afterward. It covers the reply arriving after reveal, retained rows under a changed search, an old batch reply arriving after a retry, warm reopen without a new query, and no resubmission of an already-visible cover or a non-link row. It uses a recording callback and fabricated history, not live Tauri IPC. |
+| **A** | Pending isolated actual-app verification across the native bridge and database. |
+| **M** | Pending physical desktop verification of live copy, short open/paste/hide, and reopen; macOS runtime behavior was not exercised. |
+
+A link lookup has a 16-second shared HTTP budget. A task first launched in the
+six-second hidden grace interval also inherits the grace deadline. A blocking
+request already underway cannot be interrupted on hide; a usable cover that was
+already read may still be committed if the database record has not changed.
+
+## 2026-12-03 WinUI history interactions and tray placement
+
+| Evidence | Local result |
+| --- | --- |
+| **S** | Delete accepts successive mouse and keyboard gestures while WinUI submits the mutations in order. SQLite checks the record ID and hash together. A compact, non-interactive notice is replaced on success, and Undo keeps the latest successful deletion. Hover on a clipped card updates the app selection without asking `ListView` to select or focus that item. A click or navigation key can reveal it. The Emoji picker starts with the grid, and removing a prefix uses the name field. The native tray popup anchors to the clicked icon or overflow click in physical coordinates, with a 2-DIP gap and monitor-bound clipping. |
+| **U** | Four targeted assertions failed before the fixes. `npm run build`, `npm run check:styles`, and all 994 frontend unit tests passed. The Rust all-targets runs reached 573 passing tests with default features and 664 with `winui`. Each full run hit the same seven access-denied errors when creating isolated clipboard stations. Excluding those seven fixtures gave zero failures in both runs, and all 15 example tests passed in each run. Tray geometry covers 100%, 125%, 150% and 200% DPI, four taskbar edges, multiple taskbar thicknesses, negative monitor origins and overflow anchors. |
+| **X** | On private desktops, history removal passed at stage 3407, edge hover at 3623, the Emoji picker at 46 and the tray at 27810. The edge probe kept a 120-DIP offset across alternating clipped cards, then verified explicit navigation and query reset. The picker exercised the 112 options, 28-DIP cells, text-field prefix removal and the length error. The card menu, native editor, search and full shell probes passed at stages 276, 872, 313 and 3305. The older history/queue fixture stopped at stage 13 on a fabricated delete reply with no matching request. The base revision has the same reply guard. |
+| **A** | In a marked synthetic profile, two posted Delete presses removed two records from SQLite. Toolbar Undo restored the later one with its original ID. Posted Left, Right, Home and End changed selection, and End scrolled the history. A synthetic tray icon rectangle produced a 300-pixel-wide native popup with a 3-pixel gap at 144 DPI. Escape closed it, and the App reported `webview_created=false`. |
+| **M** | Pending physical desktop acceptance for pointer hover and card actions, actual Explorer tray and overflow clicks, and mixed-monitor placement. macOS deletion was inspected in source. |
+
+### Rapid history deletion follow-up
+
+The owner physically accepted the clipped-card hover, Emoji picker, and tray
+placement fixes. Further testing isolated a delay on successive history deletes.
+The WinUI panel now removes the chosen card from the live list during input and
+keeps the nearest surviving selection. SQLite mutations are sent in input order.
+The history pane replenishes once after the queue empties and a 150 ms quiet
+period. Pending or acknowledged deletions are filtered out of older replies by
+record ID and hash. A failed deletion is reconciled from storage, and Undo is
+enabled after the outstanding mutations finish.
+
+On an isolated desktop with 8,500 mixed synthetic records, the five Delete
+events reached ListView layout after 279, 216, 1,339, 1,292, and 2,343 ms before
+the change. The same events reached layout after 9.1, 4.0, 5.8, 4.1, and 2.4 ms
+with the change. Reclaiming the previous text-file snapshot on the third delete
+took 1,120 ms before and 86 ms after. Survivor references now match stored paths
+before any filesystem validation of files scheduled for removal. The WinUI
+history query count dropped from 10 to 1 per five-key burst. Measurements stop
+at the XAML layout event. Physical acceptance of rapid deletion stays with the
+owner.
+
+| Evidence | Local result |
+| --- | --- |
+| **S** | Compared React's post-delete list update with the native keyboard and menu routes and the shared SQLite snapshot, search overlay, and attachment ownership rules. |
+| **U** | The focused storage test covers five deletions, the last undo token, shared rich attachments, and search membership. Frontend build, style checks, and 996 unit tests passed. Rust formatting passed. 665 Rust unit tests and 15 example tests passed with seven existing fixtures excluded after the full run reported Windows error 5 creating their clipboard stations. |
+| **X** | The loaded deletion probe reached stage 3407, including five inputs before any acknowledgment, late query replies, a failed deletion, selection, and toolbar Undo. The edge hover, Emoji picker, and tray probes reached stages 3623, 46, and 27810. |
+| **A** | The marked Debug App deleted five records in SQLite order in the 8,500-record history and a separate 12 ms search burst. A single query replenished each burst. Undo restored just the last ID and reindexed it. The native tray route produced a 3-pixel gap at 144 DPI on its synthetic icon fixture. |
+| **M** | The owner verified the three neighboring fixes. Verification of the new deletion latency and focus on the physical desktop is pending. |
+
+## 2026-12-03 WinUI history card drag-out auto-hide
+
+| Evidence | History card drag-out auto-hide (Windows parity for #457 change B) |
+| --- | --- |
+| **S** | Traced macOS AppKit #457 (`17515a80`) change B alongside `WinUiDrag.h/.cpp`, `WinUiPanel.cpp`, `winui_panel.rs`, and `winui_panel/focus.rs`. Scope is limited to WinUI 3 history card drags (`CardDragSource`) and retains `args.DragUI().SetContentFromDataPackage()` without custom drag thumbnails/anchors or bridge protocol changes (BridgeVersion stays 11). `HidePanelForCardDrag()` hides immediately (`dockMotion->SetVisible(false, false)`) and notifies `g_visibilityChanged(false)` without calling `cardDrag->Cancel()` or detaching `xamlSource.Content()`. Dual boundary checks combine `root.DragLeave` with a 33 ms fallback poll started only after `deferral.Complete()` (without `VK_LBUTTON` cancellation). While `g_hiddenForCardDrag` is set, visibility/focus commands and `WA_INACTIVE` blur are suppressed; `DropCompleted`/Esc resets state so the next toggle reopens in one press. Custom tab reorder, queue drag, and inside-only drags remain unaffected. |
+| **U** | `npm run check:styles`, `npx tsc --noEmit`, `cargo fmt --all --check`, and 29 WinUI frontend contract test files (163 tests, including the new drag-out hide assertions in `winUiDrag.test.ts` verified fail-first) passed. `cargo test --locked --features winui --bin vPaste` passed 663 tests (10 ignored; the 7 known isolated clipboard station fixtures hit Windows error 5 and passed 0 failures when excluded by name). |
+| **X** | On an isolated Windows desktop, the new loaded XAML probe (`VPASTE_WINUI_DRAG_OUT_HIDE_CHECK=1`) passed `stage=3610` (`HRESULT=0x00000000`), covering physical-rect geometry (`IsCursorOutsidePanelRect` across corners, header, 1 px outside edges, negative-coordinate secondary monitors, high-DPI rects, and degenerate rects), inside-only drag retention, no pre-deferral hide, first post-deferral drag-out hide keeping `cardDrag->Active()` and payload readable, no flash-back on re-entry, visibility/focus/`WM_ACTIVATE` suppression while hidden, both drop and Esc recovery followed by one-shot `kToggleWindow` reopen, 33 ms fallback timer hiding, and scope isolation from non-card drags. The full WinUI shell probe also passed (`stage=3305`, `HRESULT=0x00000000`). |
+| **A** | The self-contained Debug binary (`--features winui,custom-protocol`) was built cleanly and kept closed for owner verification. |
+| **M** | Pending physical desktop acceptance by the owner: verify real OLE drag-and-drop of text, rich text, links, images, and files into external apps after the panel hides, Esc cancellation, inside-only drag cancellation, header custom-tab reorder, and multi-monitor / mixed-DPI behavior. |
+
+## 2026-12-03 WinUI tab and toolbar motion, card menu
+
+| Evidence | Selection indicator and icons on base `4c91646` |
+| --- | --- |
+| **S** | Both SelectorBars share a 450 ms Composition edge animation. The leading edge lands at one third and the tail contracts to it. Scroll and layout synchronize separately. Settings, both search glyphs, and the TagManager back/save controls use Windows App SDK AnimatedVisuals. The queue uses the 16 DIP Segoe Fluent ClipboardList glyph with its existing scale motion. Both search states and the queue/settings buttons share the header's vertical center. |
+| **U** | 161 WinUI source-contract tests and 108 focused WinUI Rust tests passed. The source checks cover the shared edges, official visual sources, new queue artwork, header alignment and card menu order, spacing, focus and dismissal. |
+| **X** | `VPASTE_WINUI_GALLERY_MOTION_CHECK=1` sampled the actual composed line. Rest widths of 42 and 62 pixels stretched to 118 pixels in each direction. The probe covers the long-distance cap, interruption, scroll, Reduce Motion, animated visuals and hit targets. The toolbar and Omnibar probes check the search dimensions and alignment and match the queue and settings icon metrics and foreground. |
+| **A** | An isolated Debug App exercised the built-in and custom tabs, search and editor focus, and native queue open/close. The captured rightward transition measured 87, 201 and 128 pixels at rest, stretch and arrival. The current preview captures both search states in light and dark on the same live window. |
+| **M** | Pointer feel, refresh-rate measurements, system contrast themes, and mixed-monitor DPI remain for physical desktop acceptance. |
+
+| Evidence | Card context menu, C00–C09 |
+| --- | --- |
+| **S** | Cards lazily create one upward `MenuFlyout` with the native rounded presenter and default shadow. Native items place the shortcut labels against the right edge. The bottom row centers each 42×38 DIP button in an equal column and uses an inset native separator. Monochrome Fluent 24 Regular icons occupy 16 DIP slots in the list and 18 DIP slots in the shortcut row. |
+| **U** | The source checks cover action order, equal columns, native theme resources, automation labels, queue-only Preview and opening the tag editor after dismissal. |
+| **X** | `VPASTE_WINUI_CARD_MENU_CHECK=1` verified a single popup, native shadow settings, right-aligned shortcut edges, three- and four-button rows and matching icon foreground in four states in both themes. Apps and Shift+F10 focus, dismissal, color formats and tag actions passed. `VPASTE_WINUI_CARD_ASYNC_CHECK=1` passed deferred export metadata, retained action intent, queue-only Preview, restoration of the other commands and focus handoff. |
+| **A** | The isolated Debug App rendered text and GIF file menus in both themes in a single popup HWND. At 150% scaling, text shortcut centers are separated by 77 px. File centers are about 81 px apart. The Apps key opens on Copy and paste. Left, Right, Up and Down move through the controls, and Escape restores card focus. |
+| **M** | The native presenter enables the Windows shadow. The isolated HWND captures show the client surfaces. The screen-composited shadow, physical pointer placement, OS contrast themes and mixed DPI remain for desktop acceptance. |
+
+### Shared icon hover follow-up
+
+| Evidence | Icon-only actions in the main panel, queue, Tag Manager and card menu |
+| --- | --- |
+| **S** | Icon-only actions share a 180 ms hover pulse to 1.08×. Standard icon buttons compress to 0.92× on press. Settings, Back and Save keep `AnimatedIcon` in `Normal` during hover and use their official visual source on press. A dedicated icon-sized layer scales the artwork and preserves the SDK's mirroring transform. Both search buttons use the official Find hover and press states. The shared animation preference controls both paths. |
+| **U** | 162 WinUI source checks and 108 focused Rust tests passed. The source checks cover glyph replacement, the separate Find policy and button coverage. |
+| **X** | The Gallery probe verified scale keyframes, animated visual markers, reset with animations disabled, hit targets, and the recorded native commands for Favorite and Retry Preview. The card menu probe verified native hit targets and command dispatch while a shortcut glyph was animating. The header probe verified the 32×30 DIP settings and queue buttons and their matching native hover/press surfaces in both themes. |
+| **A** | The rebuilt Debug App opened a native panel from a separate marked profile. UI Automation opened and closed the queue and verified that Find retained the editor's focus. The isolated process exited with code 0. |
+| **M** | Physical pointer feel, OS animation preference changes during a running animation and high-contrast presentation remain for desktop acceptance. |
+
 ## 2026-12-01 WinUI acrylic reveal and toolbar search
 
 | Evidence | Acrylic, toolbar and Omnibar (#453) |
@@ -73,7 +165,7 @@ C09 and Q06 include the December 1 WinUI follow-up to #451 with bridge version 1
 | --- | --- |
 | C00–C02, C07 | **S/X.** The native menu puts Delete with a separator at the top of the upward popup. The text menu's actual automation rectangles place Delete at Y299, plain paste at Y466 and normal paste at Y499. File, link, image, color and long-text entries follow the native type rules. Normal and plain paste have different requests. |
 | C03–C06, C08 | **S/X/A.** The menu binds the record and displayed intent. In the isolated App a trigger-induced direct assignment error was visible, a retry with a valid tag updated the chip, and removing the last result on the active tag view emptied it in the same panel. The fixture checks tag catalogue states and deferred type metadata. The App preview followed a selected record while unpinned and stayed on its pinned record when another card menu opened. |
-| C09 | **S/U/X.** WinUI Delete and the card menu remove a single current record directly. Delete ignores repeats, queue selection, editors and active drags. The header Undo button and Ctrl+Z outside text input restore the most recent removal with its original ID, timestamp, media, favorite, existing tags and OCR. Ctrl+Z ignores repeats and additional modifiers. A duplicate hash or ID reports an error and keeps the undo available. Cleanup, clear, storage changes and exit discard the history undo. Native probes cover the undo button, keyboard guards, same-index selection after reflow and the immediate Reduced Motion path. Tag and custom-filter deletions still require confirmation. **A/M pending.** |
+| C09 | **S/U/X/A.** WinUI Delete and the card menu remove one current record immediately from the list. Five rapid inputs advance selection before any mutation reply, and the next query reconciles a failure and replenishes the list. Delete ignores repeats, queue selection, editors and active drags. After the queue clears, toolbar Undo and Ctrl+Z outside text input restore the latest successful removal with its original ID, timestamp, media, favorite, existing tags and OCR. Ctrl+Z ignores repeats and additional modifiers. A duplicate hash or ID reports an error and keeps the undo available. Cleanup, clear, storage changes and exit discard the history undo. Tag and custom-filter deletions still require confirmation. **M pending for rapid deletion.** |
 | K01–K06 | **S/X.** The native click-mode and drag paths remain in use. Normal Copy is separate from plain paste. Menus preserve keyboard opening cues. Queue list Enter uses the source card, and explicit preview uses the queue card without changing the selection. |
 | T01–T05 | **S/X/A.** Both editors accept visible default names. Storage errors leave the draft. Create-and-assign retries the original card/tag pair, and a successful assignment refreshes the current history. In the isolated App, Enter created and assigned a tag and returned focus to the card. Filter Escape discarded the draft and returned focus to Add tab. Enter on a blank filter persisted the generated name. Tab deletion confirms and preserves the search. Native tab reorder still uses a relative move. |
 
@@ -1667,6 +1759,47 @@ synthetic source and focus injection did not verify the reported opening path.
 - **M:** The user confirmed the reported menu-outline fix before this
   integration. The integrated base was not rechecked by physical input;
   the desktop material, contrast and external-paste checks remain separate.
+
+### Preview close, queue images, and Emoji scrolling (2026-12-08)
+
+- **S** The standard WinUI reader showed Pin alone because it hid Close
+  outside OCR and editor forms. The caption now exposes both controls for
+  text, text files, images, colors, and supported file previews and summaries.
+  Its Close button uses the same close routing as Escape and the window close
+  message. Rich text, PDFs, links, and content outside the native reader's
+  budget use the shared WinUI-style WebView preview caption. [Native routing][reader-route],
+  [reader controls][reader], [WebView preview](../../../src/clipboard/Preview.tsx).
+- **S** Image capture stores the local image path in `content`, while the
+  WinUI queue read the optional `previewContent` alone. The queue now loads
+  the preview path when supplied, tries the local original on failure, and
+  shows the type glyph until decoding succeeds. Row reuse checks the record
+  hash and both paths. The AppKit queue similarly renders a row thumbnail
+  with an original-path fallback. [Queue state](../../../src-tauri/src/paste_queue.rs),
+  [WinUI rows][queue], [AppKit queue payload](../../../src-tauri/src/native_panel/queue_window.rs),
+  [AppKit rows](../../../src-tauri/native-panel/NativePanelPasteQueue.swift).
+- **U** The Rust queue regression enqueues two captured images and verifies
+  their original paths and hashes before and after reversal. The preview
+  routing tests cover native and WebView content, and the browser checks
+  exercise caption actions and scrolling.
+- **X** Loaded XAML verifies the native caption action and long-text
+  scrolling with the Close target stationary. The Emoji picker reserves
+  a 20-DIP scrollbar gutter beside the eight 28-DIP cells. At 100% scaling,
+  the expanded bar overlapped the last column by 13 DIP before the fix.
+  It cleared the last column by 7 DIP at both ends of the scroll range on
+  the fixed build. [Emoji picker](../../../src-tauri/native-demo/windows/winui/WinUiNameEmoji.cpp),
+  [XAML checks][panel].
+- **A** In the isolated Debug App at 150% scaling, two distinct images
+  displayed together inside the real queue and followed their rows when
+  reversed. Both images also loaded from their original paths with an
+  invalid or missing thumbnail. The long-text preview scrolled to 75%
+  and closed through its caption. The record-tag picker scrolled to the
+  bottom and applied the last Emoji with Right Arrow and Enter. The WebView
+  lifecycle check clicked Close on rich text and on a link with its browser
+  renderer open.
+- **M** Physical foreground focus return, pointer drag on the expanded
+  scrollbar across monitor DPIs, and delivery to an external paste target
+  still require hands-on verification. The AppKit comparison was sourced
+  from the current implementation.
 
 ## One consolidated manual desktop pass
 

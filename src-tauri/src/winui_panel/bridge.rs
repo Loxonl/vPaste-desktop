@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub(super) const PROTOCOL_VERSION: u32 = 11;
+pub(super) const PROTOCOL_VERSION: u32 = 13;
 pub(super) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 // An editor document can use the full clipboard text budget. A JSON control
@@ -34,6 +34,8 @@ pub(super) struct Request {
     #[serde(default)]
     pub hash: String,
     #[serde(default)]
+    pub record_id: Option<i64>,
+    #[serde(default)]
     pub removal_undo: Option<u64>,
     #[serde(default)]
     pub favorite: bool,
@@ -51,6 +53,10 @@ pub(super) struct Request {
     pub limit: usize,
     #[serde(default)]
     pub card_scale: f64,
+    #[serde(default)]
+    pub hashes: Vec<String>,
+    #[serde(default)]
+    pub link_view_id: Option<u64>,
 }
 
 pub(super) fn request(bytes: &[u8]) -> Result<(Request, Value), String> {
@@ -99,6 +105,8 @@ mod tests {
         assert!(check_version(8).is_err());
         assert!(check_version(9).is_err());
         assert!(check_version(10).is_err());
+        assert!(check_version(11).is_err());
+        assert!(check_version(12).is_err());
         assert!(check_version(0).unwrap_err().contains("rebuild"));
         assert!(check_version(PROTOCOL_VERSION + 1).is_err());
     }
@@ -116,6 +124,9 @@ mod tests {
         }
         let (parsed, _) = request(br#"{"id":10,"op":"undoDelete","removalUndo":42}"#).unwrap();
         assert_eq!(parsed.removal_undo, Some(42));
+        let (parsed, _) =
+            request(br#"{"id":11,"op":"delete","hash":"example","recordId":47}"#).unwrap();
+        assert_eq!(parsed.record_id, Some(47));
     }
 
     #[test]

@@ -2,6 +2,7 @@
   color-scheme: light;
   --ui-accent: #1e92ee;
   --ui-accent-strong: #0b73d7;
+  --ui-action-accent-text: #ffffff;
   --ui-accent-soft: rgba(30, 146, 238, 0.12);
   --ui-danger: #d93025;
   --ui-danger-soft: rgba(217, 48, 37, 0.10);
@@ -233,6 +234,12 @@
   --ui-winui-aux-disabled-accent: #00000037;
   --ui-winui-aux-on-disabled-accent: #ffffff;
   --ui-winui-aux-control-radius: 4px;
+  --ui-winui-aux-action-radius: 6px;
+  --ui-winui-aux-subtle-hover: rgba(0, 0, 0, 0.0373);
+  --ui-winui-aux-subtle-pressed: rgba(0, 0, 0, 0.0241);
+  --ui-winui-aux-pin-active-bg: rgba(0, 95, 184, 0.12);
+  --ui-winui-aux-pin-active-fg: #003e92;
+  --ui-winui-aux-focus-bottom-shadow: inset 0 -2px var(--ui-winui-aux-accent);
   --ui-winui-aux-body-size: 14px;
   --ui-winui-aux-body-line-height: 20px;
   --ui-winui-aux-body-font: 400 var(--ui-winui-aux-body-size)/var(--ui-winui-aux-body-line-height) var(--ui-font-family);
@@ -247,7 +254,7 @@
   --ui-preview-pin-active-surface: #1e63d6;
   --ui-preview-pin-active-text: #ffffff;
   --ui-preview-pin-active-shadow: var(--ui-preview-pin-shadow);
-  --ui-preview-native-action-radius: 4px;
+  --ui-preview-native-action-radius: 6px;
   --ui-preview-link-stage-surface: rgba(255, 255, 255, 0.64);
   --ui-preview-link-stage-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.06);
   --ui-preview-link-bar-surface: rgba(255, 255, 255, 0.92);
@@ -445,6 +452,7 @@
   color-scheme: dark;
   --ui-accent: #4aa8ff;
   --ui-accent-strong: #7cbcff;
+  --ui-action-accent-text: #0f1012;
   --ui-accent-soft: rgba(74, 168, 255, 0.16);
   --ui-danger: #ff7168;
   --ui-danger-soft: rgba(255, 113, 104, 0.14);
@@ -596,6 +604,10 @@
   --ui-winui-aux-on-accent: #000000;
   --ui-winui-aux-disabled-accent: #ffffff28;
   --ui-winui-aux-on-disabled-accent: #ffffff87;
+  --ui-winui-aux-subtle-hover: rgba(255, 255, 255, 0.0605);
+  --ui-winui-aux-subtle-pressed: rgba(255, 255, 255, 0.0419);
+  --ui-winui-aux-pin-active-bg: rgba(96, 205, 255, 0.24);
+  --ui-winui-aux-pin-active-fg: #99ebff;
   --ui-preview-window-text: var(--ui-text);
   --ui-preview-window-surface: rgba(18, 22, 27, 0.88);
   --ui-preview-pin-surface: rgba(35, 40, 48, 0.86);

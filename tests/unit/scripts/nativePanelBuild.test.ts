@@ -35,9 +35,8 @@ describe("macOS Swift build", () => {
 
 it("presents the Swift tray as the status item's system pull-down", () => {
     const swift = readFileSync(join(process.cwd(), "src-tauri/native-panel/MacOSTrayMenu.swift"), "utf8");
-    const attach = swift.indexOf("item.menu = menu");
-    expect(attach).toBeGreaterThanOrEqual(0);
-    const tracking = swift.slice(attach);
-    expect(tracking).toMatch(/defer \{ item\.menu = nil \}\s*button\.performClick\(nil\)\s*return selection\.action/);
+    expect(swift).toMatch(
+        /item\.menu = content\.makeMenu\(selection: selection\)\s*defer \{ item\.menu = nil \}\s*button\.performClick\(nil\)\s*return selection\.action/,
+    );
     expect(swift).not.toContain("menu.popUp(");
 });

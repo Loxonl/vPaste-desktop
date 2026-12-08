@@ -2,6 +2,7 @@
 #undef GetCurrentTime
 #include "WinUiRecordTagEditor.h"
 #include "WinUiAppearance.h"
+#include "WinUiIconMotion.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiEditorKeys.h"
 #include <algorithm>
@@ -14,7 +15,10 @@
 #ifdef _DEBUG
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
+#include <winrt/Windows.Storage.h>
 winrt::Windows::Foundation::IAsyncAction NextNativeFrame();
+winrt::Windows::Foundation::IAsyncAction CaptureNativeView(winrt::Microsoft::UI::Xaml::FrameworkElement view,
+    winrt::Windows::Storage::StorageFolder folder, winrt::hstring name);
 #endif
 
 namespace vpaste::winui {
@@ -109,11 +113,15 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
     void Build(std::int64_t id, std::wstring const &text, std::wstring const &itemHash, bool useEnglish) {
         tagId = id; originalName = text; hash = itemHash; english = useEnglish;
         pending = 0; busy = false; createdForItem = false; active = true;
-        root = StackPanel{}; root.Width(300); root.Spacing(12);
+        root = StackPanel{}; root.Width(300); root.Spacing(AuxiliaryGap);
         title = Label(L"", true);
         close = AuxiliaryClose(Text(L"关闭", L"Close"));
-        root.Children().Append(AuxiliaryCaption(title, close));
-        form = StackPanel{}; form.Spacing(8);
+        BindIconMotion(close);
+        auto caption = AuxiliaryCaption(title, close, Glyph(L"\uE8EC"));
+        caption.Padding(Thickness{0, 0, 0, AuxiliaryGap});
+        root.Children().Append(caption);
+        title.TextWrapping(TextWrapping::Wrap);
+        form = StackPanel{}; form.Spacing(AuxiliaryGap);
         Grid nameRow; nameRow.ColumnSpacing(8);
         ColumnDefinition emojiColumn; emojiColumn.Width(GridLength{1, GridUnitType::Auto});
         nameRow.ColumnDefinitions().Append(emojiColumn); nameRow.ColumnDefinitions().Append(ColumnDefinition{});
@@ -121,7 +129,9 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
         // Legacy tags can be longer than the current editor limit. Display them
         // intact; never truncate a saved name merely by opening the editor.
         name.MaxLength(static_cast<int>(std::max<std::size_t>(20, text.size()))); name.Text(text);
-        emoji = NameEmojiButton(name, english); nameRow.Children().Append(emoji);
+        emoji = NameEmojiButton(name, english);
+        BindIconMotion(emoji);
+        nameRow.Children().Append(emoji);
         Grid::SetColumn(name, 1); nameRow.Children().Append(name); form.Children().Append(nameRow);
         guidance = Label(L""); form.Children().Append(guidance); root.Children().Append(AuxiliaryGroup(form));
         error = InfoBar{}; error.IsOpen(false); error.IsClosable(false); error.Severity(InfoBarSeverity::Error);
@@ -257,7 +267,11 @@ winrt::Windows::Foundation::IAsyncAction TestRecordTagEditorControls(FrameworkEl
     };
     stage = 63;
     mount(0, L"", L"", false); co_await NextNativeFrame();
-    winrt::check_hresult(editor.IsOpen() && input().IsLoaded() && input().MaxLength() == 20 ? S_OK : E_FAIL);
+    const auto captionClose = root.Children().GetAt(0).as<Grid>().Children().GetAt(2).as<Button>();
+    const auto nameEmoji = root.Children().GetAt(1).as<Border>().Child().as<StackPanel>().Children().GetAt(0).as<Grid>().Children().GetAt(0).as<Button>();
+    winrt::check_hresult(editor.IsOpen() && input().IsLoaded() && input().MaxLength() == 20 &&
+        !captionClose.Content().as<FrameworkElement>().IsHitTestVisible() &&
+        !nameEmoji.Content().as<FrameworkElement>().IsHitTestVisible() ? S_OK : E_FAIL);
     invoke(button(1)); co_await NextNativeFrame();
     winrt::check_hresult(requests.size() == 1 && requests.back().GetNamedString(L"name") == input().Text() && !input().Text().empty() ? S_OK : E_FAIL);
     reply(requests.back(), JsonObject{}, L"Default name already exists");
@@ -308,7 +322,7 @@ winrt::Windows::Foundation::IAsyncAction TestRecordTagEditorControls(FrameworkEl
     editor.SetLanguage(false); editor.SetTheme(ElementTheme::Dark); editor.SetLanguage(true);
     winrt::check_hresult(input().Text() == L"Edited name" && error().IsOpen() &&
         root.RequestedTheme() == ElementTheme::Dark &&
-        root.Children().GetAt(0).as<Grid>().Children().GetAt(0).as<TextBlock>().Text() == L"Edit Record Tag" ? S_OK : E_FAIL);
+        root.Children().GetAt(0).as<Grid>().Children().GetAt(1).as<TextBlock>().Text() == L"Edit Record Tag" ? S_OK : E_FAIL);
     invoke(button(0)); co_await NextNativeFrame();
     const auto beforeLegacy = requests.size(); const std::wstring legacy(32, L'x');
     mount(9, legacy, L""); co_await NextNativeFrame();
@@ -334,6 +348,29 @@ winrt::Windows::Foundation::IAsyncAction TestRecordTagEditorControls(FrameworkEl
     reply(abandonedCreate, JsonObject::Parse(LR"({"tag":{"id":12,"name":"Discard assignment"}})"));
     winrt::check_hresult(!editor.IsOpen() && requests.size() == abandonedCount && saved.size() == 2 ? S_OK : E_FAIL);
 
+    wchar_t artifactPath[MAX_PATH]{};
+    const auto artifactLength = GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH3_ARTIFACT_DIR", artifactPath, MAX_PATH);
+    if (artifactLength > 0 && artifactLength < MAX_PATH) {
+        const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(artifactPath);
+        for (const bool dark : {false, true}) {
+            root = editor.TestLoad(9, dark ? L"📌 Work" : L"📌 工作", L"sample-card", dark).as<StackPanel>();
+            editor.SetTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            Border plate;
+            plate.Width(324);
+            plate.HorizontalAlignment(HorizontalAlignment::Center);
+            plate.VerticalAlignment(VerticalAlignment::Center);
+            plate.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
+            plate.Background(Media::SolidColorBrush{dark ? winrt::Windows::UI::Color{255, 32, 32, 32}
+                                                         : winrt::Windows::UI::Color{255, 243, 243, 243}});
+            plate.Padding(UniformThickness(12));
+            plate.Child(root);
+            fixture.Child(plate);
+            co_await NextNativeFrame();
+            co_await CaptureNativeView(plate, folder, dark ? L"record-tag-editor-dark.png" : L"record-tag-editor-light.png");
+            editor.Hide();
+            fixture.Child(nullptr);
+        }
+    }
     fixture.Child(nullptr);
 }
 #endif

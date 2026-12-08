@@ -1,5 +1,7 @@
 #pragma once
 
+#include <windows.h>
+#undef GetCurrentTime
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -19,6 +21,9 @@ struct DragRequestState {
     bool End() { return !ended.exchange(true); }
 };
 
+// 判断指针物理屏幕坐标是否已越出主面板物理矩形（Per-Monitor V2 下天然免 DPI 换算）。
+bool IsCursorOutsidePanelRect(RECT const &panelRect, POINT const &cursorPt) noexcept;
+
 // Separate from gesture ownership so native tests can inspect the real package.
 winrt::Windows::Foundation::IAsyncAction PopulateDragPackage(
     winrt::Windows::ApplicationModel::DataTransfer::DataPackage package,
@@ -32,7 +37,9 @@ class CardDragSource {
 public:
     using Request = std::function<std::uint64_t(const std::wstring &, const std::wstring &)>;
     using Completed = std::function<void(bool, const winrt::hstring &)>;
-    CardDragSource(Request request, Completed completed);
+    // 拖拽就绪后每 ~33ms 轮询是否首次越界；返回 true 表示已隐藏或无需继续轮询。
+    using PollBoundary = std::function<bool()>;
+    CardDragSource(Request request, Completed completed, PollBoundary pollBoundary = {});
     ~CardDragSource();
     CardDragSource(const CardDragSource &) = delete;
     CardDragSource &operator=(const CardDragSource &) = delete;
@@ -45,8 +52,15 @@ public:
     void Finish(const winrt::Microsoft::UI::Xaml::UIElement &source,
                 winrt::Windows::ApplicationModel::DataTransfer::DataPackageOperation result);
     void Cancel();
+    void StopBoundaryPolling();
     bool Active() const;
+    bool Ready() const;
 #ifdef _DEBUG
+    void StartForTest(const winrt::Microsoft::UI::Xaml::UIElement &source,
+                      const std::wstring &hash, bool withDeferral = true);
+    void CompletePreparedForTest(winrt::Windows::ApplicationModel::DataTransfer::DataPackage prepared);
+    bool PollingBoundaryForTest() const;
+    winrt::Windows::ApplicationModel::DataTransfer::DataPackage PreparedPackageForTest() const;
     static winrt::Windows::Foundation::IAsyncAction TestDataProviders(
         winrt::Windows::ApplicationModel::DataTransfer::DataPackage prepared,
         std::wstring type, bool rich);

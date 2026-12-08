@@ -82,6 +82,11 @@
         <Setter Property="Background" Value="{ThemeResource GuideSoft}"/>
         <Setter Property="CornerRadius" Value="12"/>
     </Style>
+    <Style x:Key="VPaste.GuidePager" TargetType="PipsPager">
+        <Setter Property="HorizontalAlignment" Value="Left"/>
+        <Setter Property="PreviousButtonVisibility" Value="Collapsed"/>
+        <Setter Property="NextButtonVisibility" Value="Collapsed"/>
+    </Style>
     <Style x:Key="VPaste.GuideUnderline" TargetType="Border">
         <Setter Property="CornerRadius" Value="2"/>
         <Setter Property="Background" Value="{ThemeResource GuideBlueUnderline}"/>

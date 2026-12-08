@@ -13,7 +13,7 @@ required for both installed and Portable packages (for Settings, rich/PDF/link
 previews, and the WebView main-panel fallback); the installer bootstraps it
 when missing. No native x86 or ARM64 application package is currently built.
 
-In v2.0 RC / `main`, official Windows x64 Release packages (`--features winui`)
+Starting with v2.0.0, official Windows x64 Release packages (`--features winui`)
 default to the **WinUI 3** main panel, which dynamically requires **Windows App
 Runtime 2.6.5 (x64)** or a compatible 2.6 update (Windows 10 **1809 / build
 17763** or later). When WinUI cannot initialize on an older supported Windows 10
@@ -45,7 +45,7 @@ Windows 10 runtime verification.
 
 ## Implemented Capabilities
 
-- Tauri 2 Windows x64 desktop app with default **WinUI 3** main panel (v2.0 RC / `main`) and automatic/explicit `--main-ui=webview` fallback.
+- Tauri 2 Windows x64 desktop app with default **WinUI 3** main panel (v2.0.0+) and automatic/explicit `--main-ui=webview` fallback.
 - Inno Setup current-user installer (with bundled WinUI payload and rollback checks), Portable ZIP, and Tauri updater artifacts.
 - Global shortcuts to open the main panel (including optional `Win + V` takeover) and toggle the paste queue.
 - Bottom floating main panel with keyboard navigation, single/double-click paste, hover preview, and three-step height adjustment.

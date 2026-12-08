@@ -5,6 +5,9 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const repositoryRoot = process.cwd();
+const checkedInVersion: string = JSON.parse(readFileSync(join(repositoryRoot, "package.json"), "utf8")).version;
+const mismatchedVersion = checkedInVersion === "1.6.1" ? "1.6.2" : "1.6.1";
+const rcTargetVersion = `${checkedInVersion.replace(/-rc\.\d+$/, "")}-rc.2`;
 const versionFiles = [
   "package.json",
   "package-lock.json",
@@ -79,25 +82,25 @@ describe("release version preparation", () => {
     const root = createVersionFixture();
     const packagePath = join(root, "package.json");
     const packageJson = JSON.parse(readFileSync(packagePath, "utf8"));
-    packageJson.version = "1.6.1";
+    packageJson.version = mismatchedVersion;
     writeFileSync(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`);
 
     const result = spawnSync(
       process.execPath,
-      [join(repositoryRoot, "scripts/set-release-version.mjs"), "1.6.0-rc.2", "--root", root],
+      [join(repositoryRoot, "scripts/set-release-version.mjs"), rcTargetVersion, "--root", root],
       { encoding: "utf8" },
     );
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("Version mismatch before release preparation");
-    expect(JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8")).version).toBe("1.6.0");
+    expect(JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8")).version).toBe(checkedInVersion);
   });
 
   it("keeps tag validation strict before the version sources are prepared", () => {
     const root = createVersionFixture();
-    const result = runCheck(root, "v1.6.0-rc.2");
+    const result = runCheck(root, `v${rcTargetVersion}`);
 
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("does not match application version v1.6.0");
+    expect(result.stderr).toContain(`does not match application version v${checkedInVersion}`);
   });
 });

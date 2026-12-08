@@ -2,11 +2,58 @@
 
 All notable public changes to vPaste Desktop will be documented in this file.
 
-## Unreleased
+## 2.0.0 - 2026-12-08
+
+### Added
+
+- **Windows native WinUI 3 main panel**: introduced a native Windows x64 WinUI 3 experience covering the bottom main dock, acrylic reveal and Omnibar search, native tray popup menu, native paste queue, native image zoom and OCR reader, native plain-text editor, native tag/filter editors and onboarding pager, dual-layer card context-menu icons, rapid sequential deletion with single-item undo, hide-on-card-drag-out, and non-blocking link preview scheduling.
+- **macOS native AppKit / SwiftUI main panel**: introduced a native macOS `NSPanel` / `NSCollectionView` main panel with Liquid Glass and pill toolbar styling on macOS 26+ (automatically falling back to `NSVisualEffectView` frosted glass and compatibility toolbar styling on macOS 11–15), native menu bar menu, native paste queue window, native tab editor, fullscreen Space activation without switching desktops, rapid sequential deletion with undo, and drag-out panel hiding.
+- **Local image OCR**: added on-device image text recognition with side-by-side editable OCR comparison and full-text search across recognized clipboard image text.
+- **In-app bilingual changelog**: added post-update release notes presentation and an in-app changelog viewer under Settings → About → Changelog powered by per-channel `changelog.json` feeds.
 
 ### Changed
 
+- **Significantly lower everyday memory usage**: replacing the resident WebView main panel with native WinUI 3 and AppKit/SwiftUI panels reduces typical idle and active memory usage from often exceeding 1 GB down to roughly ~100 MB; WebView is now loaded strictly on demand and destroyed on close for Settings and rich-text/PDF/webpage auxiliary previews.
+- **Default native main panels with safe fallback**: official Windows x64 Release builds (`--features winui`) default to WinUI 3 when x64 Windows App Runtime 2.6.5+ is available on Windows 10 1809+ and automatically fall back to WebView on older supported Windows 10 systems (1709+) or missing runtime; macOS builds default to the native AppKit/SwiftUI panel on macOS 11+; both platforms keep `--main-ui=webview` as an explicit per-launch escape hatch.
+- **Packaging and compatibility baseline**: upgraded macOS release packaging to `macos-26` with Xcode 26.5 / SDK 26.5 while preserving `MACOSX_DEPLOYMENT_TARGET=11.0` across Apple silicon, Intel, and Universal DMGs; integrated WinUI payload staging, checksum receipts, and rollback protection into the Windows Inno Setup installer and Portable ZIP; preserved seamless, backward-compatible history data upgrades from `v1.7.0`.
+
+### Fixed
+
+- Fixed WinUI link preview scheduling so slow or unresponsive URLs no longer block neighboring previews, and fixed WinUI preview window closing, paste queue thumbnail display, and tag emoji picker scrolling.
+- Fixed macOS clipboard source attribution when copying while vPaste is frontmost, physical key-code resolution when recording Option shortcuts, and native panel focus/preview/drag edge cases.
+- Stabilized mixed-DPI and multi-monitor positioning, rapid sequential deletion, link preview HTTP/2 negotiation, and corrupt PNG rejection across Windows and macOS.
+
+## 2.0.0-rc.8 - 2026-12-07 (Pre-release)
+
+### Added
+
+- Added the native macOS paste queue window, single-item removal with undo, direct paste queue exit, and rapid sequential history deletion.
+- Added in-app bilingual release notes shown after updates and accessible from Settings → About → Changelog.
+- Added WinUI 3 acrylic reveal and Omnibar search polish, animated tab indicator transitions, dual-layer accent card context-menu icons, hide-on-first-card-drag-out, direct paste queue exit with non-empty confirmation, and single-item removal undo.
+
+### Changed
+
+- Refined the macOS native history panel, card context menus, sheet transitions, and drag-out anchor preservation.
+- Removed the docked WinUI side and bottom DWM borders in favor of a subtle top divider and polished the WinUI tray menu, paste queue, image/OCR reader, tag manager, filter/record tag editors, and onboarding pager.
 - Synchronized public READMEs, architecture and platform notes, native parity documentation, release checklists, and GitHub issue/PR templates with the v2.0.0 RC state.
+
+### Fixed
+
+- Showed the macOS native panel over fullscreen Spaces without switching desktops and resolved physical key codes when recording Option shortcuts.
+- Hid the link preview placeholder when link previews are disabled, restored color emojis in WinUI onboarding and filter chips, aligned WebView editor/preview chrome, and improved WinUI rapid history deletion, edge hover stability, and tray menu placement.
+- Synchronized WinUI link previews, rich reader handoff, editor focus, and paste queue cursor guards.
+
+## 2.0.0-rc.7 - 2026-11-29 (Pre-release)
+
+### Changed
+
+- Pinned published macOS releases to `macos-26` with Xcode 26.5 / SDK 26.5 while retaining the `minos 11.0` deployment baseline across all architectures.
+- Eliminated WinUI tab-switch loading flashes and key main-panel latency bottlenecks.
+
+### Fixed
+
+- Prevented WinUI main-panel and auxiliary-window drift across mixed-DPI and multi-monitor setups.
+- Eliminated WinUI context menu busy cursors and stale loading hints, and added sleep diagnostics, log retention, background erase handling, and exception guards.
 
 ## 2.0.0-rc.6 - 2026-11-27 (Pre-release)
 

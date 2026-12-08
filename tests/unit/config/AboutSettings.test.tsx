@@ -213,7 +213,6 @@ describe("About update controls", () => {
     it.each([
         ["settings.about.website", "https://vpaste.app/"],
         ["settings.about.github", "https://github.com/Loxonl/vPaste-desktop"],
-        ["settings.about.changelog", "https://github.com/Loxonl/vPaste-desktop/releases"],
     ])("opens %s through the existing browser command", async (name, url) => {
         const invoke = vi.fn(async (command: string) => {
             if (command === "get_update_state") return baseState;
@@ -224,6 +223,17 @@ describe("About update controls", () => {
         await userEvent.click(screen.getByRole("button", { name }));
 
         expect(invoke).toHaveBeenCalledWith("open_url_in_browser", { url });
+    });
+
+    it("opens the dedicated changelog even when updates are disabled", async () => {
+        const invoke = vi.fn(async (command: string) => command === "get_update_state"
+            ? { ...baseState, status: "disabled", feedEnabled: false }
+            : undefined);
+        renderAbout(createBridge(invoke as SettingsBridge["invoke"]));
+        await userEvent.click(screen.getByRole("button", { name: "settings.about.changelog" }));
+        expect(invoke).toHaveBeenCalledWith("open_changelog_window");
+        expect(invoke).not.toHaveBeenCalledWith("check_for_app_update");
+        expect(invoke).not.toHaveBeenCalledWith("open_url_in_browser", expect.anything());
     });
 
     it("uses the shared confirmation dialog before opening a manual update download", async () => {

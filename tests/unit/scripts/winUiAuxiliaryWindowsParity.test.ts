@@ -44,6 +44,11 @@ describe("WinUI auxiliary renderer migration", () => {
         expect(reader).toContain("captionBar.CapturePointer(");
         expect(reader).toContain("captionBar.PointerCaptureLost(");
     });
+    it("positions the native tray surface without reserving a second shadow gutter", () => {
+        const tray = read("src-tauri/native-demo/windows/winui/WinUiTrayWindow.cpp");
+        expect(tray).not.toContain("Gutter * 2");
+        expect(tray).toContain("pixels(ContentWidth)");
+    });
 
     it("uses the shipping permission illustrations in the native guide", () => {
         const reference = read("src/clipboard/TutorialOverlay.tsx");
@@ -51,6 +56,28 @@ describe("WinUI auxiliary renderer migration", () => {
         for (const artwork of ["permission-background.svg", "permission-paste.svg", "shortcut-popover.svg"]) {
             expect(reference).toContain(artwork);
             expect(resources).toContain(artwork);
+        }
+    });
+
+    it("uses native pager navigation with color emoji filter tiles and shared icon motion on the tag editors", () => {
+        const guide = read("src-tauri/native-demo/windows/winui/WinUiOnboarding.cpp");
+        const styles = read("src-tauri/native-demo/windows/winui/WinUiOnboardingStyles.xaml");
+        expect(guide).toContain("PipsPager pager");
+        expect(guide).toContain("pager.SelectedIndexChanged");
+        expect(guide).toContain("pager.SelectedPageIndex");
+        expect(guide).toContain("PipsPagerSelectionIndicatorForegroundSelected");
+        expect(guide).toContain('item.GetNamedString(L"name")');
+        expect(guide).not.toContain("VPaste.GuideFilterGlyphSlot");
+        expect(guide).not.toContain("VPaste.GuideFilterGlyph");
+        expect(guide).not.toContain("GetElementVisual");
+        expect(styles).toContain("VPaste.GuidePager");
+        expect(styles).not.toContain("VPaste.GuideFilterGlyphSlot");
+        expect(styles).not.toContain("VPaste.GuideFilterGlyph");
+        for (const name of ["FilterEditor", "RecordTagEditor"]) {
+            const editor = read(`src-tauri/native-demo/windows/winui/WinUi${name}.cpp`);
+            expect(editor).toContain("BindIconMotion(close)");
+            expect(editor).toContain("BindIconMotion(emoji)");
+            expect(editor).not.toContain("GetElementVisual");
         }
     });
 });

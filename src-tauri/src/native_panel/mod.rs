@@ -1864,6 +1864,65 @@ mod tests {
         assert_eq!(after.file_format, "PNG");
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_card_renders_vpaste_source_icon_and_dominant_color() {
+        use crate::clipboard::source_metadata::SourceMetadata;
+        use crate::config::{self, Config};
+
+        struct Restore(Option<String>, Option<Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *crate::GLOBAL_APP_DATA_DIR
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = self.0.take();
+                config::replace_test_cache(self.1.take());
+            }
+        }
+
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let storage_dir = root.path().to_string_lossy().into_owned();
+        let previous_dir = crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .replace(storage_dir.clone());
+        let previous_config = config::replace_test_cache(Some(Config {
+            storage_dir,
+            ..Default::default()
+        }));
+        let _restore = Restore(previous_dir, previous_config);
+        clipboard::db::init();
+
+        let expected_icon = clipboard::vpaste_source_icon_path().unwrap();
+        let hash = clipboard::capture_text_from_app(
+            "Screenshot or text captured while vPaste is frontmost".to_string(),
+            "vPaste",
+            &expected_icon,
+            clipboard::CaptureContext::from(false).with_source(SourceMetadata {
+                is_remote: false,
+                bundle_id: "com.loxonl.vpaste".to_string(),
+            }),
+        )
+        .expect("capture should persist item");
+
+        let (card, _) = display_card(&hash, 480).unwrap();
+        assert_eq!(card.source, "vPaste");
+        assert_eq!(card.source_icon, expected_icon);
+        assert!(std::path::Path::new(&card.source_icon).is_file());
+        assert!(card
+            .source_icon
+            .ends_with("bundled-vpaste-source-icon-v5.png"));
+        assert!(!card.remote);
+        assert!(
+            card.color.starts_with("rgb("),
+            "expected dominant rgb title_color for vPaste icon, got {:?}",
+            card.color
+        );
+    }
+
     #[test]
     fn plain_text_menu_shortcut_uses_valid_config_and_skips_global_conflicts() {
         let mut keys = crate::config::Shortcutkey::default();

@@ -37,6 +37,7 @@ const RTF_PASTEBOARD_TYPES: &[&str] =
 const SOURCE_PASTEBOARD_TYPE: &str = "org.nspasteboard.source";
 const SOURCE_METADATA_LIMIT: usize = 1024;
 const REMOTE_CLIPBOARD_TYPE: &str = "com.apple.is-remote-clipboard";
+const VPASTE_APP_SOURCE: &str = "vPaste";
 const SENSITIVE_PASTEBOARD_TYPES: &[&str] = &[
     "org.nspasteboard.ConcealedType",
     "org.nspasteboard.TransientType",
@@ -118,9 +119,7 @@ fn poll_clipboard_once(
     system_clipboard: &mut Clipboard,
     last_change_count: &mut isize,
 ) -> Option<(String, bool)> {
-    if CLIPBOARD_IGNORE_NEXT_CHANGE.swap(false, Ordering::SeqCst) {
-        info!("skip internal clipboard change");
-        *last_change_count = pasteboard_change_count();
+    if consume_internal_clipboard_ignore(last_change_count, pasteboard_change_count) {
         return None;
     }
 
@@ -274,12 +273,32 @@ fn clipboard_app_source() -> AppSource {
     )
 }
 
+fn consume_internal_clipboard_ignore(
+    last_change_count: &mut isize,
+    current_change_count: impl FnOnce() -> isize,
+) -> bool {
+    if CLIPBOARD_IGNORE_NEXT_CHANGE.swap(false, Ordering::SeqCst) {
+        info!("skip internal clipboard change");
+        *last_change_count = current_change_count();
+        return true;
+    }
+    false
+}
+
 fn clipboard_app_source_for(remote: bool, declared: Option<&str>) -> AppSource {
+    clipboard_app_source_with_foreground(remote, declared, foreground_app_source)
+}
+
+fn clipboard_app_source_with_foreground(
+    remote: bool,
+    declared: Option<&str>,
+    foreground: impl FnOnce() -> Option<AppSource>,
+) -> AppSource {
     let mut source = match declared {
         Some("") => AppSource::default(),
         Some(bundle_id) => source_for_bundle_id(bundle_id),
         None if remote => AppSource::default(),
-        None => foreground_app_source().unwrap_or_default(),
+        None => foreground().unwrap_or_default(),
     };
     source.metadata.is_remote = remote;
     source
@@ -622,31 +641,88 @@ fn foreground_app_source() -> Option<AppSource> {
         }
 
         let pid: i32 = msg_send![app, processIdentifier];
-        if pid == std::process::id() as i32 {
-            return None;
-        }
-
         let raw_name: id = msg_send![app, localizedName];
-        let name = nsstring_to_string(raw_name)
-            .map(|name| clean_app_source(&name))
-            .filter(|name| !name.is_empty())?;
-
+        let localized_name = nsstring_to_string(raw_name);
         let bundle_identifier: id = msg_send![app, bundleIdentifier];
         let bundle_identifier = nsstring_to_string(bundle_identifier).unwrap_or_default();
         let bundle_path = running_app_bundle_path(app).unwrap_or_default();
-        let cache_key = if !bundle_identifier.is_empty() {
-            bundle_identifier.clone()
-        } else if !bundle_path.is_empty() {
-            bundle_path.clone()
-        } else {
-            name.clone()
-        };
 
-        if let Some(cached) = cached_app_source(&cache_key) {
-            return Some(cached);
-        }
+        resolve_foreground_app_source(
+            pid,
+            localized_name.as_deref(),
+            bundle_identifier,
+            bundle_path,
+            |cache_key| save_running_app_icon_png(app, cache_key),
+        )
+    }
+}
+
+fn resolve_self_app_source_name(localized_name: Option<&str>, bundle_identifier: &str) -> String {
+    if bundle_identifier.is_empty() {
+        return VPASTE_APP_SOURCE.to_string();
+    }
+    match localized_name
+        .map(clean_app_source)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) if !name.eq_ignore_ascii_case(VPASTE_APP_SOURCE) => name,
+        _ => VPASTE_APP_SOURCE.to_string(),
+    }
+}
+
+fn resolve_foreground_app_source(
+    pid: i32,
+    localized_name: Option<&str>,
+    bundle_identifier: String,
+    bundle_path: String,
+    fallback_icon: impl FnOnce(&str) -> Option<String>,
+) -> Option<AppSource> {
+    resolve_foreground_app_source_with_vpaste_icon(
+        pid,
+        localized_name,
+        bundle_identifier,
+        bundle_path,
+        clipboard::vpaste_source_icon_path,
+        fallback_icon,
+    )
+}
+
+fn resolve_foreground_app_source_with_vpaste_icon(
+    pid: i32,
+    localized_name: Option<&str>,
+    bundle_identifier: String,
+    bundle_path: String,
+    vpaste_icon: impl FnOnce() -> Option<String>,
+    fallback_icon: impl FnOnce(&str) -> Option<String>,
+) -> Option<AppSource> {
+    let is_self = pid == std::process::id() as i32;
+    let name = if is_self {
+        resolve_self_app_source_name(localized_name, &bundle_identifier)
+    } else {
+        localized_name
+            .map(clean_app_source)
+            .filter(|name| !name.is_empty())?
+    };
+
+    let cache_key = if !bundle_identifier.is_empty() {
+        bundle_identifier.clone()
+    } else if !bundle_path.is_empty() {
+        bundle_path
+    } else {
+        name.clone()
+    };
+
+    if is_self {
+        let icon_path = vpaste_icon()
+            .or_else(|| {
+                cached_app_source(&cache_key)
+                    .map(|source| source.icon_path)
+                    .filter(|path| !path.is_empty())
+            })
+            .or_else(|| fallback_icon(&cache_key))
+            .unwrap_or_default();
         let source = AppSource {
-            icon_path: save_running_app_icon_png(app, &cache_key).unwrap_or_default(),
+            icon_path,
             name,
             metadata: SourceMetadata {
                 is_remote: false,
@@ -654,9 +730,23 @@ fn foreground_app_source() -> Option<AppSource> {
             },
         };
         cache_app_source(cache_key, source.clone());
-
-        Some(source)
+        return Some(source);
     }
+
+    if let Some(cached) = cached_app_source(&cache_key) {
+        return Some(cached);
+    }
+    let source = AppSource {
+        icon_path: fallback_icon(&cache_key).unwrap_or_default(),
+        name,
+        metadata: SourceMetadata {
+            is_remote: false,
+            bundle_id: bundle_identifier,
+        },
+    };
+    cache_app_source(cache_key, source.clone());
+
+    Some(source)
 }
 
 fn running_app_bundle_path(app: id) -> Option<String> {
@@ -1191,6 +1281,249 @@ mod tests {
         if let Some(path) = pasteboard_file_value_to_path("file:///.file/id=6571367.38881807") {
             assert!(!path.starts_with("/.file/"));
         }
+    }
+
+    struct RestoreAppDataDir(Option<String>);
+
+    impl Drop for RestoreAppDataDir {
+        fn drop(&mut self) {
+            *crate::GLOBAL_APP_DATA_DIR
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = self.0.take();
+        }
+    }
+
+    fn with_temp_app_data_dir() -> (
+        std::sync::MutexGuard<'static, ()>,
+        tempfile::TempDir,
+        RestoreAppDataDir,
+    ) {
+        let guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let previous = crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .replace(root.path().to_string_lossy().into_owned());
+        (guard, root, RestoreAppDataDir(previous))
+    }
+
+    #[test]
+    fn self_process_foreground_source_attributes_to_vpaste_with_bundled_icon() {
+        let (_guard, _root, _restore) = with_temp_app_data_dir();
+        let self_pid = std::process::id() as i32;
+        let expected_icon = crate::clipboard::vpaste_source_icon_path().unwrap();
+
+        // Release .app bundle with bundle identifier.
+        let bundled = super::resolve_foreground_app_source(
+            self_pid,
+            Some("vPaste"),
+            "com.loxonl.vpaste".to_string(),
+            "/Applications/vPaste.app".to_string(),
+            |_| Some("/should/not/be/used.png".to_string()),
+        )
+        .expect("self process frontmost app should resolve to vPaste");
+        assert_eq!(bundled.name, "vPaste");
+        assert_eq!(bundled.icon_path, expected_icon);
+        assert!(std::path::Path::new(&bundled.icon_path).is_file());
+        assert!(bundled
+            .icon_path
+            .ends_with("bundled-vpaste-source-icon-v5.png"));
+        assert_eq!(bundled.metadata.bundle_id, "com.loxonl.vpaste");
+        assert!(!bundled.metadata.is_remote);
+
+        // Unbundled Debug binary with lowercase or empty localizedName.
+        for raw_name in [None, Some(""), Some("vpaste"), Some("vPaste-debug")] {
+            let unbundled = super::resolve_foreground_app_source(
+                self_pid,
+                raw_name,
+                String::new(),
+                String::new(),
+                |_| Some("/should/not/be/used.png".to_string()),
+            )
+            .expect("unbundled self process should resolve to vPaste");
+            assert_eq!(unbundled.name, "vPaste");
+            assert_eq!(unbundled.icon_path, expected_icon);
+            assert!(unbundled.metadata.bundle_id.is_empty());
+            assert!(!unbundled.metadata.is_remote);
+        }
+
+        // Local capture with no declared source uses frontmost vPaste attribution.
+        let resolved = super::clipboard_app_source_with_foreground(false, None, || {
+            super::resolve_foreground_app_source(
+                self_pid,
+                Some("vPaste"),
+                "com.loxonl.vpaste".to_string(),
+                String::new(),
+                |_| None,
+            )
+        });
+        assert_eq!(resolved.name, "vPaste");
+        assert_eq!(resolved.icon_path, expected_icon);
+        assert_eq!(resolved.metadata.bundle_id, "com.loxonl.vpaste");
+        assert!(!resolved.metadata.is_remote);
+
+        // If bundled icon resolution fails, fall back to the running app icon.
+        let fallback_icon_path = "/tmp/fallback-vpaste-icon.png";
+        let fallback = super::resolve_foreground_app_source_with_vpaste_icon(
+            self_pid,
+            Some("vPaste"),
+            "com.loxonl.vpaste.fallback-test".to_string(),
+            String::new(),
+            || None,
+            |_| Some(fallback_icon_path.to_string()),
+        )
+        .expect("self process fallback icon should still resolve to vPaste");
+        assert_eq!(fallback.name, "vPaste");
+        assert_eq!(fallback.icon_path, fallback_icon_path);
+        assert_eq!(
+            fallback.metadata.bundle_id,
+            "com.loxonl.vpaste.fallback-test"
+        );
+    }
+
+    #[test]
+    fn non_self_foreground_source_preserves_existing_resolution() {
+        let (_guard, root, _restore) = with_temp_app_data_dir();
+        let other_pid = (std::process::id() as i32).wrapping_add(1);
+
+        assert!(super::resolve_foreground_app_source(
+            other_pid,
+            None,
+            "com.example.empty".to_string(),
+            String::new(),
+            |_| Some("/unused.png".to_string()),
+        )
+        .is_none());
+
+        let icon_file = root.path().join("other-app.png");
+        std::fs::write(&icon_file, b"png").unwrap();
+        let expected_icon = icon_file.to_string_lossy().to_string();
+
+        let source = super::resolve_foreground_app_source(
+            other_pid,
+            Some("Notes.app"),
+            "com.example.notes.test".to_string(),
+            String::new(),
+            |_| Some(expected_icon.clone()),
+        )
+        .expect("non-self foreground app should resolve");
+        assert_eq!(source.name, "Notes");
+        assert_eq!(source.icon_path, expected_icon);
+        assert_eq!(source.metadata.bundle_id, "com.example.notes.test");
+        assert!(!source.metadata.is_remote);
+    }
+
+    #[test]
+    fn empty_declared_or_remote_source_never_falls_back_to_frontmost_vpaste() {
+        let (_guard, _root, _restore) = with_temp_app_data_dir();
+        let self_pid = std::process::id() as i32;
+
+        let self_foreground = || {
+            super::resolve_foreground_app_source(
+                self_pid,
+                Some("vPaste"),
+                "com.loxonl.vpaste".to_string(),
+                String::new(),
+                |_| None,
+            )
+        };
+
+        let invalid_local =
+            super::clipboard_app_source_with_foreground(false, Some(""), self_foreground);
+        assert!(invalid_local.name.is_empty());
+        assert!(invalid_local.icon_path.is_empty());
+        assert!(!invalid_local.metadata.is_remote);
+
+        for declared in [None, Some("")] {
+            let remote =
+                super::clipboard_app_source_with_foreground(true, declared, self_foreground);
+            assert!(remote.name.is_empty());
+            assert!(remote.icon_path.is_empty());
+            assert!(remote.metadata.bundle_id.is_empty());
+            assert!(remote.metadata.is_remote);
+        }
+    }
+
+    #[test]
+    fn internal_clipboard_ignore_guard_skips_writeback_and_advances_change_count() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let previous =
+            crate::CLIPBOARD_IGNORE_NEXT_CHANGE.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let mut last_change_count = 10;
+
+        assert!(super::consume_internal_clipboard_ignore(
+            &mut last_change_count,
+            || 11
+        ));
+        assert_eq!(last_change_count, 11);
+        assert!(!crate::CLIPBOARD_IGNORE_NEXT_CHANGE.load(std::sync::atomic::Ordering::SeqCst));
+
+        assert!(!super::consume_internal_clipboard_ignore(
+            &mut last_change_count,
+            || 12
+        ));
+        assert_eq!(last_change_count, 11);
+
+        crate::CLIPBOARD_IGNORE_NEXT_CHANGE.store(previous, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn self_process_capture_persists_vpaste_source_icon_and_title_color() {
+        let (_guard, _root, _restore) = with_temp_app_data_dir();
+        crate::config::save(crate::config::Config::default());
+        crate::clipboard::db::init();
+
+        let self_pid = std::process::id() as i32;
+        let app_source = super::resolve_foreground_app_source(
+            self_pid,
+            Some("vPaste"),
+            "com.loxonl.vpaste".to_string(),
+            String::new(),
+            |_| None,
+        )
+        .expect("self process source should resolve");
+
+        let hash = crate::clipboard::capture_text_from_app(
+            "Captured while vPaste is frontmost".to_string(),
+            &app_source.name,
+            &app_source.icon_path,
+            app_source.capture_request(false),
+        )
+        .expect("capture should persist item");
+
+        let (stored_source, stored_icon, stored_bundle_id, stored_remote): (
+            String,
+            String,
+            String,
+            bool,
+        ) = crate::clipboard::db::db()
+            .query_row(
+                "select app_source, app_icon_path, source_bundle_id, source_is_remote from clipboard where hash = ?1",
+                [&hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_source, "vPaste");
+        assert_eq!(
+            Some(stored_icon.clone()),
+            crate::clipboard::vpaste_source_icon_path()
+        );
+        assert!(std::path::Path::new(&stored_icon).is_file());
+        assert_eq!(stored_bundle_id, "com.loxonl.vpaste");
+        assert!(!stored_remote);
+
+        let item = crate::clipboard::try_get_by_hash(&hash).unwrap();
+        assert_eq!(item.app_source, "vPaste");
+        assert_eq!(item.app_icon_path, stored_icon);
+        assert!(
+            item.title_color.starts_with("rgb("),
+            "expected dominant rgb color for bundled vPaste icon, got {:?}",
+            item.title_color
+        );
     }
 
     #[test]

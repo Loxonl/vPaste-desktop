@@ -41,12 +41,21 @@ vPaste 会自动记录支持的剪贴板内容，以卡片形式显示，并附�
 | 类型 | 展示与预览 | 支持的操作 |
 | --- | --- | --- |
 | 文本 | 纯文本与富文本，包括标题、列表、表格和链接 | 搜索并编辑已保存内容；保留格式粘贴，或粘贴为纯文本 |
-| 图片 | 卡片缩略图、完整大图、图片尺寸和 GIF 识别 | 粘贴或拖入支持的应用；导出为图片文件；支持图片 OCR 文字识别与搜索（v2.0 RC+） |
+| 图片 | 卡片缩略图、完整大图、图片尺寸和 GIF 识别 | 粘贴或拖入支持的应用；导出为图片文件；支持本地图片 OCR 文字识别与搜索 |
 | 链接 | 显示网址；开启链接预览后显示网页标题和预览图 | 按标题或网址搜索；预览网页，或在浏览器中打开 |
 | 颜色 | 同时显示色块和颜色值 | 在 HEX、RGB、HSL 之间转换，复制所需格式的颜色值 |
 | 文件 | 单个文件、文件夹和多文件记录；预览支持的文件格式 | 粘贴或拖出文件；打开所在位置，或复制文件路径 |
 
 富文本还原、文件预览和拖拽效果取决于原始内容格式及接收应用。文件记录引用磁盘上的原文件，不会永久备份原文件。
+
+### 原生界面与轻量性能
+
+自 **v2.0.0** 起，vPaste 在双端正式启用原生主面板，告别常驻 WebView：
+
+- **macOS 原生 AppKit / SwiftUI 与液态玻璃（Liquid Glass）：** 原生底部主面板、状态栏菜单、粘贴队列与标签页编辑器；macOS 26+ 呈现液态玻璃材质与胶囊工具栏，macOS 11–15 自动平滑降级为原生磨砂材质（`NSVisualEffectView`）与兼容工具栏，并支持全屏 Space 无感呼出。
+- **Windows 原生 WinUI 3：** 全面采用 WinUI 3 与 Fluent 视觉体验，覆盖主面板、托盘右键菜单、原生粘贴队列、图片缩放/OCR 阅读器、标签管理与首次引导页，并在运行环境不满足时自动安全回退 WebView。
+- **日常内存占用大幅降低：** 原生主面板取代常驻 WebView 后，日常后台驻留与呼出内存从此前常驻 WebView 动辄超过 **1 GB** 降至基本稳定在 **约 100 MB 左右**；仅设置页及富文本/PDF/网页预览等个别辅助页面按需保留 WebView，关闭即销毁。
+- **核心效率升级：** 支持本地图片 OCR 识别与搜索、快速连续删除与一键撤销、卡片拖出自动隐藏、非阻塞链接预览，以及应用内双语更新日志。
 
 ### 搜索与整理
 
@@ -86,7 +95,7 @@ vPaste 会自动记录支持的剪贴板内容，以卡片形式显示，并附�
 ### 界面设置
 
 - **外观与语言：** 跟随系统或选择浅色、深色主题，支持英文和简体中文界面。
-- **面板布局与行为：** 支持三档主面板高度实时预览，在设置中调整开机启动、托盘与后台运行选项，并可按需记住搜索内容、选中的标签页和滚动位置。
+- **面板布局与行为：** 支持三档主面板高度实时预览，在设置中调整开机启动、托盘与后台运行选项，可在「设置 → 关于 → 更新日志」查看应用内版本日志，并可按需记住搜索内容、选中的标签页和滚动位置。
 
 ### 本地存储与隐私
 
@@ -101,15 +110,15 @@ vPaste 会自动记录支持的剪贴板内容，以卡片形式显示，并附�
 
 | 平台 | 系统要求 | 下载入口 |
 | --- | --- | --- |
-| Windows · x64 | Windows 10 1709 及以上 / Windows 11；需要 WebView2（v2.0 RC 的 WinUI 3 主面板在 Windows 10 1809+ 上需 x64 Windows App Runtime 2.6.5+，不可用时自动回退 WebView） | [`.exe` 安装包 / `.zip` 便携包](https://github.com/Loxonl/vPaste-desktop/releases) |
-| macOS · Apple 芯片 | macOS 11 及以上 | [Apple 芯片版 `.dmg`](https://github.com/Loxonl/vPaste-desktop/releases) |
-| macOS · Intel 芯片 | macOS 11 及以上 | [Intel 芯片版 `.dmg`](https://github.com/Loxonl/vPaste-desktop/releases) |
+| Windows · x64 | Windows 10 1709 及以上 / Windows 11；需要 WebView2（WinUI 3 主面板在 Windows 10 1809+ 上需 x64 Windows App Runtime 2.6.5+，不可用时自动回退 WebView） | [`.exe` 安装包 / `.zip` 便携包](https://github.com/Loxonl/vPaste-desktop/releases) |
+| macOS · Apple 芯片 | macOS 11 及以上（macOS 26+ 启用液态玻璃，macOS 11–15 自动降级原生磨砂材质） | [Apple 芯片版 `.dmg`](https://github.com/Loxonl/vPaste-desktop/releases) |
+| macOS · Intel 芯片 | macOS 11 及以上（macOS 26+ 启用液态玻璃，macOS 11–15 自动降级原生磨砂材质） | [Intel 芯片版 `.dmg`](https://github.com/Loxonl/vPaste-desktop/releases) |
 | macOS · 通用版 | macOS 11 及以上（Apple 芯片与 Intel 通用，仅用于手动下载） | [通用版 `.dmg`](https://github.com/Loxonl/vPaste-desktop/releases) |
 
-**稳定版与 v2.0.0 RC 说明：**
-- **稳定版（`v1.7.0`，推荐日常使用）：** Windows 与 macOS 使用 WebView 主面板，跟随 Stable 更新通道。
-- **v2.0.0 RC（GitHub Releases 预发布与 `main` 现状）：** 默认启用双端原生主面板（Windows x64 在运行时可用时默认使用 **WinUI 3**，否则自动回退 WebView；macOS 默认使用 **AppKit** 主面板与原生菜单栏菜单）并新增图片 OCR。试用 RC 前建议先导出 `.vphistory` 备份；如原生面板无法打开，请完全退出 vPaste 后使用 `--main-ui=webview` 启动回退。
-- **签名提示：** Windows 安装包暂未进行代码签名，可能触发「未知发布者」或 SmartScreen 提示；macOS 发布包已完成 Developer ID 签名与公证。
+**v2.0.0 兼容性、回退与上一稳定版（`v1.7.0`）说明：**
+- **Windows：** 支持 Windows 10 1709+ 及 Windows 11 安装。默认 **WinUI 3** 主面板需要 Windows 10 1809+ 与 x64 **Windows App Runtime 2.6.5+**；若系统版本较低或未安装运行时，应用会自动安全回退到 WebView，也可随时完全退出后以 `--main-ui=webview` 手动切换。Windows 安装包暂未进行代码签名，可能触发「未知发布者」或 SmartScreen 提示。
+- **macOS：** 最低支持 macOS 11.0（Apple 芯片与 Intel），发布包已完成 Developer ID 签名与公证。macOS 26+ 启用**液态玻璃（Liquid Glass）**，macOS 11–15 自动平滑降级为原生磨砂材质（`NSVisualEffectView`）；同样保留 `--main-ui=webview` 手动切换开关。
+- **上一稳定版兜底（[`v1.7.0`](https://github.com/Loxonl/vPaste-desktop/releases/tag/v1.7.0)）：** `v2.0.0` 数据层与 `v1.7.0` 保持向后兼容（大版本升级前仍建议先导出 `.vphistory` 备份）。如在旧环境遇到异常确需回退，Windows 因安装器会阻止直接降级，请先卸载 `v2.0.0`（默认保留数据）后再安装 [`v1.7.0`](https://github.com/Loxonl/vPaste-desktop/releases/tag/v1.7.0)。
 
 ## 常见问题
 
@@ -136,7 +145,7 @@ vPaste 需要辅助功能权限，才能向当前应用发送粘贴操作。请�
 
 ## 本地开发
 
-vPaste 使用 **Tauri 2 + Rust** 构建桌面核心，在 `main` / v2.0 RC 中使用 **WinUI 3（Windows x64）** 与 **AppKit / SwiftUI（macOS）** 实现原生主面板，并使用 **React 18 + TypeScript + MUI 5 + Motion** 实现共享辅助窗口与 WebView 主面板。
+vPaste 使用 **Tauri 2 + Rust** 构建桌面核心，自 v2.0.0 起默认使用 **WinUI 3（Windows x64）** 与 **AppKit / SwiftUI（macOS）** 实现原生主面板，并使用 **React 18 + TypeScript + MUI 5 + Motion** 实现共享辅助窗口与 `--main-ui=webview` 回退模式。
 
 从源码运行前，请安装 Node.js（版本见 [`.node-version`](.node-version)）、npm 11、Rust（版本见 [`Cargo.toml`](src-tauri/Cargo.toml) 的 `rust-version`），以及 [Tauri 对应平台的开发依赖](https://v2.tauri.app/start/prerequisites/)。Windows 上构建 WinUI 3 主面板（`--main-ui=winui` 或 `npm run build:windows`）还需安装 Visual Studio 2022（C++ v143 工具集）、Windows SDK 10.0.22000+、可访问/已缓存的 Windows App SDK NuGet 依赖，以及用于本地运行的 x64 Windows App Runtime 2.6.5+。
 

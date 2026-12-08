@@ -93,17 +93,21 @@ final class PanelToolbar: NSView {
     NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: 0.5).fill()
   }
 
-  func configure(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true) {
+  func configure(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+    compatibilityMaterial: Bool = false) {
     guard content == nil else { return }
+    usesLiquidGlass = PanelToolbarMaterial.liquidGlass && !compatibilityMaterial
     let view: NSView & PanelToolbarContent
     if #available(macOS 12.0, *) {
-      let host = PanelSwiftUIToolbarHost(scale: scale, chinese: chinese, search: search, developerTools: developerTools)
+      let host = PanelSwiftUIToolbarHost(scale: scale, chinese: chinese, search: search,
+        developerTools: developerTools, compatibilityMaterial: compatibilityMaterial)
       host.onPasteQueuePress = { [weak self] in self?.onPasteQueuePress?($0) }
       view = host
       rendererName = "SwiftUI"
     } else {
       let fallback = PanelLegacyToolbar()
-      fallback.configure(scale: scale, chinese: chinese, search: search, developerTools: developerTools)
+      fallback.configure(scale: scale, chinese: chinese, search: search,
+        developerTools: developerTools, compatibilityMaterial: compatibilityMaterial)
       view = fallback
       rendererName = "AppKit fallback"
     }
@@ -369,7 +373,8 @@ final class PanelToolbarState: ObservableObject {
     self.chinese = chinese
     searchCapsule = PanelSearchCapsule(search: search, scale: scale)
     liquidGlass = PanelToolbarMaterial.liquidGlass && !compatibilityMaterial
-    developer = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools)
+    developer = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools,
+      compatibilityMaterial: compatibilityMaterial)
     fixedChoices = [
       ("All", "全部", "", "square.grid.3x3.fill"), ("Favorites", "收藏", "", "star"),
     ].map { PanelFilterChoice(title: chinese ? $0.1 : $0.0, emoji: $0.2, symbol: $0.3) }
@@ -485,8 +490,10 @@ class PanelToolbarHostingView<Content: View>: NSHostingView<Content> {
 final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, PanelToolbarContent {
   private let state: PanelToolbarState
   private var focusRequest = 0
-  init(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true) {
-    state = PanelToolbarState(scale: scale, chinese: chinese, search: search, developerTools: developerTools)
+  init(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+    compatibilityMaterial: Bool = false) {
+    state = PanelToolbarState(scale: scale, chinese: chinese, search: search,
+      developerTools: developerTools, compatibilityMaterial: compatibilityMaterial)
     super.init(rootView: PanelToolbarView(state: state, tools: state.developer))
     rootView.onSearch = { [weak self] in self?.beginSearch() }
   }

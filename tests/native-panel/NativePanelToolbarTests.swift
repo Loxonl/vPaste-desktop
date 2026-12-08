@@ -10,17 +10,26 @@ final class NativePanelToolbarTests: XCTestCase {
     let tools = PanelDeveloperTools(scale: 1, chinese: false)
     XCTAssertEqual(Set(tools.actions.map { $0.id }), Set([
       "tutorial-mac", "language", "theme", "test-room", "memory",
-      "native-panel", "ui-lab", "refresh", "diagnostics",
+      "native-panel", "ui-lab", "refresh", "diagnostics", "compatibility-material",
     ]))
     var received: [String] = []
     tools.onAction = { received.append($0) }
     tools.perform("memory")
+    tools.perform("compatibility-material")
     tools.perform("unknown")
     tools.perform("tutorial-windows")
-    XCTAssertEqual(received, ["memory"])
+    XCTAssertEqual(received, ["memory", "compatibility-material"])
     tools.releaseContent()
     tools.perform("test-room")
-    XCTAssertEqual(received, ["memory"], "Closing the panel releases action callbacks")
+    XCTAssertEqual(received, ["memory", "compatibility-material"], "Closing the panel releases action callbacks")
+    let hiddenTools = PanelDeveloperTools(scale: 1, chinese: false, enabled: false)
+    hiddenTools.onAction = { _ in XCTFail("Ordinary mode must reject the DEV action") }
+    hiddenTools.perform("compatibility-material")
+    XCTAssertEqual(hiddenTools.width(toolbarWidth: 1440, searching: false), 0)
+    let selectedTools = PanelDeveloperTools(scale: 1, chinese: true, compatibilityMaterial: true)
+    XCTAssertEqual(selectedTools.actions.first { $0.id == "compatibility-material" }?.title, "强制使用兼容材质")
+    XCTAssertTrue(selectedTools.isActive("compatibility-material", infoVisible: false))
+    XCTAssertFalse(tools.isActive("compatibility-material", infoVisible: false))
   }
 
   func testDeveloperToolsCollapseAndOverflowLeaveSpaceForSearchAndTabs() {
@@ -35,8 +44,49 @@ final class NativePanelToolbarTests: XCTestCase {
     view.frame = NSRect(x: 0, y: 0, width: PanelDeveloperTools.fullWidth, height: 32)
     view.layoutSubtreeIfNeeded()
     let buttons = view.subviews.flatMap { [$0] + $0.subviews }.compactMap { $0 as? NSButton }
-    XCTAssertEqual(buttons.count, 11)
+    XCTAssertEqual(buttons.count, 12)
     XCTAssertTrue(buttons.allSatisfy { !$0.acceptsFirstResponder }, "DEV buttons must not join Tab focus navigation")
+  }
+
+  func testMaterialToggleIsInlineBetweenThemeAndTestRoomAtExistingWidths() throws {
+    let tools = PanelDeveloperTools(scale: 1, chinese: false)
+    tools.expanded = true
+    let view = PanelDeveloperToolbar(tools: tools)
+    let material = "Force compatibility material"
+    func visibleButtons(at width: CGFloat) -> [NSButton] {
+      view.frame = NSRect(x: 0, y: 0, width: width, height: 32)
+      view.needsLayout = true
+      view.layoutSubtreeIfNeeded()
+      return view.subviews.flatMap { [$0] + $0.subviews }.compactMap { $0 as? NSButton }
+        .filter { !$0.isHiddenOrHasHiddenAncestor }
+    }
+    for (toolbarWidth, searching) in [(920.0, false), (1120.0, true)] {
+      let buttons = visibleButtons(at: tools.width(toolbarWidth: toolbarWidth, searching: searching))
+      let toggle = try XCTUnwrap(buttons.first { $0.toolTip == material })
+      let theme = try XCTUnwrap(buttons.first { $0.toolTip == "Toggle theme preview" })
+      let testRoom = try XCTUnwrap(buttons.first { $0.toolTip == "Test room" })
+      XCTAssertGreaterThanOrEqual(toggle.frame.minX, theme.frame.maxX)
+      XCTAssertLessThanOrEqual(toggle.frame.maxX, testRoom.frame.minX)
+      XCTAssertLessThanOrEqual(toggle.frame.maxX, toggle.superview?.bounds.maxX ?? 0)
+      XCTAssertEqual(toggle.accessibilityRole(), .checkBox)
+      XCTAssertEqual((toggle.accessibilityValue() as? NSNumber)?.boolValue, false)
+      XCTAssertNotNil(toggle.image)
+      var received: String?
+      tools.onAction = { received = $0 }
+      toggle.performClick(nil)
+      XCTAssertEqual(received, "compatibility-material")
+    }
+    let activeTools = PanelDeveloperTools(scale: 1, chinese: false, compatibilityMaterial: true)
+    let activeView = PanelDeveloperToolbar(tools: activeTools)
+    activeView.frame = NSRect(x: 0, y: 0, width: PanelDeveloperTools.fullWidth, height: 32)
+    activeView.layoutSubtreeIfNeeded()
+    let activeToggle = try XCTUnwrap(activeView.subviews.flatMap { [$0] + $0.subviews }
+      .compactMap { $0 as? NSButton }.first { $0.toolTip == material })
+    XCTAssertEqual(activeToggle.accessibilityRole(), .checkBox)
+    XCTAssertEqual((activeToggle.accessibilityValue() as? NSNumber)?.boolValue, true)
+    let narrow = visibleButtons(at: tools.width(toolbarWidth: 719, searching: false))
+    XCTAssertFalse(narrow.contains { $0.toolTip == material })
+    XCTAssertTrue(narrow.contains { $0.toolTip == "More DEV tools" })
   }
 
   func testButtonCursorOnlyCoversEnabledControlsWithoutInterceptingClicks() {
@@ -210,6 +260,75 @@ final class NativePanelToolbarTests: XCTestCase {
     try checkSelection(0)
     sendFilterAction(2, in: control)
     try checkSelection(2)
+  }
+
+  func testDeveloperMaterialPreviewUsesCompatibilityViewsAndRestoresGlass() throws {
+    guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }
+    _ = NSApplication.shared
+    let normalOptions = PanelDisplayOptions(reducedTransparency: false, increasedContrast: false)
+    for compatibility in [false, true, false] {
+      let liquidGlass = PanelToolbarMaterial.liquidGlass && !compatibility
+      let backdrop = PanelBackdrop(scale: 1, liquidGlass: liquidGlass, readDisplayOptions: { normalOptions })
+      let queueBar = PanelPasteQueueBar(scale: 1, chinese: false, liquidGlass: liquidGlass)
+      queueBar.reducedTransparency = false
+      let search = NSSearchField()
+      let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48))
+      toolbar.configure(scale: 1, chinese: false, search: search,
+        developerTools: true, compatibilityMaterial: compatibility)
+      defer { toolbar.releaseContent() }
+      backdrop.installToolbar(toolbar)
+      toolbar.setTabs([PanelTab(id: "tag-1", name: "Work", label: "Work", record: false)])
+      toolbar.setSelection(1)
+      toolbar.setHistoryUndoAvailable(true, enabled: true)
+      toolbar.setQueueActive(true)
+      toolbar.setUpdateAction(.restart, enabled: true)
+      toolbar.layoutSubtreeIfNeeded()
+      let control = try XCTUnwrap(descendants(of: toolbar).compactMap { $0 as? PanelFilterControl }.first)
+      XCTAssertEqual(selectedIndices(in: control), [1])
+      XCTAssertEqual(toolbar.usesLiquidGlass, liquidGlass)
+      XCTAssertEqual(backdrop.subviews.first is NSVisualEffectView, !liquidGlass)
+      XCTAssertEqual(queueBar.subviews.first is NSVisualEffectView, !liquidGlass)
+      if !liquidGlass {
+        XCTAssertEqual((backdrop.subviews.first as? NSVisualEffectView)?.material, .hudWindow)
+        XCTAssertEqual((queueBar.subviews.first as? NSVisualEffectView)?.material, .popover)
+        XCTAssertTrue(control.buttons.allSatisfy { $0.superview === control && !$0.isBordered })
+      }
+      #if VPASTE_LIQUID_GLASS_SDK
+        if #available(macOS 26.0, *) {
+          XCTAssertEqual(backdrop.subviews.first is NSGlassEffectView, liquidGlass)
+          XCTAssertEqual(queueBar.subviews.first is NSGlassEffectView, liquidGlass)
+          XCTAssertEqual(control.subviews.first is NSGlassEffectView, liquidGlass)
+        }
+      #endif
+      queueBar.reducedTransparency = true
+      XCTAssertFalse(queueBar.subviews.first is NSVisualEffectView)
+      XCTAssertEqual(queueBar.subviews.first?.layer?.borderWidth, 1)
+    }
+
+    for (developerTools, requested) in [(true, true), (true, false), (false, true)] {
+      let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+        {"session":1,"sizePreview":false,"language":"English","theme":"light","scale":1,
+         "developerTools":\(developerTools),"developerCompatibilityMaterial":\(requested),
+         "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
+         "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
+         "showCurve":[],"hideCurve":[]}
+        """.utf8))
+      let callbacks = VPastePanelCallbacks(abi_version: 1, request: { _, _ in }, set_key: { _ in })
+      let controller = NativePanelController(callbacks: callbacks, config: config)
+      defer { controller.dismiss(animated: false) }
+      let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
+      let root = try XCTUnwrap(window.contentView)
+      let backdrop = try XCTUnwrap(descendants(of: root).compactMap { $0 as? PanelBackdrop }.first)
+      let toolbar = try XCTUnwrap(descendants(of: root).compactMap { $0 as? PanelToolbar }.first)
+      #if VPASTE_NATIVE_DEBUG
+        let expectedCompatibility = developerTools && requested
+      #else
+        let expectedCompatibility = false
+      #endif
+      let expectedGlass = PanelToolbarMaterial.liquidGlass && !expectedCompatibility
+      XCTAssertEqual(toolbar.usesLiquidGlass, expectedGlass)
+      XCTAssertEqual(backdrop.subviews.first is NSVisualEffectView, !expectedGlass)
+    }
   }
 
   func testToolbarGlassStaysOutsideTheBackdropMaterialOnTheSameAnimationSurface() throws {

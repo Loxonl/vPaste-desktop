@@ -200,6 +200,17 @@ require a native rebuild rather than frontend hot reload.
   per-launch fallback). The DEV-only command for opening an AppKit preview from
   the WebView remains gated to Debug + `--dev-mode`.
 
+## Developer material preview
+
+On macOS, run `npm run dev:debug` and open the native main panel. In the expanded
+DEV toolbar, choose **Force compatibility material** (**强制使用兼容材质**) between
+the theme and Test Room buttons. The button is highlighted when enabled and
+the narrow toolbar's **More DEV tools** menu shows a checkmark. The panel
+rebuilds with its existing compatibility material and restores the current
+history view (and updates an open native paste queue window in place). Toggle
+again to use the material available to the SDK and system. The override lasts
+for the current Debug process and has no effect in Release builds.
+
 ## Isolated interactive verification
 
 The existing memory fixture can be used without the user's history or clipboard

@@ -395,7 +395,8 @@ final class PanelLegacyToolbar: NSView {
   override init(frame: NSRect) { super.init(frame: frame) }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  func configure(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true) {
+  func configure(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+    compatibilityMaterial: Bool = false) {
     guard !built else { return }
     built = true
     self.scale = scale
@@ -447,7 +448,8 @@ final class PanelLegacyToolbar: NSView {
     addButton.toolTip = local("Add tab", "添加标签")
     addButton.setAccessibilityLabel(addButton.toolTip)
     tabStrip.addSubview(addButton)
-    tools = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools)
+    tools = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools,
+      compatibilityMaterial: compatibilityMaterial)
     developer = PanelDeveloperToolbar(tools: tools)
     tools.onAction = { [weak self] action in
       switch action {

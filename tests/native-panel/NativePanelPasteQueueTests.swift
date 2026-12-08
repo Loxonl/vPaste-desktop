@@ -663,4 +663,51 @@ final class NativePasteQueueWindowTests: XCTestCase {
     queue.hide()
     XCTAssertFalse(queue.window.isVisible)
   }
+
+  func testDeveloperCompatibilityMaterialTogglesQueueSurfaceAndBarWithoutDroppingState() throws {
+    _ = NSApplication.shared
+    let bar = PanelPasteQueueBar(scale: 1, chinese: false, liquidGlass: false)
+    bar.frame = NSRect(x: 0, y: 0, width: 320, height: 48)
+    bar.reducedTransparency = false
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertEqual((bar.subviews.first as? NSVisualEffectView)?.material, .popover)
+    bar.reducedTransparency = true
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertFalse(bar.subviews.first is NSVisualEffectView)
+    XCTAssertEqual(bar.subviews.first?.layer?.borderWidth, 1)
+    bar.reducedTransparency = false
+    bar.layoutSubtreeIfNeeded()
+    XCTAssertEqual((bar.subviews.first as? NSVisualEffectView)?.material, .popover)
+
+    let queue = NativePasteQueueWindow { _ in }
+    defer { queue.hide() }
+    var snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
+      {"active":true,"busy":false,"capacity":100,"epoch":3,"revision":2,"language":"English",
+       "theme":"light","items":[{"hash":"a","kind":"Text","title":"Keep me"}],
+       "developerCompatibilityMaterial":false}
+      """.utf8))
+    queue.apply(snapshot)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    let root = try XCTUnwrap(queue.window.contentView)
+    let surface = try XCTUnwrap(root.subviews.first)
+    for compatibility in [false, true, false] {
+      snapshot.developerCompatibilityMaterial = compatibility
+      queue.apply(snapshot)
+      root.layoutSubtreeIfNeeded()
+      #if VPASTE_NATIVE_DEBUG
+        let expectedGlass = PanelToolbarMaterial.liquidGlass && !compatibility
+      #else
+        let expectedGlass = PanelToolbarMaterial.liquidGlass
+      #endif
+      let material = try XCTUnwrap(surface.subviews.first)
+      XCTAssertEqual(material is NSVisualEffectView, !expectedGlass)
+      #if VPASTE_LIQUID_GLASS_SDK
+        if #available(macOS 26.0, *) {
+          XCTAssertEqual(material is NSGlassEffectView, expectedGlass)
+        }
+      #endif
+      XCTAssertEqual(queue.table.numberOfRows, 1)
+      XCTAssertEqual(surface.frame, NSRect(x: 10, y: 10, width: 340, height: 428))
+    }
+  }
 }

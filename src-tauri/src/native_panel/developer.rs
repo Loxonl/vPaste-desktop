@@ -1,9 +1,25 @@
 //! DEV actions reuse app services; none creates the clipboard WebView.
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 static PREVIEW: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+static COMPATIBILITY_MATERIAL: AtomicBool = AtomicBool::new(false);
+
+fn compatibility_material_for(developer: bool) -> bool {
+    developer && COMPATIBILITY_MATERIAL.load(Ordering::Relaxed)
+}
+
+pub(super) fn compatibility_material() -> bool {
+    compatibility_material_for(crate::get_developer_mode())
+}
+
+fn toggle_compatibility_material() -> bool {
+    !COMPATIBILITY_MATERIAL.fetch_xor(true, Ordering::Relaxed)
+}
 
 pub(super) fn appearance(language: String, theme: String) -> (String, String) {
     let preview = PREVIEW.lock().unwrap_or_else(|err| err.into_inner());
@@ -35,6 +51,7 @@ fn validate(action: &str, developer: bool, language: &str, theme: &str) -> Resul
             | "tutorial-mac"
             | "language"
             | "theme"
+            | "compatibility-material"
             | "test-room"
             | "memory"
             | "native-panel"
@@ -94,6 +111,15 @@ pub(super) async fn open(
                 true,
                 None,
             )?;
+        }
+        "compatibility-material" => {
+            toggle_compatibility_material();
+            if let Ok(state) = crate::paste_queue::state() {
+                if state.active {
+                    super::queue_window::publish(&app, &state);
+                }
+            }
+            super::present(app, language.into(), theme.into(), false, true, None)?;
         }
         "memory" => {
             crate::open_dev_memory_window_from_source(app, None, language.into(), theme.into())
@@ -172,6 +198,7 @@ mod tests {
             "tutorial-mac",
             "language",
             "theme",
+            "compatibility-material",
             "test-room",
             "memory",
             "native-panel",
@@ -187,5 +214,27 @@ mod tests {
             crate::auxiliary_windows::WindowKind::DevTutorial.label(),
             "clipboard"
         );
+    }
+
+    #[test]
+    fn compatibility_material_toggle_is_gated_to_developer_mode() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COMPATIBILITY_MATERIAL.store(false, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset;
+        COMPATIBILITY_MATERIAL.store(false, Ordering::Relaxed);
+        assert!(!compatibility_material_for(true));
+        assert!(!compatibility_material_for(false));
+
+        assert!(toggle_compatibility_material());
+        assert!(compatibility_material_for(true));
+        assert!(!compatibility_material_for(false));
+
+        assert!(!toggle_compatibility_material());
+        assert!(!compatibility_material_for(true));
+        assert!(!compatibility_material_for(false));
     }
 }

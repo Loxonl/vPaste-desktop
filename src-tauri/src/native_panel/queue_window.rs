@@ -62,6 +62,10 @@ pub(crate) fn publish(app: &AppHandle, state: &PasteQueueState) {
     }
     let config = crate::config::get();
     let items: Vec<_> = state.items.iter().map(item_payload).collect();
+    #[cfg(debug_assertions)]
+    let compatibility_material = super::developer::compatibility_material();
+    #[cfg(not(debug_assertions))]
+    let compatibility_material = false;
     let payload = json!({
         "active": state.active,
         "busy": state.busy,
@@ -74,6 +78,7 @@ pub(crate) fn publish(app: &AppHandle, state: &PasteQueueState) {
         "removalUndo": state.removal_undo,
         "language": config.multilingual,
         "theme": config.theme_mode,
+        "developerCompatibilityMaterial": compatibility_material,
     });
     send(app, payload);
 }

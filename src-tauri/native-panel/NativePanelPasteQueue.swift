@@ -96,9 +96,11 @@ final class PanelPasteQueueBar: NSView {
   private let add = PanelPointerButton()
   private let scale: CGFloat
   private let chinese: Bool
-  init(scale: CGFloat, chinese: Bool) {
+  private let liquidGlass: Bool
+  init(scale: CGFloat, chinese: Bool, liquidGlass: Bool = PanelToolbarMaterial.liquidGlass) {
     self.scale = scale
     self.chinese = chinese
+    self.liquidGlass = liquidGlass
     super.init(frame: .zero)
     wantsLayer = true
     content.autoresizingMask = [.width, .height]
@@ -137,7 +139,7 @@ final class PanelPasteQueueBar: NSView {
       return solid
     }
     #if VPASTE_LIQUID_GLASS_SDK
-      if #available(macOS 26.0, *) {
+      if liquidGlass, #available(macOS 26.0, *) {
         let glass = NSGlassEffectView()
         glass.style = .regular
         glass.cornerRadius = 12 * scale
@@ -251,6 +253,7 @@ struct NativePasteQueueSnapshot: Decodable {
   let error: Failure?
   let undoExpiresAt: Double?
   var removalUndo: UInt64? = nil
+  var developerCompatibilityMaterial: Bool? = nil
 }
 
 @MainActor
@@ -300,12 +303,34 @@ private enum PasteQueueStyle {
 @MainActor
 private final class PasteQueueSurface: NSView {
   let content = NSView()
-  let material: NSView
+  private(set) var material: NSView!
+  private var liquidGlass: Bool
   private let windowMask = CALayer()
 
-  override init(frame: NSRect) {
+  init(frame: NSRect = .zero, liquidGlass: Bool = PanelToolbarMaterial.liquidGlass) {
+    self.liquidGlass = liquidGlass
+    super.init(frame: frame)
+    windowMask.backgroundColor = NSColor.black.cgColor
+    wantsLayer = true
+    layer?.cornerRadius = 14
+    layer?.borderWidth = 1
+    layer?.masksToBounds = true
+    content.autoresizingMask = [.width, .height]
+    replaceMaterial()
+  }
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  func setLiquidGlass(_ next: Bool) {
+    guard liquidGlass != next else { return }
+    liquidGlass = next
+    replaceMaterial()
+  }
+
+  private func replaceMaterial() {
+    content.removeFromSuperview()
+    material?.removeFromSuperview()
     #if VPASTE_LIQUID_GLASS_SDK
-      if #available(macOS 26.0, *) {
+      if liquidGlass, #available(macOS 26.0, *) {
         let glass = NSGlassEffectView()
         glass.style = .regular
         glass.cornerRadius = 14
@@ -317,18 +342,13 @@ private final class PasteQueueSurface: NSView {
     #else
       material = Self.frosted(content)
     #endif
-    super.init(frame: frame)
-    windowMask.backgroundColor = NSColor.black.cgColor
-    wantsLayer = true
-    layer?.cornerRadius = 14
-    layer?.borderWidth = 1
-    layer?.masksToBounds = true
+    material.frame = bounds
     material.autoresizingMask = [.width, .height]
-    content.autoresizingMask = [.width, .height]
+    content.frame = material.bounds
     addSubview(material)
     updateMaterial()
+    needsLayout = true
   }
-  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
   override func layout() {
     super.layout()
@@ -833,6 +853,12 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     let rebuild = newSession || state?.busy != next.busy || state?.language != next.language
     let focusForUndo = next.removalUndo != nil && next.removalUndo != state?.removalUndo
     state = next
+    #if VPASTE_NATIVE_DEBUG
+      let compatibilityMaterial = next.developerCompatibilityMaterial == true
+    #else
+      let compatibilityMaterial = false
+    #endif
+    surface.setLiquidGlass(PanelToolbarMaterial.liquidGlass && !compatibilityMaterial)
     panel.appearance = next.theme == "dark" ? NSAppearance(named: .darkAqua)
       : next.theme == "light" ? NSAppearance(named: .aqua) : nil
     panel.title = local("Paste Queue", "粘贴队列")

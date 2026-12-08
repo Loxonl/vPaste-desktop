@@ -4,7 +4,7 @@ import SwiftUI
 
 @MainActor
 final class PanelDeveloperTools: ObservableObject {
-  static let fullWidth: CGFloat = 374
+  static let fullWidth: CGFloat = 405
   static let menuWidth: CGFloat = 104
   private static var rememberedExpanded = true
   @Published var expanded = rememberedExpanded {
@@ -13,6 +13,7 @@ final class PanelDeveloperTools: ObservableObject {
   let scale: CGFloat
   let chinese: Bool
   let enabled: Bool
+  let compatibilityMaterial: Bool
   var onAction: ((String) -> Void)?
   var onExpansionChanged: (() -> Void)?
   struct Action {
@@ -22,15 +23,18 @@ final class PanelDeveloperTools: ObservableObject {
     var text = ""
   }
   let actions: [Action]
-  init(scale: CGFloat, chinese: Bool, enabled: Bool = true) {
+  init(scale: CGFloat, chinese: Bool, enabled: Bool = true, compatibilityMaterial: Bool = false) {
     self.scale = scale
     self.chinese = chinese
     self.enabled = enabled
+    self.compatibilityMaterial = compatibilityMaterial
     func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
     actions = [
       Action(id: "tutorial-mac", symbol: "applelogo", title: local("Mac tutorial", "Mac 引导"), text: "Mac"),
       Action(id: "language", symbol: "", title: local("Preview Chinese", "预览英文"), text: chinese ? "中" : "EN"),
       Action(id: "theme", symbol: "sun.max", title: local("Toggle theme preview", "切换主题预览")),
+      Action(id: "compatibility-material", symbol: "square.on.square",
+        title: local("Force compatibility material", "强制使用兼容材质")),
       Action(id: "test-room", symbol: "testtube.2", title: local("Test room", "测试间")),
       Action(id: "memory", symbol: "memorychip", title: local("Memory monitor", "内存监控")),
       Action(id: "native-panel", symbol: "macwindow", title: local("Native main panel (current)", "原生主界面（当前）")),
@@ -47,6 +51,10 @@ final class PanelDeveloperTools: ObservableObject {
   func perform(_ id: String) {
     guard enabled, actions.contains(where: { $0.id == id }) else { return }
     onAction?(id)
+  }
+  func isActive(_ id: String, infoVisible: Bool) -> Bool {
+    id == "native-panel" || (id == "diagnostics" && infoVisible)
+      || (id == "compatibility-material" && compatibilityMaterial)
   }
   func toggle() { expanded.toggle(); onExpansionChanged?() }
   func releaseContent() { onAction = nil; onExpansionChanged = nil }
@@ -76,6 +84,10 @@ final class PanelDeveloperToolbar: NSView {
     group.addSubview(badge)
     for (index, action) in tools.actions.enumerated() {
       let button = PanelIconButton(symbol: action.symbol, label: action.title)
+      if action.id == "compatibility-material" {
+        button.setAccessibilityRole(.checkBox)
+        button.setAccessibilityValue(NSNumber(value: tools.compatibilityMaterial))
+      }
       if !action.text.isEmpty {
         button.title = action.text
         button.imagePosition = action.symbol.isEmpty ? .noImage : .imageLeading
@@ -112,7 +124,7 @@ final class PanelDeveloperToolbar: NSView {
     badge.textColor = PanelStyle.accent(self)
     for (index, button) in buttons.enumerated() {
       let id = tools.actions[index].id
-      button.active = id == "native-panel" || (id == "diagnostics" && infoVisible)
+      button.active = tools.isActive(id, infoVisible: infoVisible)
       if id == "theme" {
         button.symbol = PanelStyle.dark(self) ? "moon" : "sun.max"
       }
@@ -150,7 +162,7 @@ final class PanelDeveloperToolbar: NSView {
       item.tag = index
       item.target = self
       item.image = NSImage(systemSymbolName: action.symbol, accessibilityDescription: nil)
-      if action.id == "native-panel" || (action.id == "diagnostics" && infoVisible) { item.state = .on }
+      if tools.isActive(action.id, infoVisible: infoVisible) { item.state = .on }
       menu.addItem(item)
     }
     menu.popUp(positioning: nil, at: NSPoint(x: more.frame.minX, y: more.frame.maxY + 4), in: self)

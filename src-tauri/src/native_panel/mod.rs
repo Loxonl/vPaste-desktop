@@ -369,6 +369,10 @@ fn present(
             if !preview && onboarding.is_none() {
                 LINK_PREVIEW_SESSION.store(session, Ordering::Release);
             }
+            #[cfg(debug_assertions)]
+            let compatibility_material = developer::compatibility_material();
+            #[cfg(not(debug_assertions))]
+            let compatibility_material = false;
             let update = crate::app_updater::snapshot();
             let bytes = serde_json::to_vec(&json!({
                 "session": session,
@@ -378,6 +382,7 @@ fn present(
                 "sizePreview": preview,
                 "developerReconfigure": reconfigure,
                 "developerTools": crate::get_developer_mode(),
+                "developerCompatibilityMaterial": compatibility_material,
                 "editorReturnHash": editor_return_hash,
                 "onboarding": onboarding,
                 "language": language,

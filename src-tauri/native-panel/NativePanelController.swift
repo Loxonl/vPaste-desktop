@@ -15,7 +15,9 @@ final class NativeHistoryPanel: NSPanel {
   var pointerHandler: (() -> Void)?
   var interceptEditorInput: (() -> Bool)?
   var sizePreview = false { didSet { updateGlassAppearance() } }
-  init(dockedFrame: NSRect) {
+  private let liquidGlass: Bool
+  init(dockedFrame: NSRect, liquidGlass: Bool = PanelToolbarMaterial.liquidGlass) {
+    self.liquidGlass = liquidGlass
     super.init(
       contentRect: dockedFrame,
       styleMask: [.borderless, .nonactivatingPanel],
@@ -50,7 +52,7 @@ final class NativeHistoryPanel: NSPanel {
   }
   private func updateGlassAppearance() {
     #if VPASTE_LIQUID_GLASS_SDK
-      guard #available(macOS 26.0, *) else { return }
+      guard liquidGlass, #available(macOS 26.0, *) else { return }
       // Liquid Glass has no public equivalent of NSVisualEffectView.state.
       // Keep only this DEV panel's appearance active through focus loss and the
       // closing slide. This does not change actual key/main status or activation.
@@ -319,12 +321,19 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var busyAction = false
   private var lastDiagnostic = ""
   private var chinese: Bool { config.chinese }
+  private let compatibilityMaterial: Bool
   private func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
 
   init(callbacks: VPastePanelCallbacks, config: PanelConfiguration) {
     self.config = config
-    queueBar = PanelPasteQueueBar(scale: config.scale, chinese: config.chinese)
-    backdrop = PanelBackdrop(scale: config.scale, onboarding: config.onboarding != nil)
+    #if VPASTE_NATIVE_DEBUG
+      compatibilityMaterial = config.developerTools == true && config.developerCompatibilityMaterial == true
+    #else
+      compatibilityMaterial = false
+    #endif
+    let liquidGlass = PanelToolbarMaterial.liquidGlass && !compatibilityMaterial
+    queueBar = PanelPasteQueueBar(scale: config.scale, chinese: config.chinese, liquidGlass: liquidGlass)
+    backdrop = PanelBackdrop(scale: config.scale, onboarding: config.onboarding != nil, liquidGlass: liquidGlass)
     bridge = PanelBridge(callbacks, session: config.session)
     let screen =
       NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
@@ -333,7 +342,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let fallback = NSRect(
       x: bounds.minX - config.horizontalBleed, y: bounds.minY,
       width: bounds.width + config.horizontalBleed * 2, height: config.panelHeight)
-    window = NativeHistoryPanel(dockedFrame: config.dockedFrame?.rect ?? fallback)
+    window = NativeHistoryPanel(dockedFrame: config.dockedFrame?.rect ?? fallback, liquidGlass: liquidGlass)
     super.init()
     if let initial = config.pasteQueue { _ = pasteQueue.apply(initial) }
     updateAction = config.updateAction
@@ -449,7 +458,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     backdrop.autoresizingMask = [.width, .height]
     root.addSubview(backdrop)
     toolbar.configure(scale: config.scale, chinese: chinese, search: search,
-      developerTools: config.developerTools == true)
+      developerTools: config.developerTools == true, compatibilityMaterial: compatibilityMaterial)
     toolbar.translatesAutoresizingMaskIntoConstraints = false
     // Keep control glass outside the window material while sharing its slide surface.
     backdrop.installToolbar(toolbar)

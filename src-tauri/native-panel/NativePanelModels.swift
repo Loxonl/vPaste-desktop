@@ -26,6 +26,7 @@ struct PanelConfiguration: Decodable {
   var updateRevision: UInt64? = nil
   var developerReconfigure: Bool? = nil
   var developerTools: Bool? = nil
+  var developerCompatibilityMaterial: Bool? = nil
   var editorReturnHash: String? = nil
   var onboarding: PanelOnboardingState? = nil
   let sizePreview: Bool

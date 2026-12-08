@@ -32,6 +32,8 @@ const until = async (read, name) => {
 };
 const invokeOn = page => (command, args = {}) => page.evaluate(
     ({ command, args }) => window.__TAURI_INTERNALS__.invoke(command, args), { command, args });
+const closePreview = page => page.locator('[data-preview-toolbar="native"]')
+    .getByRole("button", { name: /^(关闭|Close)$/ });
 const preview = (content, mode = "manual") => ({
     itemType: "Text", content, mode, previewContent: "", textContent: "",
     richHtml: `<p>${content}</p>`, appSource: "",
@@ -67,14 +69,15 @@ try {
         "A rich-text preview must not prewarm the webpage renderer in WinUI mode");
     const toolbar = shell.locator('[data-preview-toolbar="native"]');
     await toolbar.getByRole("heading", { name: /^(预览|Preview)$/ }).waitFor();
-    assert.equal(await toolbar.getByRole("button").count(), 1, "Fallback preview should expose just the pin");
+    assert.equal(await toolbar.getByRole("button").count(), 2, "Fallback preview should expose pin and close");
+    assert(await closePreview(shell).isVisible(), "Rich text has a visible caption close action");
     await invoke("show_preview_window", preview("Continuous replacement", "selection"));
     await until(() => visibleText(shell, "Continuous replacement"), "visible replacement");
     assert.equal(pages().find(page => route(page) === "/clipboard/preview"), shell, "Visible switch replaced renderer");
     await invoke("set_preview_pinned", { pinned: true });
     await invoke("show_preview_window", preview("Must not replace pinned text", "selection"));
     assert(await visibleText(shell, "Continuous replacement"), "Selection overwrote pinned content");
-    await invoke("hide_preview_window");
+    await closePreview(shell).click();
     await until(() => shell.isClosed(), "closed renderer retired");
     await until(() => pages().every(page => page === control), "browser renderer retired");
 
@@ -109,7 +112,7 @@ try {
         await openLink();
         await until(() => webpage.url() === url, "webpage renderer reused");
         await webpage.getByRole("heading", { name: "Webpage fixture" }).waitFor({ timeout: 10000 });
-        await invoke("hide_preview_window");
+        await closePreview(linkShell).click();
         await until(() => linkShell.isClosed() && webpage.isClosed(), "both link preview renderers retired");
     } finally {
         await context.unroute(url);
@@ -151,7 +154,7 @@ try {
     }
     console.log(JSON.stringify({ inactiveQueueMutationGuards: 6,
         queueActivated: false, externalPasteTested: false,
-        visibleReuse: true, pinPreserved: true, fallbackPreviewTitle: true, coldCloseReopen: 3,
+        visibleReuse: true, pinPreserved: true, fallbackPreviewTitle: true, richAndLinkCaptionClose: true, coldCloseReopen: 3,
         richPreviewWithoutWebpage: true, webpageOpenedOnDemand: true, webpageReusedAndReleased: true,
         settingsRecreated: true, guideCompletionSaved: true, guideWebViewCreated: false, mainWebViewCreated: false }));
 } finally {

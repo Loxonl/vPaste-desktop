@@ -7495,8 +7495,22 @@ winrt::Windows::Foundation::IAsyncAction CheckNameEmojiPalette(
     std::fprintf(stderr, "WinUI emoji layout: width=%.1f cell=%.1fx%.1f gap=%.1f errorShown=%d\n",
         content.Width(), density.ItemWidth(), density.ItemHeight(), content.RowSpacing(),
         content.Children().GetAt(1).as<TextBlock>().Visibility() == Visibility::Visible);
-    winrt::check_hresult(content.Width() == 224 && density.ItemWidth() == 28 && density.ItemHeight() == 28 &&
+    winrt::check_hresult(density.ItemWidth() == 28 && density.ItemHeight() == 28 &&
         content.RowSpacing() == 0 && content.Children().GetAt(1).as<TextBlock>().Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+    const auto scroll = FindHistoryChild<ScrollViewer>(options);
+    const auto bar = FindHistoryChild<Controls::Primitives::ScrollBar>(scroll);
+    stage = 44031;
+    winrt::check_hresult(scroll && scroll.ScrollableHeight() > 0 && bar && bar.Orientation() == Orientation::Vertical &&
+        bar.ActualWidth() > 0 && VisualStateManager::GoToState(scroll, L"MouseIndicatorFull", false) ? S_OK : E_FAIL);
+    const auto rightColumnClear = [&](const FrameworkElement &item) {
+        if (!item || !item.IsLoaded()) return false;
+        const auto right = item.TransformToVisual(content).TransformPoint({static_cast<float>(item.ActualWidth()), 0}).X;
+        const auto barLeft = bar.TransformToVisual(content).TransformPoint({0, 0}).X;
+        std::fprintf(stderr, "WinUI emoji right edge: item=%.1f scrollbar=%.1f offset=%.1f scale=%.2f\n",
+            right, barLeft, scroll.VerticalOffset(), content.XamlRoot().RasterizationScale());
+        return std::abs(right - 224) < 1 && right <= barLeft;
+    };
+    winrt::check_hresult(rightColumnClear(options.ContainerFromIndex(7).try_as<FrameworkElement>()) ? S_OK : E_FAIL);
     std::fprintf(stderr, "WinUI emoji palette: items=%u firstVisible=%d entranceTransitions=%u\n",
         options.Items().Size(), options.ContainerFromIndex(0) != nullptr, options.ItemContainerTransitions().Size());
     stage = 4404;
@@ -7522,10 +7536,12 @@ winrt::Windows::Foundation::IAsyncAction CheckNameEmojiPalette(
     co_await NextNativeFrame();
     invokeOption.Invoke(); co_await NextNativeFrame();
     winrt::check_hresult(!input.IsLoaded() && input.Text() == L"Keep me" ? S_OK : E_FAIL);
+    stage = 4501;
     options.ScrollIntoView(options.Items().GetAt(111));
-    for (int frame = 0; frame < 10 && !options.ContainerFromIndex(111); ++frame) co_await NextNativeFrame();
-    const auto lastEmoji = options.ContainerFromIndex(111).try_as<FrameworkElement>();
-    winrt::check_hresult(lastEmoji && lastEmoji.IsLoaded() && lastEmoji.ActualHeight() > 0 ? S_OK : E_FAIL);
+    for (int frame = 0; frame < 30 && (!options.ContainerFromIndex(111) || scroll.VerticalOffset() <= 0); ++frame)
+        co_await NextNativeFrame();
+    winrt::check_hresult(scroll.VerticalOffset() > 0 &&
+        rightColumnClear(options.ContainerFromIndex(111).try_as<FrameworkElement>()) ? S_OK : E_FAIL);
     SetTagManagerActive(false);
     stage = 46;
 }
@@ -14423,6 +14439,10 @@ winrt::fire_and_forget RunNativeShellRegression(
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_CARD_PREVIEW_CHECK", nullptr, 0)) {
             co_await vpaste::winui::TestCardPreviewControls(g_panel.root, stage);
             co_await CheckCardHoverScroll(stage);
+            completion->set_value({S_OK, stage}); co_return;
+        }
+        if (GetEnvironmentVariableW(L"VPASTE_WINUI_READER_CHECK", nullptr, 0)) {
+            co_await vpaste::winui::TestReaderControls(stage);
             completion->set_value({S_OK, stage}); co_return;
         }
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_PREVIEW_TOOLBAR_CHECK", nullptr, 0)) {

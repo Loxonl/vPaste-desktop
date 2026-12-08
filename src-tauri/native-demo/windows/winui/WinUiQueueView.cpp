@@ -104,6 +104,7 @@ struct QueueItem {
     winrt::hstring previewText;
     winrt::hstring appSource;
     winrt::hstring imagePath;
+    winrt::hstring imageSource;
 };
 
 winrt::hstring FileName(const winrt::hstring &path) {
@@ -932,7 +933,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             if (const auto found = rowVisuals.find(item.hash); found != rowVisuals.end()) {
                 auto visual = found->second;
                 if (visual.english == english && visual.item.itemType == item.itemType && visual.item.previewText == item.previewText &&
-                    visual.item.imagePath == item.imagePath && visual.item.appSource == item.appSource) {
+                    visual.item.imagePath == item.imagePath && visual.item.imageSource == item.imageSource &&
+                    visual.item.appSource == item.appSource) {
                     SetNext(visual, index == 0);
                     visual.paste.IsEnabled(!busy); visual.remove.IsEnabled(!busy); visual.handle.IsEnabled(!busy && !Confirming());
                     visual.up.IsEnabled(!busy && index > 0); visual.down.IsEnabled(!busy && index + 1 < items.size());
@@ -1056,23 +1058,30 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             const auto glyph = Glyph(TypeGlyph(item.itemType));
             glyph.FontSize(22);
             identity.Children().Append(glyph);
-            if (!item.imagePath.empty()) {
-                try {
-                    Image image;
-                    image.Stretch(Stretch::Uniform);
-                    Media::Imaging::BitmapImage bitmap;
-                    bitmap.DecodePixelWidth(76);
-                    bitmap.UriSource(LocalAssetUri(item.imagePath));
-                    image.Source(bitmap);
-                    image.ImageOpened([glyph](auto const &, auto const &) { glyph.Visibility(Visibility::Collapsed); });
-                    image.ImageFailed([glyph](auto const &sender, auto const &) {
-                        sender.as<Image>().Visibility(Visibility::Collapsed);
-                        glyph.Visibility(Visibility::Visible);
+            if (!item.imagePath.empty() || !item.imageSource.empty()) {
+                Image image;
+                image.Stretch(Stretch::Uniform);
+                image.ImageOpened([glyph](auto const &, auto const &) { glyph.Visibility(Visibility::Collapsed); });
+                const auto load = [](const Image &target, const winrt::hstring &path) {
+                    if (path.empty()) return false;
+                    try {
+                        Media::Imaging::BitmapImage bitmap;
+                        bitmap.DecodePixelWidth(76);
+                        bitmap.UriSource(LocalAssetUri(path));
+                        target.Source(bitmap);
+                        return true;
+                    } catch (const winrt::hresult_error &) {
+                        return false;
+                    }
+                };
+                const bool previewSet = item.imagePath != item.imageSource && load(image, item.imagePath);
+                if (previewSet && !item.imageSource.empty()) {
+                    image.ImageFailed([load, source = item.imageSource](auto const &sender, auto const &) mutable {
+                        load(sender.template as<Image>(), std::exchange(source, {}));
                     });
-                    identity.Children().Append(image);
-                } catch (const winrt::hresult_error &) {
-                    // Keep the native type glyph when a stored image is missing.
                 }
+                // The type glyph stays visible until a local image decodes.
+                if (previewSet || load(image, item.imageSource)) identity.Children().Append(image);
             }
             Grid::SetColumn(details, 1); itemContent.Children().Append(identity); itemContent.Children().Append(details);
             position.Children().Append(QueueGrip());
@@ -1247,8 +1256,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
                     type,
                     preview,
                     item.GetNamedString(L"appSource", L""),
-                    item.GetNamedString(L"itemType", L"") == L"Image"
-                        ? item.GetNamedString(L"previewContent", L"") : winrt::hstring{}});
+                    type == L"Image" ? item.GetNamedString(L"previewContent", L"") : winrt::hstring{},
+                    type == L"Image" ? content : winrt::hstring{}});
             }
         }
 

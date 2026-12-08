@@ -916,6 +916,7 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
                 _ => truncate_queue_preview(raw_preview, 512),
             };
             let content = match stored.item_type.as_str() {
+                "Image" => stored.content.clone(),
                 "Link" => {
                     let url = stored.content.split("|||").next().unwrap_or_default();
                     truncate_queue_preview(url, 2048)
@@ -1732,6 +1733,39 @@ mod tests {
 
             remove_item(&hash).unwrap();
             assert!(!image_path.exists());
+        });
+    }
+
+    #[test]
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    fn winui_queue_preserves_the_image_source_for_each_row_after_reverse() {
+        with_test_database(|| {
+            let hashes = [
+                include_bytes!("../icons/32x32.png").as_slice(),
+                include_bytes!("../icons/128x128.png").as_slice(),
+            ]
+            .map(|bytes| {
+                clipboard::insert_image_with_text_and_app(&bytes.to_vec(), "", "ImageApp", "")
+                    .unwrap()
+            });
+            add_items(&hashes).unwrap();
+            let check_rows = |order: &[usize]| {
+                let state = winui_state_value().unwrap();
+                let rows = state["items"].as_array().unwrap();
+                assert_eq!(rows.len(), hashes.len());
+                for (row, &index) in rows.iter().zip(order) {
+                    let hash = &hashes[index];
+                    let original = item(hash).unwrap().unwrap().content;
+                    assert_eq!(row["hash"], *hash);
+                    assert_eq!(row["itemType"], "Image");
+                    assert_eq!(row["previewContent"], "");
+                    assert_eq!(row["content"], original);
+                    assert!(std::path::Path::new(&original).is_file());
+                }
+            };
+            check_rows(&[0, 1]);
+            reverse().unwrap();
+            check_rows(&[1, 0]);
         });
     }
 

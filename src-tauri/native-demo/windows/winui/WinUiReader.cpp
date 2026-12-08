@@ -386,6 +386,11 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         return NativeAnimationsEnabled();
     }
 
+    void RequestClose() {
+        if (form) CloseForm();
+        else if (!editorWindow) Send(L"nativeReaderClose");
+    }
+
     bool HandleKey(unsigned key, bool repeated, bool control, bool shift, bool alt, bool composing,
         winrt::Windows::Foundation::IInspectable const &origin = nullptr) {
         if (composing || alt || (form && form->composing)) return false;
@@ -398,7 +403,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             if (form->discard) return false;
             if (key == VK_F2 && editorWindow) return true;
             if (key != VK_ESCAPE || control || shift) return false;
-            if (!repeated) CloseForm();
+            if (!repeated) RequestClose();
             return true;
         }
         // Toolbar controls own their activation and focus-navigation keys.
@@ -410,7 +415,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             }
         }
         if (!control && !shift && (key == VK_SPACE || key == VK_ESCAPE)) {
-            if (!repeated) Send(L"nativeReaderClose");
+            if (!repeated) RequestClose();
             return true;
         }
         if (key != VK_TAB && (control || shift || (key != VK_LEFT && key != VK_RIGHT))) return false;
@@ -452,8 +457,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             case WM_ERASEBKGND: return 1;
             case WM_SIZE: self->Resize(); return 0;
             case WM_CLOSE:
-                if (self->form) self->CloseForm();
-                else if (!self->editorWindow) self->Send(L"nativeReaderClose");
+                self->RequestClose();
                 return 0;
             case WM_ACTIVATE:
                 if (self->acrylicBackdrop) self->acrylicBackdrop->OnWindowActivation(wparam);
@@ -539,7 +543,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         contentFocus.VerticalContentAlignment(VerticalAlignment::Stretch);
         Grid::SetRow(contentFocus, 1); root.Children().Append(contentFocus);
         const auto weak = weak_from_this();
-        windowClose.Click([weak](auto const &, auto const &) { if (auto self = weak.lock()) self->CloseForm(); });
+        windowClose.Click([weak](auto const &, auto const &) { if (auto self = weak.lock()) self->RequestClose(); });
         captionBar.PointerPressed([weak](auto const &, Input::PointerRoutedEventArgs const &args) {
             auto self = weak.lock();
             if (!self || !self->form || self->form->discard || self->captionPointer ||
@@ -633,7 +637,6 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         SetWindowTextW(window, (L"vPaste — " + title).c_str());
         formTitle.Text(title);
         captionIcon.Visibility(form ? Visibility::Visible : Visibility::Collapsed);
-        windowClose.Visibility(form ? Visibility::Visible : Visibility::Collapsed);
         NameIconButton(windowClose, Text(L"关闭", L"Close"));
         Automation::AutomationProperties::SetName(contentFocus, form ? title : Text(L"预览内容", L"Preview content"));
         Automation::AutomationProperties::SetHelpText(contentFocus, displayedImage
@@ -1841,7 +1844,9 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     winrt::check_hresult(selected.IsTextSelectionEnabled() ? S_OK : E_FAIL);
     selected.SelectAll();
     winrt::check_hresult(selected.SelectedText() == selected.Text() ? S_OK : E_FAIL);
-    reader.Receive(text(3, L"New selection")); co_await NextNativeFrame();
+    std::wstring longText;
+    for (int line = 0; line < 120; ++line) longText += L"New selection\n";
+    reader.Receive(text(3, longText.c_str())); co_await NextNativeFrame();
     reader.Receive(text(1, L"Old selection"));
     winrt::check_hresult(state->window == handle && state->committed == 3 ? S_OK : E_FAIL);
 
@@ -1880,12 +1885,15 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         return state->HandleKey(value, false, false, false, false, false, origin);
     };
     const auto pinGlyph = state->pin.Content().as<FontIcon>();
+    const auto closeGlyph = state->windowClose.Content().as<FontIcon>();
     winrt::check_hresult(state->root.Children().Size() == 2 && state->formTitle.Text() == state->Text(L"预览", L"Preview") &&
-        state->windowClose.Visibility() == Visibility::Collapsed && state->body.Background() &&
+        state->windowClose.Visibility() == Visibility::Visible && state->windowClose.IsEnabled() &&
+        state->windowClose.ActualWidth() == CompactActionSize && state->windowClose.ActualHeight() == CompactActionSize &&
+        closeGlyph.Glyph() == L"\uE8BB" && state->body.Background() &&
         state->captionIcon.Visibility() == Visibility::Collapsed &&
         state->pin.ActualWidth() == CompactActionSize && state->pin.ActualHeight() == CompactActionSize &&
         pinGlyph.Glyph() == L"\uE718" ? S_OK : E_FAIL);
-    for (auto const &origin : std::array<FrameworkElement, 2>{state->pin, pinGlyph}) {
+    for (auto const &origin : std::array<FrameworkElement, 4>{state->pin, pinGlyph, state->windowClose, closeGlyph}) {
         for (auto value : {VK_SPACE, VK_TAB, VK_LEFT, VK_RIGHT, VK_RETURN}) {
             winrt::check_hresult(!toolbarKey(value, origin) && events.size() == count ? S_OK : E_FAIL);
         }
@@ -1919,6 +1927,18 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         std::fprintf(stderr, "WinUI reader focus target: physical foreground assertion skipped\n");
     }
     winrt::check_hresult(toolbarKey(VK_RIGHT, contentFocus) && events.back().first == L"readerNext" ? S_OK : E_FAIL);
+    stage = 11821;
+    const auto closePosition = state->windowClose.TransformToVisual(state->root).TransformPoint({0, 0});
+    winrt::check_hresult(textScroll.ScrollableHeight() > 80 && textScroll.ChangeView(nullptr, 80.0, nullptr, true) ? S_OK : E_FAIL);
+    for (int frame = 0; frame < 10 && textScroll.VerticalOffset() < 79; ++frame) co_await NextNativeFrame();
+    winrt::check_hresult(textScroll.VerticalOffset() >= 79 &&
+        state->windowClose.TransformToVisual(state->root).TransformPoint({0, 0}) == closePosition ? S_OK : E_FAIL);
+    const auto beforeClose = events.size();
+    Peers::FrameworkElementAutomationPeer::CreatePeerForElement(state->windowClose)
+        .GetPattern(Peers::PatternInterface::Invoke).as<Provider::IInvokeProvider>().Invoke();
+    co_await NextNativeFrame();
+    winrt::check_hresult(events.size() == beforeClose + 1 &&
+        events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeReaderClose", 3} ? S_OK : E_FAIL);
 
     stage = 119;
     reader.SetAppearance(true, ElementTheme::Dark); co_await NextNativeFrame();

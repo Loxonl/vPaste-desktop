@@ -101,10 +101,13 @@ Button NameEmojiButton(const TextBox &target, bool english) {
     button.CornerRadius(UniformRadius(8));
     button.VerticalAlignment(VerticalAlignment::Bottom);
     button.Tag(winrt::box_value(english));
-    Grid root; root.Width(224); root.RowSpacing(0);
+    constexpr double ScrollbarGutter = 20;
+    Grid root; root.Width(224 + ScrollbarGutter); root.RowSpacing(0);
     for (int i = 0; i < 2; ++i) { RowDefinition row; row.Height(GridLength{1, GridUnitType::Auto}); root.RowDefinitions().Append(row); }
     GridView grid;
-    grid.MaxHeight(224); grid.Padding(Thickness{0});
+    // The template overlays its scrollbar on the viewport. Pad the items
+    // inside that viewport so all eight 28-DIP cells keep their hit targets.
+    grid.MaxHeight(224); grid.Padding(Thickness{0, 0, ScrollbarGutter, 0});
     grid.SelectionMode(ListViewSelectionMode::Single);
     grid.IsItemClickEnabled(true);
     ScrollViewer::SetVerticalScrollBarVisibility(grid, ScrollBarVisibility::Auto);

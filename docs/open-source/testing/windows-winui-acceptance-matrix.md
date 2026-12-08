@@ -1760,6 +1760,47 @@ synthetic source and focus injection did not verify the reported opening path.
   integration. The integrated base was not rechecked by physical input;
   the desktop material, contrast and external-paste checks remain separate.
 
+### Preview close, queue images, and Emoji scrolling (2026-12-08)
+
+- **S** The standard WinUI reader showed Pin alone because it hid Close
+  outside OCR and editor forms. The caption now exposes both controls for
+  text, text files, images, colors, and supported file previews and summaries.
+  Its Close button uses the same close routing as Escape and the window close
+  message. Rich text, PDFs, links, and content outside the native reader's
+  budget use the shared WinUI-style WebView preview caption. [Native routing][reader-route],
+  [reader controls][reader], [WebView preview](../../../src/clipboard/Preview.tsx).
+- **S** Image capture stores the local image path in `content`, while the
+  WinUI queue read the optional `previewContent` alone. The queue now loads
+  the preview path when supplied, tries the local original on failure, and
+  shows the type glyph until decoding succeeds. Row reuse checks the record
+  hash and both paths. The AppKit queue similarly renders a row thumbnail
+  with an original-path fallback. [Queue state](../../../src-tauri/src/paste_queue.rs),
+  [WinUI rows][queue], [AppKit queue payload](../../../src-tauri/src/native_panel/queue_window.rs),
+  [AppKit rows](../../../src-tauri/native-panel/NativePanelPasteQueue.swift).
+- **U** The Rust queue regression enqueues two captured images and verifies
+  their original paths and hashes before and after reversal. The preview
+  routing tests cover native and WebView content, and the browser checks
+  exercise caption actions and scrolling.
+- **X** Loaded XAML verifies the native caption action and long-text
+  scrolling with the Close target stationary. The Emoji picker reserves
+  a 20-DIP scrollbar gutter beside the eight 28-DIP cells. At 100% scaling,
+  the expanded bar overlapped the last column by 13 DIP before the fix.
+  It cleared the last column by 7 DIP at both ends of the scroll range on
+  the fixed build. [Emoji picker](../../../src-tauri/native-demo/windows/winui/WinUiNameEmoji.cpp),
+  [XAML checks][panel].
+- **A** In the isolated Debug App at 150% scaling, two distinct images
+  displayed together inside the real queue and followed their rows when
+  reversed. Both images also loaded from their original paths with an
+  invalid or missing thumbnail. The long-text preview scrolled to 75%
+  and closed through its caption. The record-tag picker scrolled to the
+  bottom and applied the last Emoji with Right Arrow and Enter. The WebView
+  lifecycle check clicked Close on rich text and on a link with its browser
+  renderer open.
+- **M** Physical foreground focus return, pointer drag on the expanded
+  scrollbar across monitor DPIs, and delivery to an external paste target
+  still require hands-on verification. The AppKit comparison was sourced
+  from the current implementation.
+
 ## One consolidated manual desktop pass
 
 All entries below are **pending** physical acceptance. Use the actual Debug

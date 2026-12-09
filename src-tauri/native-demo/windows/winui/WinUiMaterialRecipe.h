@@ -64,7 +64,7 @@ inline std::uint8_t MaterialPercentToAlpha(int pct) noexcept {
 }
 
 // WinUI 3 主面板正式默认外观（Release 与 Debug 均生效）：
-// - 浅色模式：定制轻雾亚克力 (Lum=0.58, Tint=0.14, #F4F6F4) + 顶栏 70%->20% 竖向玻璃渐变与 1 DIP 底线/顶高光 + 90% 柔和玻璃亮边卡片。
+// - 浅色模式：定制轻雾亚克力 (Lum=0.58, Tint=0.14, #F4F6F4) + 顶栏 70%->20% 竖向玻璃渐变与 1 DIP 底线/顶高光 + 90% 透明卡片与系统原生极淡灰边 (SystemDefault，与 macOS 统一)。
 // - 深色模式：纯系统原生 Default 亚克力 + 全透明顶栏 + 100% 系统原生实心卡片与默认描边。
 inline PanelMaterialProfile DefaultPanelMaterialProfile(bool dark) noexcept {
     PanelMaterialProfile p;
@@ -84,7 +84,7 @@ inline PanelMaterialProfile DefaultPanelMaterialProfile(bool dark) noexcept {
         p.canvasTopOpacityPct = 0;
         p.canvasBottomOpacityPct = 0;
         p.cardOpacityPct = 90;
-        p.cardBorderStyle = CardBorderStyle::SoftGlass;
+        p.cardBorderStyle = CardBorderStyle::SystemDefault;
     } else {
         p.mode = AcrylicMaterialMode::Default;
         p.luminosityOpacity = 0.96;

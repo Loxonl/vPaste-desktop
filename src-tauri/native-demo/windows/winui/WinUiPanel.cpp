@@ -917,7 +917,11 @@ void ApplyPanelCardSurface(
     bool dark,
     bool contrast) {
     if (!surface || contrast) return;
+    using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Media;
+    if (!surface.Style()) {
+        vpaste::winui::ApplyStyle(surface, L"VPaste.Surface");
+    }
     const auto profile = ActivePanelMaterialProfile(dark);
     if (profile.cardOpacityPct < 100) {
         const std::uint8_t alpha = vpaste::winui::MaterialPercentToAlpha(profile.cardOpacityPct);
@@ -925,12 +929,18 @@ void ApplyPanelCardSurface(
             ? winrt::Windows::UI::Color{alpha, 34, 37, 43}
             : winrt::Windows::UI::Color{alpha, 255, 255, 255};
         surface.Background(SolidColorBrush{fill});
+    } else {
+        // 切回 100% 实心时清除本地 Background，恢复 VPaste.Surface 原生底色
+        surface.ClearValue(Controls::Border::BackgroundProperty());
     }
     if (profile.cardBorderStyle == vpaste::winui::CardBorderStyle::SoftGlass) {
         const winrt::Windows::UI::Color stroke = dark
             ? winrt::Windows::UI::Color{46, 255, 255, 255}
             : winrt::Windows::UI::Color{180, 255, 255, 255};
         surface.BorderBrush(SolidColorBrush{stroke});
+    } else {
+        // SystemDefault：清除本地 BorderBrush 覆盖，干净恢复 VPaste.Surface 的原生 ControlStrokeColorDefaultBrush
+        surface.ClearValue(Controls::Border::BorderBrushProperty());
     }
 }
 
@@ -14531,7 +14541,9 @@ winrt::fire_and_forget RunNativeShellRegression(
             const auto light = brushColor(card.Background());
             const auto lightSearch = brushColor(g_panel.searchField.Background());
             if (!contrastNow) {
-                winrt::check_hresult(light.A == 230 && brushColor(card.BorderBrush()).A == 180 ? S_OK : E_FAIL);
+                winrt::check_hresult(light.A == 230 &&
+                    card.ReadLocalValue(Controls::Border::BorderBrushProperty()) == DependencyProperty::UnsetValue() &&
+                    brushColor(card.BorderBrush()).A < 64 ? S_OK : E_FAIL);
             }
             WindowProc(g_panel.window, kSetTheme, 2, 0);
             co_await NextNativeFrame();
@@ -17096,7 +17108,8 @@ winrt::fire_and_forget RunMaterialTunerProbe(
                 g_panel.canvasOverlay.Visibility() == Visibility::Collapsed &&
                 !g_panel.rows.empty() &&
                 g_panel.rows[0].surface.Background().as<Media::SolidColorBrush>().Color().A == 230 &&
-                g_panel.rows[0].surface.BorderBrush().as<Media::SolidColorBrush>().Color().A == 180 ? S_OK : E_FAIL);
+                g_panel.rows[0].surface.ReadLocalValue(Controls::Border::BorderBrushProperty()) == DependencyProperty::UnsetValue() &&
+                g_panel.rows[0].surface.BorderBrush().as<Media::SolidColorBrush>().Color().A < 64 ? S_OK : E_FAIL);
             if (g_panel.acrylicBackdrop) {
                 const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
                 winrt::check_hresult(r && r->mode == vpaste::winui::AcrylicMaterialMode::Custom &&
@@ -17186,18 +17199,23 @@ winrt::fire_and_forget RunMaterialTunerProbe(
             winrt::check_hresult(g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
         }
 
-        // 4005: 校验调参浮窗初始值对齐新正式默认，再切换预设（方案2 平衡通透，索引 3）并抓取截图。
+        // 4005: 校验调参浮窗初始值对齐新正式默认（SystemDefault 极淡灰边），切预设（方案2 SoftGlass）验证并抓图，再切回预设0验证干净恢复无亮白边残留。
         stage = 4005;
         {
             auto const &initLight = g_panel.acrylicTuner->ProfileFor(false);
             winrt::check_hresult(initLight.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
                 initLight.headerTopOpacityPct == 70 && initLight.headerBottomOpacityPct == 20 &&
                 initLight.cardOpacityPct == 90 &&
-                initLight.cardBorderStyle == vpaste::winui::CardBorderStyle::SoftGlass ? S_OK : E_FAIL);
+                initLight.cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault ? S_OK : E_FAIL);
         }
         g_panel.acrylicTuner->ApplyPresetForTest(3);
         co_await NextNativeFrame();
         co_await NextNativeFrame();
+        if (!vpaste::winui::HighContrastEnabled() && !g_panel.rows.empty()) {
+            winrt::check_hresult(
+                g_panel.rows[0].surface.BorderBrush().as<Media::SolidColorBrush>().Color().A == 180
+                    ? S_OK : E_FAIL);
+        }
         if (!artifactDir.empty()) {
             CreateDirectoryW(artifactDir.c_str(), nullptr);
             const auto folder = co_await StorageFolder::GetFolderFromPathAsync(artifactDir);
@@ -17206,6 +17224,16 @@ winrt::fire_and_forget RunMaterialTunerProbe(
                 winrt::Windows::UI::Color{255, 226, 232, 240});
             co_await CaptureNativeView(
                 g_panel.acrylicTuner->RootElement(), folder, L"acrylic-tuner-window.png");
+        }
+        // 验证从 SoftGlass 切回正式默认（SystemDefault）后卡片描边干净恢复，不残留 1px 亮白边。
+        g_panel.acrylicTuner->ApplyPresetForTest(0);
+        co_await NextNativeFrame();
+        if (!vpaste::winui::HighContrastEnabled() && !g_panel.rows.empty()) {
+            winrt::check_hresult(
+                g_panel.acrylicTuner->ProfileFor(false).cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault &&
+                g_panel.rows[0].surface.ReadLocalValue(Controls::Border::BorderBrushProperty()) == DependencyProperty::UnsetValue() &&
+                g_panel.rows[0].surface.BorderBrush().as<Media::SolidColorBrush>().Color().A < 64
+                    ? S_OK : E_FAIL);
         }
 
         // 4006: 验证点击右上角 ×（WM_CLOSE）转为 Hide()，自动解除锁定并取消 DEV 按钮高亮。

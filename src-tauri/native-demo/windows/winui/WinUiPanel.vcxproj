@@ -94,12 +94,14 @@
     <ClCompile Include="WinUiReader.cpp" />
     <ClCompile Include="WinUiOnboarding.cpp" />
     <ClCompile Include="WinUiTrayWindow.cpp" />
+    <ClCompile Include="WinUiAcrylicTuner.cpp" />
     <ResourceCompile Include="WinUiNameEmoji.rc" />
     <ResourceCompile Include="WinUiMotion.rc" />
     <ResourceCompile Include="WinUiOnboarding.rc" />
     <ResourceCompile Include="$(VPasteFileIconResources)" Condition="'$(VPasteFileIconResources)' != ''" />
     <ClInclude Include="WinUiMotion.h" />
     <ClInclude Include="WinUiBackdrop.h" />
+    <ClInclude Include="WinUiMaterialRecipe.h" />
     <ClInclude Include="WinUiDockMotion.h" />
     <ClInclude Include="WinUiTabIndicator.h" />
     <ClInclude Include="WinUiIconMotion.h" />
@@ -128,6 +130,7 @@
     <ClInclude Include="WinUiHeaderArtwork.h" />
     <ClInclude Include="WinUiHoverPreview.h" />
     <ClInclude Include="WinUiReader.h" />
+    <ClInclude Include="WinUiAcrylicTuner.h" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="$(NuGetPackageRoot)microsoft.web.webview2\1.0.3719.77\lib\Microsoft.Web.WebView2.Core.winmd">

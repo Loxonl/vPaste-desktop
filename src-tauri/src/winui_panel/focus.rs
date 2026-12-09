@@ -55,7 +55,8 @@ pub(super) fn lost(app: AppHandle) {
             let state = BlurState {
                 visible: crate::CLIPBOARD_VISIBLE.load(Ordering::SeqCst),
                 suppressed: crate::memory_profile_active()
-                    || crate::clipboard_blur_hide_suppressed(),
+                    || crate::clipboard_blur_hide_suppressed()
+                    || super::tuner_lock_active(),
                 interacting: super::dragging() || super::modal_active(),
                 internal_focus: process_foreground()
                     || crate::tab_editor_window_active(&owner)

@@ -16189,6 +16189,10 @@ fn main() {
                 )
                 .expect("load log plugin error");
             #[cfg(all(target_os = "windows", feature = "winui"))]
+            if main_panel_mode::winui() {
+                winui_panel::push_initial_app_state(&handle);
+            }
+            #[cfg(all(target_os = "windows", feature = "winui"))]
             if let Some(reason) = winui_fallback_reason.as_deref() {
                 log::warn!(
                     "WinUI 3 startup failed ({reason}); running in WebView fallback mode"

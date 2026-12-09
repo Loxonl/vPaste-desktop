@@ -100,6 +100,10 @@ winrt::Windows::Foundation::IAsyncAction NextNativeFrame() {
 #include "WinUiBridge.h"
 #include "WinUiDiagnostics.h"
 #include "WinUiResourceProbe.h"
+#include "WinUiMaterialRecipe.h"
+#ifdef _DEBUG
+#include "WinUiAcrylicTuner.h"
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -329,6 +333,12 @@ struct Panel {
     std::unique_ptr<vpaste::winui::ImageExport> imageExport;
     std::unique_ptr<vpaste::winui::AppActions> appActions;
     std::unique_ptr<vpaste::winui::HoverPreview> hoverPreview;
+    winrt::Microsoft::UI::Xaml::Controls::Border headerDivider{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Border headerHighlight{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Border canvasOverlay{nullptr};
+#ifdef _DEBUG
+    std::unique_ptr<vpaste::winui::AcrylicTunerWindow> acrylicTuner;
+#endif
     bool tagManagerViewActive = false;
     std::vector<HistoryRowVisual> rows;
     std::vector<bool> cardRequested;
@@ -893,6 +903,161 @@ bool ConfigureAcrylicBackdrop(bool enabled) {
     return material;
 }
 
+vpaste::winui::PanelMaterialProfile ActivePanelMaterialProfile(bool dark) noexcept {
+#ifdef _DEBUG
+    if (g_panel.acrylicTuner) {
+        return g_panel.acrylicTuner->ProfileFor(dark);
+    }
+#endif
+    return vpaste::winui::DefaultPanelMaterialProfile(dark);
+}
+
+void ApplyPanelCardSurface(
+    winrt::Microsoft::UI::Xaml::Controls::Border const &surface,
+    bool dark,
+    bool contrast) {
+    if (!surface || contrast) return;
+    using namespace winrt::Microsoft::UI::Xaml::Media;
+    const auto profile = ActivePanelMaterialProfile(dark);
+    if (profile.cardOpacityPct < 100) {
+        const std::uint8_t alpha = vpaste::winui::MaterialPercentToAlpha(profile.cardOpacityPct);
+        const winrt::Windows::UI::Color fill = dark
+            ? winrt::Windows::UI::Color{alpha, 34, 37, 43}
+            : winrt::Windows::UI::Color{alpha, 255, 255, 255};
+        surface.Background(SolidColorBrush{fill});
+    }
+    if (profile.cardBorderStyle == vpaste::winui::CardBorderStyle::SoftGlass) {
+        const winrt::Windows::UI::Color stroke = dark
+            ? winrt::Windows::UI::Color{46, 255, 255, 255}
+            : winrt::Windows::UI::Color{180, 255, 255, 255};
+        surface.BorderBrush(SolidColorBrush{stroke});
+    }
+}
+
+void ApplyPanelMaterial(
+    bool dark,
+    vpaste::winui::PanelMaterialProfile const &profile,
+    bool contrast,
+    bool updateCards) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Media;
+
+    if (contrast) {
+        if (g_panel.acrylicBackdrop) {
+            (void)g_panel.acrylicBackdrop->ResetToSystemDefault();
+        }
+        if (g_panel.header) {
+            g_panel.header.ClearValue(Controls::Panel::BackgroundProperty());
+            vpaste::winui::ApplyStyle(g_panel.header, L"VPaste.ClipboardHeader");
+        }
+        if (g_panel.headerDivider) g_panel.headerDivider.Visibility(Visibility::Collapsed);
+        if (g_panel.headerHighlight) g_panel.headerHighlight.Visibility(Visibility::Collapsed);
+        if (g_panel.canvasOverlay) {
+            g_panel.canvasOverlay.Visibility(Visibility::Collapsed);
+            g_panel.canvasOverlay.Background(nullptr);
+        }
+        if (updateCards) {
+            for (auto &row : g_panel.rows) {
+                if (!row.surface) continue;
+                row.surface.ClearValue(Controls::Border::BackgroundProperty());
+                row.surface.ClearValue(Controls::Border::BorderBrushProperty());
+                vpaste::winui::ApplyStyle(row.surface, L"VPaste.Surface");
+            }
+        }
+        return;
+    }
+
+    // 1. 底层亚克力（DesktopAcrylicController 真实属性，切回 Default 时会 ResetProperties 防属性残留）
+    if (g_panel.acrylicBackdrop) {
+        (void)g_panel.acrylicBackdrop->ApplyRecipe(vpaste::winui::ToAcrylicRecipe(profile, dark));
+    }
+
+    // 2. 标题栏 / 顶栏（g_panel.header）竖向玻璃渐变 + 1 DIP 底部分隔发丝线 + 1 DIP 顶部玻璃高光边
+    if (g_panel.header) {
+        if (!profile.headerGradientEnabled) {
+            g_panel.header.Background(SolidColorBrush{winrt::Windows::UI::Color{0, 0, 0, 0}});
+        } else {
+            LinearGradientBrush grad;
+            grad.StartPoint({0.0f, 0.0f});
+            grad.EndPoint({0.0f, 1.0f});
+            const std::uint8_t topA = vpaste::winui::MaterialPercentToAlpha(profile.headerTopOpacityPct);
+            const std::uint8_t botA = vpaste::winui::MaterialPercentToAlpha(profile.headerBottomOpacityPct);
+            GradientStop s0;
+            s0.Offset(0.0);
+            s0.Color(dark ? winrt::Windows::UI::Color{topA, 20, 25, 34}
+                          : winrt::Windows::UI::Color{topA, 252, 252, 250});
+            GradientStop s1;
+            s1.Offset(1.0);
+            s1.Color(dark ? winrt::Windows::UI::Color{botA, 20, 25, 34}
+                          : winrt::Windows::UI::Color{botA, 252, 252, 250});
+            grad.GradientStops().Append(s0);
+            grad.GradientStops().Append(s1);
+            g_panel.header.Background(grad);
+        }
+    }
+    if (g_panel.headerDivider) {
+        g_panel.headerDivider.Visibility(profile.headerBottomDivider ? Visibility::Visible : Visibility::Collapsed);
+        if (profile.headerBottomDivider) {
+            g_panel.headerDivider.Background(SolidColorBrush{
+                dark ? winrt::Windows::UI::Color{32, 255, 255, 255}
+                     : winrt::Windows::UI::Color{28, 28, 35, 33}});
+        }
+    }
+    if (g_panel.headerHighlight) {
+        g_panel.headerHighlight.Visibility(profile.headerTopHighlight ? Visibility::Visible : Visibility::Collapsed);
+        if (profile.headerTopHighlight) {
+            g_panel.headerHighlight.Background(SolidColorBrush{
+                dark ? winrt::Windows::UI::Color{46, 255, 255, 255}
+                     : winrt::Windows::UI::Color{168, 255, 255, 255}});
+        }
+    }
+
+    // 3. 卡片背面区域（主画布叠层；默认关闭以全透明裸露底层亚克力）
+    if (g_panel.canvasOverlay) {
+        if (!profile.canvasOverlayEnabled) {
+            g_panel.canvasOverlay.Visibility(Visibility::Collapsed);
+            g_panel.canvasOverlay.Background(nullptr);
+        } else {
+            LinearGradientBrush grad;
+            grad.StartPoint({0.0f, 0.0f});
+            grad.EndPoint({0.0f, 1.0f});
+            const std::uint8_t topA = vpaste::winui::MaterialPercentToAlpha(profile.canvasTopOpacityPct);
+            const std::uint8_t botA = vpaste::winui::MaterialPercentToAlpha(profile.canvasBottomOpacityPct);
+            GradientStop s0;
+            s0.Offset(0.0);
+            s0.Color(dark ? winrt::Windows::UI::Color{topA, 12, 16, 22}
+                          : winrt::Windows::UI::Color{topA, 248, 249, 246});
+            GradientStop s1;
+            s1.Offset(1.0);
+            s1.Color(dark ? winrt::Windows::UI::Color{botA, 12, 16, 22}
+                          : winrt::Windows::UI::Color{botA, 248, 249, 246});
+            grad.GradientStops().Append(s0);
+            grad.GradientStops().Append(s1);
+            g_panel.canvasOverlay.Background(grad);
+            g_panel.canvasOverlay.Visibility(Visibility::Visible);
+        }
+    }
+
+    // 4. 卡片本体（row.surface）
+    if (updateCards) {
+        for (auto &row : g_panel.rows) {
+            if (!row.surface) continue;
+            row.surface.ClearValue(Controls::Border::BackgroundProperty());
+            row.surface.ClearValue(Controls::Border::BorderBrushProperty());
+            vpaste::winui::ApplyStyle(row.surface, L"VPaste.Surface");
+            ApplyPanelCardSurface(row.surface, dark, contrast);
+        }
+    }
+}
+
+#ifdef _DEBUG
+bool AcrylicTunerLockActive() noexcept {
+    return g_panel.acrylicTuner && g_panel.acrylicTuner->IsVisible() && g_panel.acrylicTuner->LockEnabled();
+}
+
+void ToggleMaterialTunerWindow();
+#endif
+
 void SetFormatBadge(winrt::Microsoft::UI::Xaml::Controls::Border const &frame, bool visible) {
     using winrt::Microsoft::UI::Xaml::Visibility;
     // The chip surface owns visibility, including its label and padding.
@@ -1067,7 +1232,10 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
             }
         }
         row.surface.CanDrag(!g_queueSelectionMode);
+        row.surface.ClearValue(winrt::Microsoft::UI::Xaml::Controls::Border::BackgroundProperty());
+        row.surface.ClearValue(winrt::Microsoft::UI::Xaml::Controls::Border::BorderBrushProperty());
         vpaste::winui::ApplyStyle(row.surface, L"VPaste.Surface");
+        ApplyPanelCardSurface(row.surface, IsDarkTheme(), contrast);
         UpdateCardOutline(index);
         UpdateCardHoverVisual(row, contrast, false);
         vpaste::winui::ApplyElevation(row.surface, row.pointerOver
@@ -1103,6 +1271,10 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
         row.actions.Visibility(g_queueSelectionMode
             ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
             : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+    }
+    {
+        const bool dark = IsDarkTheme();
+        ApplyPanelMaterial(dark, ActivePanelMaterialProfile(dark), contrast, false);
     }
 }
 
@@ -5538,6 +5710,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         if (g_panel.imageExport) g_panel.imageExport->Cancel();
         g_panel.trayWindow.reset();
         g_panel.queueWindow.reset();
+#ifdef _DEBUG
+        g_panel.acrylicTuner.reset();
+#endif
         // Detach while the island and its HWND are still alive.
         if (g_panel.xamlSource) g_panel.xamlSource.SystemBackdrop(nullptr);
         DestroyWindow(window);
@@ -5631,6 +5806,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             if (g_panel.recordTagEditor) g_panel.recordTagEditor->SetTheme(theme);
             if (g_panel.reader) g_panel.reader->SetAppearance(g_english, theme);
             if (g_panel.textEditor) g_panel.textEditor->SetAppearance(g_english, theme);
+#ifdef _DEBUG
+            if (g_panel.acrylicTuner) {
+                const bool dark = IsDarkTheme();
+                g_panel.acrylicTuner->SyncExternalTheme(dark);
+                ApplyPanelMaterial(dark, g_panel.acrylicTuner->ProfileFor(dark),
+                    vpaste::winui::HighContrastEnabled(), true);
+            }
+#endif
         }
         return 0;
     }
@@ -5681,11 +5864,21 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_ACTIVATE:
         if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->OnWindowActivation(wparam);
         if (LOWORD(wparam) == WA_INACTIVE) {
+#ifdef _DEBUG
+            const HWND tunerHwnd = g_panel.acrylicTuner ? g_panel.acrylicTuner->Handle() : nullptr;
+            const bool focusToTuner = tunerHwnd != nullptr &&
+                (reinterpret_cast<HWND>(lparam) == tunerHwnd || GetForegroundWindow() == tunerHwnd);
+            const bool suppressBlurForTuner = AcrylicTunerLockActive() || focusToTuner;
+#else
+            constexpr bool suppressBlurForTuner = false;
+#endif
             g_searchSubmitRequestId = 0;
             if (g_panel.hoverPreview) g_panel.hoverPreview->Leave();
             ShowAltHints(false);
             if (g_panel.appActions) g_panel.appActions->Deactivate();
-            if (!g_panel.tagManagerViewActive && !g_hiddenForCardDrag) (void)SendRequest(L"panelBlur");
+            if (!g_panel.tagManagerViewActive && !g_hiddenForCardDrag && !suppressBlurForTuner) {
+                (void)SendRequest(L"panelBlur");
+            }
         }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_SYSKEYUP:
@@ -5869,6 +6062,67 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     LogWinUiError(ctx, error);
     return message >= WM_APP ? error.value : DefWindowProcW(window, message, wparam, lparam);
 }
+
+#ifdef _DEBUG
+void ToggleMaterialTunerWindow() {
+    if (!g_panel.window || !g_panel.root) return;
+    if (g_panel.acrylicTuner && g_panel.acrylicTuner->IsVisible()) {
+        g_panel.acrylicTuner->Hide();
+        return;
+    }
+
+    try {
+        if (!g_panel.acrylicTuner) {
+            vpaste::winui::TunerCallbacks cb;
+            cb.onApplyProfile = [](bool dark, vpaste::winui::TunerProfile const &profile) {
+                ApplyPanelMaterial(dark, profile, vpaste::winui::HighContrastEnabled(), true);
+            };
+            cb.onSwitchTheme = [](bool dark) {
+                if (g_panel.window && IsWindow(g_panel.window)) {
+                    SendMessageW(g_panel.window, kSetTheme, dark ? 2 : 1, 0);
+                }
+                if (g_panel.appActions) {
+                    g_panel.appActions->SetDarkPreview(dark);
+                }
+                (void)SendRequest(L"tunerSetTheme", {}, false, 0, {}, {}, 0, dark ? L"dark" : L"light");
+            };
+            cb.onLockChanged = [](bool locked) {
+                if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetForceInputActive(locked);
+                (void)SendRequest(locked ? L"tunerLock" : L"tunerUnlock");
+            };
+            cb.onShowMainPanel = []() {
+                (void)SendRequest(L"tunerShowPanel");
+            };
+            cb.onVisibilityChanged = [](bool visible) {
+                if (g_panel.appActions) g_panel.appActions->SetMaterialTunerActive(visible);
+            };
+
+            g_panel.acrylicTuner = std::make_unique<vpaste::winui::AcrylicTunerWindow>(
+                g_panel.window, IsDarkTheme(), std::move(cb));
+        }
+
+        const bool dark = IsDarkTheme();
+        g_panel.acrylicTuner->SyncExternalTheme(dark);
+        ApplyPanelMaterial(dark, g_panel.acrylicTuner->ActiveProfile(),
+            vpaste::winui::HighContrastEnabled(), true);
+        g_panel.acrylicTuner->Show();
+    } catch (winrt::hresult_error const &error) {
+        const auto msg = winrt::to_string(error.message());
+        std::fprintf(stderr, "WinUI material tuner toggle failed: 0x%08X %s\n",
+            static_cast<unsigned>(error.code()), msg.c_str());
+        LogWinUiError("material_tuner_toggle", error.code(), msg);
+        ShowFeedback(L"材质与透明度调参浮窗打开失败：" + error.message(), true);
+        if (g_panel.appActions) g_panel.appActions->SetMaterialTunerActive(false);
+    } catch (...) {
+        const auto hr = winrt::to_hresult();
+        std::fprintf(stderr, "WinUI material tuner toggle failed: 0x%08X\n",
+            static_cast<unsigned>(hr.value));
+        LogWinUiError("material_tuner_toggle", hr);
+        ShowFeedback(L"材质与透明度调参浮窗打开失败", true);
+        if (g_panel.appActions) g_panel.appActions->SetMaterialTunerActive(false);
+    }
+}
+#endif
 
 HRESULT CreatePanel() noexcept {
     const char *phase = "create native window";
@@ -6662,6 +6916,9 @@ HRESULT CreatePanel() noexcept {
             }, [](const winrt::hstring &message, bool error) { ShowFeedback(message, error); }, [] {
                 if (g_panel.window) PostMessageW(g_panel.window, kFocusHistory, 0, 0);
             });
+#ifdef _DEBUG
+        g_panel.appActions->SetMaterialTunerCallback([] { ToggleMaterialTunerWindow(); });
+#endif
         g_panel.appActions->SetLanguage(g_english);
         root.AllowDrop(true);
         const auto internalCardDrag = [](auto const &, auto const &args) {
@@ -6839,6 +7096,36 @@ HRESULT CreatePanel() noexcept {
         g_panel.reader->SetAppearance(g_english, root.RequestedTheme());
         phase = "attach panel controls";
         root.Children().Append(g_panel.shadowReceiver);
+        // 正式主面板无命中拦截装饰层：主画布叠层 + 顶栏 1 DIP 底部分隔发丝线 + 1 DIP 顶部玻璃高光边，
+        // 追加于 root.Children() 末尾以保持既有子索引不变。
+        g_panel.canvasOverlay = Border();
+        g_panel.canvasOverlay.IsHitTestVisible(false);
+        g_panel.canvasOverlay.Visibility(Visibility::Collapsed);
+        Grid::SetRow(g_panel.canvasOverlay, 1);
+        Canvas::SetZIndex(g_panel.canvasOverlay, -1);
+        root.Children().Append(g_panel.canvasOverlay);
+
+        g_panel.headerDivider = Border();
+        g_panel.headerDivider.Height(1);
+        g_panel.headerDivider.HorizontalAlignment(HorizontalAlignment::Stretch);
+        g_panel.headerDivider.VerticalAlignment(VerticalAlignment::Bottom);
+        g_panel.headerDivider.IsHitTestVisible(false);
+        g_panel.headerDivider.Visibility(Visibility::Collapsed);
+        Grid::SetRow(g_panel.headerDivider, 0);
+        Canvas::SetZIndex(g_panel.headerDivider, 10);
+        root.Children().Append(g_panel.headerDivider);
+
+        g_panel.headerHighlight = Border();
+        g_panel.headerHighlight.Height(1);
+        g_panel.headerHighlight.Margin(Thickness{0, 1, 0, 0});
+        g_panel.headerHighlight.HorizontalAlignment(HorizontalAlignment::Stretch);
+        g_panel.headerHighlight.VerticalAlignment(VerticalAlignment::Top);
+        g_panel.headerHighlight.IsHitTestVisible(false);
+        g_panel.headerHighlight.Visibility(Visibility::Collapsed);
+        Grid::SetRow(g_panel.headerHighlight, 0);
+        Canvas::SetZIndex(g_panel.headerHighlight, 11);
+        root.Children().Append(g_panel.headerHighlight);
+
         g_panel.xamlSource.Content(g_panel.dockHost);
         const auto initialScale = GetDpiForWindow(g_panel.window) / 96.0;
         g_dockedLayout = {0, 0, static_cast<int>(std::lround(kWindowWidth * initialScale)),
@@ -7009,6 +7296,12 @@ void RunUiThread() noexcept {
     g_panel.menuInput.reset();
     g_panel.trayWindow.reset();
     g_panel.queueWindow.reset();
+    g_panel.headerDivider = nullptr;
+    g_panel.headerHighlight = nullptr;
+    g_panel.canvasOverlay = nullptr;
+#ifdef _DEBUG
+    g_panel.acrylicTuner.reset();
+#endif
     g_panel.queueView.reset();
     g_queueViewActive = false;
     g_panel.tagManager.reset();
@@ -7917,8 +8210,17 @@ winrt::fire_and_forget RunNativePresentationRegression(
             }
             // The separate queue window must stay opaque regardless of dock Acrylic.
             winrt::check_hresult(canvasColor(g_panel.queueView->Root()).A == 255 ? S_OK : E_FAIL);
+            // 深色默认卡片保持 100% 原生实心；浅色默认卡片应用 90% (alpha=230) 柔和玻璃半透明白底。
             winrt::check_hresult(g_panel.rows[0].surface.Background()
                 .as<winrt::Microsoft::UI::Xaml::Media::SolidColorBrush>().Color().A == 255 ? S_OK : E_FAIL);
+            if (!vpaste::winui::HighContrastEnabled()) {
+                WindowProc(g_panel.window, kSetTheme, 1, 0);
+                const auto lightSurfaceColor = g_panel.rows[0].surface.Background()
+                    .as<winrt::Microsoft::UI::Xaml::Media::SolidColorBrush>().Color();
+                winrt::check_hresult(lightSurfaceColor.A == 230 &&
+                    lightSurfaceColor.R == 255 && lightSurfaceColor.G == 255 && lightSurfaceColor.B == 255 ? S_OK : E_FAIL);
+                WindowProc(g_panel.window, kSetTheme, 2, 0);
+            }
             winrt::check_hresult(g_selectedHash == selectedBeforeMaterialChange && g_panel.history.Items().Size() == 1 ? S_OK : E_FAIL);
             WindowProc(g_panel.window, kSetTheme, 0, 0);
             currentStage = 19;
@@ -14106,8 +14408,44 @@ winrt::fire_and_forget RunNativeShellRegression(
         if (GetEnvironmentVariableW(L"VPASTE_WINUI_BACKDROP_CHECK", nullptr, 0)) {
             stage = 3400;
             co_await NextNativeFrame();
-            winrt::check_hresult(g_panel.header.Background().as<Media::SolidColorBrush>().Color().A == 0 &&
-                g_panel.header.BorderThickness() == vpaste::winui::UniformThickness(0) ? S_OK : E_FAIL);
+            const auto originalThemeMode = g_themeMode;
+            const bool contrastNow = vpaste::winui::HighContrastEnabled();
+            // 浅色默认：定制 0.58/0.14/#F4F6F4 亚克力 + 70%->20% 玻璃渐变顶栏 + 1 DIP 底线/顶高光。
+            WindowProc(g_panel.window, kSetTheme, 1, 0);
+            co_await NextNativeFrame();
+            if (!contrastNow) {
+                const auto headerGrad = g_panel.header.Background().try_as<Media::LinearGradientBrush>();
+                winrt::check_hresult(headerGrad && headerGrad.GradientStops().Size() == 2 &&
+                    headerGrad.GradientStops().GetAt(0).Color().A == 179 &&
+                    headerGrad.GradientStops().GetAt(1).Color().A == 51 &&
+                    g_panel.headerDivider && g_panel.headerDivider.Visibility() == Visibility::Visible &&
+                    g_panel.headerHighlight && g_panel.headerHighlight.Visibility() == Visibility::Visible &&
+                    g_panel.header.BorderThickness() == vpaste::winui::UniformThickness(0) ? S_OK : E_FAIL);
+                if (g_panel.acrylicBackdrop) {
+                    const auto applied = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                    winrt::check_hresult(applied && applied->mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                        std::fabs(applied->luminosityOpacity - 0.58f) < 1e-4f &&
+                        std::fabs(applied->tintOpacity - 0.14f) < 1e-4f &&
+                        applied->tintColor.R == 0xF4 && applied->tintColor.G == 0xF6 && applied->tintColor.B == 0xF4
+                        ? S_OK : E_FAIL);
+                }
+            }
+            // 深色默认：ResetProperties 后纯原生 Default 亚克力 + 全透明顶栏 + 隐藏底线/顶高光。
+            WindowProc(g_panel.window, kSetTheme, 2, 0);
+            co_await NextNativeFrame();
+            if (!contrastNow) {
+                winrt::check_hresult(g_panel.header.Background().as<Media::SolidColorBrush>().Color().A == 0 &&
+                    g_panel.headerDivider && g_panel.headerDivider.Visibility() == Visibility::Collapsed &&
+                    g_panel.headerHighlight && g_panel.headerHighlight.Visibility() == Visibility::Collapsed &&
+                    g_panel.header.BorderThickness() == vpaste::winui::UniformThickness(0) ? S_OK : E_FAIL);
+                if (g_panel.acrylicBackdrop) {
+                    const auto applied = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                    winrt::check_hresult(applied && applied->mode == vpaste::winui::AcrylicMaterialMode::Default
+                        ? S_OK : E_FAIL);
+                }
+            }
+            WindowProc(g_panel.window, kSetTheme, originalThemeMode, 0);
+            co_await NextNativeFrame();
             stage = 3401;
             if (winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController::IsSupported()) {
                 winrt::check_hresult(g_panel.acrylicBackdrop ? S_OK : E_FAIL);
@@ -14178,11 +14516,13 @@ winrt::fire_and_forget RunNativeShellRegression(
             co_await NextNativeFrame();
             const auto card = g_panel.rows.at(0).surface;
             const auto cardStyle = Application::Current().Resources().Lookup(winrt::box_value(L"VPaste.Surface")).as<Style>();
+            const std::uint8_t expectedCardAlpha = (contrastNow || IsDarkTheme()) ? 255 : 230;
             winrt::check_hresult(Media::VisualTreeHelper::GetParent(g_panel.history) == g_panel.root &&
                 g_panel.shadowReceiver.Children().Size() == 0 && !g_panel.history.Background() &&
                 g_panel.history.Padding() == Thickness{16, 8, 16, 8} && card.Style() == cardStyle &&
                 card.CornerRadius() == vpaste::winui::UniformRadius(14) && card.Margin() == Thickness{8, 4, 8, 4} &&
-                card.BorderThickness() == vpaste::winui::UniformThickness(1) && brushColor(card.Background()).A == 255
+                card.BorderThickness() == vpaste::winui::UniformThickness(1) &&
+                brushColor(card.Background()).A == expectedCardAlpha
                 ? S_OK : E_FAIL);
 
             stage = 3406;
@@ -14190,10 +14530,14 @@ winrt::fire_and_forget RunNativeShellRegression(
             co_await NextNativeFrame();
             const auto light = brushColor(card.Background());
             const auto lightSearch = brushColor(g_panel.searchField.Background());
+            if (!contrastNow) {
+                winrt::check_hresult(light.A == 230 && brushColor(card.BorderBrush()).A == 180 ? S_OK : E_FAIL);
+            }
             WindowProc(g_panel.window, kSetTheme, 2, 0);
             co_await NextNativeFrame();
+            const auto darkCard = brushColor(card.Background());
             winrt::check_hresult(g_panel.rows.at(0).surface == card &&
-                (vpaste::winui::HighContrastEnabled() || (light != brushColor(card.Background()) &&
+                (contrastNow || (darkCard.A == 255 && light != darkCard &&
                  lightSearch != brushColor(g_panel.searchField.Background()))) ? S_OK : E_FAIL);
             completion->set_value({S_OK, stage}); co_return;
         }
@@ -16690,6 +17034,230 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_test_stage1_diagnostics(
         RunStage1DiagnosticsProbe(pathCopy, completion);
     })) return E_FAIL;
     if (result.wait_for(std::chrono::seconds(30)) != std::future_status::ready) {
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    const auto [status, completedStage] = result.get();
+    *stage = completedStage;
+    return status;
+}
+
+winrt::fire_and_forget RunMaterialTunerProbe(
+    std::wstring artifactDir,
+    std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) noexcept {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    using namespace winrt::Windows::Data::Json;
+    using namespace winrt::Windows::Storage;
+    std::uint32_t stage = 4001;
+    std::vector<std::string> requests;
+    const auto savedRequest = g_request;
+    static std::vector<std::string> *probeRequests = nullptr;
+    probeRequests = &requests;
+    g_request = [](const std::uint8_t *bytes, std::size_t length) {
+        if (probeRequests && bytes && length) {
+            probeRequests->emplace_back(reinterpret_cast<const char *>(bytes), length);
+        }
+    };
+    struct RestoreRequest {
+        PanelRequest original;
+        ~RestoreRequest() {
+            g_request = original;
+            probeRequests = nullptr;
+        }
+    } restoreRequest{savedRequest};
+
+    try {
+        // 4001: 先确保主面板显示，再校验 TestAppActionsControls（含 8 个 DEV 按钮、materialTuner 图标与高亮态）。
+        stage = 4001;
+        SetVisible(true, true, false);
+        co_await NextNativeFrame();
+        co_await vpaste::winui::TestAppActionsControls(g_panel.root, stage);
+
+        // 4002: 启用主面板 developerMode=true、注入演示卡片并校验新正式默认外观（Light + Dark）与抓图。
+        stage = 4002;
+        ApplyResponse(R"({"op":"appState","data":{"developerMode":true,"languageCode":"Chinese","themePreview":"light","update":{"revision":0,"status":"disabled","portable":false,"availableVersion":null}}})");
+        RequestHistory();
+        ApplyResponse("{\"op\":\"query\",\"id\":" + std::to_string(g_latestQueryId) +
+            R"(,"data":{"total":3,"hasMore":false,"items":[
+            {"id":101,"hash":"tuner-1","itemType":"Text","preview":"WinUI 3 正式默认主面板材质与透明度验证卡片","source":"vPaste","time":1765245600000,"favorite":true,"tags":[],"isRichText":false},
+            {"id":102,"hash":"tuner-2","itemType":"Link","preview":"https://vpaste.app/docs/winui-acrylic","source":"Edge","time":1765245540000,"favorite":false,"tags":[],"isRichText":false},
+            {"id":103,"hash":"tuner-3","itemType":"Color","preview":"#3B82F6","source":"Figma","time":1765245480000,"favorite":false,"tags":[],"isRichText":false}
+        ]}})");
+        WindowProc(g_panel.window, kSetTheme, 1, 0);
+        co_await NextNativeFrame();
+        co_await NextNativeFrame();
+        if (!vpaste::winui::HighContrastEnabled()) {
+            const auto lightGrad = g_panel.header.Background().try_as<Media::LinearGradientBrush>();
+            winrt::check_hresult(lightGrad && lightGrad.GradientStops().Size() == 2 &&
+                lightGrad.GradientStops().GetAt(0).Color().A == 179 &&
+                lightGrad.GradientStops().GetAt(1).Color().A == 51 &&
+                g_panel.headerDivider.Visibility() == Visibility::Visible &&
+                g_panel.headerHighlight.Visibility() == Visibility::Visible &&
+                g_panel.canvasOverlay.Visibility() == Visibility::Collapsed &&
+                !g_panel.rows.empty() &&
+                g_panel.rows[0].surface.Background().as<Media::SolidColorBrush>().Color().A == 230 &&
+                g_panel.rows[0].surface.BorderBrush().as<Media::SolidColorBrush>().Color().A == 180 ? S_OK : E_FAIL);
+            if (g_panel.acrylicBackdrop) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && r->mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                    std::fabs(r->luminosityOpacity - 0.58f) < 1e-4f &&
+                    std::fabs(r->tintOpacity - 0.14f) < 1e-4f &&
+                    r->tintColor.R == 0xF4 && r->tintColor.G == 0xF6 && r->tintColor.B == 0xF4 ? S_OK : E_FAIL);
+            }
+        }
+        if (!artifactDir.empty()) {
+            CreateDirectoryW(artifactDir.c_str(), nullptr);
+            const auto folder = co_await StorageFolder::GetFolderFromPathAsync(artifactDir);
+            co_await CaptureNativeViewWithBackdrop(
+                g_panel.root, folder, L"default-panel-light.png",
+                winrt::Windows::UI::Color{255, 214, 224, 236});
+        }
+        WindowProc(g_panel.window, kSetTheme, 2, 0);
+        co_await NextNativeFrame();
+        co_await NextNativeFrame();
+        if (!vpaste::winui::HighContrastEnabled()) {
+            winrt::check_hresult(g_panel.header.Background().as<Media::SolidColorBrush>().Color().A == 0 &&
+                g_panel.headerDivider.Visibility() == Visibility::Collapsed &&
+                g_panel.headerHighlight.Visibility() == Visibility::Collapsed &&
+                g_panel.canvasOverlay.Visibility() == Visibility::Collapsed &&
+                !g_panel.rows.empty() &&
+                g_panel.rows[0].surface.Background().as<Media::SolidColorBrush>().Color().A == 255 ? S_OK : E_FAIL);
+            if (g_panel.acrylicBackdrop) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && r->mode == vpaste::winui::AcrylicMaterialMode::Default ? S_OK : E_FAIL);
+            }
+        }
+        if (!artifactDir.empty()) {
+            const auto folder = co_await StorageFolder::GetFolderFromPathAsync(artifactDir);
+            co_await CaptureNativeViewWithBackdrop(
+                g_panel.root, folder, L"default-panel-dark.png",
+                winrt::Windows::UI::Color{255, 22, 26, 33});
+        }
+        WindowProc(g_panel.window, kSetTheme, 1, 0);
+        co_await NextNativeFrame();
+
+        // 4003: 定位 DEV 胶囊工具栏中的 materialTuner 按钮并真实 Invoke 点击。
+        stage = 4003;
+        const auto devButtons = g_panel.appActions->DeveloperButtons();
+        Button tunerButton{nullptr};
+        for (const auto &btn : devButtons) {
+            if (winrt::unbox_value<winrt::hstring>(btn.Tag()) == L"materialTuner") {
+                tunerButton = btn;
+                break;
+            }
+        }
+        winrt::check_hresult(tunerButton && tunerButton.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+        requests.clear();
+        Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(tunerButton)
+            .GetPattern(Automation::Peers::PatternInterface::Invoke)
+            .as<Automation::Provider::IInvokeProvider>()
+            .Invoke();
+        winrt::check_hresult(!requests.empty() ? S_OK : E_FAIL);
+        const auto reqJson = JsonObject::Parse(winrt::to_hstring(requests.back()));
+        winrt::check_hresult(reqJson.GetNamedString(L"op") == L"appTool" &&
+            reqJson.GetNamedString(L"argument") == L"materialTuner" ? S_OK : E_FAIL);
+        const auto reqId = static_cast<std::uint64_t>(reqJson.GetNamedNumber(L"id"));
+        ApplyResponse("{\"id\":" + std::to_string(reqId) +
+            ",\"op\":\"appTool\",\"data\":{\"developerMode\":true,\"languageCode\":\"Chinese\",\"themePreview\":\"light\",\"update\":{\"revision\":0,\"status\":\"disabled\",\"portable\":false,\"availableVersion\":null}}}");
+        co_await NextNativeFrame();
+        co_await NextNativeFrame();
+
+        // 4004: 校验 AcrylicTunerWindow 句柄有效、IsWindowVisible == TRUE、尺寸与坐标完全落在可见工作区 rcWork 内。
+        stage = 4004;
+        winrt::check_hresult(g_panel.acrylicTuner != nullptr ? S_OK : E_FAIL);
+        const HWND tunerHwnd = g_panel.acrylicTuner->Handle();
+        winrt::check_hresult(tunerHwnd != nullptr && IsWindow(tunerHwnd) != FALSE ? S_OK : E_FAIL);
+        winrt::check_hresult(IsWindowVisible(tunerHwnd) != FALSE ? S_OK : E_FAIL);
+        RECT rect{};
+        winrt::check_bool(GetWindowRect(tunerHwnd, &rect));
+        MONITORINFO mi{sizeof(MONITORINFO)};
+        winrt::check_bool(GetMonitorInfoW(MonitorFromWindow(tunerHwnd, MONITOR_DEFAULTTONEAREST), &mi));
+        const LONG width = rect.right - rect.left;
+        const LONG height = rect.bottom - rect.top;
+        std::fprintf(stderr, "WinUI material tuner rect=(%ld,%ld)-(%ld,%ld) size=%ldx%ld work=(%ld,%ld)-(%ld,%ld)\n",
+            rect.left, rect.top, rect.right, rect.bottom, width, height,
+            mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
+        winrt::check_hresult(width >= 340 && height >= 400 &&
+            rect.left >= mi.rcWork.left && rect.top >= mi.rcWork.top &&
+            rect.right <= mi.rcWork.right && rect.bottom <= mi.rcWork.bottom ? S_OK : E_FAIL);
+        winrt::check_hresult(g_panel.acrylicTuner->LockEnabled() &&
+            g_panel.appActions->MaterialTunerActive() ? S_OK : E_FAIL);
+        if (g_panel.acrylicBackdrop) {
+            winrt::check_hresult(g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
+        }
+
+        // 4005: 校验调参浮窗初始值对齐新正式默认，再切换预设（方案2 平衡通透，索引 3）并抓取截图。
+        stage = 4005;
+        {
+            auto const &initLight = g_panel.acrylicTuner->ProfileFor(false);
+            winrt::check_hresult(initLight.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                initLight.headerTopOpacityPct == 70 && initLight.headerBottomOpacityPct == 20 &&
+                initLight.cardOpacityPct == 90 &&
+                initLight.cardBorderStyle == vpaste::winui::CardBorderStyle::SoftGlass ? S_OK : E_FAIL);
+        }
+        g_panel.acrylicTuner->ApplyPresetForTest(3);
+        co_await NextNativeFrame();
+        co_await NextNativeFrame();
+        if (!artifactDir.empty()) {
+            CreateDirectoryW(artifactDir.c_str(), nullptr);
+            const auto folder = co_await StorageFolder::GetFolderFromPathAsync(artifactDir);
+            co_await CaptureNativeViewWithBackdrop(
+                g_panel.root, folder, L"dev-toolbar-main-panel.png",
+                winrt::Windows::UI::Color{255, 226, 232, 240});
+            co_await CaptureNativeView(
+                g_panel.acrylicTuner->RootElement(), folder, L"acrylic-tuner-window.png");
+        }
+
+        // 4006: 验证点击右上角 ×（WM_CLOSE）转为 Hide()，自动解除锁定并取消 DEV 按钮高亮。
+        stage = 4006;
+        SendMessageW(tunerHwnd, WM_CLOSE, 0, 0);
+        co_await NextNativeFrame();
+        winrt::check_hresult(IsWindow(tunerHwnd) != FALSE && IsWindowVisible(tunerHwnd) == FALSE &&
+            !g_panel.acrylicTuner->LockEnabled() &&
+            !g_panel.appActions->MaterialTunerActive() ? S_OK : E_FAIL);
+
+        // 4007: 再次点击 DEV 按钮，验证浮窗重新显示且恢复锁定与高亮。
+        stage = 4007;
+        requests.clear();
+        Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(tunerButton)
+            .GetPattern(Automation::Peers::PatternInterface::Invoke)
+            .as<Automation::Provider::IInvokeProvider>()
+            .Invoke();
+        const auto reqJson2 = JsonObject::Parse(winrt::to_hstring(requests.back()));
+        const auto reqId2 = static_cast<std::uint64_t>(reqJson2.GetNamedNumber(L"id"));
+        ApplyResponse("{\"id\":" + std::to_string(reqId2) +
+            ",\"op\":\"appTool\",\"data\":{\"developerMode\":true,\"languageCode\":\"Chinese\",\"themePreview\":\"light\",\"update\":{\"revision\":0,\"status\":\"disabled\",\"portable\":false,\"availableVersion\":null}}}");
+        co_await NextNativeFrame();
+        winrt::check_hresult(IsWindowVisible(tunerHwnd) != FALSE &&
+            g_panel.acrylicTuner->LockEnabled() &&
+            g_panel.appActions->MaterialTunerActive() ? S_OK : E_FAIL);
+
+        // 收尾清理
+        g_panel.acrylicTuner->Hide();
+        SetVisible(false, false, false);
+        co_await NextNativeFrame();
+        completion->set_value({S_OK, stage});
+    } catch (winrt::hresult_error const &err) {
+        std::fprintf(stderr, "WinUI material tuner probe failed at stage %u: 0x%08X %s\n",
+            stage, static_cast<unsigned>(err.code()), winrt::to_string(err.message()).c_str());
+        completion->set_value({err.code(), stage});
+    } catch (...) {
+        completion->set_value({E_FAIL, stage});
+    }
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_test_material_tuner(
+    const wchar_t *artifactDir, std::uint32_t *stage) noexcept {
+    if (!stage || !g_dispatcher) return E_INVALIDARG;
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    auto completion = std::make_shared<std::promise<std::pair<HRESULT, std::uint32_t>>>();
+    auto result = completion->get_future();
+    std::wstring dirCopy = artifactDir ? std::wstring(artifactDir) : std::wstring{};
+    if (!g_dispatcher.DispatcherQueue().TryEnqueue([dirCopy = std::move(dirCopy), completion] {
+        RunMaterialTunerProbe(dirCopy, completion);
+    })) return E_FAIL;
+    if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
     const auto [status, completedStage] = result.get();

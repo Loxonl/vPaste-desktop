@@ -61,6 +61,11 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
     ContentDialog confirmation{nullptr};
     std::int64_t revision = -1;
     std::uint64_t generation = 0, pendingTool = 0, pendingInstall = 0;
+#ifdef _DEBUG
+    std::wstring pendingToolName;
+    std::function<void()> materialTunerToggle;
+    bool materialTunerActive = false;
+#endif
     bool english = false, developer = false, toolsVisible = true, darkPreview = false, compact = false;
     bool ready = false, installing = false, confirming = false, closing = false;
     winrt::hstring version;
@@ -69,6 +74,9 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
 
     void OpenTool(std::wstring const &name) {
         if (!developer || !toolsVisible || pendingTool) return;
+#ifdef _DEBUG
+        pendingToolName = name;
+#endif
         pendingTool = request(L"appTool", name); Refresh();
     }
 
@@ -94,8 +102,17 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
                 self->toolsVisible = !self->toolsVisible; self->Refresh();
             }
         });
-        for (const auto name : {L"tutorial-windows", L"tutorial-mac", L"language", L"theme",
-                               L"testRoom", L"memory", L"uiLab"}) {
+        for (const auto name : {
+                 L"tutorial-windows",
+                 L"tutorial-mac",
+                 L"language",
+                 L"theme",
+#ifdef _DEBUG
+                 L"materialTuner",
+#endif
+                 L"testRoom",
+                 L"memory",
+                 L"uiLab"}) {
             Button button;
             ApplyHeaderButton(button);
             button.Tag(winrt::box_value(winrt::hstring{name}));
@@ -104,7 +121,12 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
             });
             developerButtons.push_back(button);
             developerActions.Children().Append(button);
-            if (developerButtons.size() == 2 || developerButtons.size() == 4) {
+#ifdef _DEBUG
+            constexpr std::size_t kSecondDividerAfter = 5;
+#else
+            constexpr std::size_t kSecondDividerAfter = 4;
+#endif
+            if (developerButtons.size() == 2 || developerButtons.size() == kSecondDividerAfter) {
                 Border divider;
                 ApplyStyle(divider, L"VPaste.DeveloperDivider");
                 divider.Margin({2, 0, 2, 0});
@@ -183,6 +205,31 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         confirmation.CloseButtonText(Text(L"取消", L"Cancel"));
     }
 
+#ifdef _DEBUG
+    void ApplyMaterialTunerState() {
+        for (const auto &button : developerButtons) {
+            if (winrt::unbox_value<winrt::hstring>(button.Tag()) != L"materialTuner") continue;
+            if (materialTunerActive) {
+                ApplyStyle(button, L"AccentButtonStyle");
+                button.Width(HeaderButtonWidth);
+                button.Height(HeaderButtonHeight);
+                button.MinWidth(0);
+                button.MinHeight(0);
+                button.Padding(UniformThickness(0));
+                button.CornerRadius(UniformRadius(4));
+                button.BorderThickness(UniformThickness(1));
+                button.HorizontalContentAlignment(HorizontalAlignment::Center);
+                button.VerticalContentAlignment(VerticalAlignment::Center);
+            } else {
+                ApplyHeaderButton(button);
+            }
+            Automation::AutomationProperties::SetItemStatus(
+                button, materialTunerActive ? L"aria-pressed=true" : L"aria-pressed=false");
+            break;
+        }
+    }
+#endif
+
     void Localize() {
         std::size_t index = 0;
         guideCaptions.clear();
@@ -218,6 +265,10 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         set(L"Mac 使用引导", L"Mac tutorial", HeaderArtwork::Apple, L"Mac");
         set(L"切换预览语言", L"Switch preview language", nullptr);
         set(L"切换预览主题", L"Switch preview theme", darkPreview ? HeaderArtwork::DarkModeRounded : HeaderArtwork::LightModeRounded);
+#ifdef _DEBUG
+        set(L"材质与透明度调试", L"Material & Transparency Tuner", HeaderArtwork::TuneOutlined);
+        ApplyMaterialTunerState();
+#endif
         set(L"测试间", L"Test room", HeaderArtwork::ScienceOutlined);
         set(L"内存监视器", L"Memory monitor", HeaderArtwork::MemoryOutlined);
         set(L"组件样板间（浏览器）", L"UI Lab (browser)", HeaderArtwork::DashboardCustomizeOutlined);
@@ -293,11 +344,19 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         auto &pending = op == L"appTool" ? pendingTool : pendingInstall;
         if (!id || id != pending) return true;
         pending = 0;
+#ifdef _DEBUG
+        const auto completedTool = op == L"appTool" ? std::exchange(pendingToolName, {}) : std::wstring{};
+#endif
         if (response.HasKey(L"error")) report(response.GetNamedString(L"error"), true);
         else if (op == L"appTool") {
             const auto state = response.GetNamedObject(L"data", JsonObject{});
             darkPreview = state.GetNamedString(L"themePreview", darkPreview ? L"dark" : L"light") == L"dark";
             Localize();
+#ifdef _DEBUG
+            if (completedTool == L"materialTuner" && materialTunerToggle) {
+                materialTunerToggle();
+            }
+#endif
         }
         Refresh();
         return true;
@@ -325,6 +384,20 @@ void AppActions::SetCompact(bool compact) {
 }
 void AppActions::Deactivate() { impl_->CancelConfirmation(); }
 #ifdef _DEBUG
+void AppActions::SetMaterialTunerCallback(std::function<void()> onToggle) {
+    impl_->materialTunerToggle = std::move(onToggle);
+}
+void AppActions::SetMaterialTunerActive(bool active) {
+    if (impl_->materialTunerActive == active) return;
+    impl_->materialTunerActive = active;
+    impl_->ApplyMaterialTunerState();
+}
+bool AppActions::MaterialTunerActive() const { return impl_->materialTunerActive; }
+void AppActions::SetDarkPreview(bool dark) {
+    if (impl_->darkPreview == dark) return;
+    impl_->darkPreview = dark;
+    impl_->Localize();
+}
 std::vector<Button> AppActions::DeveloperButtons() const { return impl_->developerButtons; }
 ContentDialog AppActions::TestDialog() const { return impl_->confirmation; }
 void AppActions::TestToolAction(std::wstring const &name) { impl_->OpenTool(name); }
@@ -419,10 +492,11 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
             caption.Text() == label && row.Spacing() >= 3 && icon.ActualWidth() == DeveloperIconSize &&
             caption.TransformToVisual(row).TransformPoint({0, 0}).X >= icon.ActualWidth() + 2;
     };
-    winrt::check_hresult(tools.size() == 7 && !actions.ToolsButton().Flyout() &&
+    winrt::check_hresult(tools.size() == 8 && !actions.ToolsButton().Flyout() &&
         guideFits(tools[0], L"Win") && guideFits(tools[1], L"Mac") &&
         Automation::AutomationProperties::GetName(tools[0]) == L"Windows 使用引导" &&
-        Automation::AutomationProperties::GetName(tools[5]) == L"内存监视器" ? S_OK : E_FAIL);
+        Automation::AutomationProperties::GetName(tools[4]) == L"材质与透明度调试" &&
+        Automation::AutomationProperties::GetName(tools[6]) == L"内存监视器" ? S_OK : E_FAIL);
     stage = 981;
     // Check the painted glyph, not only its declared layout width.
     {
@@ -442,7 +516,20 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
             winrt::check_hresult(horizontalPanes > 100 && verticalPanes > 100 &&
                 2 * alpha(12, axis) < horizontalPanes && 2 * alpha(axis, 12) < verticalPanes ? S_OK : E_FAIL);
         }
-        const auto memory = tools[5].Content().as<Viewbox>();
+        const auto tuner = tools[4].Content().as<Viewbox>();
+        winrt::check_hresult(tuner.ActualWidth() == DeveloperIconSize ? S_OK : E_FAIL);
+        co_await bitmap.RenderAsync(tuner, 24, 24);
+        buffer = co_await bitmap.GetPixelsAsync();
+        pixels.resize(buffer.Length());
+        winrt::Windows::Storage::Streams::DataReader::FromBuffer(buffer).ReadBytes(pixels);
+        winrt::check_hresult(bitmap.PixelWidth() == 24 && bitmap.PixelHeight() == 24 ? S_OK : E_FAIL);
+        int tunerFirst = 24, tunerLast = -1;
+        for (int y = 0; y < 24; ++y) for (int x = 0; x < 24; ++x) {
+            if (alpha(x, y) > 100) { tunerFirst = std::min(tunerFirst, x); tunerLast = std::max(tunerLast, x); }
+        }
+        winrt::check_hresult(tunerLast - tunerFirst >= 14 ? S_OK : E_FAIL);
+
+        const auto memory = tools[6].Content().as<Viewbox>();
         winrt::check_hresult(memory.ActualWidth() == DeveloperIconSize ? S_OK : E_FAIL);
         co_await bitmap.RenderAsync(memory, 24, 24);
         buffer = co_await bitmap.GetPixelsAsync();
@@ -460,25 +547,36 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
     for (const auto &button : tools) winrt::check_hresult(button.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
     Invoke(actions.ToolsButton()); co_await NextNativeFrame();
     stage = 99;
-    Invoke(tools[5]);
+    Invoke(tools[6]);
     const auto toolId = requests.back().GetNamedNumber(L"id");
-    winrt::check_hresult(requests.back().GetNamedString(L"argument") == L"memory" && !tools[5].IsEnabled() ? S_OK : E_FAIL);
+    winrt::check_hresult(requests.back().GetNamedString(L"argument") == L"memory" && !tools[6].IsEnabled() ? S_OK : E_FAIL);
     const auto beforeRepeatedTool = requests.size();
     actions.TestToolAction(L"memory");
     winrt::check_hresult(requests.size() == beforeRepeatedTool ? S_OK : E_FAIL);
     reply(L"appTool", static_cast<std::uint64_t>(toolId) + 1, true);
-    winrt::check_hresult(!tools[5].IsEnabled() && errors.empty() ? S_OK : E_FAIL);
+    winrt::check_hresult(!tools[6].IsEnabled() && errors.empty() ? S_OK : E_FAIL);
     reply(L"appTool", static_cast<std::uint64_t>(toolId), true);
-    winrt::check_hresult(tools[5].IsEnabled() && errors.size() == 1 ? S_OK : E_FAIL);
+    winrt::check_hresult(tools[6].IsEnabled() && errors.size() == 1 ? S_OK : E_FAIL);
+    int tunerToggleCount = 0;
+    actions.SetMaterialTunerCallback([&] {
+        ++tunerToggleCount;
+        actions.SetMaterialTunerActive(!actions.MaterialTunerActive());
+    });
     for (const auto &button : tools) {
         Invoke(button);
         winrt::check_hresult(requests.back().GetNamedString(L"argument") == winrt::unbox_value<winrt::hstring>(button.Tag()) ? S_OK : E_FAIL);
         reply(L"appTool", static_cast<std::uint64_t>(requests.back().GetNamedNumber(L"id")), false);
     }
+    winrt::check_hresult(tunerToggleCount == 1 && actions.MaterialTunerActive() &&
+        Automation::AutomationProperties::GetItemStatus(tools[4]) == L"aria-pressed=true" ? S_OK : E_FAIL);
+    actions.SetMaterialTunerActive(false);
+    winrt::check_hresult(!actions.MaterialTunerActive() &&
+        Automation::AutomationProperties::GetItemStatus(tools[4]) == L"aria-pressed=false" ? S_OK : E_FAIL);
     stage = 100;
     actions.SetLanguage(true);
     winrt::check_hresult(Automation::AutomationProperties::GetName(actions.ToolsButton()) == L"Hide developer tools" &&
-        Automation::AutomationProperties::GetName(tools[6]) == L"UI Lab (browser)" ? S_OK : E_FAIL);
+        Automation::AutomationProperties::GetName(tools[4]) == L"Material & Transparency Tuner" &&
+        Automation::AutomationProperties::GetName(tools[7]) == L"UI Lab (browser)" ? S_OK : E_FAIL);
     Invoke(actions.UpdateButton()); co_await NextNativeFrame();
     winrt::check_hresult(actions.ModalOpen() && !actions.UpdateButton().IsEnabled() && actions.TestDialog().DefaultButton() == ContentDialogButton::Close &&
         actions.TestDialog().PrimaryButtonText() == L"Restart to update" ? S_OK : E_FAIL);

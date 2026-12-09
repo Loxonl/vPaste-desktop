@@ -31,6 +31,10 @@ public:
     void SetCompact(bool compact);
     void Deactivate();
 #ifdef _DEBUG
+    void SetMaterialTunerCallback(std::function<void()> onToggle);
+    void SetMaterialTunerActive(bool active);
+    bool MaterialTunerActive() const;
+    void SetDarkPreview(bool dark);
     std::vector<winrt::Microsoft::UI::Xaml::Controls::Button> DeveloperButtons() const;
     winrt::Microsoft::UI::Xaml::Controls::ContentDialog TestDialog() const;
     void TestToolAction(std::wstring const &name);

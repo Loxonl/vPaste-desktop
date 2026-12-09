@@ -42,6 +42,8 @@ enum Tool {
     TutorialMac,
     Language,
     Theme,
+    #[cfg(debug_assertions)]
+    MaterialTuner,
     Memory,
     TestRoom,
     UiLab,
@@ -57,12 +59,27 @@ impl Tool {
             "tutorial-mac" => Ok(Self::TutorialMac),
             "language" => Ok(Self::Language),
             "theme" => Ok(Self::Theme),
+            #[cfg(debug_assertions)]
+            "materialTuner" => Ok(Self::MaterialTuner),
             "memory" => Ok(Self::Memory),
             "testRoom" => Ok(Self::TestRoom),
             "uiLab" => Ok(Self::UiLab),
             _ => Err("Unknown developer tool".into()),
         }
     }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn set_theme_preview(theme: &str) -> Result<(), String> {
+    if !crate::get_developer_mode() {
+        return Err("Developer tools require Debug + --dev-mode".into());
+    }
+    if !matches!(theme, "light" | "dark") {
+        return Err("Unsupported preview theme".into());
+    }
+    let (language, _) = effective_appearance()?;
+    *PREVIEW.lock().unwrap_or_else(|err| err.into_inner()) = Some((language, theme.to_string()));
+    super::apply_theme()
 }
 
 fn ui_lab_url(origin: Option<&reqwest::Url>) -> Result<String, String> {
@@ -76,14 +93,30 @@ fn ui_lab_url(origin: Option<&reqwest::Url>) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
-pub(super) fn snapshot(app: AppHandle) -> Result<Value, String> {
-    let (language, theme) = effective_appearance()?;
-    Ok(json!({
-        "developerMode": crate::get_developer_mode(),
+pub(super) fn snapshot_value(
+    developer_mode: bool,
+    language: String,
+    theme: String,
+    update: Value,
+) -> Value {
+    json!({
+        "developerMode": developer_mode,
         "languageCode": language,
         "themePreview": theme,
-        "update": crate::app_updater::get_update_state(app),
-    }))
+        "update": update,
+    })
+}
+
+pub(super) fn snapshot(app: AppHandle) -> Result<Value, String> {
+    let (language, theme) = effective_appearance()?;
+    let update = serde_json::to_value(crate::app_updater::get_update_state(app))
+        .map_err(|error| error.to_string())?;
+    Ok(snapshot_value(
+        crate::get_developer_mode(),
+        language,
+        theme,
+        update,
+    ))
 }
 
 pub(super) async fn open_tool(app: AppHandle, argument: &str) -> Result<Value, String> {
@@ -114,6 +147,10 @@ pub(super) async fn open_tool(app: AppHandle, argument: &str) -> Result<Value, S
                     "shortcut":crate::config::get().shortcut_keys.main_window.unwrap_or_else(|| "Alt+V".into())});
                 super::onboarding::open_preview(app.clone(), payload).await?;
             }
+        }
+        #[cfg(debug_assertions)]
+        Tool::MaterialTuner => {
+            // 原生 WinUI 3 材质与透明度调参浮窗由 WinUI 侧在 appTool 权限校验通过后切换显隐。
         }
         Tool::Memory => {
             crate::open_dev_memory_window_from_source(app.clone(), None, language, theme).await?;
@@ -190,6 +227,8 @@ mod tests {
             ("tutorial-mac", Tool::TutorialMac),
             ("language", Tool::Language),
             ("theme", Tool::Theme),
+            #[cfg(debug_assertions)]
+            ("materialTuner", Tool::MaterialTuner),
             ("memory", Tool::Memory),
             ("testRoom", Tool::TestRoom),
             ("uiLab", Tool::UiLab),
@@ -261,6 +300,33 @@ mod tests {
             let mut state = ready.clone();
             state[field] = value;
             assert!(validate_install(&state, "1.7.1").is_err());
+        }
+    }
+
+    #[test]
+    fn initial_app_state_snapshot_envelope_carries_developer_mode_and_fields() {
+        let update = json!({
+            "revision": 0,
+            "status": "disabled",
+            "portable": false,
+            "availableVersion": null
+        });
+        for developer_mode in [false, true] {
+            let state = snapshot_value(
+                developer_mode,
+                "Chinese".into(),
+                "light".into(),
+                update.clone(),
+            );
+            let encoded = crate::winui_panel::bridge::response(0, "appState", Ok(state))
+                .expect("encode initial appState response");
+            let decoded: Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded["id"], 0);
+            assert_eq!(decoded["op"], "appState");
+            assert_eq!(decoded["data"]["developerMode"], developer_mode);
+            assert_eq!(decoded["data"]["languageCode"], "Chinese");
+            assert_eq!(decoded["data"]["themePreview"], "light");
+            assert_eq!(decoded["data"]["update"]["status"], "disabled");
         }
     }
 }

@@ -35,10 +35,46 @@ describe("WinUI window material ownership", () => {
     it("tracks the shared appearance and backdrop headers in both native and Cargo builds", () => {
         const project = nativeFile("WinUiPanel.vcxproj");
         const build = readFileSync(resolve("src-tauri/build.rs"), "utf8");
-        for (const header of ["WinUiAppearance.h", "WinUiBackdrop.h"]) {
+        for (const header of ["WinUiAppearance.h", "WinUiBackdrop.h", "WinUiMaterialRecipe.h", "WinUiAcrylicTuner.h"]) {
             expect(project).toContain(`ClInclude Include="${header}"`);
             expect(build).toContain(`native-demo/windows/winui/${header}"`);
         }
+        expect(project).toContain('ClCompile Include="WinUiAcrylicTuner.cpp"');
+        expect(build).toContain('native-demo/windows/winui/WinUiAcrylicTuner.cpp"');
+    });
+
+    it("applies the shipping Light Acrylic/glass defaults while keeping Dark and HighContrast native and gating the DEV tuner to Debug", () => {
+        const recipe = nativeFile("WinUiMaterialRecipe.h");
+        const backdrop = nativeFile("WinUiBackdrop.h");
+        const panel = nativeFile("WinUiPanel.cpp");
+        const tunerHeader = nativeFile("WinUiAcrylicTuner.h");
+        const tunerSource = nativeFile("WinUiAcrylicTuner.cpp");
+
+        // 浅色正式默认：Custom 0.58/0.14/#F4F6F4 + 70%->20% 顶栏渐变与发丝边 + 90% softGlass 卡片
+        expect(recipe).toContain("p.mode = AcrylicMaterialMode::Custom;");
+        expect(recipe).toContain("p.luminosityOpacity = 0.58;");
+        expect(recipe).toContain("p.tintOpacity = 0.14;");
+        expect(recipe).toContain("p.tintR = 0xF4;");
+        expect(recipe).toContain("p.tintG = 0xF6;");
+        expect(recipe).toContain("p.tintB = 0xF4;");
+        expect(recipe).toContain("p.headerTopOpacityPct = 70;");
+        expect(recipe).toContain("p.headerBottomOpacityPct = 20;");
+        expect(recipe).toContain("p.cardOpacityPct = 90;");
+        expect(recipe).toContain("p.cardBorderStyle = CardBorderStyle::SoftGlass;");
+
+        // 深色与高对比度回退：ResetProperties + ResetToSystemDefault 防止自定义亚克力残留
+        expect(backdrop).toContain("controller.ResetProperties()");
+        expect(backdrop).toContain("ResetToSystemDefault()");
+        expect(panel).toContain("g_panel.acrylicBackdrop->ResetToSystemDefault()");
+        expect(panel).toContain("ApplyPanelMaterial(");
+        expect(panel).toContain("g_panel.headerDivider = nullptr;");
+        expect(panel).toContain("g_panel.headerHighlight = nullptr;");
+        expect(panel).toContain("g_panel.canvasOverlay = nullptr;");
+
+        // DEV 调参台严格限定 _DEBUG，Release 下零暴露
+        expect(tunerHeader).toMatch(/^#pragma once\s+#ifdef _DEBUG/);
+        expect(tunerSource).toContain("#ifdef _DEBUG");
+        expect(panel).not.toContain("VPASTE_WINUI_ACRYLIC_TUNER");
     });
 
     it("detaches the backdrop before destroying its native host", () => {

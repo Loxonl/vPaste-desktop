@@ -299,6 +299,7 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed={TAG_MANAGER_HEADER}");
     println!("cargo:rerun-if-changed={APPEARANCE_HEADER}");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiBackdrop.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMaterialRecipe.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMenuFocus.h");
     println!("cargo:rerun-if-changed={RICH_SOURCE}");
     println!("cargo:rerun-if-changed={RICH_HEADER}");
@@ -334,6 +335,8 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiOnboardingStyles.xaml");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiTrayWindow.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiTrayWindow.h");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiAcrylicTuner.cpp");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiAcrylicTuner.h");
     println!("cargo:rerun-if-changed=icons/128x128@2x.png");
     println!("cargo:rerun-if-changed=../src/assets/tutorial/shortcut-popover.svg");
     println!("cargo:rerun-if-changed=../src/assets/tutorial/permission-background.svg");

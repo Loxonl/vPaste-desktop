@@ -105,6 +105,8 @@ const WINUI_HISTORY_REMOVAL: &str = "winui-history-removal";
 static ACTION_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(debug_assertions)]
+static TUNER_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SIZE_PREVIEW: Mutex<Option<SizePreviewSnapshot>> = Mutex::new(None);
 
 // 锁定与 WindowsAppSDK 2.6.5 构建一致的运行时版本下限 (2.6.5.0 = 0x0002_0006_0005_0000)。
@@ -149,6 +151,17 @@ pub(crate) fn modal_active() -> bool {
 
 pub(crate) fn dragging() -> bool {
     DRAG_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(super) fn tuner_lock_active() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        crate::get_developer_mode() && TUNER_LOCK_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 #[link(name = "kernel32")]
@@ -583,7 +596,27 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
             tray::refresh(app);
         }
     });
+    // CreatePanel() 在 initialize_native_with_diagnostics 返回前发出的 appState 请求
+    // 会因 APP 尚未就绪被丢弃；此处在 APP 与监听注册完成后主动推送一次权威初始快照。
+    push_initial_app_state(&app);
     Ok(())
+}
+
+/// 主动向 WinUI 原生面板推送一次权威 appState 快照，供 initialize 及日志插件就绪后同步。
+pub(crate) fn push_initial_app_state(app: &AppHandle) {
+    match app_actions::snapshot(app.clone()) {
+        Ok(state) => {
+            let developer_mode = state
+                .get("developerMode")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            send_response(0, "appState", Ok(state));
+            log::info!("WinUI initial appState pushed: developer_mode={developer_mode}");
+        }
+        Err(error) => {
+            log::warn!("Failed to build initial WinUI appState snapshot: {error}");
+        }
+    }
 }
 
 fn configure_diagnostics_log_path(panel: &PanelApi, log_path: &std::path::Path) {
@@ -1043,7 +1076,35 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
             (0, None)
         };
     if op == "panelBlur" {
-        focus::lost(app);
+        if !tuner_lock_active() {
+            focus::lost(app);
+        }
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if op == "tunerLock" {
+        if crate::get_developer_mode() {
+            TUNER_LOCK_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        }
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if op == "tunerUnlock" {
+        TUNER_LOCK_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if op == "tunerShowPanel" {
+        if crate::get_developer_mode() {
+            let _ = show(app);
+        }
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if op == "tunerSetTheme" {
+        if crate::get_developer_mode() {
+            let _ = app_actions::set_theme_preview(&request.argument);
+        }
         return;
     }
     if reader::handle(&app, &op, &request.argument) {
@@ -2780,5 +2841,42 @@ mod tests {
 
         crate::search::engine::shutdown_runtime_for_tests();
         crate::config::save(crate::config::Config::default());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[ignore = "requires the Windows App SDK runtime and an interactive desktop"]
+    fn native_material_tuner_dev_probe() {
+        let artifact_dir = std::env::var_os("VPASTE_WINUI_TUNER_ARTIFACT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        let result = (|| -> Result<(), String> {
+            super::initialize_native(false, true)?;
+            let panel = super::api()?;
+            let test = unsafe {
+                super::GetProcAddress(
+                    panel._module.as_ptr(),
+                    b"vpaste_winui_test_material_tuner\0".as_ptr().cast(),
+                )
+            };
+            if test.is_null() {
+                return Err("WinUI material tuner probe export is missing".to_string());
+            }
+            let wide_dir = super::wide_null(artifact_dir.as_os_str());
+            let test: unsafe extern "C" fn(*const u16, *mut u32) -> i32 =
+                unsafe { std::mem::transmute(test) };
+            let mut stage = 0;
+            let status = unsafe { test(wide_dir.as_ptr(), &mut stage) };
+            eprintln!(
+                "WinUI material tuner probe: stage={stage}, HRESULT=0x{:08X}",
+                status as u32
+            );
+            super::check_hresult(&format!("material tuner probe stage {stage}"), status)
+        })();
+        super::shutdown();
+        assert!(
+            result.is_ok(),
+            "native material tuner dev probe failed: {result:?}"
+        );
     }
 }

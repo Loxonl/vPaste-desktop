@@ -50,7 +50,7 @@ describe("WinUI window material ownership", () => {
         const tunerHeader = nativeFile("WinUiAcrylicTuner.h");
         const tunerSource = nativeFile("WinUiAcrylicTuner.cpp");
 
-        // 浅色正式默认：Custom 0.58/0.14/#F4F6F4 + 70%->20% 顶栏渐变与发丝边 + 90% softGlass 卡片
+        // 浅色正式默认：Custom 0.58/0.14/#F4F6F4 + 70%->20% 顶栏渐变与发丝边 + 90% 透明卡片与系统原生极淡灰边 (SystemDefault)
         expect(recipe).toContain("p.mode = AcrylicMaterialMode::Custom;");
         expect(recipe).toContain("p.luminosityOpacity = 0.58;");
         expect(recipe).toContain("p.tintOpacity = 0.14;");
@@ -60,7 +60,8 @@ describe("WinUI window material ownership", () => {
         expect(recipe).toContain("p.headerTopOpacityPct = 70;");
         expect(recipe).toContain("p.headerBottomOpacityPct = 20;");
         expect(recipe).toContain("p.cardOpacityPct = 90;");
-        expect(recipe).toContain("p.cardBorderStyle = CardBorderStyle::SoftGlass;");
+        expect(recipe).toContain("p.cardBorderStyle = CardBorderStyle::SystemDefault;");
+        expect(panel).toContain("surface.ClearValue(Controls::Border::BorderBrushProperty());");
 
         // 深色与高对比度回退：ResetProperties + ResetToSystemDefault 防止自定义亚克力残留
         expect(backdrop).toContain("controller.ResetProperties()");

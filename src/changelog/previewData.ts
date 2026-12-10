@@ -44,6 +44,7 @@ export function previewPayload(scenario: PreviewScenario): ChangelogPayload {
     return {
         currentVersion: previewReleases[0].version,
         previousVersion: scenario === "history" ? null : scenario === "single" ? "1.5.5" : "1.5.0",
+        openedForUpgrade: scenario !== "history",
         platform: scenario === "mac-store" ? "macos" : "windows",
         source: scenario === "mac-store" ? "macAppStore" : "direct",
         releases: scenario === "offline" ? [] : previewReleases,

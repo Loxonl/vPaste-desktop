@@ -99,4 +99,51 @@ describe("in-app release notes", () => {
         expect(screen.getByText(/<img src=untrusted>/)).toBeVisible();
         expect(container.querySelector("img")).toBeNull();
     });
+
+    it("shows the upgrade heading for legacy upgrades without a known previousVersion", async () => {
+        const multiReleasePayload: ChangelogPayload = {
+            ...previewPayload("history"),
+            openedForUpgrade: true,
+        };
+        const { unmount } = renderNotes(multiReleasePayload, "zh");
+        expect(screen.getByRole("heading", { name: "已更新到 v1.6.0" })).toBeVisible();
+        expect(screen.getByText("近期版本更新")).toBeVisible();
+        expect(screen.queryByText(/null/)).not.toBeInTheDocument();
+        expect(versionHeadings()).toEqual(["v1.6.0", "v1.5.5", "v1.5.4"]);
+        unmount();
+
+        const { onOpenLink } = renderNotes(multiReleasePayload, "en");
+        expect(screen.getByRole("heading", { name: "Updated to v1.6.0" })).toBeVisible();
+        expect(screen.getByText("Recent releases")).toBeVisible();
+        const user = userEvent.setup();
+        await user.click(screen.getByRole("button", { name: "View full changelog" }));
+        expect(onOpenLink).toHaveBeenCalledWith("https://github.com/Loxonl/vPaste-desktop/releases");
+    });
+
+    it("shows the release date subtitle when a legacy upgrade has a single release", () => {
+        const singleReleasePayload: ChangelogPayload = {
+            ...previewPayload("history"),
+            openedForUpgrade: true,
+            releases: [previewReleases[0]],
+        };
+        renderNotes(singleReleasePayload, "en");
+        expect(screen.getByRole("heading", { name: "Updated to v1.6.0" })).toBeVisible();
+        expect(screen.getByText("December 1, 2026")).toBeVisible();
+    });
+
+    it("keeps the manual changelog heading when opened from Settings", () => {
+        const manualPayload: ChangelogPayload = {
+            ...previewPayload("history"),
+            openedForUpgrade: false,
+            previousVersion: null,
+        };
+        const { unmount } = renderNotes(manualPayload, "zh");
+        expect(screen.getByRole("heading", { name: "更新日志" })).toBeVisible();
+        expect(screen.getByText("近期版本更新")).toBeVisible();
+        unmount();
+
+        renderNotes(manualPayload, "en");
+        expect(screen.getByRole("heading", { name: "Release notes" })).toBeVisible();
+        expect(screen.getByText("Recent releases")).toBeVisible();
+    });
 });

@@ -2,6 +2,29 @@
 
 All notable public changes to vPaste Desktop will be documented in this file.
 
+## 2.0.1 - 2026-12-10
+
+> Note: Because `2.0.0` did not automatically show the in-app release notes dialog when upgrading from `v1.7.0` and earlier profiles, `2.0.1` fixes that upgrade detection and also carries forward the `2.0.0` major release highlights below so users upgrading directly from `v1.x` can see all `v2.0` changes in one place.
+
+### Fixed
+
+- **Upgrade release notes from `v1.7.0` and earlier (`#493`)**: fixed upgrades from legacy `v1.7.0` and earlier profiles (with `onboarding_completed: true` and no `last_seen_changelog_version`) skipping the post-upgrade in-app release notes dialog on first launch, and ensured the dialog displays the `"Updated to vX.Y.Z"` upgrade heading while preserving fresh-install and Settings → About → Changelog behavior.
+- **macOS native panel onboarding (`#494`)**: wired production native SwiftUI onboarding on macOS so both Settings → General → User guide and first-run startup open the native onboarding flow with real custom-tab persistence, completion tracking, and focus restoration instead of failing in default native mode.
+- **WinUI 3 startup `appState` initialization race (`#487`)**: fixed a startup ordering race where the initial WinUI `appState` snapshot could be dropped before Tauri app state was ready, ensuring initial update status and developer toolbar state arrive reliably on launch.
+
+### Changed
+
+- **WinUI 3 light-mode acrylic defaults & card borders (`#487`, `#489`)**: refined the default Windows WinUI 3 light-mode frosted acrylic backdrop, translucent white header gradient with hairline dividers, and 90%-opacity cards using `SystemDefault` card borders while keeping Dark and High Contrast themes native; also added a Debug-only (`--dev-mode`) WinUI material tuner and updated the bilingual README banners to dual-native artwork (`#491`).
+
+### Included from 2.0.0 (Major Release Highlights)
+
+- **macOS native AppKit / SwiftUI main panel & Liquid Glass**: native `NSPanel` / `NSCollectionView` main panel, menu bar menu, native paste queue, and native tab editor with Liquid Glass and pill toolbar styling on macOS 26+ (falling back to `NSVisualEffectView` frosted glass on macOS 11–15), fullscreen Space activation without switching desktops, Reduce Transparency support, rapid sequential deletion with undo, and drag-out panel hiding.
+- **Windows native WinUI 3 main panel**: native Windows x64 WinUI 3 main dock, Fluent tray popup menu, native paste queue, image zoom and OCR reader, plain-text editor, tag/filter editors, onboarding pager, dual-layer card context-menu icons, rapid sequential deletion with undo, hide-on-card-drag-out, and non-blocking link preview scheduling (with automatic WebView fallback and `--main-ui=webview` override).
+- **Local image OCR**: on-device text recognition for clipboard images with side-by-side editable OCR comparison and full-text search across recognized image text in history.
+- **In-app bilingual changelog**: post-update bilingual release notes and an in-app version history viewer under Settings → About → Changelog.
+- **Significantly lower everyday memory usage**: replacing the resident WebView main panel with native WinUI 3 and AppKit/SwiftUI panels reduces typical idle and active memory usage from often exceeding 1 GB down to roughly ~100 MB, loading WebView strictly on demand (and destroying it on close) for Settings and rich-text/PDF/webpage previews.
+- **Packaging, compatibility & core fixes**: built macOS releases on `macos-26` (Xcode 26.5 / SDK 26.5) with `MACOSX_DEPLOYMENT_TARGET=11.0`, added WinUI payload staging and rollback in the Windows installer, kept history storage backward-compatible with `v1.7.0`, and fixed WinUI previews/queue/mixed-DPI scaling, macOS clipboard source attribution/Option shortcut recording/PDF Escape dismissal, HTTP/2 link preview negotiation, and corrupt PNG rejection.
+
 ## 2.0.0 - 2026-12-08
 
 ### Added

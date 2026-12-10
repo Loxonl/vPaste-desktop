@@ -29,9 +29,11 @@ only on explicit use. Settings, paste fallback and return-from-preview/editor no
 longer need a main WebView. The size slider previews an AppKit panel without
 activating it or taking keyboard/mouse focus from Settings.
 
-First-run native startup directly shows the native list. It does not run the
-WebView tutorial or mark onboarding complete; switching back to WebView preserves
-that tutorial state. The existing tutorial itself still requires WebView mode.
+First-run native startup and Settings' **User guide** action open the native
+SwiftUI onboarding flow directly in the AppKit panel, persisting tutorial filter
+tabs (`tutorial-filter-*`) and `onboarding_completed` while keeping the Debug
+DEV `"tutorial-mac"` action isolated as an in-memory preview. Switching back to
+`--main-ui=webview` preserves the shared tutorial completion and custom tab state.
 
 | Requirement | Implementation |
 | --- | --- |

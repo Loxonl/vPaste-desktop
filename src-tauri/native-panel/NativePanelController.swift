@@ -592,7 +592,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       guard let self, !self.closed else { return }
       if let intro = self.onboarding {
         if name == "onboarding-state", let data = value["data"],
-          let state = try? panelDecode(PanelOnboardingState.self, data) { intro.model.apply(state) }
+          let state = try? panelDecode(PanelOnboardingState.self, data) {
+          intro.model.apply(state)
+          self.refreshOnboardingTabs()
+        }
         return
       }
       if name == "history-dirty" {
@@ -680,9 +683,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   private func refreshOnboardingTabs() {
     guard let model = onboarding?.model else { return }
-    toolbar.setTabs(model.state.filters.enumerated().compactMap { index, enabled in
-      enabled ? PanelTab(id: "tutorial-preview-\(index)", name: model.filterTitle(index), label: "", record: false) : nil
-    })
+    toolbar.setTabs(model.toolbarTabs)
   }
   @discardableResult
   private func applyPasteQueueState(_ value: [String: Any]) -> Bool {

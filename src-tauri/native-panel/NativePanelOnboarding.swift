@@ -32,6 +32,7 @@ struct PanelOnboardingState: Decodable {
   let assets: [String: String]
   let permissions: PanelOnboardingPermissions
   let motion: PanelOnboardingMotion
+  var tabs: [PanelTab]? = nil
 }
 
 @MainActor
@@ -68,6 +69,12 @@ final class PanelOnboardingModel: ObservableObject {
   func filterTitle(_ index: Int) -> String {
     [local("📝 Text", "📝 文本"), local("🖼️ Image", "🖼️ 图片"), local("🔗 Link", "🔗 链接"),
       local("📁 File", "📁 文件"), local("🎨 Color", "🎨 颜色")][index]
+  }
+  var toolbarTabs: [PanelTab] {
+    if let tabs = state.tabs { return tabs }
+    return state.filters.enumerated().compactMap { index, enabled in
+      enabled ? PanelTab(id: "tutorial-preview-\(index)", name: filterTitle(index), label: "", record: false) : nil
+    }
   }
   var shortcut: String {
     let labels = ["alt": "Option", "control": "Ctrl", "ctrl": "Ctrl", "shift": "Shift",

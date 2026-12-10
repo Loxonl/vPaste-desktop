@@ -149,8 +149,12 @@ pub(super) async fn open(
             crate::open_url_in_browser(url.into())?;
         }
         "tutorial-mac" => {
-            super::onboarding::start(&app)?;
-            super::present(app, language.into(), theme.into(), false, true, None)?;
+            super::onboarding::start_preview(&app, language)?;
+            if let Err(err) = super::present(app, language.into(), theme.into(), false, true, None)
+            {
+                let _ = super::onboarding::close();
+                return Err(err);
+            }
         }
         "tutorial-windows" => {
             let window = crate::auxiliary_windows::ensure(

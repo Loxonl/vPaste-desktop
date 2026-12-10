@@ -51,10 +51,28 @@ final class NativePanelOnboardingTests: XCTestCase {
     model.close()
   }
 
-  private func state(step: Int, revision: UInt64 = 1) -> PanelOnboardingState {
+  func testToolbarTabsPreferProductionCustomTabsAndKeepPreviewIsolated() {
+    let previewModel = PanelOnboardingModel(state: state(step: 2), chinese: false, scale: 1)
+    XCTAssertEqual(previewModel.toolbarTabs.map(\.id), [
+      "tutorial-preview-0", "tutorial-preview-1", "tutorial-preview-2", "tutorial-preview-3",
+    ])
+    previewModel.close()
+
+    let realTabs = [
+      PanelTab(id: "custom-work", name: "Work", label: "", record: false),
+      PanelTab(id: "tutorial-filter-text", name: "📝 Text", label: "", record: false),
+      PanelTab(id: "record:7", name: "Pinned", label: "", record: true),
+    ]
+    let productionModel = PanelOnboardingModel(
+      state: state(step: 2, tabs: realTabs), chinese: false, scale: 1)
+    XCTAssertEqual(productionModel.toolbarTabs, realTabs)
+    productionModel.close()
+  }
+
+  private func state(step: Int, revision: UInt64 = 1, tabs: [PanelTab]? = nil) -> PanelOnboardingState {
     PanelOnboardingState(id: 7, revision: revision, step: step,
       filters: [true, true, true, true, false], shortcut: "Alt+V", assets: [:],
       permissions: PanelOnboardingPermissions(background: .init(done: false), paste: .init(done: false)),
-      motion: .standard)
+      motion: .standard, tabs: tabs)
   }
 }

@@ -126,6 +126,7 @@ static CALLBACKS: Callbacks = Callbacks {
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static SESSION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECONFIGURING: AtomicBool = AtomicBool::new(false);
 pub(super) const NATIVE_HISTORY_REMOVAL: &str = "native-history-removal";
 static KEY: AtomicBool = AtomicBool::new(false);
 static LISTENERS: Mutex<Vec<tauri::EventId>> = Mutex::new(Vec::new());
@@ -221,6 +222,42 @@ pub(crate) fn show_default(app: AppHandle) -> Result<(), String> {
     )
 }
 
+pub(crate) fn open_onboarding(app: AppHandle) -> Result<(), String> {
+    crate::panel_size::cancel(&app);
+    let created = onboarding::open(&app)?;
+    if !created {
+        return show_default(app);
+    }
+    let config = crate::config::get();
+    if let Err(err) = present(
+        app,
+        config.multilingual,
+        config.theme_mode,
+        false,
+        true,
+        None,
+    ) {
+        let _ = onboarding::close();
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn close_onboarding(app: &AppHandle) -> Result<(), String> {
+    if onboarding::close() && ACTIVE.load(Ordering::Acquire) {
+        let config = crate::config::get();
+        return present(
+            app.clone(),
+            config.multilingual,
+            config.theme_mode,
+            false,
+            true,
+            None,
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn show_after_editor(app: AppHandle, hash: Option<String>) -> Result<(), String> {
     let config = crate::config::get();
     present(
@@ -273,7 +310,11 @@ fn present(
         return Err("Native panel preview requires --dev-mode".into());
     }
     #[cfg(debug_assertions)]
-    let (language, theme) = developer::appearance(language, theme);
+    let (language, theme) = if onboarding::is_production() {
+        (language, theme)
+    } else {
+        developer::appearance(language, theme)
+    };
     APP.get_or_init(|| app.clone());
     history::watch(&app);
     app.clone()
@@ -288,9 +329,12 @@ fn present(
             {
                 return;
             }
+            let was_active = ACTIVE.load(Ordering::Acquire);
             if reconfigure || editor_return_hash.is_some() {
+                RECONFIGURING.store(true, Ordering::Release);
                 // Save the old viewport while its bridge session is still valid.
                 unsafe { vpaste_native_panel_close(false) };
+                RECONFIGURING.store(false, Ordering::Release);
             }
             dispose();
             crate::record_foreground_app_before_clipboard();
@@ -380,7 +424,7 @@ fn present(
                 "updateRevision": update.revision,
                 "pasteQueue": queue_selection::snapshot(),
                 "sizePreview": preview,
-                "developerReconfigure": reconfigure,
+                "developerReconfigure": reconfigure && was_active,
                 "developerTools": crate::get_developer_mode(),
                 "developerCompatibilityMaterial": compatibility_material,
                 "editorReturnHash": editor_return_hash,
@@ -684,6 +728,9 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
         return;
     }
     if req.op == "close" {
+        if !RECONFIGURING.load(Ordering::Acquire) {
+            onboarding::clear_on_unexpected_close();
+        }
         dispose();
         return;
     }

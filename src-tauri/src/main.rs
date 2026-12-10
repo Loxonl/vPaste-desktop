@@ -3123,6 +3123,10 @@ fn close_config_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("config") {
         auxiliary_windows::destroy(&window).map_err(|err| err.to_string())?;
     }
+    #[cfg(target_os = "macos")]
+    if main_panel_mode::native() && native_panel::onboarding::active() {
+        let _ = native_panel::show_default(app.clone());
+    }
     #[cfg(all(target_os = "windows", feature = "winui"))]
     if should_restore_winui_onboarding_on_config_close(
         main_panel_mode::winui(),
@@ -3460,9 +3464,17 @@ mod window_icon_tests {
     }
 }
 
-fn mark_onboarding_completed(app: &tauri::AppHandle) {
+fn mark_onboarding_completed_in_config() -> bool {
     if !config::get().onboarding_completed {
         config::update(|current| current.onboarding_completed = true);
+        true
+    } else {
+        false
+    }
+}
+
+fn mark_onboarding_completed(app: &tauri::AppHandle) {
+    if mark_onboarding_completed_in_config() {
         let _ = app.emit("onboarding-completed", ());
     }
 }
@@ -3491,16 +3503,53 @@ fn begin_onboarding(app: tauri::AppHandle) -> Result<(), String> {
     begin_onboarding_impl(&app).map(|_| ())
 }
 
-fn show_onboarding_window(app: &tauri::AppHandle) -> Result<(), String> {
-    #[cfg(all(target_os = "windows", feature = "winui"))]
-    if main_panel_mode::winui() {
-        winui_panel::onboarding::open(app.clone());
-        return Ok(());
+#[derive(Debug, PartialEq, Eq)]
+enum OnboardingRoute {
+    MacosNative,
+    WinUi,
+    WebView,
+}
+
+fn onboarding_route(macos_native: bool, winui: bool) -> OnboardingRoute {
+    if macos_native {
+        OnboardingRoute::MacosNative
+    } else if winui {
+        OnboardingRoute::WinUi
+    } else {
+        OnboardingRoute::WebView
     }
-    info!("Opening tutorial in main panel");
-    let window = begin_onboarding_impl(app)?;
-    let _ = window.emit("tutorial-started", ());
-    Ok(())
+}
+
+fn show_onboarding_window(app: &tauri::AppHandle) -> Result<(), String> {
+    match onboarding_route(
+        cfg!(target_os = "macos") && main_panel_mode::native(),
+        cfg!(all(target_os = "windows", feature = "winui")) && main_panel_mode::winui(),
+    ) {
+        OnboardingRoute::MacosNative => {
+            #[cfg(target_os = "macos")]
+            {
+                info!("Opening tutorial in macOS native panel");
+                return native_panel::open_onboarding(app.clone());
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        }
+        OnboardingRoute::WinUi => {
+            #[cfg(all(target_os = "windows", feature = "winui"))]
+            {
+                winui_panel::onboarding::open(app.clone());
+                return Ok(());
+            }
+            #[cfg(not(all(target_os = "windows", feature = "winui")))]
+            unreachable!()
+        }
+        OnboardingRoute::WebView => {
+            info!("Opening tutorial in main panel");
+            let window = begin_onboarding_impl(app)?;
+            let _ = window.emit("tutorial-started", ());
+            Ok(())
+        }
+    }
 }
 
 #[tauri::command]
@@ -3699,6 +3748,10 @@ fn complete_onboarding(app: tauri::AppHandle) -> Result<(), String> {
     mark_onboarding_completed(&app);
     ONBOARDING_ACTIVE.store(false, Ordering::SeqCst);
     ONBOARDING_SHORTCUT_DEMO_ENABLED.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    if main_panel_mode::native() {
+        return native_panel::close_onboarding(&app);
+    }
     #[cfg(all(target_os = "windows", feature = "winui"))]
     if main_panel_mode::winui() {
         return winui_panel::onboarding::close(&app);
@@ -4491,6 +4544,48 @@ mod paste_queue_menu_tests {
         assert!(should_track_paste_queue_foreground_target(true, false));
         assert!(!should_track_paste_queue_foreground_target(false, false));
         assert!(!should_track_paste_queue_foreground_target(true, true));
+    }
+
+    #[test]
+    fn macos_native_onboarding_routes_settings_and_startup_without_webview() {
+        assert_eq!(
+            super::onboarding_route(true, false),
+            super::OnboardingRoute::MacosNative
+        );
+        assert_eq!(
+            super::onboarding_route(false, true),
+            super::OnboardingRoute::WinUi
+        );
+        assert_eq!(
+            super::onboarding_route(false, false),
+            super::OnboardingRoute::WebView
+        );
+        let source = include_str!("main.rs");
+        let show_fn = source
+            .split("fn show_onboarding_window(")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split("#[tauri::command]\nfn open_onboarding_window")
+                    .next()
+            })
+            .expect("show_onboarding_window body");
+        assert!(
+            show_fn.contains("native_panel::open_onboarding"),
+            "show_onboarding_window must route macOS native mode to native_panel::open_onboarding"
+        );
+        let startup_section = source
+            .rsplit("let show_panel_on_startup = should_show_panel_on_startup(")
+            .next()
+            .and_then(|rest| rest.split("if !local_acceptance_no_capture() {").next())
+            .expect("startup onboarding section");
+        assert!(
+            startup_section.contains("if !config.onboarding_completed {"),
+            "first-run startup must invoke onboarding without skipping macOS native mode"
+        );
+        assert!(
+            !startup_section.contains("main_panel_mode::native()"),
+            "first-run startup must not skip macOS native onboarding"
+        );
     }
 
     #[test]
@@ -10747,6 +10842,10 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     if main_panel_mode::native() && paste_queue::is_active() {
         paste_queue::emit_state(&app);
     }
+    #[cfg(target_os = "macos")]
+    if native_panel::onboarding::active() {
+        native_panel::onboarding::refresh_from_config(&app, &previous_config, &saved_config);
+    }
     let _ = app.emit("language-changed", &saved_config.multilingual);
     let _ = app.emit("theme-changed", next_theme_mode);
     let _ = app.emit("clipboard-behavior-config-changed", saved_config);
@@ -16214,7 +16313,7 @@ fn main() {
                 update_restart,
             );
             std::thread::spawn(move || {
-                if !config.onboarding_completed && !main_panel_mode::native() {
+                if !config.onboarding_completed {
                     if let Err(err) = show_onboarding_window(&handle) {
                         error!("Failed to show onboarding window: {}", err);
                     }
@@ -16231,9 +16330,7 @@ fn main() {
                     listen::start(handle.clone());
                     info!("Clipboard listener started");
                 }
-                if (config.onboarding_completed || main_panel_mode::native())
-                    && show_panel_on_startup
-                {
+                if config.onboarding_completed && show_panel_on_startup {
                     if let Err(err) = startup_panel::request_show(&handle) {
                         error!("Failed to show main panel after startup: {}", err);
                     }

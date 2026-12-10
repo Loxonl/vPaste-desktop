@@ -64,7 +64,7 @@ export default function ChangelogPanel({ payload, language, t, onClose, onOpenLi
     const olderId = useId();
     const { recent, older, fullUrl } = selectChangelog(payload, language);
     const version = `v${payload.currentVersion}`;
-    const title = payload.previousVersion
+    const title = (payload.openedForUpgrade || Boolean(payload.previousVersion))
         ? t("changelog.updatedTo", { version })
         : t("settings.about.changelog");
     const date = recent.length === 1 && older.length === 0 ? new Date(recent[0].publishedAt) : null;

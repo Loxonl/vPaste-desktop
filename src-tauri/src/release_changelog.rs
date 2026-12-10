@@ -148,6 +148,7 @@ impl Feed {
 pub(crate) struct ChangelogPayload {
     current_version: String,
     previous_version: Option<String>,
+    opened_for_upgrade: bool,
     platform: &'static str,
     source: UpdateSource,
     releases: Vec<Release>,
@@ -162,37 +163,47 @@ pub(crate) struct ChangelogWindow {
 #[derive(Debug, PartialEq, Eq)]
 enum StartupDecision {
     Seed,
-    Upgrade(Version),
+    Upgrade(Option<Version>),
     Skip,
 }
 
-fn startup_decision(current: &Version, seen: Option<&str>) -> StartupDecision {
+fn startup_decision(
+    current: &Version,
+    seen: Option<&str>,
+    onboarding_completed: bool,
+) -> StartupDecision {
     match seen.and_then(|value| Version::parse(value).ok()) {
+        // 老版本升级时 config.json 尚无 last_seen_changelog_version，借助已完成引导标记区分全新安装与老版本升级
+        None if onboarding_completed => StartupDecision::Upgrade(None),
         None => StartupDecision::Seed,
         Some(previous) if current.cmp_precedence(&previous) == Ordering::Greater => {
-            StartupDecision::Upgrade(previous)
+            StartupDecision::Upgrade(Some(previous))
         }
         Some(_) => StartupDecision::Skip,
     }
 }
 
 fn mark_seen(current: &Version) -> Result<(), String> {
-    let seen = config_seen();
-    if startup_decision(current, seen.as_deref()) == StartupDecision::Skip {
+    let config = crate::config::get();
+    if startup_decision(
+        current,
+        config.last_seen_changelog_version.as_deref(),
+        config.onboarding_completed,
+    ) == StartupDecision::Skip
+    {
         return Ok(());
     }
     crate::config::try_update(|config| {
-        if startup_decision(current, config.last_seen_changelog_version.as_deref())
-            != StartupDecision::Skip
+        if startup_decision(
+            current,
+            config.last_seen_changelog_version.as_deref(),
+            config.onboarding_completed,
+        ) != StartupDecision::Skip
         {
             config.last_seen_changelog_version = Some(current.to_string());
         }
     })?;
     Ok(())
-}
-
-fn config_seen() -> Option<String> {
-    crate::config::get().last_seen_changelog_version
 }
 
 fn endpoint(
@@ -347,11 +358,17 @@ async fn show(app: AppHandle, source: Option<WebviewWindow>) -> Result<(), Strin
     let state = app.state::<ChangelogWindow>();
     let _open = state.open.lock().await;
     let current = app.package_info().version.clone();
-    let previous_version = if source.is_none() {
-        match startup_decision(&current, config_seen().as_deref()) {
+    let opened_for_upgrade = source.is_none();
+    let previous_version = if opened_for_upgrade {
+        let config = crate::config::get();
+        match startup_decision(
+            &current,
+            config.last_seen_changelog_version.as_deref(),
+            config.onboarding_completed,
+        ) {
             StartupDecision::Seed => return mark_seen(&current),
             StartupDecision::Skip => return Ok(()),
-            StartupDecision::Upgrade(previous) => Some(previous.to_string()),
+            StartupDecision::Upgrade(previous) => previous.map(|version| version.to_string()),
         }
     } else {
         None
@@ -366,6 +383,7 @@ async fn show(app: AppHandle, source: Option<WebviewWindow>) -> Result<(), Strin
     *state.payload.lock().unwrap() = Some(ChangelogPayload {
         current_version: current.to_string(),
         previous_version,
+        opened_for_upgrade,
         platform: std::env::consts::OS,
         source: app_updater::update_source(),
         releases,
@@ -479,35 +497,123 @@ mod tests {
     }
 
     #[test]
-    fn startup_seeds_fresh_and_legacy_profiles_and_only_upgrades_unseen_versions() {
+    fn startup_seeds_fresh_profiles_and_upgrades_legacy_and_unseen_versions() {
         let rc2 = version("2.0.0-rc.2");
         let rc10 = version("2.0.0-rc.10");
         let stable = version("2.0.0");
-        assert_eq!(startup_decision(&rc2, None), StartupDecision::Seed);
+        let patch = version("2.0.1");
+
+        // 全新安装或缺失合法版本且未完成新手引导时静默写入当前版本
+        assert_eq!(startup_decision(&rc2, None, false), StartupDecision::Seed);
         assert_eq!(
-            startup_decision(&rc2, Some("invalid")),
+            startup_decision(&rc2, Some("invalid"), false),
             StartupDecision::Seed
         );
+
+        // 老版本已完成引导但缺失或包含不可解析版本时触发无前置版本号的升级提示
         assert_eq!(
-            startup_decision(&rc2, Some("2.0.0-rc.2")),
+            startup_decision(&stable, None, true),
+            StartupDecision::Upgrade(None)
+        );
+        assert_eq!(
+            startup_decision(&stable, Some("invalid"), true),
+            StartupDecision::Upgrade(None)
+        );
+
+        // 已有合法历史版本时按版本先后决定跳过或带前置版本的升级提示
+        assert_eq!(
+            startup_decision(&rc2, Some("2.0.0-rc.2"), true),
             StartupDecision::Skip
         );
         assert_eq!(
-            startup_decision(&rc2, Some("2.0.0-rc.10")),
+            startup_decision(&rc2, Some("2.0.0-rc.10"), true),
             StartupDecision::Skip
         );
         assert_eq!(
-            startup_decision(&rc10, Some("2.0.0-rc.2")),
-            StartupDecision::Upgrade(rc2)
+            startup_decision(&rc10, Some("2.0.0-rc.2"), false),
+            StartupDecision::Upgrade(Some(rc2.clone()))
         );
         assert_eq!(
-            startup_decision(&stable, Some("2.0.0-rc.10")),
-            StartupDecision::Upgrade(rc10)
+            startup_decision(&stable, Some("2.0.0-rc.10"), true),
+            StartupDecision::Upgrade(Some(rc10))
         );
         assert_eq!(
-            startup_decision(&stable, Some("2.0.0+first")),
+            startup_decision(&patch, Some("2.0.0"), true),
+            StartupDecision::Upgrade(Some(stable.clone()))
+        );
+        assert_eq!(
+            startup_decision(&stable, Some("2.0.0+first"), true),
             StartupDecision::Skip
         );
+    }
+
+    #[test]
+    fn legacy_completed_profile_upgrades_once_and_skips_after_mark_seen() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(dir.path().to_string_lossy().into_owned());
+
+        let mut legacy = serde_json::to_value(crate::config::Config::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("last_seen_changelog_version");
+        legacy["onboarding_completed"] = json!(true);
+        let legacy_config: crate::config::Config = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy_config.last_seen_changelog_version, None);
+        assert!(legacy_config.onboarding_completed);
+        crate::config::save(legacy_config);
+
+        let target = version("2.0.0");
+        let saved = crate::config::get();
+        assert_eq!(
+            startup_decision(
+                &target,
+                saved.last_seen_changelog_version.as_deref(),
+                saved.onboarding_completed
+            ),
+            StartupDecision::Upgrade(None)
+        );
+
+        // 模拟用户关闭弹窗后写入已读版本，二次启动不再弹出
+        mark_seen(&target).unwrap();
+        let after_close = crate::config::get();
+        assert_eq!(
+            after_close.last_seen_changelog_version.as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            startup_decision(
+                &target,
+                after_close.last_seen_changelog_version.as_deref(),
+                after_close.onboarding_completed
+            ),
+            StartupDecision::Skip
+        );
+
+        // 同版本再次调用 mark_seen 或降级时不覆盖已记录版本
+        mark_seen(&version("1.7.0")).unwrap();
+        assert_eq!(
+            crate::config::get().last_seen_changelog_version.as_deref(),
+            Some("2.0.0")
+        );
+        crate::config::save(crate::config::Config::default());
+    }
+
+    #[test]
+    fn changelog_payload_serializes_opened_for_upgrade_in_camel_case() {
+        let payload = ChangelogPayload {
+            current_version: "2.0.0".into(),
+            previous_version: None,
+            opened_for_upgrade: true,
+            platform: "windows",
+            source: UpdateSource::Direct,
+            releases: Vec::new(),
+        };
+        let encoded = serde_json::to_value(&payload).unwrap();
+        assert_eq!(encoded["openedForUpgrade"], json!(true));
+        assert_eq!(encoded["previousVersion"], json!(null));
     }
 
     #[test]
@@ -526,11 +632,19 @@ mod tests {
         crate::config::save(stale_config.clone());
 
         mark_seen(&version("1.5.0")).unwrap();
+        let config_after_seed = crate::config::get();
         assert_eq!(
-            startup_decision(&version("1.6.0"), config_seen().as_deref()),
-            StartupDecision::Upgrade(version("1.5.0"))
+            startup_decision(
+                &version("1.6.0"),
+                config_after_seed.last_seen_changelog_version.as_deref(),
+                config_after_seed.onboarding_completed
+            ),
+            StartupDecision::Upgrade(Some(version("1.5.0")))
         );
-        assert_eq!(config_seen().as_deref(), Some("1.5.0"));
+        assert_eq!(
+            config_after_seed.last_seen_changelog_version.as_deref(),
+            Some("1.5.0")
+        );
         mark_seen(&version("1.6.0")).unwrap();
         crate::persist_settings_config(stale_config).unwrap();
         mark_seen(&version("1.5.0")).unwrap();
@@ -544,7 +658,8 @@ mod tests {
         assert_eq!(
             startup_decision(
                 &version("1.6.0"),
-                disk_config.last_seen_changelog_version.as_deref()
+                disk_config.last_seen_changelog_version.as_deref(),
+                disk_config.onboarding_completed
             ),
             StartupDecision::Skip
         );

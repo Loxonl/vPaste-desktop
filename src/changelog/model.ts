@@ -14,6 +14,7 @@ export type ChangelogRelease = {
 export type ChangelogPayload = {
     currentVersion: string;
     previousVersion: string | null;
+    openedForUpgrade?: boolean;
     platform: string;
     source: "direct" | "macAppStore";
     releases: ChangelogRelease[];

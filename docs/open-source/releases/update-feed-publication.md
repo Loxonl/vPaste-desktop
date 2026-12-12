@@ -76,6 +76,7 @@ releases. Each language needs at least one structured item per release.
     {
       "version": "2.0.0",
       "publishedAt": "2026-12-01T00:00:00Z",
+      "preserveNoteOrder": true,
       "notes": {
         "en": [{ "type": "feature", "title": "Release notes", "text": "Read recent changes in vPaste" }],
         "zh": [{ "type": "feature", "title": "更新日志", "text": "在 vPaste 内查看近期版本变更" }]
@@ -84,6 +85,12 @@ releases. Each language needs at least one structured item per release.
   ]
 }
 ```
+
+The generator sets `preserveNoteOrder: true` on each new release in both the
+snapshot and the channel feed. Each language keeps GitHub section and bullet
+order, normally New features → Improvements → Fixes → Notes. A major upgrade
+warning can lead under its own Notes heading. Merging leaves older releases
+untouched, so schema version 1 can contain both formats.
 
 Item types are `note`, `feature`, `improvement`, and `fix`. The optional
 `platform` value is `windows`, `macos`, or `linux`. A clearly scoped label
@@ -178,8 +185,14 @@ before publishing a Stable Release.
   the newest acknowledged version.
 - Settings → About → Release notes opens recent releases up to the running
   version. Startup shows the versions after the saved version through the
-  running version. Both views start with the newest three, put Notes first,
-  and hide other platforms' items. Mac App Store builds hide GitHub release links.
+  running version. Both views start with the newest three and
+  hide other platforms' items. Mac App Store builds hide GitHub release links.
+- Older generators moved all Notes to the front. For an unmarked release that
+  starts with Notes, the client moves them to the end in display order only,
+  preserving relative order within Notes and among the remaining items. The
+  original placement of an intentional warning cannot be inferred from those
+  feeds. Already installed clients with the old sort still show Notes first
+  until upgraded, even if the website feed is corrected.
 - The client requests the channel changelog only with
   `VPASTE_PUBLIC_UPDATE_FEED=1` or a Debug endpoint. The request times out after
   five seconds. A validated response is cached in the local runtime data under

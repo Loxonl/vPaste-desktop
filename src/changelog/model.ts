@@ -9,6 +9,7 @@ export type ChangelogItem = {
 export type ChangelogRelease = {
     version: string;
     publishedAt: string;
+    preserveNoteOrder?: boolean;
     notes: Record<ChangelogLanguage, ChangelogItem[]>;
 };
 export type ChangelogPayload = {
@@ -52,9 +53,11 @@ export function selectChangelog(payload: ChangelogPayload, language: ChangelogLa
         if (!version || !current || compareVersions(version, current) > 0 || (previous && compareVersions(version, previous) <= 0)) {
             return [];
         }
-        const items = release.notes[language]
-            .filter(item => !item.platform || item.platform === payload.platform)
-            .sort((a, b) => Number(b.type === "note") - Number(a.type === "note"));
+        const items = release.notes[language].filter(item => !item.platform || item.platform === payload.platform);
+        // Legacy feeds moved every note to the front, preserving the other items' relative order.
+        if (!release.preserveNoteOrder && items[0]?.type === "note") {
+            items.sort((a, b) => Number(a.type === "note") - Number(b.type === "note"));
+        }
         if (!items.length) return [];
         return [{
             version,

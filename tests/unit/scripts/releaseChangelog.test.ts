@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { mergeChangelog, parseReleaseNotes, releaseFromGitHub, validateChangelog } from "../../../scripts/release-changelog.mjs";
+import { selectChangelog } from "../../../src/changelog/model";
 
 const template = readFileSync("docs/open-source/releases/release-notes-template.md", "utf8")
     .match(/```markdown\r?\n([\s\S]+?)```/)![1];
@@ -18,13 +19,29 @@ function release(version: string, body = template) {
 }
 
 describe("structured release notes", () => {
-    it("reads the documented bilingual format and promotes notes above other categories", () => {
+    it("keeps the documented bilingual category order", () => {
         const { en, zh } = parseReleaseNotes(template);
-        expect(en.map((item: { type: string }) => item.type)).toEqual(["note", "feature", "improvement", "fix"]);
-        expect(zh.map((item: { type: string }) => item.type)).toEqual(["note", "feature", "improvement", "fix"]);
-        expect(en[0]).toMatchObject({ title: "Windows signature", platform: "windows" });
-        expect(zh[0]).toMatchObject({ title: "Windows 签名", platform: "windows" });
-        expect(zh[1]).toEqual({ title: "功能名称", text: "用一句话说明新增功能", type: "feature" });
+        expect(en.map((item: { type: string }) => item.type)).toEqual(["feature", "improvement", "fix", "note"]);
+        expect(zh.map((item: { type: string }) => item.type)).toEqual(["feature", "improvement", "fix", "note"]);
+        expect(en[3]).toMatchObject({ title: "Windows signature", platform: "windows" });
+        expect(zh[3]).toMatchObject({ title: "Windows 签名", platform: "windows" });
+        expect(zh[0]).toEqual({ title: "功能名称", text: "用一句话说明新增功能", type: "feature" });
+    });
+
+    it("keeps a leading migration warning separate from routine notes through publication and display", () => {
+        const body = template
+            .replace("## English", "## English\n### ⚠️ Notes\n- **Migration**: Back up first")
+            .replace("## 中文", "## 中文\n### ⚠️ 注意事项\n- **迁移**：请先备份");
+        const currentVersion = "2.1.0-rc.1";
+        const { releases } = mergeChangelog(null, release(currentVersion, body), "rc");
+        expect(releases[0].preserveNoteOrder).toBe(true);
+        for (const language of ["en", "zh"] as const) {
+            const { recent } = selectChangelog({
+                currentVersion, previousVersion: null, platform: "windows", source: "direct", releases,
+            }, language);
+            expect(recent[0].items[0].title).toBe(language === "en" ? "Migration" : "迁移");
+            expect(recent[0].items.map(item => item.type)).toEqual(["note", "feature", "improvement", "fix", "note"]);
+        }
     });
 
     it("strips managed downloads, collapsed references, fenced examples, and inline markup", () => {
@@ -80,6 +97,7 @@ describe("channel changelog history", () => {
         expect(() => validateChangelog({ ...feed, releases: [entry, release("1.7.1")] }, "stable")).toThrow(/descending order/);
         expect(() => mergeChangelog(feed, release("1.7.1-rc.1"), "stable")).toThrow(/cannot publish prerelease/);
         expect(() => validateChangelog({ ...feed, releases: [{ ...entry, publishedAt: "yesterday" }] }, "stable")).toThrow(/publication date/);
+        expect(() => validateChangelog({ ...feed, releases: [{ ...entry, preserveNoteOrder: "true" }] }, "stable")).toThrow(/preserveNoteOrder/);
         const notes = { ...entry.notes, en: [{ type: "fix", title: "Search", text: "works", platform: "other" }] };
         expect(() => validateChangelog({ ...feed, releases: [{ ...entry, notes }] }, "stable")).toThrow(/Invalid en changelog item/);
     });

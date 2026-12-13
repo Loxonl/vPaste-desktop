@@ -34,12 +34,12 @@ The approved pair is a 40-second product walkthrough: 2560 × 1440, 30 fps, H.26
 
 | Language | Approved source filename | Bytes | SHA-256 |
 | --- | --- | --- | --- |
-| English | `vpaste-40s-1440p-en.mp4` | 7,840,770 | `2acffd5e4b6a4065f18a2a508755346a313442f91d29a7675b0995b01b17820b` |
-| 简体中文 | `vpaste-40s-1440p-zh.mp4` | 7,901,632 | `5bbe8bdcc15474b9d7443ad9a63c3302ed39843d872e0f8c8d1a6617508e120d` |
+| English | `vpaste-2-stable-1440p-en.mp4` | 9,098,496 | `4c0bcc42d23c8455038d660bd1d4f4a4764f63b3d3522385db8f1fe80c81576e` |
+| 简体中文 | `vpaste-2-stable-1440p-zh.mp4` | 9,144,474 | `304a2bdb6c49449aab10378b94ccea7f18e89eb6367285cd67eb48c79b7884f6` |
 
-Current GitHub attachments: [English](https://github.com/user-attachments/assets/12f6e93f-f7bd-4254-9731-35bff6160501) · [简体中文](https://github.com/user-attachments/assets/3faad9fb-020b-4ca3-b691-a4aae34a7f2e).
+Current GitHub attachments: [English](https://github.com/user-attachments/assets/54a53972-38a4-41c6-8ee3-3ac4d5e71614) · [简体中文](https://github.com/user-attachments/assets/37e66ff4-318e-4704-ac3b-c027ba7769a1).
 
-The video project is maintained separately from the desktop source. Its approved `video-demo/final/` delivery contains these exact files and their checks. [demo-cover.png](demo-cover.png) is a byte-for-byte copy of the approved shared cover, `vpaste-cover-1440p.png` (SHA-256: `23084c491a3455d7fa3060c441fbe5523e75e0f64bbae718d1cf52c37e1a0348`). It is retained for sharing; GitHub controls the native player's poster and layout.
+The video project is maintained separately from the desktop source. Its approved `video-demo/out/v2-stable/` delivery contains these exact files. [demo-cover.png](demo-cover.png) is a byte-for-byte copy of the approved shared cover, `vpaste-cover-1440p.png` (SHA-256: `23084c491a3455d7fa3060c441fbe5523e75e0f64bbae718d1cf52c37e1a0348`). It is retained for sharing; GitHub controls the native player's poster and layout.
 
 ### Updating a video
 

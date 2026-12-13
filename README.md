@@ -26,7 +26,7 @@ A visual clipboard manager for Windows and macOS. Keep text, images, links, colo
 
 
 
-https://github.com/user-attachments/assets/900054a3-de8b-48e8-92f4-60d6ba3196e8
+https://github.com/user-attachments/assets/54a53972-38a4-41c6-8ee3-3ac4d5e71614
 
 
 </div>

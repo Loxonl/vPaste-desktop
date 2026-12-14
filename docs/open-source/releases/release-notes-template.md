@@ -17,6 +17,11 @@ are a published example, not a list of changes to copy into later versions.
    - `### ⚙️ Improvements` / `### ⚙️ 优化`
    - `### 🐛 Fixes` / `### 🐛 修复`
    - `### ⚠️ Notes` / `### ⚠️ 注意事项`, only for relevant warnings or actions
+
+   Only when a major change requires action before upgrading, put that warning
+   alone under a leading Notes heading in both languages. Keep routine notices
+   such as Windows signing under a separate Notes heading at the end. The app
+   follows the order you write on GitHub.
 3. Use unordered lists. Each item is `- **Feature name**: one short sentence`
    or `- **功能名称**：一句简短说明`. Use the actual feature or component name,
    such as **Mouse controls**, **Preview focus**, **鼠标操作**, or **预览焦点**.

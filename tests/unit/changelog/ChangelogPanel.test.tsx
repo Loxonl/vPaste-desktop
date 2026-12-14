@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import ChangelogPanel from "../../../src/changelog/ChangelogPanel";
-import { selectChangelog, type ChangelogLanguage, type ChangelogPayload } from "../../../src/changelog/model";
+import { selectChangelog, type ChangelogItem, type ChangelogLanguage, type ChangelogPayload } from "../../../src/changelog/model";
 import { previewPayload, previewReleases } from "../../../src/changelog/previewData";
 import { getLanguagePack, translateWithPack } from "../../../src/lang";
 
@@ -28,7 +28,7 @@ describe("in-app release notes", () => {
         expect(screen.getByText("自 v1.5.0 以来的更新")).toBeVisible();
         expect(versionHeadings()).toEqual(["v1.6.0", "v1.5.5", "v1.5.4"]);
         const version = screen.getByRole("region", { name: "v1.6.0" });
-        expect(within(version).getAllByRole("listitem")[0]).toHaveTextContent(/^注意Windows 签名/);
+        expect(within(version).getAllByRole("listitem")[2]).toHaveTextContent(/^注意Windows 签名/);
         const toggle = screen.getByRole("button", { name: "还有 3 个更早的版本" });
         expect(toggle).toHaveAttribute("aria-expanded", "false");
         await user.click(toggle);
@@ -40,6 +40,23 @@ describe("in-app release notes", () => {
         expect(onOpenLink).toHaveBeenCalledWith("https://github.com/Loxonl/vPaste-desktop/releases/tag/v1.6.0");
         await user.click(screen.getByRole("button", { name: "查看完整更新内容" }));
         expect(onOpenLink).toHaveBeenCalledWith("https://github.com/Loxonl/vPaste-desktop/compare/v1.5.0...v1.6.0");
+    });
+
+    it.each(["upgrade", "history"] as const)("repairs legacy v2.0.1 Notes order in %s", scenario => {
+        const release = previewReleases[0];
+        const [feature, improvement, signature] = release.notes.en;
+        const en: ChangelogItem[] = [
+            { type: "note", title: "About this changelog", text: "Includes v2.0.0" },
+            signature, feature, { ...feature, title: "Image OCR" }, improvement,
+            { type: "fix", title: "Upgrade", text: "Show release notes" },
+        ];
+        renderNotes({
+            ...previewPayload(scenario), currentVersion: "2.0.1",
+            releases: [{ ...release, version: "2.0.1", notes: { ...release.notes, en } }],
+        }, "en");
+        expect(screen.getAllByRole("listitem").map(row => row.querySelector("strong")?.textContent)).toEqual([
+            "Release notes", "Image OCR", "Quick search", "Upgrade", "About this changelog", "Windows signature",
+        ]);
     });
 
     it("filters the open/closed interval and sorts RC numbers numerically", () => {

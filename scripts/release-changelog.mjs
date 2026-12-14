@@ -129,7 +129,6 @@ export function parseReleaseNotes(markdown) {
     }
   }
   finishItem();
-  for (const entries of Object.values(notes)) entries.sort((a, b) => Number(b.type === "note") - Number(a.type === "note"));
   return notes;
 }
 
@@ -139,6 +138,9 @@ function validateRelease(release, channel) {
       || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(release.publishedAt)
       || !Number.isFinite(Date.parse(release.publishedAt))) {
     throw new Error(`Invalid publication date for v${release.version}`);
+  }
+  if (release.preserveNoteOrder !== undefined && typeof release.preserveNoteOrder !== "boolean") {
+    throw new Error(`Invalid preserveNoteOrder for v${release.version}`);
   }
   for (const language of ["en", "zh"]) {
     const entries = release.notes?.[language];
@@ -166,6 +168,7 @@ export function releaseFromGitHub(payload, channel, expectedTag) {
   const release = {
     version: tag.slice(1),
     publishedAt: source.published_at ?? source.publishedAt,
+    preserveNoteOrder: true,
     notes: parseReleaseNotes(source.body),
   };
   validateRelease(release, channel);

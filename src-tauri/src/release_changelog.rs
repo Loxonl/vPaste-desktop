@@ -95,6 +95,8 @@ struct Notes {
 struct Release {
     version: String,
     published_at: String,
+    #[serde(default)]
+    preserve_note_order: bool,
     notes: Notes,
 }
 
@@ -669,7 +671,8 @@ mod tests {
     #[test]
     fn validates_the_feed_and_combines_cached_releases_with_the_current_snapshot() {
         let older = feed_json("1.5.1");
-        let current = feed_json("1.6.0");
+        let mut current = feed_json("1.6.0");
+        current["releases"][0]["preserveNoteOrder"] = json!(true);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stable/changelog.json");
         cache_feed(&path, &serde_json::to_vec(&older).unwrap()).unwrap();
@@ -678,6 +681,9 @@ mod tests {
             decode(&current),
             &version("1.6.0"),
         );
+        let encoded = serde_json::to_value(&releases).unwrap();
+        assert_eq!(encoded[0]["preserveNoteOrder"], false);
+        assert_eq!(encoded[1]["preserveNoteOrder"], true);
         assert_eq!(
             releases
                 .iter()

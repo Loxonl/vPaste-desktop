@@ -72,12 +72,13 @@ describe("paste queue native window", () => {
         expect(tap).toMatch(/macos_foreground_app_pid\(\)[\s\S]*enqueue_paste_queue_request\([\s\S]*Some\(target_pid\),/);
     });
 
-    it("rejects a changed macOS target before posting either event and pins both events to the original process", () => {
+    it("rejects a changed macOS target before posting either HID event with a hold interval", () => {
         const worker = mainSource.split("fn process_paste_queue_request_inner")[1]
             .split("fn process_paste_queue_request(")[0];
         const send = mainSource.split("fn simulate_paste_shortcut(")[1].split("fn paste_shortcut_inputs")[0];
         expect(worker).toMatch(/request\s*\.target_pid[\s\S]*restore_paste_queue_item[\s\S]*simulate_paste_shortcut\([\s\S]*Some\(target_pid\)/);
-        expect(send).toMatch(/require_macos_paste_target\(pid, false\)\?;\s*key_down\.post_to_pid\(pid\);\s*key_up\.post_to_pid\(pid\);/);
+        expect(send).toMatch(/dispatch_macos_paste_events\([\s\S]*require_macos_paste_target\(pid, false\)[\s\S]*key_down\.post\(CGEventTapLocation::HID\)[\s\S]*std::thread::sleep[\s\S]*key_up\.post\(CGEventTapLocation::HID\)/);
+        expect(send).not.toContain("post_to_pid");
     });
 
     it("does not intercept a normal Ctrl+V inside a vPaste surface", () => {

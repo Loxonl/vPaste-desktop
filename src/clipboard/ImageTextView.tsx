@@ -3,6 +3,7 @@ import { Button, TextField } from "@mui/material";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { emitTo } from "@tauri-apps/api/event";
 import ContentCopyOutlinedIcon from "@mui/icons-material/ContentCopyOutlined";
+import RefreshIcon from "@mui/icons-material/Refresh";
 import CloseIcon from "@mui/icons-material/Close";
 import { OperationStatus } from "../ui/OperationStatus";
 import type { TFunction } from "../config/settingsTypes";
@@ -11,7 +12,8 @@ import styles from "./ImageTextView.module.css";
 type OcrRecord = {
     status: "unrecognized" | "pending" | "running" | "complete" | "empty" | "failed";
     text: string;
-    error: "language_unavailable" | "unsupported" | "resource_limit" | "timeout" | "failed" | null;
+    stale_engine: boolean;
+    error: "model_unavailable" | "language_unavailable" | "unsupported" | "resource_limit" | "timeout" | "failed" | null;
 };
 
 export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdited, active = true }: {
@@ -33,6 +35,8 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
     const edited = useRef(false);
     const [imageSrc, setImageSrc] = useState("");
     const [imageError, setImageError] = useState(false);
+    const [retry, setRetry] = useState(0);
+    const requested = useRef<string | null>(null);
     const generation = useRef(0);
 
     useEffect(() => {
@@ -54,6 +58,8 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
     useEffect(() => {
         if (!active) return;
         const current = ++generation.current;
+        const force = requested.current === hash;
+        requested.current = null;
         let timer: ReturnType<typeof setTimeout> | undefined;
         setLoading(true);
         setRecord(null);
@@ -65,7 +71,7 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
         const load = async (first: boolean) => {
             try {
                 const result = await (first
-                    ? invoke<OcrRecord>("recognize_image_text", { hash, force: false })
+                    ? invoke<OcrRecord>("recognize_image_text", { hash, force })
                     : invoke<OcrRecord>("get_image_ocr", { hash }));
                 if (current !== generation.current) return;
                 setRecord(result);
@@ -82,7 +88,7 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
         };
         void load(true);
         return () => { ++generation.current; clearTimeout(timer); };
-    }, [hash, active]);
+    }, [hash, active, retry]);
 
     const copyText = async (content: string) => {
         await invoke("copy", { item: content, itemType: "Text", hash: null });
@@ -121,6 +127,7 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
     const busy = loading || record?.status === "pending" || record?.status === "running";
     const message = loadError ?? (busy ? "ocr.recognizing"
         : record?.error ? `ocr.${record.error}`
+        : record?.stale_engine ? "ocr.stale"
         : record?.status === "empty" ? "ocr.empty" : null);
 
     return (
@@ -158,6 +165,12 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
                     {copyFailed && <OperationStatus message={t("ocr.copyFailed")} tone="error" />}
                 </div>
                 <div className={styles.actions}>
+                    <Button className={styles.action} variant="text" color="inherit"
+                        disabled={busy || copying || text !== (record?.text ?? "")}
+                        onClick={() => { requested.current = hash; setRetry(value => value + 1); }}>
+                        <RefreshIcon fontSize="small" />
+                        {t("ocr.retry")}
+                    </Button>
                     <Button className={styles.action} variant="text" color="inherit" disabled={!text || copying} onClick={() => { void copyAll(); }}>
                         <ContentCopyOutlinedIcon fontSize="small" />
                         {t("ocr.copy")}

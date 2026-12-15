@@ -151,14 +151,14 @@ describe("Image text view in the shared preview window", () => {
         expect(invoke.mock.calls.map(call => call[0])).toEqual(["recognize_image_text", "get_image_ocr"]);
     });
 
-    it("offers only two neutral icon/text actions and keeps focus during copying", async () => {
+    it("offers three neutral icon/text actions and keeps focus during copying", async () => {
         invoke.mockResolvedValue(complete);
         show();
         await screen.findByRole("textbox");
         expect(screen.getByLabelText("ocr.title", { selector: "textarea" })).toHaveValue(complete.text);
         expect(screen.queryByRole("heading")).not.toBeInTheDocument();
-        expect(screen.getAllByRole("button")).toHaveLength(2);
-        expect(screen.queryByRole("button", { name: "ocr.retry" })).not.toBeInTheDocument();
+        expect(screen.getAllByRole("button")).toHaveLength(3);
+        expect(screen.getByRole("button", { name: "ocr.retry" })).toBeEnabled();
         for (const button of screen.getAllByRole("button")) {
             expect(button).toHaveClass("MuiButton-textInherit");
             expect(button.querySelector("svg")).not.toBeNull();
@@ -169,11 +169,24 @@ describe("Image text view in the shared preview window", () => {
         expect(screen.getByRole("button", { name: "common.close" })).toHaveFocus();
     });
 
-    it.each(["language_unavailable", "unsupported", "resource_limit", "timeout", "failed"])("explains %s inside the view without extra actions", async error => {
+    it("keeps old text until explicitly retried and protects edited drafts", async () => {
+        invoke.mockResolvedValueOnce({ ...complete, stale_engine: true }).mockResolvedValueOnce({ ...complete, text: "updated" });
+        show();
+        expect(await screen.findByText("ocr.stale")).toBeVisible();
+        expect(invoke).toHaveBeenCalledWith("recognize_image_text", { hash: "image", force: false });
+        await userEvent.click(screen.getByRole("button", { name: "ocr.retry" }));
+        expect(invoke).toHaveBeenCalledWith("recognize_image_text", { hash: "image", force: true });
+        const field = await screen.findByDisplayValue("updated");
+        fireEvent.change(field, { target: { value: "draft" } });
+        expect(screen.getByRole("button", { name: "ocr.retry" })).toBeDisabled();
+    });
+
+    it.each(["model_unavailable", "language_unavailable", "unsupported", "resource_limit", "timeout", "failed"])("explains %s inside the view with retry available", async error => {
         invoke.mockResolvedValue({ status: "failed", text: "", error });
         show();
         expect(await screen.findByRole("alert")).toHaveTextContent(`ocr.${error}`);
-        expect(screen.getAllByRole("button")).toHaveLength(2);
+        expect(screen.getAllByRole("button")).toHaveLength(3);
+        expect(screen.getByRole("button", { name: "ocr.retry" })).toBeEnabled();
         expect(screen.getByRole("button", { name: "ocr.copy" })).toBeDisabled();
     });
 

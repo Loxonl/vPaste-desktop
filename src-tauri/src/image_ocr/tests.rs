@@ -410,3 +410,50 @@ fn macos_ocr_resumes_pending_legacy_jobs_with_the_new_engine_version() {
         "重新识别完成"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn engine_switch_preserves_search_and_only_updates_requested_images() {
+    let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+    let _root = seed();
+    image("old");
+    image("new");
+    clipboard::rebuild_search_index().unwrap();
+    finish(&job("old"), Ok("original needle".into())).unwrap();
+    config::update(|c| c.image_ocr_engine = config::ImageOcrEngine::LocalPpocrV5);
+    let mut connection = clipboard::db::db();
+    let old = enqueue(&mut connection, "old", true, false).unwrap();
+    assert!(old.stale_engine);
+    assert_eq!(old.text, "original needle");
+    assert!(take_job(&mut connection, true).unwrap().is_none());
+    captured("new");
+    let fresh = take_job(&mut connection, true).unwrap().unwrap();
+    assert_eq!(fresh.version, 100);
+    finish(&fresh, Ok("local recognition".into())).unwrap();
+    assert!(!record(&connection, "new").unwrap().stale_engine);
+    enqueue(&mut connection, "old", true, true).unwrap();
+    let retry = take_job(&mut connection, true).unwrap().unwrap();
+    finish(&retry, Err(OcrError::ModelUnavailable)).unwrap();
+    let failed = record(&connection, "old").unwrap();
+    assert!(failed.stale_engine);
+    assert_eq!(failed.text, old.text);
+    assert_eq!(
+        clipboard::search("needle", 0, 0, 36, "__all")
+            .unwrap()
+            .list
+            .len(),
+        1
+    );
+    captured("old");
+    let repeated = take_job(&mut connection, true).unwrap().unwrap();
+    finish(&repeated, Ok("replacement".into())).unwrap();
+    assert!(!record(&connection, "old").unwrap().stale_engine);
+    assert_eq!(
+        clipboard::search("replacement", 0, 0, 36, "__all")
+            .unwrap()
+            .list
+            .len(),
+        1
+    );
+    config::save(config::Config::default());
+}

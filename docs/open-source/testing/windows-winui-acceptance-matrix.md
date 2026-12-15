@@ -14,6 +14,13 @@ unavailable, and `--main-ui=webview` remains available as a per-launch override.
 The historical audit batches below retain their original scope and local
 evidence; the Release memory comparison is recorded separately below.
 
+## P05 follow-up · optional local OCR · 2026-12-15
+
+- **S** WinUI and React open cached text without forcing recognition. Both offer explicit recognition with the selected engine and disable it while the text differs from the saved result. WinUI resolves the image through the current reader generation.
+- **U** React tests cover stale results, draft protection, retry, progress and deletion confirmation. Rust tests cover engine versions, failed retries, search, transparency, Range handling, integrity, rotated regions and CTC. Run the optional network test with `cargo test --locked --manifest-path src-tauri/Cargo.toml live_ocr_download -- --ignored --nocapture`.
+- **Worker** A Windows x64 Release worker used both verified CPU runtime distributions. In one run with the GitHub DLL the bilingual fixture took 188 ms in WinRT and 331/98 ms in cold/warm local workers. The idle worker exited after 45.03 seconds. These tests invoked the executable directly.
+- **X/A/M pending** Exercise the new action in loaded XAML and the full app. Check rapid retries, editing during recognition, close/reopen, keyboard focus, scaling and deletion during inference. The earlier P05 evidence below covers the pre-existing reader.
+
 For D1–D8 results and later acceptance work, see the
 [concrete differences and decision list](windows-winui-next-decisions.md).
 It separates this completed implementation batch from scenarios awaiting

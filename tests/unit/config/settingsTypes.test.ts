@@ -3,6 +3,9 @@ import { DEFAULT_CONFIG, parseSettingsConfig } from "../../../src/config/setting
 
 describe("parseSettingsConfig", () => {
     it("enables OCR for old settings while preserving an explicit opt-out", () => {
+        expect(parseSettingsConfig("{}").image_ocr_engine).toBe("system");
+        expect(parseSettingsConfig('{"image_ocr_engine":"local_ppocr_v5"}').image_ocr_engine).toBe("local_ppocr_v5");
+        expect(parseSettingsConfig('{"image_ocr_engine":"invalid"}').image_ocr_engine).toBe("system");
         expect(DEFAULT_CONFIG.image_ocr_enabled).toBe(true);
         expect(parseSettingsConfig("{}").image_ocr_enabled).toBe(true);
         expect(parseSettingsConfig('{"image_ocr_enabled":false}').image_ocr_enabled).toBe(false);

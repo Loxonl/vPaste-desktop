@@ -11,9 +11,31 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{clipboard, config, search::engine};
 
+#[cfg(windows)]
+pub(crate) mod models;
+#[cfg(windows)]
+mod pool;
+#[cfg(windows)]
+mod ppocr;
 #[cfg(test)]
 mod tests;
 pub(crate) mod worker;
+
+fn version() -> i64 {
+    #[cfg(windows)]
+    if config::get().image_ocr_engine == config::ImageOcrEngine::LocalPpocrV5 {
+        return 100;
+    }
+    ENGINE_VERSION
+}
+
+pub(crate) fn settings_changed() {
+    #[cfg(windows)]
+    if version() != 100 || !config::get().image_ocr_enabled {
+        pool::stop();
+    }
+    wake();
+}
 
 static WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
 static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
@@ -27,6 +49,7 @@ const ENGINE_VERSION: i64 = if cfg!(target_os = "macos") { 1 } else { 0 };
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OcrError {
+    ModelUnavailable,
     LanguageUnavailable,
     Unsupported,
     ResourceLimit,
@@ -36,12 +59,14 @@ pub(crate) enum OcrError {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct OcrRecord {
+    pub stale_engine: bool,
     pub status: String,
     pub text: String,
     pub error: Option<OcrError>,
 }
 
 struct Job {
+    version: i64,
     database: String,
     hash: String,
     id: i64,
@@ -93,8 +118,10 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
          ON o.hash = c.hash AND o.clipboard_id = c.id WHERE c.hash = ?1 AND c.item_type = 'Image'",
             [hash],
             |row| {
-                if row.get::<_, i64>(3)? != ENGINE_VERSION {
+                let stale = row.get::<_, i64>(3)? != version();
+                if cfg!(target_os = "macos") && stale {
                     return Ok(OcrRecord {
+                        stale_engine: false,
                         status: "unrecognized".into(),
                         text: String::new(),
                         error: None,
@@ -102,6 +129,7 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
                 }
                 let error: Option<String> = row.get(2)?;
                 Ok(OcrRecord {
+                    stale_engine: stale && row.get::<_, Option<String>>(0)?.is_some(),
                     status: row
                         .get::<_, Option<String>>(0)?
                         .unwrap_or_else(|| "unrecognized".into()),
@@ -133,15 +161,16 @@ fn enqueue(
         .map_err(|_| "image_missing".to_string())?;
     let current = record(&transaction, hash)?;
     if current.status == "unrecognized"
-        || (force && !matches!(current.status.as_str(), "pending" | "running"))
+        || ((force || (!manual && current.stale_engine))
+            && !matches!(current.status.as_str(), "pending" | "running"))
     {
         transaction.execute(
             "INSERT INTO image_ocr(hash,clipboard_id,status,manual,requested_at,request_id,engine_version)
              VALUES(?1,?2,'pending',?3,?4,?5,?6) ON CONFLICT(hash) DO UPDATE SET
              clipboard_id=excluded.clipboard_id,status='pending',error=NULL,
-             text=CASE WHEN image_ocr.engine_version<>excluded.engine_version THEN '' ELSE image_ocr.text END,
-             engine_version=excluded.engine_version,manual=excluded.manual,requested_at=excluded.requested_at,request_id=excluded.request_id",
-            params![hash,id,manual,chrono::Utc::now().timestamp_millis(),rand::random::<i64>(),ENGINE_VERSION],
+             text=CASE WHEN ?7 AND image_ocr.engine_version<>excluded.engine_version THEN '' ELSE image_ocr.text END,
+             engine_version=CASE WHEN ?7 OR image_ocr.text='' THEN excluded.engine_version ELSE image_ocr.engine_version END,manual=excluded.manual,requested_at=excluded.requested_at,request_id=excluded.request_id",
+            params![hash,id,manual,chrono::Utc::now().timestamp_millis(),rand::random::<i64>(),version(),cfg!(target_os="macos")],
         ).map_err(|error| error.to_string())?;
     } else if manual && current.status == "pending" {
         transaction
@@ -272,6 +301,7 @@ fn take_job(connection: &mut Connection, automatic: bool) -> Result<Option<Job>,
             [automatic],
             |row| {
                 Ok(Job {
+                    version: version(),
                     database,
                     id: row.get(0)?,
                     hash: row.get(1)?,
@@ -286,9 +316,9 @@ fn take_job(connection: &mut Connection, automatic: bool) -> Result<Option<Job>,
         transaction
             .execute(
                 "UPDATE image_ocr SET status='running',
-                 text=CASE WHEN engine_version<>?3 THEN '' ELSE text END,engine_version=?3
+                 text=CASE WHEN ?4 AND engine_version<>?3 THEN '' ELSE text END,engine_version=CASE WHEN ?4 OR text='' THEN ?3 ELSE engine_version END
                  WHERE hash=?1 AND request_id=?2",
-                params![job.hash, job.request_id, ENGINE_VERSION],
+                params![job.hash, job.request_id, job.version, cfg!(target_os = "macos")],
             )
             .map_err(|error| error.to_string())?;
     }
@@ -318,10 +348,10 @@ fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
         Err(error) => ("failed", None, Some(error)),
     };
     let changed = transaction.execute(
-        "UPDATE image_ocr SET status=?1,text=COALESCE(?2,text),error=?3
+        "UPDATE image_ocr SET status=?1,text=COALESCE(?2,text),error=?3,engine_version=CASE WHEN ?2 IS NULL THEN engine_version ELSE ?8 END
          WHERE hash=?4 AND clipboard_id=?5 AND request_id=?6 AND status='running'
          AND EXISTS(SELECT 1 FROM clipboard WHERE hash=?4 AND id=?5 AND content=?7 AND item_type='Image')",
-        params![status,text,error.map(|error| serde_json::to_string(&error).unwrap()),job.hash,job.id,job.request_id,job.path],
+        params![status,text,error.map(|error| serde_json::to_string(&error).unwrap()),job.hash,job.id,job.request_id,job.path,job.version],
     ).map_err(|error| error.to_string())?;
     if changed == 0 {
         return Ok(false);
@@ -365,6 +395,13 @@ pub(crate) fn start(app: AppHandle) {
             match next {
                 Ok(Some(job)) => {
                     let started = Instant::now();
+                    #[cfg(windows)]
+                    let result = if job.version == 100 {
+                        pool::run(&app, &job.path)
+                    } else {
+                        worker::run(&job.path, &STOPPED)
+                    };
+                    #[cfg(not(windows))]
                     let result = worker::run(&job.path, &STOPPED);
                     log::info!(
                         "Image OCR completed elapsed_ms={} success={}",
@@ -383,6 +420,11 @@ pub(crate) fn start(app: AppHandle) {
                     }
                 }
                 Ok(None) => {
+                    #[cfg(windows)]
+                    if let Some(timeout) = pool::idle_timeout() {
+                        let _ = receiver.recv_timeout(timeout);
+                        continue;
+                    }
                     if receiver.recv().is_err() {
                         break;
                     }
@@ -404,6 +446,8 @@ pub(crate) fn start(app: AppHandle) {
 
 pub(crate) fn stop() {
     STOPPED.store(true, Ordering::Release);
+    #[cfg(windows)]
+    pool::stop();
     wake();
     if let Some(thread) = THREAD.lock().unwrap().take() {
         let _ = thread.join();

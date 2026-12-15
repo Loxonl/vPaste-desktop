@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import GeneralSettings from "../../../src/config/sections/GeneralSettings";
@@ -63,6 +63,37 @@ describe("General settings accessibility", () => {
         await userEvent.click(control);
         expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_enabled: false });
     });
+    it("shows model progress, cancellation, switching and confirmed deletion on Windows", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        let notify: (event: unknown) => void = () => undefined;
+        const listen = vi.fn(async (event, handler) => {
+            if (event === "ocr-model-progress") notify = handler;
+            return () => undefined;
+        });
+        const invoke = vi.fn(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "missing", diskBytes: 0 };
+            return bridge.invoke(command);
+        });
+        const onSave = vi.fn(async () => null);
+        const api = { ...bridge, listen, invoke } as SettingsBridge;
+        render(<AppThemeProvider><MotionTestProvider><GeneralSettings bridge={api} config={DEFAULT_CONFIG} languages={[]} t={key => key} onSave={onSave} /></MotionTestProvider></AppThemeProvider>);
+        const download = await screen.findByRole("button", { name: "ocr.download" });
+        await waitFor(() => expect(download).toBeEnabled());
+        await userEvent.click(download);
+        expect(invoke).toHaveBeenCalledWith("download_ocr_model");
+        act(() => notify({ payload: { stage: "downloading", activeSource: "ModelScope", downloadedBytes: 5, totalBytes: 10, speedBytesPerSec: 1000000 } }));
+        expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+        await userEvent.click(screen.getByRole("button", { name: "common.cancel" }));
+        expect(invoke).toHaveBeenCalledWith("cancel_ocr_model");
+        act(() => notify({ payload: { stage: "ready", diskBytes: 33866974 } }));
+        await userEvent.click(screen.getByRole("button", { name: "ocr.enable" }));
+        expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_engine: "local_ppocr_v5" });
+        await userEvent.click(screen.getByRole("button", { name: "ocr.remove" }));
+        expect(invoke).not.toHaveBeenCalledWith("delete_ocr_model");
+        await userEvent.click(screen.getByRole("button", { name: "ocr.remove" }));
+        expect(invoke).toHaveBeenCalledWith("delete_ocr_model");
+    });
+
     it("loads the native automatic panel size without entering an error state", async () => {
         render(<AppThemeProvider><MotionTestProvider><GeneralSettings bridge={bridge} config={DEFAULT_CONFIG} languages={[]} onSave={vi.fn(async () => null)} t={key => key} /></MotionTestProvider></AppThemeProvider>);
 

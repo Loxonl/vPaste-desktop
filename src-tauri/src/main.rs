@@ -10834,6 +10834,7 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         discard_native_history_removal();
     }
     let saved_config = persist_settings_config(config_struct)?;
+    image_ocr::settings_changed();
     app_updater::set_automatic_updates_enabled(automatic_updates_enabled);
     sync_tray_theme_for_mode(&app, &next_theme_mode);
     #[cfg(all(target_os = "windows", feature = "winui"))]
@@ -16384,6 +16385,14 @@ fn main() {
             copy,
             copy_history_item,
             copy_history_record,
+            #[cfg(windows)]
+            image_ocr::models::ocr_model_status,
+            #[cfg(windows)]
+            image_ocr::models::download_ocr_model,
+            #[cfg(windows)]
+            image_ocr::models::cancel_ocr_model,
+            #[cfg(windows)]
+            image_ocr::models::delete_ocr_model,
             image_ocr::get_image_ocr,
             image_ocr::recognize_image_text,
             show_image_text_window,

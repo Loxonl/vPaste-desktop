@@ -1436,6 +1436,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 }
             }
             "imageText" => ocr::open(app.clone(), request.hash, preview_request.unwrap()).await,
+            "nativeOcrRetry" => ocr::retry(&request.argument),
             "nativeOcrCopy" => ocr::copy(app.clone(), payload).await,
             "nativeReaderCopy" => reader::copy_image(app.clone(), &request.argument).await,
             "openFolder" | "copyFolder" | "copyColor" | "clearTags" | "exportPrepare"

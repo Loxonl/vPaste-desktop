@@ -474,3 +474,170 @@ fn engine_switch_preserves_search_and_only_updates_requested_images() {
     );
     config::save(config::Config::default());
 }
+
+#[test]
+fn ocr_completion_log_includes_error_variant_and_never_logs_user_text() {
+    let ok_log = format_ocr_completion_log(1234, &Ok("secret invoice 2048".into()));
+    assert!(ok_log.contains("elapsed_ms=1234"), "{ok_log}");
+    assert!(ok_log.contains("success=true"), "{ok_log}");
+    assert!(!ok_log.contains("secret"), "{ok_log}");
+    assert!(!ok_log.contains("invoice"), "{ok_log}");
+
+    for (error, expected) in [
+        (OcrError::Timeout, "error=Timeout"),
+        (OcrError::Failed, "error=Failed"),
+        (OcrError::ResourceLimit, "error=ResourceLimit"),
+        (OcrError::LanguageUnavailable, "error=LanguageUnavailable"),
+        (OcrError::ModelUnavailable, "error=ModelUnavailable"),
+        (OcrError::Unsupported, "error=Unsupported"),
+    ] {
+        let err_log = format_ocr_completion_log(60010, &Err(error));
+        assert!(err_log.contains("elapsed_ms=60010"), "{err_log}");
+        assert!(err_log.contains("success=false"), "{err_log}");
+        assert!(err_log.contains(expected), "{err_log}");
+    }
+}
+
+#[test]
+fn macos_warmup_gating_requires_macos_vision_and_normal_runtime_mode() {
+    assert!(should_run_macos_warmup(
+        true,
+        true,
+        config::ImageOcrEngine::System,
+        false,
+        false
+    ));
+    assert!(!should_run_macos_warmup(
+        false,
+        true,
+        config::ImageOcrEngine::System,
+        false,
+        false
+    ));
+    assert!(!should_run_macos_warmup(
+        true,
+        false,
+        config::ImageOcrEngine::System,
+        false,
+        false
+    ));
+    assert!(!should_run_macos_warmup(
+        true,
+        true,
+        config::ImageOcrEngine::LocalPpocrV5,
+        false,
+        false
+    ));
+    assert!(!should_run_macos_warmup(
+        true,
+        true,
+        config::ImageOcrEngine::System,
+        true,
+        false
+    ));
+    assert!(!should_run_macos_warmup(
+        true,
+        true,
+        config::ImageOcrEngine::System,
+        false,
+        true
+    ));
+}
+
+#[test]
+fn macos_warmup_state_runs_once_after_delay_and_cancels_after_real_ocr() {
+    let start = Instant::now();
+    let delay = Duration::from_secs(5);
+
+    let mut pending = MacosWarmupState::new(true, start, delay);
+    assert_eq!(pending.next_wait(start), Some(delay));
+    assert!(!pending.take_if_due(start));
+    assert!(!pending.take_if_due(start + Duration::from_secs(4)));
+    assert_eq!(pending.next_wait(start + delay), Some(Duration::ZERO));
+    assert!(pending.take_if_due(start + delay));
+    assert!(!pending.take_if_due(start + delay + Duration::from_secs(1)));
+    assert_eq!(pending.next_wait(start + delay), None);
+
+    let mut cancelled = MacosWarmupState::new(true, start, delay);
+    cancelled.mark_warmed_up();
+    assert_eq!(cancelled.next_wait(start), None);
+    assert!(!cancelled.take_if_due(start + delay));
+
+    let mut disabled = MacosWarmupState::new(false, start, delay);
+    assert_eq!(disabled.next_wait(start), None);
+    assert!(!disabled.take_if_due(start + delay));
+}
+
+#[test]
+fn worker_execution_serializes_concurrent_warmup_and_ocr_requests() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let first_active = Arc::clone(&active);
+    let first_max = Arc::clone(&max_active);
+    let first = std::thread::spawn(move || {
+        run_serialized_worker(|| {
+            let current = first_active.fetch_add(1, Ordering::SeqCst) + 1;
+            first_max.fetch_max(current, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            first_active.fetch_sub(1, Ordering::SeqCst);
+        });
+    });
+
+    entered_rx.recv().unwrap();
+
+    let second_active = Arc::clone(&active);
+    let second_max = Arc::clone(&max_active);
+    let second_started = Arc::new(AtomicBool::new(false));
+    let second_started_clone = Arc::clone(&second_started);
+    let second = std::thread::spawn(move || {
+        run_serialized_worker(|| {
+            second_started_clone.store(true, Ordering::SeqCst);
+            let current = second_active.fetch_add(1, Ordering::SeqCst) + 1;
+            second_max.fetch_max(current, Ordering::SeqCst);
+            second_active.fetch_sub(1, Ordering::SeqCst);
+        });
+    });
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!second_started.load(Ordering::SeqCst));
+
+    release_tx.send(()).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+
+    assert!(second_started.load(Ordering::SeqCst));
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_warmup_synthetic_image_is_tiny_valid_and_does_not_touch_clipboard_db() {
+    let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+    let _root = seed();
+    let file = create_macos_warmup_image().unwrap();
+    let prepared = worker::prepare_image(file.path()).unwrap();
+    assert_eq!(prepared.dimensions(), (64, 32));
+    assert_eq!(
+        clipboard::db::db()
+            .query_row("SELECT count(*) FROM clipboard", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        clipboard::db::db()
+            .query_row("SELECT count(*) FROM image_ocr", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

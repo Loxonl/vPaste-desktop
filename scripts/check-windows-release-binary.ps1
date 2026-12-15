@@ -65,7 +65,8 @@ if ($expectsWinUi) {
     }
     $panel = Read-X64Dll (Join-Path $directory 'VPasteWinUiPanel.dll')
     $exports = @('protocol_version', 'initialize', 'show', 'hide', 'toggle', 'refresh', 'refresh_tags',
-        'set_layout', 'get_layout', 'set_preview_layout', 'size_preview', 'window_handle', 'reader_handle',
+        'set_layout', 'get_layout', 'set_preview_layout', 'size_preview', 'set_transparency',
+        'transparency_preview', 'get_transparency_capabilities', 'window_handle', 'reader_handle',
         'focus_history', 'set_behavior', 'hide_for_queue_paste', 'set_theme', 'set_language',
         'set_click_mode', 'set_queue_view', 'show_queue_no_activate', 'receive', 'shutdown')
     foreach ($name in $exports) {

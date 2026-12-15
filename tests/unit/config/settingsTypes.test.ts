@@ -15,6 +15,16 @@ describe("parseSettingsConfig", () => {
             expect(parseSettingsConfig(JSON.stringify({ clipboard_panel_size })).clipboard_panel_size).toBe(clipboard_panel_size);
         }
     });
+    it("preserves and clamps WinUI panel transparency while ignoring invalid values", () => {
+        expect(DEFAULT_CONFIG.winui_panel_transparency).toBeNull();
+        expect(parseSettingsConfig("{}").winui_panel_transparency).toBeNull();
+        for (const winui_panel_transparency of [undefined, null, "50", Number.NaN]) {
+            expect(parseSettingsConfig(JSON.stringify({ winui_panel_transparency })).winui_panel_transparency).toBeNull();
+        }
+        expect(parseSettingsConfig(JSON.stringify({ winui_panel_transparency: -10 })).winui_panel_transparency).toBe(0);
+        expect(parseSettingsConfig(JSON.stringify({ winui_panel_transparency: 75 })).winui_panel_transparency).toBe(75);
+        expect(parseSettingsConfig(JSON.stringify({ winui_panel_transparency: 150 })).winui_panel_transparency).toBe(100);
+    });
     it("merges persisted values with safe defaults", () => {
         expect(parseSettingsConfig(JSON.stringify({
             multilingual: "en-US",

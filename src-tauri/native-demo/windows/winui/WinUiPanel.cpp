@@ -186,6 +186,20 @@ constexpr UINT kSetPreviewLayout = WM_APP + 19;
 constexpr UINT kSetSizePreview = WM_APP + 20;
 constexpr UINT kDockRevealReady = WM_APP + 21;
 constexpr UINT kSyncVisibleLinkPreviews = WM_APP + 22;
+constexpr UINT kSetTransparency = WM_APP + 23;
+constexpr UINT kSetTransparencyPreview = WM_APP + 24;
+constexpr UINT kGetTransparencyCapabilities = WM_APP + 25;
+
+struct TransparencyPreviewArgs {
+    bool active;
+    int transparencyPct;
+    bool forceInputActive;
+};
+
+struct TransparencyCapabilities {
+    bool highContrast;
+    bool transparencySupported;
+};
 
 struct PanelLayout {
     std::int32_t x, y, width, height;
@@ -483,6 +497,11 @@ bool g_applyingLayout = false;
 bool g_layoutPending = false;
 bool g_sizePreviewActive = false;
 bool g_sizePreviewRestoreHitTestVisible = true;
+int g_configuredTransparencyPct = 50;
+std::optional<int> g_previewTransparencyPct;
+bool g_transparencyPreviewActive = false;
+winrt::Windows::UI::ViewManagement::UISettings g_panelUiSettings{nullptr};
+winrt::Windows::UI::ViewManagement::UISettings::AdvancedEffectsEnabledChanged_revoker g_advancedEffectsChanged;
 bool g_historyRefreshAfterDrag = false;
 bool g_hiddenForCardDrag = false;
 bool g_suppressDragTap = false;
@@ -905,11 +924,12 @@ bool ConfigureAcrylicBackdrop(bool enabled) {
 
 vpaste::winui::PanelMaterialProfile ActivePanelMaterialProfile(bool dark) noexcept {
 #ifdef _DEBUG
-    if (g_panel.acrylicTuner) {
+    if (g_panel.acrylicTuner && g_panel.acrylicTuner->HasOverrideFor(dark)) {
         return g_panel.acrylicTuner->ProfileFor(dark);
     }
 #endif
-    return vpaste::winui::DefaultPanelMaterialProfile(dark);
+    const int pct = g_previewTransparencyPct.value_or(g_configuredTransparencyPct);
+    return vpaste::winui::MaterialProfileForTransparency(pct, dark);
 }
 
 void ApplyPanelCardSurface(
@@ -1058,6 +1078,21 @@ void ApplyPanelMaterial(
             ApplyPanelCardSurface(row.surface, dark, contrast);
         }
     }
+}
+
+void RefreshPanelMaterialVisuals() {
+    if (!g_panel.root) return;
+    const bool dark = IsDarkTheme();
+    const bool contrast = vpaste::winui::HighContrastEnabled();
+    ApplyPanelMaterial(dark, ActivePanelMaterialProfile(dark), contrast, true);
+#ifdef _DEBUG
+    if (g_panel.acrylicTuner && !g_panel.acrylicTuner->HasOverrideFor(dark)) {
+        g_panel.acrylicTuner->SyncUnoverriddenThemeProfile(
+            dark,
+            vpaste::winui::MaterialProfileForTransparency(
+                g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark));
+    }
+#endif
 }
 
 #ifdef _DEBUG
@@ -5686,6 +5721,49 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         }
     case kSetSizePreview:
         return SetSizePreviewWindow(wparam != 0, lparam != 0);
+    case kSetTransparency: {
+        g_configuredTransparencyPct = std::clamp(static_cast<int>(wparam), 0, 100);
+        if (!g_previewTransparencyPct.has_value()) {
+            RefreshPanelMaterialVisuals();
+        }
+        return S_OK;
+    }
+    case kSetTransparencyPreview: {
+        if (!lparam) return E_INVALIDARG;
+        const auto *args = reinterpret_cast<const TransparencyPreviewArgs *>(lparam);
+        if (args->active) {
+            if (!g_transparencyPreviewActive && g_latestQueryId == 0 && !g_historyLoading && g_hashes.empty() && g_request != nullptr) {
+                RequestHistory(true);
+            }
+            g_transparencyPreviewActive = true;
+            g_previewTransparencyPct = std::clamp(args->transparencyPct, 0, 100);
+            const bool contrast = vpaste::winui::HighContrastEnabled();
+            if (g_panel.acrylicBackdrop) {
+                g_panel.acrylicBackdrop->SetForceInputActive(!contrast && args->forceInputActive);
+            }
+            RefreshPanelMaterialVisuals();
+        } else {
+            g_transparencyPreviewActive = false;
+            g_previewTransparencyPct.reset();
+#ifdef _DEBUG
+            const bool keepForced = AcrylicTunerLockActive();
+#else
+            constexpr bool keepForced = false;
+#endif
+            if (g_panel.acrylicBackdrop) {
+                g_panel.acrylicBackdrop->SetForceInputActive(keepForced);
+            }
+            RefreshPanelMaterialVisuals();
+        }
+        return S_OK;
+    }
+    case kGetTransparencyCapabilities: {
+        if (!lparam) return E_INVALIDARG;
+        auto *caps = reinterpret_cast<TransparencyCapabilities *>(lparam);
+        caps->highContrast = vpaste::winui::HighContrastEnabled();
+        caps->transparencySupported = vpaste::winui::SystemTransparencyEffectsEnabled();
+        return S_OK;
+    }
     case kShowWindow:
         if (g_hiddenForCardDrag) return S_OK;
         SetVisible(true);
@@ -5712,6 +5790,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         }
     case kStopWindow:
         g_hiddenForCardDrag = false;
+        g_transparencyPreviewActive = false;
+        g_previewTransparencyPct.reset();
+        g_advancedEffectsChanged.revoke();
+        g_panelUiSettings = nullptr;
         if (g_panel.cardDrag) g_panel.cardDrag->Cancel();
         CancelDockReveal();
         HideLoadingIndicator();
@@ -5820,7 +5902,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             if (g_panel.acrylicTuner) {
                 const bool dark = IsDarkTheme();
                 g_panel.acrylicTuner->SyncExternalTheme(dark);
-                ApplyPanelMaterial(dark, g_panel.acrylicTuner->ProfileFor(dark),
+                g_panel.acrylicTuner->SyncUnoverriddenThemeProfile(
+                    dark,
+                    vpaste::winui::MaterialProfileForTransparency(
+                        g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark));
+                ApplyPanelMaterial(dark, ActivePanelMaterialProfile(dark),
                     vpaste::winui::HighContrastEnabled(), true);
             }
 #endif
@@ -6029,10 +6115,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             g_layoutPending = true;
             (void)SendRequest(L"layout");
         }
-        if (wparam == SPI_SETHIGHCONTRAST && g_panel.root) ApplyRowTheme();
+        if (wparam == SPI_SETHIGHCONTRAST && g_panel.root) {
+            ApplyRowTheme();
+            (void)SendRequest(L"transparencyCapabilitiesChanged");
+        }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_THEMECHANGED:
-        if (g_panel.root) ApplyRowTheme();
+        if (g_panel.root) {
+            ApplyRowTheme();
+            (void)SendRequest(L"transparencyCapabilitiesChanged");
+        }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_EXITSIZEMOVE:
         RequestSelectedPreview(L"previewSelect");
@@ -6097,7 +6189,7 @@ void ToggleMaterialTunerWindow() {
                 (void)SendRequest(L"tunerSetTheme", {}, false, 0, {}, {}, 0, dark ? L"dark" : L"light");
             };
             cb.onLockChanged = [](bool locked) {
-                if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetForceInputActive(locked);
+                if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetForceInputActive(locked || g_transparencyPreviewActive);
                 (void)SendRequest(locked ? L"tunerLock" : L"tunerUnlock");
             };
             cb.onShowMainPanel = []() {
@@ -6106,6 +6198,10 @@ void ToggleMaterialTunerWindow() {
             cb.onVisibilityChanged = [](bool visible) {
                 if (g_panel.appActions) g_panel.appActions->SetMaterialTunerActive(visible);
             };
+            cb.fallbackProfile = [](bool dark) {
+                return vpaste::winui::MaterialProfileForTransparency(
+                    g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark);
+            };
 
             g_panel.acrylicTuner = std::make_unique<vpaste::winui::AcrylicTunerWindow>(
                 g_panel.window, IsDarkTheme(), std::move(cb));
@@ -6113,7 +6209,11 @@ void ToggleMaterialTunerWindow() {
 
         const bool dark = IsDarkTheme();
         g_panel.acrylicTuner->SyncExternalTheme(dark);
-        ApplyPanelMaterial(dark, g_panel.acrylicTuner->ActiveProfile(),
+        g_panel.acrylicTuner->SyncUnoverriddenThemeProfile(
+            dark,
+            vpaste::winui::MaterialProfileForTransparency(
+                g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark));
+        ApplyPanelMaterial(dark, ActivePanelMaterialProfile(dark),
             vpaste::winui::HighContrastEnabled(), true);
         g_panel.acrylicTuner->Show();
     } catch (winrt::hresult_error const &error) {
@@ -7144,6 +7244,21 @@ HRESULT CreatePanel() noexcept {
         phase = "apply panel appearance";
         ConfigureAcrylicBackdrop(true);
         ApplyRowTheme();
+        try {
+            g_panelUiSettings = winrt::Windows::UI::ViewManagement::UISettings();
+            g_advancedEffectsChanged = g_panelUiSettings.AdvancedEffectsEnabledChanged(
+                winrt::auto_revoke,
+                [](auto const &, auto const &) {
+                    if (g_dispatcher) {
+                        g_dispatcher.DispatcherQueue().TryEnqueue([] {
+                            if (g_panel.root) {
+                                ApplyRowTheme();
+                            }
+                            (void)SendRequest(L"transparencyCapabilitiesChanged");
+                        });
+                    }
+                });
+        } catch (...) {}
         UpdateHistoryState();
         ResizeIsland();
         g_panel.xamlSource.SiteBridge().Show();
@@ -7322,6 +7437,11 @@ void RunUiThread() noexcept {
         g_panel.windowCanvas = nullptr;
     }
     g_panel.acrylicBackdrop = nullptr;
+    g_advancedEffectsChanged.revoke();
+    g_panelUiSettings = nullptr;
+    g_transparencyPreviewActive = false;
+    g_previewTransparencyPct.reset();
+    g_configuredTransparencyPct = 50;
     g_panel.dockFramePresented = false;
     g_hashes.clear();
     g_favorites.clear();
@@ -7450,6 +7570,36 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_set_preview_layout(const P
 extern "C" __declspec(dllexport) int32_t vpaste_winui_size_preview(
     bool visible, bool restoreVisible) noexcept {
     return static_cast<int32_t>(SendPanelMessage(kSetSizePreview, visible, restoreVisible));
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_set_transparency(
+    std::uint32_t transparencyPct) noexcept {
+    const std::uint32_t clamped = std::min<std::uint32_t>(transparencyPct, 100U);
+    return static_cast<int32_t>(SendPanelMessage(kSetTransparency, static_cast<WPARAM>(clamped)));
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_transparency_preview(
+    bool active, std::uint32_t transparencyPct, bool forceInputActive) noexcept {
+    TransparencyPreviewArgs args{
+        active,
+        static_cast<int>(std::min<std::uint32_t>(transparencyPct, 100U)),
+        forceInputActive,
+    };
+    return static_cast<int32_t>(SendPanelMessage(
+        kSetTransparencyPreview, 0, reinterpret_cast<LPARAM>(&args)));
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_get_transparency_capabilities(
+    bool *highContrast, bool *transparencySupported) noexcept {
+    if (!highContrast || !transparencySupported) return E_INVALIDARG;
+    TransparencyCapabilities caps{false, false};
+    const auto hr = static_cast<int32_t>(SendPanelMessage(
+        kGetTransparencyCapabilities, 0, reinterpret_cast<LPARAM>(&caps)));
+    if (SUCCEEDED(hr)) {
+        *highContrast = caps.highContrast;
+        *transparencySupported = caps.transparencySupported;
+    }
+    return hr;
 }
 
 extern "C" __declspec(dllexport) std::uintptr_t vpaste_winui_window_handle() noexcept {
@@ -17284,6 +17434,243 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_test_material_tuner(
     std::wstring dirCopy = artifactDir ? std::wstring(artifactDir) : std::wstring{};
     if (!g_dispatcher.DispatcherQueue().TryEnqueue([dirCopy = std::move(dirCopy), completion] {
         RunMaterialTunerProbe(dirCopy, completion);
+    })) return E_FAIL;
+    if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    const auto [status, completedStage] = result.get();
+    *stage = completedStage;
+    return status;
+}
+
+bool ProfilesEqual(
+    vpaste::winui::PanelMaterialProfile const &a,
+    vpaste::winui::PanelMaterialProfile const &b) noexcept {
+    return a.mode == b.mode
+        && std::fabs(a.luminosityOpacity - b.luminosityOpacity) < 1e-9
+        && std::fabs(a.tintOpacity - b.tintOpacity) < 1e-9
+        && a.tintR == b.tintR && a.tintG == b.tintG && a.tintB == b.tintB
+        && a.headerGradientEnabled == b.headerGradientEnabled
+        && a.headerTopOpacityPct == b.headerTopOpacityPct
+        && a.headerBottomOpacityPct == b.headerBottomOpacityPct
+        && a.headerBottomDivider == b.headerBottomDivider
+        && a.headerTopHighlight == b.headerTopHighlight
+        && a.canvasOverlayEnabled == b.canvasOverlayEnabled
+        && a.canvasTopOpacityPct == b.canvasTopOpacityPct
+        && a.canvasBottomOpacityPct == b.canvasBottomOpacityPct
+        && a.cardOpacityPct == b.cardOpacityPct
+        && a.cardBorderStyle == b.cardBorderStyle;
+}
+
+winrt::fire_and_forget RunTransparencySliderProbe(
+    std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) noexcept {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    std::uint32_t stage = 5001;
+    try {
+        // 5001: 校验 MaterialProfileForTransparency 在浅/深色下的数学曲线、clamp 与 t=50==Default 不变量。
+        stage = 5001;
+        for (const bool dark : {false, true}) {
+            winrt::check_hresult(ProfilesEqual(
+                vpaste::winui::MaterialProfileForTransparency(50, dark),
+                vpaste::winui::DefaultPanelMaterialProfile(dark)) ? S_OK : E_FAIL);
+            winrt::check_hresult(ProfilesEqual(
+                vpaste::winui::MaterialProfileForTransparency(-25, dark),
+                vpaste::winui::MaterialProfileForTransparency(0, dark)) ? S_OK : E_FAIL);
+            winrt::check_hresult(ProfilesEqual(
+                vpaste::winui::MaterialProfileForTransparency(160, dark),
+                vpaste::winui::MaterialProfileForTransparency(100, dark)) ? S_OK : E_FAIL);
+        }
+        {
+            const auto light0 = vpaste::winui::MaterialProfileForTransparency(0, false);
+            const auto light5 = vpaste::winui::MaterialProfileForTransparency(5, false);
+            const auto light25 = vpaste::winui::MaterialProfileForTransparency(25, false);
+            const auto light100 = vpaste::winui::MaterialProfileForTransparency(100, false);
+            winrt::check_hresult(
+                light0.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(light0.luminosityOpacity - 1.00) < 1e-6 &&
+                std::fabs(light0.tintOpacity - 1.00) < 1e-6 &&
+                light0.tintR == 0xF4 && light0.tintG == 0xF6 && light0.tintB == 0xF4 &&
+                !light0.headerGradientEnabled && !light0.headerBottomDivider && !light0.headerTopHighlight &&
+                light0.headerTopOpacityPct == 0 && light0.headerBottomOpacityPct == 0 &&
+                !light0.canvasOverlayEnabled && light0.cardOpacityPct == 100 &&
+                light0.cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                light5.headerGradientEnabled && light5.headerBottomDivider && light5.headerTopHighlight &&
+                light5.headerTopOpacityPct == 97 && light5.headerBottomOpacityPct == 89 &&
+                light5.cardOpacityPct == 99
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                light25.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(light25.luminosityOpacity - 0.82) < 1e-6 &&
+                std::fabs(light25.tintOpacity - 0.35) < 1e-6 &&
+                light25.headerGradientEnabled && light25.headerTopOpacityPct == 85 &&
+                light25.headerBottomOpacityPct == 45 && light25.cardOpacityPct == 96
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                light100.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(light100.luminosityOpacity - 0.36) < 1e-6 &&
+                std::fabs(light100.tintOpacity - 0.06) < 1e-6 &&
+                light100.headerGradientEnabled && light100.headerTopOpacityPct == 55 &&
+                light100.headerBottomOpacityPct == 12 && light100.cardOpacityPct == 82
+                    ? S_OK : E_FAIL);
+
+            const auto dark0 = vpaste::winui::MaterialProfileForTransparency(0, true);
+            const auto dark25 = vpaste::winui::MaterialProfileForTransparency(25, true);
+            const auto dark100 = vpaste::winui::MaterialProfileForTransparency(100, true);
+            winrt::check_hresult(
+                dark0.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(dark0.luminosityOpacity - 1.00) < 1e-6 &&
+                std::fabs(dark0.tintOpacity - 1.00) < 1e-6 &&
+                dark0.tintR == 0x1C && dark0.tintG == 0x20 && dark0.tintB == 0x26 &&
+                !dark0.headerGradientEnabled && !dark0.canvasOverlayEnabled &&
+                dark0.cardOpacityPct == 100 &&
+                dark0.cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                dark25.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(dark25.luminosityOpacity - 0.98) < 1e-6 &&
+                std::fabs(dark25.tintOpacity - 0.575) < 1e-6 &&
+                dark25.cardOpacityPct == 100
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                dark100.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(dark100.luminosityOpacity - 0.64) < 1e-6 &&
+                std::fabs(dark100.tintOpacity - 0.22) < 1e-6 &&
+                dark100.tintR == 0x12 && dark100.tintG == 0x16 && dark100.tintB == 0x1D &&
+                !dark100.headerGradientEnabled && !dark100.canvasOverlayEnabled &&
+                dark100.cardOpacityPct == 90 &&
+                dark100.cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault
+                    ? S_OK : E_FAIL);
+        }
+
+        // 5002: 注入演示卡片，验证配置应用、浅/深色主题联动、以及 SetForceInputActive 预览点亮与清理。
+        stage = 5002;
+        SetVisible(true, true, false);
+        co_await NextNativeFrame();
+        RequestHistory();
+        ApplyResponse("{\"op\":\"query\",\"id\":" + std::to_string(g_latestQueryId) +
+            R"(,"data":{"total":1,"hasMore":false,"items":[
+            {"id":201,"hash":"trans-1","itemType":"Text","preview":"Transparency slider XAML probe","source":"vPaste","time":1765245600000,"favorite":false,"tags":[],"isRichText":false}
+        ]}})");
+        SetVisible(false, false, false);
+        co_await NextNativeFrame();
+
+        winrt::check_hresult(vpaste_winui_set_transparency(25));
+        WindowProc(g_panel.window, kSetTheme, 1, 0);
+        co_await NextNativeFrame();
+        const bool contrast = vpaste::winui::HighContrastEnabled();
+        if (!contrast && !g_panel.rows.empty()) {
+            const auto grad = g_panel.header.Background().try_as<Media::LinearGradientBrush>();
+            winrt::check_hresult(grad && grad.GradientStops().Size() == 2 &&
+                grad.GradientStops().GetAt(0).Color().A == vpaste::winui::MaterialPercentToAlpha(85) &&
+                grad.GradientStops().GetAt(1).Color().A == vpaste::winui::MaterialPercentToAlpha(45) &&
+                g_panel.rows[0].surface.Background().as<Media::SolidColorBrush>().Color().A == vpaste::winui::MaterialPercentToAlpha(96)
+                    ? S_OK : E_FAIL);
+            if (g_panel.acrylicBackdrop) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.82f) < 1e-4f &&
+                    std::fabs(r->tintOpacity - 0.35f) < 1e-4f ? S_OK : E_FAIL);
+            }
+        }
+        WindowProc(g_panel.window, kSetTheme, 2, 0);
+        co_await NextNativeFrame();
+        if (!contrast && !g_panel.rows.empty()) {
+            winrt::check_hresult(g_panel.header.Background().as<Media::SolidColorBrush>().Color().A == 0 &&
+                g_panel.rows[0].surface.Background().as<Media::SolidColorBrush>().Color().A == 255
+                    ? S_OK : E_FAIL);
+            if (g_panel.acrylicBackdrop) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.98f) < 1e-4f &&
+                    std::fabs(r->tintOpacity - 0.575f) < 1e-4f ? S_OK : E_FAIL);
+            }
+        }
+
+        // 启动透明实时预览（非激活窗口），校验 SetForceInputActive(true) 点亮玻璃且更新生效；结束后恢复 false。
+        WindowProc(g_panel.window, kSetTheme, 1, 0);
+        co_await NextNativeFrame();
+        winrt::check_hresult(vpaste_winui_transparency_preview(true, 100, true));
+        winrt::check_hresult(vpaste_winui_size_preview(true, false));
+        co_await NextNativeFrame();
+        winrt::check_hresult(IsWindowVisible(g_panel.window) != FALSE ? S_OK : E_FAIL);
+        if (!contrast && g_panel.acrylicBackdrop) {
+            winrt::check_hresult(g_panel.acrylicBackdrop->TestForceInputActive() &&
+                g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
+            const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+            winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.36f) < 1e-4f ? S_OK : E_FAIL);
+        }
+        winrt::check_hresult(vpaste_winui_size_preview(false, false));
+        winrt::check_hresult(vpaste_winui_transparency_preview(false, 25, false));
+        co_await NextNativeFrame();
+        winrt::check_hresult(IsWindowVisible(g_panel.window) == FALSE ? S_OK : E_FAIL);
+        if (g_panel.acrylicBackdrop) {
+            winrt::check_hresult(!g_panel.acrylicBackdrop->TestForceInputActive() ? S_OK : E_FAIL);
+            if (!contrast) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.82f) < 1e-4f ? S_OK : E_FAIL);
+            }
+        }
+
+        // 5003: 验证 DEV 材质调参台手动覆盖优先与重置回落到设置页滑块配方。
+        stage = 5003;
+        winrt::check_hresult(vpaste_winui_set_transparency(80));
+        co_await NextNativeFrame();
+        ToggleMaterialTunerWindow();
+        co_await NextNativeFrame();
+        winrt::check_hresult(g_panel.acrylicTuner != nullptr && !g_panel.acrylicTuner->HasOverrideFor(false) ? S_OK : E_FAIL);
+        winrt::check_hresult(ProfilesEqual(
+            ActivePanelMaterialProfile(false),
+            vpaste::winui::MaterialProfileForTransparency(80, false)) ? S_OK : E_FAIL);
+        g_panel.acrylicTuner->ApplyPresetForTest(3);
+        co_await NextNativeFrame();
+        winrt::check_hresult(g_panel.acrylicTuner->HasOverrideFor(false) &&
+            ActivePanelMaterialProfile(false).cardBorderStyle == vpaste::winui::CardBorderStyle::SoftGlass
+                ? S_OK : E_FAIL);
+        g_panel.acrylicTuner->ApplyPresetForTest(0);
+        co_await NextNativeFrame();
+        winrt::check_hresult(!g_panel.acrylicTuner->HasOverrideFor(false) &&
+            ProfilesEqual(ActivePanelMaterialProfile(false), vpaste::winui::MaterialProfileForTransparency(80, false))
+                ? S_OK : E_FAIL);
+        g_panel.acrylicTuner->Hide();
+        co_await NextNativeFrame();
+
+        // 5004: 校验系统能力查询导出与高对比度强制 ResetToSystemDefault 回退。
+        stage = 5004;
+        bool hc = false;
+        bool ts = false;
+        winrt::check_hresult(vpaste_winui_get_transparency_capabilities(&hc, &ts));
+        winrt::check_hresult(hc == contrast ? S_OK : E_FAIL);
+        ApplyPanelMaterial(false, vpaste::winui::MaterialProfileForTransparency(100, false), true, true);
+        if (g_panel.acrylicBackdrop) {
+            winrt::check_hresult(!g_panel.acrylicBackdrop->TestAppliedRecipe().has_value() ? S_OK : E_FAIL);
+        }
+        winrt::check_hresult(g_panel.headerDivider.Visibility() == Visibility::Collapsed &&
+            g_panel.headerHighlight.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+        winrt::check_hresult(vpaste_winui_set_transparency(50));
+        ApplyRowTheme();
+        SetVisible(false, false, false);
+        co_await NextNativeFrame();
+        completion->set_value({S_OK, stage});
+    } catch (winrt::hresult_error const &err) {
+        std::fprintf(stderr, "WinUI transparency slider probe failed at stage %u: 0x%08X %s\n",
+            stage, static_cast<unsigned>(err.code()), winrt::to_string(err.message()).c_str());
+        completion->set_value({err.code(), stage});
+    } catch (...) {
+        completion->set_value({E_FAIL, stage});
+    }
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_test_transparency_slider(
+    std::uint32_t *stage) noexcept {
+    if (!stage || !g_dispatcher) return E_INVALIDARG;
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    auto completion = std::make_shared<std::promise<std::pair<HRESULT, std::uint32_t>>>();
+    auto result = completion->get_future();
+    if (!g_dispatcher.DispatcherQueue().TryEnqueue([completion] {
+        RunTransparencySliderProbe(completion);
     })) return E_FAIL;
     if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);

@@ -10,6 +10,7 @@
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 
 namespace vpaste::winui {
@@ -40,6 +41,16 @@ inline bool HighContrastEnabled() {
     HIGHCONTRASTW settings{sizeof(HIGHCONTRASTW)};
     winrt::check_bool(SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0));
     return (settings.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
+inline bool SystemTransparencyEffectsEnabled() noexcept {
+    try {
+        using winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController;
+        using winrt::Windows::UI::ViewManagement::UISettings;
+        return UISettings().AdvancedEffectsEnabled() && DesktopAcrylicController::IsSupported();
+    } catch (...) {
+        return false;
+    }
 }
 
 // WinRT structs are aggregates, unlike XAML's uniform "8" shorthand.

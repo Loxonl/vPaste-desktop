@@ -112,11 +112,13 @@ struct ActiveAcrylicBackdrop : winrt::Microsoft::UI::Xaml::Media::SystemBackdrop
         }
     }
 
-#ifdef _DEBUG
     void SetForceInputActive(bool forced) noexcept {
         forceInputActive = forced;
         SyncInputActive();
     }
+
+#ifdef _DEBUG
+    bool TestForceInputActive() const noexcept { return forceInputActive; }
 
     bool TestInputActive() const { return configuration && configuration.IsInputActive(); }
 
@@ -125,11 +127,7 @@ struct ActiveAcrylicBackdrop : winrt::Microsoft::UI::Xaml::Media::SystemBackdrop
 
 private:
     bool EffectiveInputActive() const noexcept {
-#ifdef _DEBUG
         return forceInputActive ? true : inputActive;
-#else
-        return inputActive;
-#endif
     }
 
     void SyncInputActive() noexcept {
@@ -178,9 +176,7 @@ private:
     Controller controller{nullptr};
     Configuration configuration{nullptr};
     bool inputActive;
-#ifdef _DEBUG
     bool forceInputActive = false;
-#endif
     std::optional<AcrylicRecipe> customRecipe;
     std::optional<BackdropTheme> themeOverride;
 };

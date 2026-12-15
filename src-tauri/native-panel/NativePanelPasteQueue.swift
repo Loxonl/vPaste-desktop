@@ -892,7 +892,11 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
       self.undoRemovedItem()
       return true
     } : nil
-    if focusForUndo, canUndo, panel.isVisible, !panel.confirming { panel.makeKey() }
+    if focusForUndo, canUndo, panel.isVisible, !panel.confirming {
+      panel.makeKey()
+    } else if !canUndo, !panel.confirming, panel.isKeyWindow {
+      panel.resignKey()
+    }
     if newSession { scroll.contentView.scroll(to: .zero) }
     if !next.active { hide() }
     else if reload { (panel.contentView as? PasteQueueRoot)?.updatePointer() }
@@ -1028,6 +1032,9 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
   }
   private func action(_ op: String, _ fields: [String: Any] = [:]) {
     guard let state, state.active else { return }
+    if op == "paste", !panel.confirming, panel.isKeyWindow {
+      panel.resignKey()
+    }
     var payload = fields
     payload["op"] = op
     payload["epoch"] = state.epoch

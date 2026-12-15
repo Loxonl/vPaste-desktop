@@ -763,4 +763,72 @@ describe("clipboard card header", () => {
         expect(document.querySelector('[data-motion-state="external-drag-complete"]')).not.toBeInTheDocument();
     });
 
+    it("renders pin badge to the left of favorite badge only when pinned", () => {
+        const pinnedAndFav = itemFromPayload({
+            id: 50,
+            hash: "pinned-and-fav",
+            itemType: ItemType.Text,
+            content: "pinned text",
+            time: 1000,
+            previewContent: "pinned text",
+            textContent: "",
+            label: 1,
+            pinned: true,
+            pinnedAt: 2000,
+            appSource: "",
+            appIconPath: "",
+            richHtml: "",
+        });
+        const { rerender } = render(
+            <ClipboardCard
+                item={pinnedAndFav}
+                selected={false}
+                simulatedHover={false}
+                refreshKey={0}
+                searchQuery=""
+                filterMotionIndex={0}
+                mediaPlaybackReady={false}
+                t={key => key}
+                onContextMenu={vi.fn()}
+            />,
+        );
+        const pinBadge = document.querySelector('[data-motion-state="pin"]');
+        const favBadge = document.querySelector('[data-motion-state="favorite"]');
+        expect(pinBadge).toBeInTheDocument();
+        expect(pinBadge).toHaveAttribute("title", "clipboard.pinned");
+        expect(favBadge).toBeInTheDocument();
+        expect(Boolean(pinBadge!.compareDocumentPosition(favBadge!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+        const unpinnedOnly = itemFromPayload({
+            id: 51,
+            hash: "unpinned-only",
+            itemType: ItemType.Text,
+            content: "normal text",
+            time: 900,
+            previewContent: "normal text",
+            textContent: "",
+            label: 0,
+            pinned: false,
+            pinnedAt: 0,
+            appSource: "",
+            appIconPath: "",
+            richHtml: "",
+        });
+        rerender(
+            <ClipboardCard
+                item={unpinnedOnly}
+                selected={false}
+                simulatedHover={false}
+                refreshKey={0}
+                searchQuery=""
+                filterMotionIndex={0}
+                mediaPlaybackReady={false}
+                t={key => key}
+                onContextMenu={vi.fn()}
+            />,
+        );
+        expect(document.querySelector('[data-motion-state="pin"]')).not.toBeInTheDocument();
+        expect(document.querySelector('[data-motion-state="favorite"]')).not.toBeInTheDocument();
+    });
+
 });

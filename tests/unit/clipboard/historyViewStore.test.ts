@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { HistoryViewStore, type HistoryInvoker } from "../../../src/clipboard/historyViewStore";
+import { fetchSearchPage } from "../../../src/clipboard/searchPagination";
 import { ItemType } from "../../../src/clipboard/Item";
 
 function backend(total = 5000) {
@@ -129,5 +130,55 @@ describe("bounded history data", () => {
         expect(await opening).toBe(false);
         expect(store.residentItems()).toEqual([]);
         expect(store.diagnostics().refCount).toBe(0);
+    });
+
+    it("maps pinned state and forwards four-dimensional search pagination cursor", async () => {
+        const requests: Array<Record<string, unknown>> = [];
+        const result = await fetchSearchPage(
+            "pin",
+            "__all",
+            12,
+            800,
+            36,
+            () => true,
+            async request => {
+                requests.push(request);
+                return JSON.stringify({
+                    list: [{
+                        id: 11,
+                        hash: "pinned-11",
+                        itemType: ItemType.Text,
+                        content: "pin body",
+                        time: 500,
+                        previewContent: "pin body",
+                        textContent: "",
+                        label: 0,
+                        pinned: true,
+                        pinnedAt: 999,
+                        appSource: "",
+                        appIconPath: "",
+                        richHtml: "",
+                    }],
+                    consumed: 1,
+                    hasMore: true,
+                    nextId: 11,
+                    nextTime: 500,
+                    nextPinned: true,
+                    nextPinnedAt: 999,
+                });
+            },
+            { lastPinned: true, lastPinnedAt: 1200 },
+        );
+
+        expect(requests[0]).toMatchObject({
+            lastId: 12,
+            lastTime: 800,
+            lastPinned: true,
+            lastPinnedAt: 1200,
+        });
+        expect(result?.nextPinned).toBe(true);
+        expect(result?.nextPinnedAt).toBe(999);
+        expect(result?.items[0].isPinned()).toBe(true);
+        expect(result?.items[0].getPinnedAt()).toBe(999);
     });
 });

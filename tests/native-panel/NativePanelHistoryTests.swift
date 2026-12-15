@@ -22,6 +22,23 @@ final class NativePanelHistoryTests: XCTestCase {
     XCTAssertEqual(merged.values.flatMap { $0 }.count, 37)
   }
 
+  func testPinDeltaReordersAndRefreshesAnExistingRef() throws {
+    let old = [0: [ref("a"), ref("b"), ref("c")]]
+    let json = #"{"hash":"c","itemType":"Text","time":1,"label":0,"appSource":"","titleColor":"","pinned":true,"pinnedAt":42}"#
+    let pin = try JSONDecoder().decode(PanelRef.self, from: Data(json.utf8))
+    let delta = PanelHistoryDelta(token: PanelToken(viewId: "view", revision: 2), baseRevision: 1,
+      full: false, pages: [PanelHistoryRefs(pageIndex: 0, hashes: ["c", "a", "b"])], refs: [pin],
+      knownCount: 3, hasMore: false, anchorIndex: 0, selectedIndex: 0, offset: 0,
+      viewportRevision: 2, invalidated: ["c"], resourcesChanged: false)
+    let next = try delta.merging(old, token: PanelToken(viewId: "view", revision: 1))
+    XCTAssertEqual(next[0]?.first?.pinnedAt, 42)
+    XCTAssertEqual(next[0]?.first?.isPinned, true)
+    XCTAssertEqual(PanelHistoryPages.index(of: "c", in: next, count: 3), 0)
+    let edits = PanelHistoryEdits(old: old, new: next, oldCount: 3, newCount: 3)
+    XCTAssertEqual(edits.removed, [IndexPath(item: 2, section: 0)])
+    XCTAssertEqual(edits.inserted, [IndexPath(item: 0, section: 0)])
+  }
+
   func testDeltaRejectsStaleBaseAndMissingRefsInsteadOfCorruptingTheWindow() {
     let patch = PanelHistoryDelta(token: PanelToken(viewId: "view", revision: 3), baseRevision: 2,
       full: false, pages: [PanelHistoryRefs(pageIndex: 0, hashes: ["missing"])], refs: [],

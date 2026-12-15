@@ -233,6 +233,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var filterEntryHashes: Set<String> = []
   private var filterEntryAnimated: Set<String> = []
   private var pendingPreviewSelection: (index: Int, direction: Int)?
+  private var pendingPinHash: String? = nil
   private var previewRequestId: UInt64?
   private var previewError: String?
   private lazy var previews = PanelPreviewDriver(hoverEnabled: config.hoverPreviewEnabled) {
@@ -955,6 +956,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     previewWindows.removeAllObjects()
     previews.close()
     pendingPreviewSelection = nil
+    pendingPinHash = nil
     onboarding?.model.close()
     onboarding?.removeFromSuperview()
     onboarding = nil
@@ -1174,6 +1176,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     token = nil
     historySyncing = false
     historySyncRequestId = 0
+    pendingPinHash = nil
     resumeRequestId = 0
     historyRecovery = false
     lastCheckpointKey = ""
@@ -1340,9 +1343,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       checkpoint["anchorHash"] = ref(0)?.hash ?? ""
     }
     let requestedViewport = viewportRevision
+    let followPin = pendingPinHash
     let epoch = generation
     let sentId = bridge.send("history-sync", ["viewId": token.viewId, "revision": token.revision,
-      "checkpoint": checkpoint, "hashes": historyRecovery ? [] : Array(Set(pages.values.flatMap { $0.map(\.hash) }))],
+      "checkpoint": checkpoint, "hash": followPin ?? "", "hashes": historyRecovery ? [] : Array(Set(pages.values.flatMap { $0.map(\.hash) }))],
       onAssigned: { self.historySyncRequestId = $0 }) { [weak self] result in
       guard let self, !self.closed, self.generation == epoch else { return }
       let syncId = self.historySyncRequestId
@@ -1359,7 +1363,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       do {
         let delta = try panelDecode(PanelHistoryDelta.self, result.get())
         _ = self.historyCheckpoint()
-        guard self.viewportRevision == requestedViewport, delta.viewportRevision == requestedViewport else {
+        guard self.pendingPinHash == followPin, self.viewportRevision == requestedViewport,
+          delta.viewportRevision == requestedViewport else {
           self.requestHistorySync()
           return
         }
@@ -1428,6 +1433,21 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       !containsRecord(previousSelection) {
       selected = min(previousIndex, max(0, count - 1))
     }
+    var scrollTargetX = targetX
+    if let pinHash = pendingPinHash {
+      pendingPinHash = nil
+      if let pinIndex = PanelHistoryPages.index(of: pinHash, in: next, count: nextCount) {
+        selected = pinIndex
+        let frame =
+          layout.layoutAttributesForItem(at: IndexPath(item: pinIndex, section: 0))?.frame ?? .zero
+        let viewportWidth = scroll.contentView.bounds.width
+        if frame.minX < scrollTargetX {
+          scrollTargetX = frame.minX - layout.inset
+        } else if frame.maxX > scrollTargetX + viewportWidth {
+          scrollTargetX = frame.maxX - viewportWidth + layout.inset
+        }
+      }
+    }
     if !preserveRemovalUndo {
       removalUndo = delta.removalUndo
     }
@@ -1454,7 +1474,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       }
       syncListSize()
     }
-    let x = min(max(0, targetX), max(0, list.bounds.width - scroll.contentView.bounds.width))
+    let x = min(max(0, scrollTargetX), max(0, list.bounds.width - scroll.contentView.bounds.width))
     if abs(x - scroll.contentView.bounds.minX) >= 0.5 {
       scroll.contentView.scroll(to: NSPoint(x: x, y: 0))
       scroll.reflectScrolledClipView(scroll.contentView)
@@ -1978,7 +1998,17 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         deleteRecord(entry.hash, preferredIndex: selected)
       }
       return true
-    default: return false
+    default:
+      if window.isKeyWindow, event.window === window, !(window.firstResponder is NSTextView),
+        (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+        searchEditor == nil, !pasteQueue.active, hasCurrentResults,
+        !event.isARepeat,
+        event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+        event.charactersIgnoringModifiers?.lowercased() == "p" {
+        togglePin(at: selected)
+        return true
+      }
+      return false
     }
   }
   private func action(_ operation: String, at index: Int) {
@@ -2614,6 +2644,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     case .preview: previews.open(PanelPreviewItem(hash: hash, itemType: card.itemType))
     case .editText: menuRun("edit", ["hash": hash], success: nil, reload: false)
     case .viewImageText: menuRun("ocr", ["hash": hash], success: nil, reload: false)
+    case .pin(let pinned):
+      applyPinChange(hash: hash, pinned: pinned)
     case .favorite(let favorite):
       menuRun("favorite", ["hash": hash, "favorite": favorite], success: nil)
     case .pastePlainText:
@@ -2650,6 +2682,19 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     case .copyColor(let value):
       menuRun("copy-text", ["text": value], success: local("Copied \(value)", "已复制 \(value)"))
     }
+  }
+
+  private func togglePin(at index: Int) {
+    guard !busyAction, hasCurrentResults, window.attachedSheet == nil, !pasteQueue.active,
+      let entry = ref(index) else { return }
+    let nextPinned = !(cards[entry.hash]?.isPinned ?? entry.isPinned)
+    applyPinChange(hash: entry.hash, pinned: nextPinned)
+  }
+
+  private func applyPinChange(hash: String, pinned: Bool) {
+    menuRun("pin", ["hash": hash, "pinned": pinned],
+      success: local(pinned ? "Pinned" : "Unpinned", pinned ? "已置顶" : "已取消置顶"),
+      completed: { [weak self] in self?.pendingPinHash = hash })
   }
 
   private func menuRun(

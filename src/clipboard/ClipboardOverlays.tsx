@@ -26,6 +26,7 @@ export type ContextMenuState = {
 
 export type ContextMenuOption = {
     label: string;
+    shortcut?: string;
     action?: () => void | Promise<void>;
     children?: ContextMenuOption[];
     danger?: boolean;
@@ -118,7 +119,11 @@ export function ClipboardContextMenus({
                         key={option.label}
                         selected={index === selectedIndex}
                         danger={option.danger}
-                        endAdornment={option.children ? "›" : undefined}
+                        endAdornment={option.children
+                            ? "›"
+                            : option.shortcut
+                                ? <span className={classes(styles, "context-menu-shortcut")}>{option.shortcut}</span>
+                                : undefined}
                         onMouseEnter={() => onSelectedIndexChange(index)}
                         onClick={() => {
                             if (option.action) void option.action();

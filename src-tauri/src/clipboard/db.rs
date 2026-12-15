@@ -150,6 +150,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )?;
     if has_tables {
         validate_schema(conn)?;
+        ensure_clipboard_pin_columns(conn)?;
         ensure_clipboard_query_indexes(conn)?;
         crate::image_ocr::init_schema(conn)?;
         super::source_metadata::init_schema(conn)?;
@@ -179,7 +180,9 @@ create table if not exists clipboard
     source_bundle_id text default '' not null,
     title_color     text,
     icon            text,
-    label           integer default 0 not null
+    label           integer default 0 not null,
+    pinned          integer default 0 not null,
+    pinned_at       integer default 0 not null
 )
     strict;
 
@@ -257,12 +260,36 @@ create unique index if not exists hash on clipboard(hash);
     transaction.commit()
 }
 
-// 为按时间排序、收藏筛选和类型筛选提供复合索引，消除标签切换时的全表扫描与临时 B-Tree 排序。
+// 为已有历史数据库幂等补充置顶字段，不破坏老数据库与旧备份包兼容。
+fn ensure_clipboard_pin_columns(conn: &Connection) -> Result<()> {
+    let mut statement = conn.prepare("PRAGMA table_info(clipboard)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>>>()?;
+    if !columns.iter().any(|column| column == "pinned") {
+        conn.execute(
+            "ALTER TABLE clipboard ADD COLUMN pinned integer default 0 not null",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|column| column == "pinned_at") {
+        conn.execute(
+            "ALTER TABLE clipboard ADD COLUMN pinned_at integer default 0 not null",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+// 为按置顶及时间排序、收藏筛选和类型筛选提供复合索引，消除标签切换时的全表扫描与临时 B-Tree 排序。
 fn ensure_clipboard_query_indexes(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_clipboard_time_id ON clipboard(time DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_clipboard_label_time_id ON clipboard(label, time DESC, id DESC);
-         CREATE INDEX IF NOT EXISTS idx_clipboard_type_time_id ON clipboard(item_type, time DESC, id DESC);",
+         CREATE INDEX IF NOT EXISTS idx_clipboard_type_time_id ON clipboard(item_type, time DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_clipboard_pinned_time_id ON clipboard(pinned DESC, pinned_at DESC, time DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_clipboard_label_pinned_time_id ON clipboard(label, pinned DESC, pinned_at DESC, time DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_clipboard_type_pinned_time_id ON clipboard(item_type, pinned DESC, pinned_at DESC, time DESC, id DESC);",
     )
 }
 

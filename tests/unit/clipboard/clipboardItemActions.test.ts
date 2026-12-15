@@ -180,4 +180,23 @@ describe("clipboard item actions", () => {
         expect(localStorage.getItem("vpaste.imageExportDir.v1"))
             .toBe("C:\\Exports");
     });
+
+    it("toggles pin via set_item_pin and invokes onPinChanged when provided", async () => {
+        const onPinChanged = vi.fn(async () => undefined);
+        const callbacks = { ...options(), onPinChanged };
+        tauri.invoke.mockResolvedValue(123456);
+        const actions = createClipboardItemActions(callbacks);
+        const target = item();
+
+        await actions.togglePin(target);
+
+        expect(callbacks.closeContextMenu).toHaveBeenCalledOnce();
+        expect(tauri.invoke).toHaveBeenCalledWith("set_item_pin", {
+            hash: "item-hash",
+            pinned: true,
+        });
+        expect(callbacks.showToast).toHaveBeenCalledWith("clipboard.pinAdded");
+        expect(onPinChanged).toHaveBeenCalledWith(target, true);
+        expect(callbacks.refreshHistory).not.toHaveBeenCalled();
+    });
 });

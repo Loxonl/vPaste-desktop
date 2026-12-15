@@ -18,7 +18,8 @@ use tantivy::{DocId, Index, IndexReader, IndexWriter, Searcher, SegmentReader, T
 
 use crate::app_runtime_dir;
 
-const INDEX_READY_MARKER: &str = ".vpaste-search-v2";
+const INDEX_READY_MARKER: &str = ".vpaste-search-v3";
+const LEGACY_INDEX_READY_MARKER: &str = ".vpaste-search-v2";
 const INDEX_BATCH_DELAY: Duration = Duration::from_millis(120);
 const INDEX_BATCH_SIZE: usize = 32;
 const MAX_PENDING_TEXT_BYTES: usize = 8 * 1024 * 1024;
@@ -39,13 +40,28 @@ lazy_static! {
         schema_builder.add_text_field("search_content", TEXT_OPTIONS.clone());
         schema_builder.add_u64_field("id", INDEXED | FAST);
         schema_builder.add_u64_field("time", FAST);
+        schema_builder.add_u64_field("pinned", FAST);
+        schema_builder.add_u64_field("pinned_at", FAST);
         schema_builder.add_text_field("hash", STRING | STORED);
         schema_builder.build()
     };
     static ref SEARCH_CONTENT_FIELD: Field = SCHEMA.get_field("search_content").unwrap();
     static ref ID_FIELD: Field = SCHEMA.get_field("id").unwrap();
     static ref TIME_FIELD: Field = SCHEMA.get_field("time").unwrap();
+    static ref PINNED_FIELD: Field = SCHEMA.get_field("pinned").unwrap();
+    static ref PINNED_AT_FIELD: Field = SCHEMA.get_field("pinned_at").unwrap();
     static ref HASH_FIELD: Field = SCHEMA.get_field("hash").unwrap();
+}
+
+pub type SearchSortKey = (u64, u64, u64, u64);
+
+pub struct RebuildDocument {
+    pub id: u64,
+    pub time: u64,
+    pub pinned: bool,
+    pub pinned_at: u64,
+    pub content: String,
+    pub hash: String,
 }
 
 pub struct SearchPage {
@@ -56,7 +72,7 @@ pub struct SearchPage {
 pub struct SearchSession {
     searcher: Searcher,
     query: Box<dyn Query>,
-    pending_matches: Vec<((u64, u64), String)>,
+    pending_matches: Vec<(SearchSortKey, String)>,
     pending_hashes: HashSet<String>,
     exact_needle: Option<String>,
     history_path: PathBuf,
@@ -67,6 +83,8 @@ struct SearchDocument {
     hash: String,
     id: u64,
     time: u64,
+    pinned: u64,
+    pinned_at: u64,
 }
 
 #[derive(Clone)]
@@ -85,10 +103,7 @@ struct PendingUpdates {
 
 enum IndexCommand {
     Update,
-    Rebuild(
-        Vec<(u64, u64, String, String)>,
-        mpsc::Sender<Result<(), String>>,
-    ),
+    Rebuild(Vec<RebuildDocument>, mpsc::Sender<Result<(), String>>),
 }
 
 struct IndexRuntime {
@@ -228,15 +243,30 @@ fn queue_update(
 }
 
 pub fn insert(search_content: &str, hash: &str, id: &u64, time: u64) {
+    insert_with_pin(search_content, hash, id, time, false, 0);
+}
+
+pub fn insert_with_pin(
+    search_content: &str,
+    hash: &str,
+    id: &u64,
+    time: u64,
+    pinned: bool,
+    pinned_at: u64,
+) {
     if !is_ready() {
         return;
     }
     let result = with_runtime(|runtime| {
+        let pinned_flag = u64::from(pinned);
+        let normalized_pinned_at = if pinned { pinned_at } else { 0 };
         let document = (search_content.len() <= MAX_PENDING_TEXT_BYTES).then(|| SearchDocument {
             content: search_content.to_string(),
             hash: hash.to_string(),
             id: *id,
             time,
+            pinned: pinned_flag,
+            pinned_at: normalized_pinned_at,
         });
         queue_update(runtime, hash, false, document)
     });
@@ -298,7 +328,23 @@ pub fn resume_pending_updates() -> Result<(), String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn rebuild(documents: Vec<(u64, u64, String, String)>) -> Result<(), String> {
+    let entries = documents
+        .into_iter()
+        .map(|(id, time, content, hash)| RebuildDocument {
+            id,
+            time,
+            pinned: false,
+            pinned_at: 0,
+            content,
+            hash,
+        })
+        .collect();
+    rebuild_entries(entries)
+}
+
+pub fn rebuild_entries(documents: Vec<RebuildDocument>) -> Result<(), String> {
     {
         let path = index_dir();
         let mut runtime = RUNTIME.lock().unwrap();
@@ -331,6 +377,8 @@ fn add_document(
             *SEARCH_CONTENT_FIELD => document.content.to_lowercase(),
             *ID_FIELD => document.id,
             *TIME_FIELD => document.time,
+            *PINNED_FIELD => document.pinned,
+            *PINNED_AT_FIELD => document.pinned_at,
             *HASH_FIELD => document.hash.clone()
         ))
         .map_err(|err| err.to_string())?;
@@ -410,6 +458,8 @@ fn document_from_stored(stored: &crate::clipboard::StoredItem) -> SearchDocument
         hash: stored.hash.clone(),
         id: stored.id as u64,
         time: stored.time,
+        pinned: u64::from(stored.pinned),
+        pinned_at: if stored.pinned { stored.pinned_at } else { 0 },
     }
 }
 
@@ -428,19 +478,22 @@ fn index_worker(
                 writer
                     .delete_all_documents()
                     .map_err(|err| err.to_string())?;
-                for (id, time, content, hash) in documents {
+                for entry in documents {
                     add_document(
                         &writer,
                         &SearchDocument {
-                            content,
-                            hash,
-                            id,
-                            time,
+                            content: entry.content,
+                            hash: entry.hash,
+                            id: entry.id,
+                            time: entry.time,
+                            pinned: u64::from(entry.pinned),
+                            pinned_at: if entry.pinned { entry.pinned_at } else { 0 },
                         },
                     )?;
                 }
                 writer.commit().map_err(|err| err.to_string())?;
                 reader.reload().map_err(|err| err.to_string())?;
+                let _ = fs::remove_file(path.join(LEGACY_INDEX_READY_MARKER));
                 fs::write(path.join(INDEX_READY_MARKER), b"1").map_err(|err| err.to_string())
             })();
             let _ = reply.send(result);
@@ -502,7 +555,20 @@ fn index_worker(
                         // A capture may replace the row during commit; only acknowledge
                         // the durable version that was actually indexed, without holding
                         // the pending lock across a potentially busy SQLite write.
-                        connection.execute("UPDATE clipboard SET search_index = 1 WHERE hash = ?1 AND time = ?2 AND content = ?3 AND preview_content = ?4 AND source = ?5 AND app_source = ?6", rusqlite::params![stored.hash, stored.time, stored.content, stored.preview_content, stored.source, stored.app_source]).map_err(|err| err.to_string())?;
+                        connection.execute(
+                            "UPDATE clipboard SET search_index = 1 WHERE hash = ?1 AND time = ?2 AND content = ?3 AND preview_content = ?4 AND source = ?5 AND app_source = ?6 AND coalesce(pinned, 0) = ?7 AND coalesce(pinned_at, 0) = ?8",
+                            rusqlite::params![
+                                stored.hash,
+                                stored.time,
+                                stored.content,
+                                stored.preview_content,
+                                stored.source,
+                                stored.app_source,
+                                i64::from(stored.pinned),
+                                if stored.pinned { stored.pinned_at } else { 0 }
+                            ],
+                        )
+                        .map_err(|err| err.to_string())?;
                     }
                 }
                 Ok::<_, String>(())
@@ -604,7 +670,15 @@ pub fn start_search(keywords: &str) -> Result<SearchSession, String> {
         };
         if let Some(document) = document {
             if document.content.to_lowercase().contains(&normalized) {
-                pending_matches.push(((document.time, document.id), hash));
+                pending_matches.push((
+                    (
+                        document.pinned,
+                        document.pinned_at,
+                        document.time,
+                        document.id,
+                    ),
+                    hash,
+                ));
             }
         }
     }
@@ -659,7 +733,7 @@ impl SearchSession {
 
     // Native viewport seeking counts matches without collecting a TopDocs
     // prefix proportional to the retained scroll position.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn visit_hashes(
         &self,
         batch_size: usize,
@@ -727,13 +801,13 @@ impl SearchSession {
 
     // A fixed TopDocs heap with a sort-key cursor: skipped pending documents
     // advance the cursor instead of growing the heap with the browse depth.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn search_after(
         &self,
-        before: (u64, u64),
+        before: SearchSortKey,
         limit: usize,
         is_current: impl Fn() -> bool,
-    ) -> Result<(SearchPage, (u64, u64)), String> {
+    ) -> Result<(SearchPage, SearchSortKey), String> {
         let limit = limit.clamp(1, 400);
         let target = limit + 1;
         let mut cursor = before;
@@ -745,6 +819,16 @@ impl SearchSession {
             let cutoff = cursor;
             let collector =
                 TopDocs::with_limit(target).custom_score(move |segment: &SegmentReader| {
+                    let pinned = segment
+                        .fast_fields()
+                        .u64("pinned")
+                        .expect("pinned fast field")
+                        .first_or_default_col(0);
+                    let pinned_at = segment
+                        .fast_fields()
+                        .u64("pinned_at")
+                        .expect("pinned_at fast field")
+                        .first_or_default_col(0);
                     let time = segment
                         .fast_fields()
                         .u64("time")
@@ -756,7 +840,12 @@ impl SearchSession {
                         .expect("id fast field")
                         .first_or_default_col(0);
                     move |doc: DocId| {
-                        let key = (time.get_val(doc), id.get_val(doc));
+                        let key = (
+                            pinned.get_val(doc),
+                            pinned_at.get_val(doc),
+                            time.get_val(doc),
+                            id.get_val(doc),
+                        );
                         (key < cutoff).then_some(key)
                     }
                 });
@@ -814,7 +903,17 @@ impl SearchSession {
                 has_more: false,
             });
         }
-        let custom_time_id = |segment_reader: &SegmentReader| {
+        let custom_sort_key = |segment_reader: &SegmentReader| {
+            let pinned_reader = segment_reader
+                .fast_fields()
+                .u64("pinned")
+                .expect("pinned fast field should exist")
+                .first_or_default_col(0);
+            let pinned_at_reader = segment_reader
+                .fast_fields()
+                .u64("pinned_at")
+                .expect("pinned_at fast field should exist")
+                .first_or_default_col(0);
             let time_reader = segment_reader
                 .fast_fields()
                 .u64("time")
@@ -825,7 +924,14 @@ impl SearchSession {
                 .u64("id")
                 .expect("id fast field should exist")
                 .first_or_default_col(0);
-            move |doc: DocId| (time_reader.get_val(doc), id_reader.get_val(doc))
+            move |doc: DocId| {
+                (
+                    pinned_reader.get_val(doc),
+                    pinned_at_reader.get_val(doc),
+                    time_reader.get_val(doc),
+                    id_reader.get_val(doc),
+                )
+            }
         };
         if self.exact_needle.is_some() {
             let target = offset.saturating_add(limit).saturating_add(1);
@@ -835,7 +941,7 @@ impl SearchSession {
             while matches.len() < target {
                 let top_docs = TopDocs::with_limit(batch_size)
                     .and_offset(raw_offset)
-                    .custom_score(custom_time_id);
+                    .custom_score(custom_sort_key);
                 let chunk = self
                     .searcher
                     .search(self.query.as_ref(), &top_docs)
@@ -881,7 +987,7 @@ impl SearchSession {
                 .saturating_add(1),
         )
         .and_offset(index_offset)
-        .custom_score(custom_time_id);
+        .custom_score(custom_sort_key);
         let matches = self
             .searcher
             .search(self.query.as_ref(), &top_docs)
@@ -993,7 +1099,7 @@ fn background_indexing_uses_the_current_durable_record() {
     RUNTIME.lock().unwrap().take();
 }
 
-#[cfg(all(test, debug_assertions, target_os = "macos"))]
+#[cfg(all(test, debug_assertions))]
 #[test]
 fn native_anchor_stream_keeps_batches_bounded_and_merges_pending_updates_and_deletes() {
     let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
@@ -1008,7 +1114,7 @@ fn native_anchor_stream_keeps_batches_bounded_and_merges_pending_updates_and_del
     ])
     .unwrap();
     let index_work = ENGINE_LOCK.lock().unwrap();
-    insert("needle current", "moved", &1, 40);
+    insert_with_pin("needle current", "moved", &1, 10, true, 100);
     delete("deleted");
     let session = start_search("needle").unwrap();
     let mut hashes = Vec::new();
@@ -1026,7 +1132,7 @@ fn native_anchor_stream_keeps_batches_bounded_and_merges_pending_updates_and_del
     hashes.sort();
     assert_eq!(hashes, ["moved", "stable"]);
     let (head, cursor) = session
-        .search_after((u64::MAX, u64::MAX), 1, || true)
+        .search_after((1, u64::MAX, u64::MAX, u64::MAX), 1, || true)
         .unwrap();
     assert_eq!(head.hashes, ["moved"]);
     assert!(head.has_more);
@@ -1316,6 +1422,52 @@ fn winui_regression_long_phrase_query_stays_fast_and_exact() {
     );
 
     shutdown_runtime_for_tests();
+}
+
+#[test]
+fn legacy_v2_search_index_rebuilds_to_v3_and_ranks_pinned_items_first() {
+    let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+        Some(temp_dir.path().to_string_lossy().to_string());
+    crate::config::save(crate::config::Config::default());
+    crate::clipboard::db::init();
+    let dir = index_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let mut legacy = Schema::builder();
+    legacy.add_text_field("search_content", TEXT_OPTIONS.clone());
+    legacy.add_u64_field("id", INDEXED | FAST);
+    legacy.add_u64_field("time", FAST);
+    legacy.add_text_field("hash", STRING | STORED);
+    drop(Index::create_in_dir(&dir, legacy.build()).unwrap());
+    fs::write(dir.join(LEGACY_INDEX_READY_MARKER), b"1").unwrap();
+    assert!(!is_ready());
+
+    crate::clipboard::db::db().execute_batch(
+        "INSERT INTO clipboard(id,hash,time,content,item_type,search_index,title_color,pinned,pinned_at)
+         VALUES (1,'pinned-older-pin',100,'pin needle target','Text',1,'',1,5000),
+                (2,'pinned-newer-pin',200,'pin needle target','Text',1,'',1,8000),
+                (3,'unpinned-newest',9000,'pin needle target','Text',1,'',0,0);",
+    ).unwrap();
+    let matches = crate::clipboard::search("pin needle", 0, 0, 10, "__all").unwrap();
+    assert_eq!(matches.list[0].hash, "pinned-newer-pin");
+    assert!(dir.join(INDEX_READY_MARKER).is_file());
+    assert!(!dir.join(LEGACY_INDEX_READY_MARKER).exists());
+
+    let page = search_page("pin needle", 0, 10).unwrap();
+    assert_eq!(
+        page.hashes,
+        vec!["pinned-newer-pin", "pinned-older-pin", "unpinned-newest"]
+    );
+
+    crate::clipboard::set_pin("unpinned-newest", true).unwrap();
+    let updated = search_page("pin needle", 0, 10).unwrap();
+    assert_eq!(
+        updated.hashes,
+        vec!["unpinned-newest", "pinned-newer-pin", "pinned-older-pin"]
+    );
+    shutdown_runtime_for_tests();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

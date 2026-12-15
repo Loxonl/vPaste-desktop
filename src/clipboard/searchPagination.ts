@@ -11,6 +11,8 @@ export type SearchItemPayload = {
     previewContent: string;
     textContent: string;
     label: number;
+    pinned?: boolean;
+    pinnedAt?: number;
     appSource: string;
     appIconPath: string;
     richHtml: string;
@@ -24,6 +26,8 @@ type SearchPagePayload = {
     hasMore: boolean;
     nextId: number;
     nextTime: number;
+    nextPinned?: boolean;
+    nextPinnedAt?: number;
     resourceEpoch?: number;
 };
 
@@ -33,6 +37,8 @@ export type SearchPageResult = {
     hasMore: boolean;
     nextId: number;
     nextTime: number;
+    nextPinned: boolean;
+    nextPinnedAt: number;
     resourceEpoch?: number;
 };
 
@@ -40,6 +46,8 @@ export type SearchRequest = {
     keywords: string;
     lastId: number;
     lastTime: number;
+    lastPinned?: boolean;
+    lastPinnedAt?: number;
     limit: number;
     label: string;
     background?: boolean;
@@ -65,6 +73,8 @@ export function itemFromPayload(item: SearchItemPayload): Item {
         undefined,
         false,
         item.sourceMetadata,
+        Boolean(item.pinned),
+        Number(item.pinned ? item.pinnedAt ?? 0 : 0),
     );
 }
 
@@ -78,11 +88,16 @@ export async function fetchSearchPage(
     limit: number,
     isCurrent: () => boolean,
     search: SearchInvoker = invokeSearch,
-    options: { background?: boolean } = {},
+    options: { background?: boolean; lastPinned?: boolean; lastPinnedAt?: number } = {},
 ): Promise<SearchPageResult | null> {
     if (!isCurrent()) return null;
     const response = await search({
-        keywords, lastId, lastTime, limit, label,
+        keywords,
+        lastId,
+        lastTime,
+        ...(options.lastPinned ? { lastPinned: true, lastPinnedAt: options.lastPinnedAt ?? 0 } : {}),
+        limit,
+        label,
         ...(options.background ? { background: true } : {}),
     });
     if (!isCurrent()) return null;
@@ -93,6 +108,8 @@ export async function fetchSearchPage(
         hasMore: page.hasMore,
         nextId: page.nextId,
         nextTime: page.nextTime,
+        nextPinned: Boolean(page.nextPinned),
+        nextPinnedAt: Number(page.nextPinned ? page.nextPinnedAt ?? 0 : 0),
         resourceEpoch: page.resourceEpoch,
     };
 }

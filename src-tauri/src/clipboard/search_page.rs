@@ -1,34 +1,47 @@
-use super::item::Page;
+use super::item::{HistoryCursor, Page};
 
 pub(super) fn collect<T>(
-    mut cursor: (u64, u64),
+    mut cursor: HistoryCursor,
     limit: usize,
     is_current: &impl Fn() -> bool,
-    mut fetch: impl FnMut(u64, u64, usize) -> Result<Option<Page<T>>, String>,
+    mut fetch: impl FnMut(HistoryCursor, usize) -> Result<Option<Page<T>>, String>,
 ) -> Result<Option<Page<T>>, String> {
     let mut result = Page {
         list: Vec::new(),
         consumed: 0_u128,
         has_more: false,
-        next_id: cursor.0,
-        next_time: cursor.1,
+        next_id: cursor.id,
+        next_time: cursor.time,
+        next_pinned: cursor.pinned,
+        next_pinned_at: cursor.pinned_at,
     };
     while result.list.len() < limit {
         if !is_current() {
             return Ok(None);
         }
-        let Some(page) = fetch(cursor.0, cursor.1, limit - result.list.len())? else {
+        let Some(page) = fetch(cursor, limit - result.list.len())? else {
             return Ok(None);
         };
         if !is_current() {
             return Ok(None);
         }
-        let next = (page.next_id, page.next_time);
+        let next = HistoryCursor {
+            pinned: page.next_pinned,
+            pinned_at: if page.next_pinned {
+                page.next_pinned_at
+            } else {
+                0
+            },
+            time: page.next_time,
+            id: page.next_id,
+        };
         result.list.extend(page.list);
         result.consumed = result.consumed.saturating_add(page.consumed);
-        result.has_more = page.has_more && next != (0, 0) && next != cursor;
-        result.next_id = next.0;
-        result.next_time = next.1;
+        result.has_more = page.has_more && !next.is_start() && next != cursor;
+        result.next_id = next.id;
+        result.next_time = next.time;
+        result.next_pinned = next.pinned;
+        result.next_pinned_at = next.pinned_at;
         if !result.has_more {
             break;
         }
@@ -42,28 +55,44 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    fn page(list: Vec<i32>, has_more: bool, cursor: (u64, u64)) -> Page<i32> {
+    fn cursor(id: u64, time: u64) -> HistoryCursor {
+        HistoryCursor {
+            pinned: false,
+            pinned_at: 0,
+            time,
+            id,
+        }
+    }
+
+    fn page(list: Vec<i32>, has_more: bool, next: HistoryCursor) -> Page<i32> {
         Page {
             list,
             consumed: 1,
             has_more,
-            next_id: cursor.0,
-            next_time: cursor.1,
+            next_id: next.id,
+            next_time: next.time,
+            next_pinned: next.pinned,
+            next_pinned_at: next.pinned_at,
         }
     }
 
     #[test]
     fn filtered_batches_fill_one_logical_page_and_preserve_the_scan_cursor() {
         let mut requests = Vec::new();
-        let result = collect((0, 0), 2, &|| true, |id, time, remaining| {
-            requests.push((id, time, remaining));
-            Ok(Some(match id {
-                0 => page(vec![10], true, (7, 70)),
-                7 => page(vec![], true, (4, 40)),
-                4 => page(vec![3], true, (2, 20)),
-                _ => panic!("unexpected cursor"),
-            }))
-        })
+        let result = collect(
+            HistoryCursor::default(),
+            2,
+            &|| true,
+            |current, remaining| {
+                requests.push((current.id, current.time, remaining));
+                Ok(Some(match current.id {
+                    0 => page(vec![10], true, cursor(7, 70)),
+                    7 => page(vec![], true, cursor(4, 40)),
+                    4 => page(vec![3], true, cursor(2, 20)),
+                    _ => panic!("unexpected cursor"),
+                }))
+            },
+        )
         .unwrap()
         .unwrap();
         assert_eq!(requests, [(0, 0, 2), (7, 70, 1), (4, 40, 1)]);
@@ -73,12 +102,48 @@ mod tests {
     }
 
     #[test]
+    fn filtered_batches_cross_pinned_to_unpinned_boundary() {
+        let mut requests = Vec::new();
+        let pin_cursor = HistoryCursor {
+            pinned: true,
+            pinned_at: 500,
+            time: 100,
+            id: 2,
+        };
+        let unpinned_cursor = cursor(9, 900);
+        let result = collect(
+            HistoryCursor::default(),
+            3,
+            &|| true,
+            |current, remaining| {
+                requests.push((current, remaining));
+                Ok(Some(if current.is_start() {
+                    page(vec![100], true, pin_cursor)
+                } else if current == pin_cursor {
+                    page(vec![99, 98], true, unpinned_cursor)
+                } else {
+                    panic!("unexpected cursor");
+                }))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(requests, [(HistoryCursor::default(), 3), (pin_cursor, 2)]);
+        assert_eq!(result.list, [100, 99, 98]);
+        assert_eq!(result.next_id, 9);
+        assert_eq!(result.next_time, 900);
+        assert!(!result.next_pinned);
+        assert_eq!(result.next_pinned_at, 0);
+        assert!(result.has_more);
+    }
+
+    #[test]
     fn stalled_and_terminal_cursors_do_not_loop() {
-        for cursor in [(9, 90), (0, 0)] {
+        for next in [cursor(9, 90), HistoryCursor::default()] {
             let mut requests = 0;
-            let result = collect((9, 90), 36, &|| true, |_, _, _| {
+            let result = collect(cursor(9, 90), 36, &|| true, |_, _| {
                 requests += 1;
-                Ok(Some(page(vec![], true, cursor)))
+                Ok(Some(page(vec![], true, next)))
             })
             .unwrap()
             .unwrap();
@@ -90,9 +155,9 @@ mod tests {
     #[test]
     fn cancellation_drops_a_batch_instead_of_returning_a_partial_stale_page() {
         let current = Cell::new(true);
-        let result = collect((0, 0), 36, &|| current.get(), |_, _, _| {
+        let result = collect(HistoryCursor::default(), 36, &|| current.get(), |_, _| {
             current.set(false);
-            Ok(Some(page(vec![1], true, (1, 10))))
+            Ok(Some(page(vec![1], true, cursor(1, 10))))
         })
         .unwrap();
         assert!(result.is_none());

@@ -16,7 +16,7 @@ use std::hash::Hasher;
 use twox_hash::XxHash64;
 
 use crate::clipboard::db::db;
-use crate::clipboard::item::{convert_type, Item, ItemTag, ItemType, Page};
+use crate::clipboard::item::{convert_type, HistoryCursor, Item, ItemTag, ItemType, Page};
 use crate::preview_behavior::PreviewMode;
 pub(crate) use crate::preview_http::{is_previewable_domain_link, preview_http_client};
 use crate::preview_http::{PreviewHttpClient, PreviewHttpError, PreviewRequestBudget};
@@ -174,9 +174,40 @@ pub(crate) struct StoredItem {
     pub(crate) time: u64,
     pub(crate) search_index: u8,
     pub(crate) label: u64,
+    pub(crate) pinned: bool,
+    pub(crate) pinned_at: u64,
+}
+
+impl StoredItem {
+    pub(crate) fn sort_cursor(&self) -> HistoryCursor {
+        HistoryCursor {
+            pinned: self.pinned,
+            pinned_at: if self.pinned { self.pinned_at } else { 0 },
+            time: self.time,
+            id: self.id as u64,
+        }
+    }
+}
+
+fn compare_stored_desc(a: &StoredItem, b: &StoredItem) -> std::cmp::Ordering {
+    b.pinned
+        .cmp(&a.pinned)
+        .then_with(|| {
+            let b_pin = if b.pinned { b.pinned_at } else { 0 };
+            let a_pin = if a.pinned { a.pinned_at } else { 0 };
+            b_pin.cmp(&a_pin)
+        })
+        .then_with(|| b.time.cmp(&a.time))
+        .then_with(|| b.id.cmp(&a.id))
 }
 
 pub(crate) fn read_stored_item(row: &Row) -> Result<StoredItem, Error> {
+    let pinned = row.get::<_, i64>("pinned").unwrap_or(0) != 0;
+    let pinned_at = if pinned {
+        row.get::<_, u64>("pinned_at").unwrap_or(0)
+    } else {
+        0
+    };
     Ok(StoredItem {
         id: row.get("id")?,
         item_type: row.get("item_type")?,
@@ -193,6 +224,8 @@ pub(crate) fn read_stored_item(row: &Row) -> Result<StoredItem, Error> {
         time: row.get("time")?,
         search_index: row.get("search_index")?,
         label: row.get("label")?,
+        pinned,
+        pinned_at,
     })
 }
 
@@ -278,6 +311,8 @@ fn materialize_item_with_rich(stored: StoredItem, tags: Vec<ItemTag>, rich_html:
         time: stored.time,
         search_index: stored.search_index,
         label: stored.label,
+        pinned: stored.pinned,
+        pinned_at: if stored.pinned { stored.pinned_at } else { 0 },
         tags,
     }
 }
@@ -679,32 +714,41 @@ pub fn search_with_cancellation(
     label: &str,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<Page<Item>>, String> {
-    search_page::collect(
-        (last_id, last_time),
-        limit,
-        &is_current,
-        |id, time, remaining| {
-            search_batch_with_cancellation(keywords, id, time, remaining, label, &is_current)
+    search_with_cursor_and_cancellation(
+        keywords,
+        HistoryCursor {
+            pinned: false,
+            pinned_at: 0,
+            time: last_time,
+            id: last_id,
         },
+        limit,
+        label,
+        is_current,
     )
 }
 
-fn search_batch_with_cancellation(
+pub(crate) fn search_with_cursor_and_cancellation(
     keywords: &str,
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
     label: &str,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<Page<Item>>, String> {
-    let Some(page) = search_stored_batch_with_cancellation(
-        keywords,
-        last_id,
-        last_time,
-        limit,
-        label,
-        &is_current,
-    )?
+    search_page::collect(cursor, limit, &is_current, |current_cursor, remaining| {
+        search_batch_with_cancellation(keywords, current_cursor, remaining, label, &is_current)
+    })
+}
+
+fn search_batch_with_cancellation(
+    keywords: &str,
+    cursor: HistoryCursor,
+    limit: usize,
+    label: &str,
+    is_current: impl Fn() -> bool,
+) -> Result<Option<Page<Item>>, String> {
+    let Some(page) =
+        search_stored_batch_with_cancellation(keywords, cursor, limit, label, &is_current)?
     else {
         return Ok(None);
     };
@@ -716,25 +760,25 @@ fn search_batch_with_cancellation(
         has_more: page.has_more,
         next_id: page.next_id,
         next_time: page.next_time,
+        next_pinned: page.next_pinned,
+        next_pinned_at: page.next_pinned_at,
     }))
 }
 
 pub(crate) fn history_ref_page(
     keywords: &str,
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
     label: &str,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<Page<crate::history_views::HistoryRef>>, String> {
     collect_history_refs(
-        last_id,
-        last_time,
+        cursor,
         limit,
         true,
         is_current,
-        |id, time, limit, current| {
-            search_stored_batch_with_cancellation(keywords, id, time, limit, label, current)
+        |current_cursor, limit, current| {
+            search_stored_batch_with_cancellation(keywords, current_cursor, limit, label, current)
         },
     )
 }
@@ -744,153 +788,147 @@ pub(crate) fn history_ref_page(
 #[cfg_attr(not(feature = "winui"), allow(dead_code))]
 pub(crate) fn history_ref_page_for_winui(
     keywords: &str,
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
     label: &str,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<Page<crate::history_views::HistoryRef>>, String> {
     collect_history_refs(
-        last_id,
-        last_time,
+        cursor,
         limit,
         false,
         is_current,
-        |id, time, limit, current| {
-            search_stored_batch_with_cancellation(keywords, id, time, limit, label, current)
+        |current_cursor, limit, current| {
+            search_stored_batch_with_cancellation(keywords, current_cursor, limit, label, current)
         },
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn native_history_ref_page(
     keywords: &str,
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
     label: &str,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<Page<crate::history_views::HistoryRef>>, String> {
     collect_history_refs(
-        last_id,
-        last_time,
+        cursor,
         limit,
         true,
         is_current,
-        |id, time, limit, current| {
-            native_search_stored_batch(keywords, id, time, limit, label, current)
+        |current_cursor, limit, current| {
+            native_search_stored_batch(keywords, current_cursor, limit, label, current)
         },
     )
 }
 
 fn collect_history_refs(
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
     include_source_artwork: bool,
     is_current: impl Fn() -> bool,
-    fetch: impl Fn(u64, u64, usize, &dyn Fn() -> bool) -> Result<Option<Page<StoredItem>>, String>,
+    fetch: impl Fn(HistoryCursor, usize, &dyn Fn() -> bool) -> Result<Option<Page<StoredItem>>, String>,
 ) -> Result<Option<Page<crate::history_views::HistoryRef>>, String> {
-    search_page::collect(
-        (last_id, last_time),
-        limit,
-        &is_current,
-        |id, time, remaining| {
-            let Some(page) = fetch(id, time, remaining, &is_current)? else {
+    search_page::collect(cursor, limit, &is_current, |current_cursor, remaining| {
+        let Some(page) = fetch(current_cursor, remaining, &is_current)? else {
+            return Ok(None);
+        };
+        let mut visible_stored = Vec::with_capacity(page.list.len());
+        for stored in page.list {
+            if !is_current() {
                 return Ok(None);
+            }
+            if !history_text_visible(&stored.item_type, &stored.content, &stored.source) {
+                continue;
+            }
+            visible_stored.push(stored);
+        }
+        // 批量查询当前页全部记录的标签，消除逐条 36×N+1 SQLite 往返。
+        let ids = visible_stored
+            .iter()
+            .map(|stored| stored.id)
+            .collect::<Vec<_>>();
+        let mut tags_by_clipboard_id = tags_for_clipboard_ids(&ids).unwrap_or_default();
+        let mut list = Vec::with_capacity(visible_stored.len());
+        for stored in visible_stored {
+            if !is_current() {
+                return Ok(None);
+            }
+            let mut item_type =
+                ItemType::from_str(&stored.item_type).map_err(|err| err.to_string())?;
+            if item_type == ItemType::Image
+                && !data_dir().join(&stored.hash).exists()
+                && Path::new(&stored.content).exists()
+            {
+                item_type = ItemType::File;
+            }
+            let tags = tags_by_clipboard_id.remove(&stored.id).unwrap_or_default();
+            let (app_icon_path, title_color) = if include_source_artwork {
+                let icon_path = resolve_app_icon_path(&stored.app_source, stored.app_icon_path);
+                let color = app_icon_dominant_color(&icon_path).unwrap_or(stored.title_color);
+                (icon_path, color)
+            } else {
+                (stored.app_icon_path, stored.title_color)
             };
-            let mut visible_stored = Vec::with_capacity(page.list.len());
-            for stored in page.list {
-                if !is_current() {
-                    return Ok(None);
-                }
-                if !history_text_visible(&stored.item_type, &stored.content, &stored.source) {
-                    continue;
-                }
-                visible_stored.push(stored);
-            }
-            // 批量查询当前页全部记录的标签，消除逐条 36×N+1 SQLite 往返。
-            let ids = visible_stored
-                .iter()
-                .map(|stored| stored.id)
-                .collect::<Vec<_>>();
-            let mut tags_by_clipboard_id = tags_for_clipboard_ids(&ids).unwrap_or_default();
-            let mut list = Vec::with_capacity(visible_stored.len());
-            for stored in visible_stored {
-                if !is_current() {
-                    return Ok(None);
-                }
-                let mut item_type =
-                    ItemType::from_str(&stored.item_type).map_err(|err| err.to_string())?;
-                if item_type == ItemType::Image
-                    && !data_dir().join(&stored.hash).exists()
-                    && Path::new(&stored.content).exists()
-                {
-                    item_type = ItemType::File;
-                }
-                let tags = tags_by_clipboard_id.remove(&stored.id).unwrap_or_default();
-                let (app_icon_path, title_color) = if include_source_artwork {
-                    let icon_path = resolve_app_icon_path(&stored.app_source, stored.app_icon_path);
-                    let color = app_icon_dominant_color(&icon_path).unwrap_or(stored.title_color);
-                    (icon_path, color)
-                } else {
-                    (stored.app_icon_path, stored.title_color)
-                };
-                let is_rich_text = rich_meta_from_source(&stored.source).is_some();
-                let link_resource = if item_type == ItemType::Link {
-                    let mut parts = stored.content.split("|||");
-                    let _url = parts.next();
-                    let media = parts.next().unwrap_or("");
-                    let _title = parts.next();
-                    let kind = parts.next().unwrap_or("");
-                    if media.is_empty() && kind.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{media}:{kind}")
-                    }
-                } else {
+            let is_rich_text = rich_meta_from_source(&stored.source).is_some();
+            let link_resource = if item_type == ItemType::Link {
+                let mut parts = stored.content.split("|||");
+                let _url = parts.next();
+                let media = parts.next().unwrap_or("");
+                let _title = parts.next();
+                let kind = parts.next().unwrap_or("");
+                if media.is_empty() && kind.is_empty() {
                     String::new()
-                };
-                let preview_text =
-                    history_preview_text(&item_type, &stored.content, &stored.preview_content);
-                list.push(crate::history_views::HistoryRef {
-                    id: stored.id,
-                    hash: stored.hash,
-                    item_type,
-                    time: stored.time,
-                    label: stored.label,
-                    tags,
-                    app_source: stored.app_source,
-                    source_metadata: stored.source_metadata,
-                    app_icon_path,
-                    title_color,
-                    preview_text,
-                    is_rich_text,
-                    link_resource,
-                    has_ocr_text: false,
-                });
-            }
-            let ocr_completed = crate::image_ocr::completed_hashes(
-                list.iter()
-                    .filter(|item| item.item_type == ItemType::Image)
-                    .map(|item| item.hash.as_str()),
-            );
-            if !ocr_completed.is_empty() {
-                for item in &mut list {
-                    if item.item_type == ItemType::Image && ocr_completed.contains(&item.hash) {
-                        item.has_ocr_text = true;
-                    }
+                } else {
+                    format!("{media}:{kind}")
+                }
+            } else {
+                String::new()
+            };
+            let preview_text =
+                history_preview_text(&item_type, &stored.content, &stored.preview_content);
+            list.push(crate::history_views::HistoryRef {
+                id: stored.id,
+                hash: stored.hash,
+                item_type,
+                time: stored.time,
+                label: stored.label,
+                pinned: stored.pinned,
+                pinned_at: if stored.pinned { stored.pinned_at } else { 0 },
+                tags,
+                app_source: stored.app_source,
+                source_metadata: stored.source_metadata,
+                app_icon_path,
+                title_color,
+                preview_text,
+                is_rich_text,
+                link_resource,
+                has_ocr_text: false,
+            });
+        }
+        let ocr_completed = crate::image_ocr::completed_hashes(
+            list.iter()
+                .filter(|item| item.item_type == ItemType::Image)
+                .map(|item| item.hash.as_str()),
+        );
+        if !ocr_completed.is_empty() {
+            for item in &mut list {
+                if item.item_type == ItemType::Image && ocr_completed.contains(&item.hash) {
+                    item.has_ocr_text = true;
                 }
             }
-            Ok(Some(Page {
-                list,
-                consumed: page.consumed,
-                has_more: page.has_more,
-                next_id: page.next_id,
-                next_time: page.next_time,
-            }))
-        },
-    )
+        }
+        Ok(Some(Page {
+            list,
+            consumed: page.consumed,
+            has_more: page.has_more,
+            next_id: page.next_id,
+            next_time: page.next_time,
+            next_pinned: page.next_pinned,
+            next_pinned_at: page.next_pinned_at,
+        }))
+    })
 }
 
 fn history_preview_text(item_type: &ItemType, content: &str, preview: &str) -> String {
@@ -936,21 +974,28 @@ fn history_text_visible(item_type: &str, content: &str, source: &str) -> bool {
 
 // Locate a retained viewport by sort key. Only metadata crosses this cursor;
 // bodies/images and the full result hash list are never accumulated in memory.
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn history_ref_seek(
     query: &crate::history_views::HistoryQuery,
     anchor: &crate::history_views::HistoryAnchor,
     is_current: impl Fn() -> bool,
-) -> Result<(usize, usize, (u64, u64)), String> {
+) -> Result<(usize, usize, HistoryCursor), String> {
     use std::collections::BTreeSet;
     let started = Instant::now();
     let filter = parse_search_filter(&query.label);
     let mut position = 0usize;
     let mut preceding = BTreeSet::new();
+    let anchor_pinned = i64::from(anchor.pinned);
+    let anchor_pinned_at = if anchor.pinned {
+        anchor.pinned_at as i64
+    } else {
+        0
+    };
     let mut visit = |hashes: Option<&[String]>| -> Result<(), String> {
-        let mut clauses = vec!["(time > ? or (time = ? and id >= ?))".to_string()];
+        let mut clauses = vec!["(pinned, pinned_at, time, id) >= (?, ?, ?, ?)".to_string()];
         let mut params = vec![
-            Value::Integer(anchor.time as i64),
+            Value::Integer(anchor_pinned),
+            Value::Integer(anchor_pinned_at),
             Value::Integer(anchor.time as i64),
             Value::Integer(anchor.id as i64),
         ];
@@ -962,7 +1007,7 @@ pub(crate) fn history_ref_seek(
         // Nonblank bodies stay inside SQLite. Only potentially invisible legacy
         // text needs Rust's rich-text visibility check.
         params.insert(0, Value::Text(" \t\n\r\u{000b}\u{000c}\u{0085}\u{00a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{200b}\u{feff}".into()));
-        let sql = format!("select id,time,hash,item_type,case when item_type='Text' and length(trim(coalesce(content, ''), ?))=0 then coalesce(content, '') else 'visible' end,coalesce(source, '') from clipboard where {}", clauses.join(" and "));
+        let sql = format!("select id,time,hash,item_type,case when item_type='Text' and length(trim(coalesce(content, ''), ?))=0 then coalesce(content, '') else 'visible' end,coalesce(source, ''),coalesce(pinned, 0),coalesce(pinned_at, 0) from clipboard where {}", clauses.join(" and "));
         let conn = db();
         let mut statement = conn.prepare(&sql).map_err(|err| err.to_string())?;
         let mut rows = statement
@@ -978,13 +1023,23 @@ pub(crate) fn history_ref_seek(
             let kind: String = row.get(3).map_err(|err| err.to_string())?;
             let content: String = row.get(4).map_err(|err| err.to_string())?;
             let source: String = row.get(5).map_err(|err| err.to_string())?;
+            let pinned = row.get::<_, i64>(6).map_err(|err| err.to_string())? != 0;
+            let pinned_at = if pinned {
+                row.get::<_, u64>(7).map_err(|err| err.to_string())?
+            } else {
+                0
+            };
             if !history_text_visible(&kind, &content, &source)
-                || (hash == anchor.hash && time == anchor.time && id == anchor.id as u64)
+                || (hash == anchor.hash
+                    && pinned == anchor.pinned
+                    && pinned_at == (if anchor.pinned { anchor.pinned_at } else { 0 })
+                    && time == anchor.time
+                    && id == anchor.id as u64)
             {
                 continue;
             }
             position += 1;
-            preceding.insert((time, id));
+            preceding.insert((u8::from(pinned), pinned_at, time, id));
             // Keep only the nearby page boundaries, including the overscan at an edge.
             if preceding.len() > 108 {
                 preceding.pop_last();
@@ -1003,14 +1058,19 @@ pub(crate) fn history_ref_seek(
     let first = (position.saturating_sub(2) / 36).saturating_sub(1);
     let start = first * 36;
     let cursor = if start == 0 {
-        (0, 0)
+        HistoryCursor::default()
     } else {
-        let (time, id) = preceding
+        let (pinned, pinned_at, time, id) = preceding
             .iter()
             .nth(position - start)
             .copied()
             .ok_or("Retained history anchor is unavailable")?;
-        (id, time)
+        HistoryCursor {
+            pinned: pinned != 0,
+            pinned_at,
+            time,
+            id,
+        }
     };
     log::debug!(
         "native history seek position={} metadata_ms={}",
@@ -1106,8 +1166,7 @@ pub(crate) fn history_card_payload(
 
 fn search_stored_batch_with_cancellation(
     keywords: &str,
-    mut last_id: u64,
-    mut last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
     label: &str,
     is_current: impl Fn() -> bool,
@@ -1116,18 +1175,12 @@ fn search_stored_batch_with_cancellation(
         return Ok(None);
     }
     let filter = parse_search_filter(label);
-    if last_id == 0 {
-        last_id = i64::MAX as u64;
-    }
-    if last_time == 0 {
-        last_time = i64::MAX as u64;
-    }
     let mut items = Vec::new();
     let next_cursor;
     let has_more;
 
     if keywords.trim().is_empty() {
-        let (search_sql, params) = build_filter_query(&filter, last_id, last_time, limit);
+        let (search_sql, params) = build_filter_query(&filter, cursor, limit);
         let stored_items = {
             let conn = db();
             let mut statement = conn.prepare(&search_sql).map_err(|err| err.to_string())?;
@@ -1138,7 +1191,7 @@ fn search_stored_batch_with_cancellation(
                 .map_err(|err| err.to_string())?;
             collected
         };
-        next_cursor = stored_items.last().map(|item| (item.id as u64, item.time));
+        next_cursor = stored_items.last().map(StoredItem::sort_cursor);
         has_more = stored_items.len() == limit;
         items.extend(stored_items);
     } else {
@@ -1166,13 +1219,8 @@ fn search_stored_batch_with_cancellation(
             }
             candidate_count += candidate_page.hashes.len();
             candidate_offset += candidate_page.hashes.len();
-            let (search_sql, params) = build_indexed_filter_query(
-                &filter,
-                &candidate_page.hashes,
-                last_id,
-                last_time,
-                query_limit,
-            );
+            let (search_sql, params) =
+                build_indexed_filter_query(&filter, &candidate_page.hashes, cursor, query_limit);
             let database_started = Instant::now();
             let chunk_items = {
                 let conn = db();
@@ -1191,11 +1239,11 @@ fn search_stored_batch_with_cancellation(
             }
         }
         drop(search_session);
-        stored_items.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.id.cmp(&a.id)));
+        stored_items.sort_by(compare_stored_desc);
         stored_items.dedup_by(|left, right| left.hash == right.hash);
         has_more = stored_items.len() > limit;
         stored_items.truncate(limit);
-        next_cursor = stored_items.last().map(|item| (item.id as u64, item.time));
+        next_cursor = stored_items.last().map(StoredItem::sort_cursor);
         let materialize_started = Instant::now();
         items.extend(stored_items);
         info!(
@@ -1208,30 +1256,28 @@ fn search_stored_batch_with_cancellation(
         );
     }
 
-    let (next_id, next_time) = next_cursor.unwrap_or((0, 0));
-    // let count = conn.query_row("select count(*) from clipboard", [], |row| row.get(0)).expect("count clipoard error");
+    let next_cursor = next_cursor.unwrap_or_default();
     Ok(Some(Page {
         list: items,
         consumed: 0,
         has_more,
-        next_id,
-        next_time,
+        next_id: next_cursor.id,
+        next_time: next_cursor.time,
+        next_pinned: next_cursor.pinned,
+        next_pinned_at: next_cursor.pinned_at,
     }))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn native_search_stored_batch(
     keywords: &str,
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
     label: &str,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<Page<StoredItem>>, String> {
     if keywords.trim().is_empty() {
-        return search_stored_batch_with_cancellation(
-            keywords, last_id, last_time, limit, label, is_current,
-        );
+        return search_stored_batch_with_cancellation(keywords, cursor, limit, label, is_current);
     }
     if !is_current() {
         return Ok(None);
@@ -1240,17 +1286,7 @@ fn native_search_stored_batch(
         rebuild_search_index()?;
     }
     let filter = parse_search_filter(label);
-    let cursor_id = if last_id == 0 {
-        i64::MAX as u64
-    } else {
-        last_id
-    };
-    let cursor_time = if last_time == 0 {
-        i64::MAX as u64
-    } else {
-        last_time
-    };
-    let mut cursor = (cursor_time, cursor_id);
+    let mut index_cursor = cursor.to_sort_key();
     let session = search_index_session(keywords)?;
     let mut items = Vec::new();
     loop {
@@ -1258,12 +1294,11 @@ fn native_search_stored_batch(
             return Ok(None);
         }
         let (page, next) =
-            session.search_after(cursor, SEARCH_RESULT_DB_CHUNK_SIZE, &is_current)?;
+            session.search_after(index_cursor, SEARCH_RESULT_DB_CHUNK_SIZE, &is_current)?;
         if page.hashes.is_empty() {
             break;
         }
-        let (sql, params) =
-            build_indexed_filter_query(&filter, &page.hashes, cursor_id, cursor_time, limit + 1);
+        let (sql, params) = build_indexed_filter_query(&filter, &page.hashes, cursor, limit + 1);
         let conn = db();
         let mut statement = conn.prepare(&sql).map_err(|err| err.to_string())?;
         let batch = statement
@@ -1272,23 +1307,25 @@ fn native_search_stored_batch(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|err| err.to_string())?;
         items.extend(batch);
-        items.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| b.id.cmp(&a.id)));
+        items.sort_by(compare_stored_desc);
         items.dedup_by(|a, b| a.hash == b.hash);
         items.truncate(limit + 1);
         if items.len() > limit || !page.has_more {
             break;
         }
-        cursor = next;
+        index_cursor = next;
     }
     let has_more = items.len() > limit;
     items.truncate(limit);
-    let next = items.last().map(|item| (item.id as u64, item.time));
+    let next = items.last().map(StoredItem::sort_cursor).unwrap_or(cursor);
     Ok(Some(Page {
         consumed: 0,
         list: items,
         has_more,
-        next_id: next.map(|key| key.0).unwrap_or(last_id),
-        next_time: next.map(|key| key.1).unwrap_or(last_time),
+        next_id: next.id,
+        next_time: next.time,
+        next_pinned: next.pinned,
+        next_pinned_at: next.pinned_at,
     }))
 }
 
@@ -1342,16 +1379,16 @@ pub(crate) fn rebuild_search_index() -> Result<(), String> {
     };
     let documents = stored_items
         .iter()
-        .map(|stored| {
-            (
-                stored.id as u64,
-                stored.time,
-                stored_item_search_content(stored),
-                stored.hash.clone(),
-            )
+        .map(|stored| engine::RebuildDocument {
+            id: stored.id as u64,
+            time: stored.time,
+            pinned: stored.pinned,
+            pinned_at: if stored.pinned { stored.pinned_at } else { 0 },
+            content: stored_item_search_content(stored),
+            hash: stored.hash.clone(),
         })
         .collect();
-    engine::rebuild(documents)?;
+    engine::rebuild_entries(documents)?;
     engine::resume_pending_updates()
 }
 
@@ -1435,22 +1472,24 @@ fn relative_unit_millis(unit: &str) -> Option<u64> {
 
 fn build_filter_query(
     filter: &SearchFilter,
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
 ) -> (String, Vec<Value>) {
-    // 使用行值比较 (time, id) < (?, ?) 让 SQLite 直接命中 (time DESC, id DESC) 复合索引范围扫描。
-    let mut clauses = vec!["(time, id) < (?, ?)".to_string()];
+    let (pinned, pinned_at, time, id) = cursor.to_sql_bounds();
+    // 使用四维行值比较 (pinned, pinned_at, time, id) < (?, ?, ?, ?) 直接命中置顶优先复合索引。
+    let mut clauses = vec!["(pinned, pinned_at, time, id) < (?, ?, ?, ?)".to_string()];
     let mut params = vec![
-        Value::Integer(last_time as i64),
-        Value::Integer(last_id as i64),
+        Value::Integer(pinned),
+        Value::Integer(pinned_at),
+        Value::Integer(time),
+        Value::Integer(id),
     ];
 
     apply_filter_clauses(filter, &mut clauses, &mut params);
     params.push(Value::Integer(limit as i64));
 
     let sql = format!(
-        "select * from clipboard where {} order by time desc, id desc limit ?",
+        "select * from clipboard where {} order by pinned desc, pinned_at desc, time desc, id desc limit ?",
         clauses.join(" and ")
     );
     (sql, params)
@@ -1459,24 +1498,26 @@ fn build_filter_query(
 fn build_indexed_filter_query(
     filter: &SearchFilter,
     hashes: &[String],
-    last_id: u64,
-    last_time: u64,
+    cursor: HistoryCursor,
     limit: usize,
 ) -> (String, Vec<Value>) {
+    let (pinned, pinned_at, time, id) = cursor.to_sql_bounds();
     let mut clauses = vec![
-        "(time, id) < (?, ?)".to_string(),
+        "(pinned, pinned_at, time, id) < (?, ?, ?, ?)".to_string(),
         format!("hash in ({})", vec!["?"; hashes.len()].join(", ")),
     ];
     let mut params = vec![
-        Value::Integer(last_time as i64),
-        Value::Integer(last_id as i64),
+        Value::Integer(pinned),
+        Value::Integer(pinned_at),
+        Value::Integer(time),
+        Value::Integer(id),
     ];
     params.extend(hashes.iter().cloned().map(Value::Text));
     apply_filter_clauses(filter, &mut clauses, &mut params);
     params.push(Value::Integer(limit as i64));
     (
         format!(
-            "select * from clipboard where {} order by time desc, id desc limit ?",
+            "select * from clipboard where {} order by pinned desc, pinned_at desc, time desc, id desc limit ?",
             clauses.join(" and ")
         ),
         params,
@@ -1662,6 +1703,29 @@ pub fn set_favorite(hash: &str, favorite: bool) -> Result<usize, Error> {
         "update clipboard set label = ?1 where hash = ?2",
         rusqlite::params![label, hash],
     )
+}
+
+/// 更新单条剪贴板记录的置顶状态，并同步刷新搜索索引排序字段。
+pub fn set_pin(hash: &str, pinned: bool) -> Result<u64, String> {
+    let _cleanup = crate::auto_cleanup::pause();
+    crate::auto_cleanup::request();
+    let pinned_flag = i64::from(pinned);
+    let pinned_at = if pinned {
+        current_timestamp_millis()
+    } else {
+        0
+    };
+    let affected = db()
+        .execute(
+            "update clipboard set pinned = ?1, pinned_at = ?2, search_index = 0 where hash = ?3",
+            rusqlite::params![pinned_flag, pinned_at as i64, hash],
+        )
+        .map_err(|err| err.to_string())?;
+    if affected == 0 {
+        return Err("粘贴项不存在".to_string());
+    }
+    engine::refresh_stored(hash);
+    Ok(pinned_at)
 }
 
 pub fn list_tags() -> Result<Vec<ItemTag>, String> {
@@ -2423,10 +2487,14 @@ pub fn delete_by_hash(hash: &str) -> Result<usize, String> {
 
 pub fn touch(hash: &str) -> Result<usize, Error> {
     let _cleanup = crate::auto_cleanup::pause();
-    db().execute(
-        "update clipboard set time = ?1 where hash = ?2",
+    let affected = db().execute(
+        "update clipboard set time = ?1, search_index = 0 where hash = ?2",
         rusqlite::params![current_timestamp_millis(), hash],
-    )
+    )?;
+    if affected > 0 {
+        engine::refresh_stored(hash);
+    }
+    Ok(affected)
 }
 
 fn cleanup_cutoff(days: u64) -> u64 {
@@ -2520,7 +2588,7 @@ fn cleanup_candidates(days: u64, include_protected: bool) -> Result<Vec<CleanupC
     let mut query =
         "SELECT id, hash, item_type, content, source FROM clipboard WHERE 1=1".to_string();
     if !include_protected {
-        query.push_str(" AND coalesce(label, 0) != 1 AND NOT EXISTS (SELECT 1 FROM clipboard_tags WHERE clipboard_id = clipboard.id)");
+        query.push_str(" AND coalesce(label, 0) != 1 AND coalesce(pinned, 0) = 0 AND NOT EXISTS (SELECT 1 FROM clipboard_tags WHERE clipboard_id = clipboard.id)");
     }
     if days != 0 {
         query.push_str(" AND time < ?1");
@@ -2696,6 +2764,7 @@ fn auto_cleanup_candidates(
     policy.validate()?;
     let eligible = "SELECT id, hash, item_type, content, source, time FROM clipboard
         WHERE coalesce(label, 0) != 1
+        AND coalesce(pinned, 0) = 0
         AND NOT EXISTS (SELECT 1 FROM clipboard_tags WHERE clipboard_id = clipboard.id)";
     let (query, value) = match policy {
         AutoCleanupPolicy::Disabled => return Ok(Vec::new()),
@@ -2931,16 +3000,18 @@ fn insert_history_item(
         );
         return match state {
             Ok(_) => {
-                if let Ok(row_id) = conn.query_row(
-                    "select id from clipboard where hash = ?1",
+                if let Ok((row_id, pinned, pinned_at)) = conn.query_row(
+                    "select id, coalesce(pinned, 0), coalesce(pinned_at, 0) from clipboard where hash = ?1",
                     [&item.hash],
-                    |row| row.get::<_, u64>(0),
+                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)? != 0, row.get::<_, u64>(2)?)),
                 ) {
-                    engine::insert(
+                    engine::insert_with_pin(
                         &captured_item_search_content(item, search_content, source, app_source),
                         &item.hash,
                         &row_id,
                         item.time,
+                        pinned,
+                        pinned_at,
                     );
                 }
                 true
@@ -3348,6 +3419,8 @@ fn insert_rich_text_from_app_impl(
         time: request.context.time,
         search_index: 1,
         label: 0,
+        pinned: false,
+        pinned_at: 0,
         tags: Vec::new(),
     };
     let hash = item.hash.clone();
@@ -3405,6 +3478,8 @@ pub(crate) fn insert_test_room_rich_text(
         time,
         search_index: 1,
         label: 0,
+        pinned: false,
+        pinned_at: 0,
         tags: Vec::new(),
     };
     let _ = insert_with_source_and_app(&item, &plain_text, &source, app_source, "");
@@ -3455,6 +3530,8 @@ fn insert_text_from_app_impl(
         time: request.context.time,
         search_index: 1,
         label: 0,
+        pinned: false,
+        pinned_at: 0,
         tags: Vec::new(),
     };
     let hash = item.hash.clone();
@@ -3546,6 +3623,8 @@ fn insert_image_with_text_and_app_impl(
         time: request.context.time,
         search_index: 1,
         label: 0,
+        pinned: false,
+        pinned_at: 0,
         tags: Vec::new(),
     };
     let hash = item.hash.clone();
@@ -3621,6 +3700,8 @@ fn insert_file_from_app_impl(
         time: request.context.time,
         search_index: 1,
         label: 0,
+        pinned: false,
+        pinned_at: 0,
         tags: Vec::new(),
     };
     let hash = item.hash.clone();
@@ -4672,11 +4753,13 @@ pub(crate) fn commit_link_preview_result(
         .optional()
         .map_err(|err| err.to_string())?
     {
-        engine::insert(
+        engine::insert_with_pin(
             &stored_item_search_content(&stored),
             &record.hash,
             &record.id,
             stored.time,
+            stored.pinned,
+            stored.pinned_at,
         );
     }
 
@@ -4941,9 +5024,9 @@ mod tests {
         let filter = parse_search_filter(
             r#"__filter:{"mode":"custom","relative_amount":1000,"relative_unit":"month"}"#,
         );
-        let (_, params) = build_filter_query(&filter, 0, 0, 10);
-        // 行值游标 (time, id) < (?, ?) 占前 2 个参数，relative cutoff 位于 params[2]。
-        assert_eq!(params[2], Value::Integer(0));
+        let (_, params) = build_filter_query(&filter, HistoryCursor::default(), 10);
+        // 四维行值游标 (pinned, pinned_at, time, id) < (?, ?, ?, ?) 占前 4 个参数，relative cutoff 位于 params[4]。
+        assert_eq!(params[4], Value::Integer(0));
     }
 
     #[test]
@@ -5682,6 +5765,8 @@ mod tests {
             time: 1,
             search_index: 1,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
         });
         reset_test_storage_config();
 
@@ -6394,12 +6479,12 @@ mod tests {
             ..Default::default()
         };
 
-        let (sql, params) = build_filter_query(&filter, i64::MAX as u64, i64::MAX as u64, 36);
+        let (sql, params) = build_filter_query(&filter, HistoryCursor::default(), 36);
 
         let _: &String = &sql;
         assert!(sql.contains("app_source in (?, ?)"));
-        // 2 个行值游标参数 + 2 个 app_source 参数 + 1 个 limit 参数 = 5。
-        assert_eq!(params.len(), 5);
+        // 4 个行值游标参数 + 2 个 app_source 参数 + 1 个 limit 参数 = 7。
+        assert_eq!(params.len(), 7);
     }
 
     #[test]
@@ -6413,10 +6498,8 @@ mod tests {
             ..Default::default()
         };
 
-        let (_, file_params) =
-            build_filter_query(&file_filter, i64::MAX as u64, i64::MAX as u64, 36);
-        let (_, text_params) =
-            build_filter_query(&text_filter, i64::MAX as u64, i64::MAX as u64, 36);
+        let (_, file_params) = build_filter_query(&file_filter, HistoryCursor::default(), 36);
+        let (_, text_params) = build_filter_query(&text_filter, HistoryCursor::default(), 36);
 
         assert!(file_params.contains(&Value::Text("File".to_string())));
         assert!(!file_params.contains(&Value::Text("TextFile".to_string())));
@@ -6441,6 +6524,8 @@ mod tests {
             time: 1,
             search_index: 1,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
             tags: Vec::new(),
         };
         let file_filter = SearchFilter {
@@ -6468,8 +6553,7 @@ mod tests {
         };
         assert!(item_matches_filter(&image_file, &file_filter));
         assert!(!item_matches_filter(&image_file, &image_filter));
-        let (_, image_params) =
-            build_filter_query(&image_filter, i64::MAX as u64, i64::MAX as u64, 36);
+        let (_, image_params) = build_filter_query(&image_filter, HistoryCursor::default(), 36);
         assert!(image_params.contains(&Value::Text("Image".into())));
         assert!(!image_params.contains(&Value::Text("File".into())));
     }
@@ -6478,28 +6562,28 @@ mod tests {
     fn filter_queries_hit_composite_indexes_without_temp_btree_and_keep_cursor_order() {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         db::init_schema(&conn).unwrap();
-        // 插入含相同 time 不同 id 的多条记录，验证行值游标与复合索引执行计划。
-        for (i, (time, item_type, label)) in [
-            (1000_i64, "Text", 0_i64),
-            (1000, "Image", 1),
-            (1000, "Text", 1),
-            (2000, "Image", 0),
-            (2000, "Text", 1),
-            (3000, "Image", 1),
+        // 插入含相同 time 不同 id 以及置顶与非置顶记录，验证四维行值游标与复合索引执行计划。
+        for (i, (time, item_type, label, pinned, pinned_at)) in [
+            (1000_i64, "Text", 0_i64, 0_i64, 0_i64),
+            (1000, "Image", 1, 0, 0),
+            (1000, "Text", 1, 0, 0),
+            (2000, "Image", 0, 0, 0),
+            (2000, "Text", 1, 0, 0),
+            (3000, "Image", 1, 0, 0),
         ]
         .into_iter()
         .enumerate()
         {
             conn.execute(
-                "INSERT INTO clipboard(hash,time,content,preview_content,item_type,search_index,source,app_source,app_icon_path,title_color,label)
-                 VALUES(?1,?2,?3,?4,?5,1,'','Code','','',?6)",
-                rusqlite::params![format!("h-{i}"), time, format!("body-{i}"), format!("body-{i}"), item_type, label],
+                "INSERT INTO clipboard(hash,time,content,preview_content,item_type,search_index,source,app_source,app_icon_path,title_color,label,pinned,pinned_at)
+                 VALUES(?1,?2,?3,?4,?5,1,'','Code','','',?6,?7,?8)",
+                rusqlite::params![format!("h-{i}"), time, format!("body-{i}"), format!("body-{i}"), item_type, label, pinned, pinned_at],
             )
             .unwrap();
         }
 
-        let explain = |filter: &SearchFilter, last_id: u64, last_time: u64| -> Vec<String> {
-            let (sql, params) = build_filter_query(filter, last_id, last_time, 36);
+        let explain = |filter: &SearchFilter, cursor: HistoryCursor| -> Vec<String> {
+            let (sql, params) = build_filter_query(filter, cursor, 36);
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             stmt.query_map(params_from_iter(params), |row| row.get::<_, String>(3))
                 .unwrap()
@@ -6514,7 +6598,7 @@ mod tests {
                     mode: Some("all".into()),
                     ..Default::default()
                 },
-                "idx_clipboard_time_id",
+                "idx_clipboard_pinned_time_id",
             ),
             (
                 "favorite",
@@ -6523,7 +6607,7 @@ mod tests {
                     favorite: Some(true),
                     ..Default::default()
                 },
-                "idx_clipboard_label_time_id",
+                "idx_clipboard_label_pinned_time_id",
             ),
             (
                 "image",
@@ -6532,16 +6616,33 @@ mod tests {
                     item_type: Some("Image".into()),
                     ..Default::default()
                 },
-                "idx_clipboard_type_time_id",
+                "idx_clipboard_type_pinned_time_id",
             ),
         ];
 
         for (name, filter, expected_index) in cases {
-            for (page_kind, last_id, last_time) in [
-                ("first_page", i64::MAX as u64, i64::MAX as u64),
-                ("next_page", 5_u64, 2000_u64),
+            for (page_kind, cursor) in [
+                ("first_page", HistoryCursor::default()),
+                (
+                    "next_pinned_page",
+                    HistoryCursor {
+                        pinned: true,
+                        pinned_at: 5000,
+                        time: 1000,
+                        id: 2,
+                    },
+                ),
+                (
+                    "next_unpinned_page",
+                    HistoryCursor {
+                        pinned: false,
+                        pinned_at: 0,
+                        time: 2000,
+                        id: 5,
+                    },
+                ),
             ] {
-                let plans = explain(&filter, last_id, last_time);
+                let plans = explain(&filter, cursor);
                 let joined = plans.join(" | ");
                 assert!(
                     joined.contains(expected_index),
@@ -6559,7 +6660,7 @@ mod tests {
             mode: Some("all".into()),
             ..Default::default()
         };
-        let (sql1, params1) = build_filter_query(&all_filter, i64::MAX as u64, i64::MAX as u64, 3);
+        let (sql1, params1) = build_filter_query(&all_filter, HistoryCursor::default(), 3);
         let page1: Vec<(u64, u64)> = conn
             .prepare(&sql1)
             .unwrap()
@@ -6572,7 +6673,16 @@ mod tests {
         assert_eq!(page1, vec![(6, 3000), (5, 2000), (4, 2000)]);
 
         let (last_id, last_time) = *page1.last().unwrap();
-        let (sql2, params2) = build_filter_query(&all_filter, last_id, last_time, 10);
+        let (sql2, params2) = build_filter_query(
+            &all_filter,
+            HistoryCursor {
+                pinned: false,
+                pinned_at: 0,
+                time: last_time,
+                id: last_id,
+            },
+            10,
+        );
         let page2: Vec<(u64, u64)> = conn
             .prepare(&sql2)
             .unwrap()
@@ -6583,6 +6693,30 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(page2, vec![(3, 1000), (2, 1000), (1, 1000)]);
+
+        conn.execute(
+            "UPDATE clipboard SET pinned=1, pinned_at=777, time=1000",
+            [],
+        )
+        .unwrap();
+        let mut cursor = HistoryCursor::default();
+        for expected in [[6, 5], [4, 3], [2, 1]] {
+            let (sql, params) = build_filter_query(&all_filter, cursor, 2);
+            let ids = conn
+                .prepare(&sql)
+                .unwrap()
+                .query_map(params_from_iter(params), |row| row.get::<_, u64>("id"))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(ids, expected);
+            cursor = HistoryCursor {
+                pinned: true,
+                pinned_at: 777,
+                time: 1000,
+                id: ids[1],
+            };
+        }
     }
 
     #[test]
@@ -6606,10 +6740,10 @@ mod tests {
         drop(conn);
 
         // React/通用路径与 WinUI 轻量路径返回的批量标签集合与排序应与单条查询完全等价。
-        let standard = history_ref_page("", 0, 0, 36, "__all", || true)
+        let standard = history_ref_page("", HistoryCursor::default(), 36, "__all", || true)
             .unwrap()
             .unwrap();
-        let winui = history_ref_page_for_winui("", 0, 0, 36, "__all", || true)
+        let winui = history_ref_page_for_winui("", HistoryCursor::default(), 36, "__all", || true)
             .unwrap()
             .unwrap();
         assert_eq!(standard.list.len(), 2);
@@ -6636,6 +6770,352 @@ mod tests {
         assert!(!standard.list[0].app_icon_path.is_empty());
         assert!(winui.list[0].app_icon_path.is_empty());
         assert!(winui.list[0].title_color.is_empty());
+    }
+
+    #[test]
+    fn legacy_schema_upgrades_with_pin_columns_and_preserves_rows() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("vpaste.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clipboard(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hash TEXT NOT NULL,
+                time INTEGER NOT NULL,
+                content TEXT,
+                preview_content TEXT,
+                item_type TEXT,
+                search_index INTEGER DEFAULT 0,
+                source TEXT,
+                app_source TEXT DEFAULT '',
+                app_icon_path TEXT DEFAULT '',
+                title_color TEXT DEFAULT '',
+                icon BLOB,
+                label INTEGER DEFAULT 0
+            );
+            CREATE UNIQUE INDEX hash ON clipboard(hash);
+            CREATE TABLE label(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, priority INTEGER DEFAULT 0);
+            CREATE TABLE tags(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, created_at INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0);
+            CREATE TABLE clipboard_tags(clipboard_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, created_at INTEGER DEFAULT 0, PRIMARY KEY(clipboard_id, tag_id));
+            CREATE TABLE paste_queue(
+                hash TEXT PRIMARY KEY NOT NULL,
+                position INTEGER NOT NULL,
+                queued_at INTEGER NOT NULL,
+                time INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                preview_content TEXT NOT NULL,
+                item_type TEXT NOT NULL,
+                search_index INTEGER DEFAULT 0,
+                source TEXT DEFAULT '',
+                app_source TEXT DEFAULT '',
+                app_icon_path TEXT DEFAULT '',
+                title_color TEXT DEFAULT '',
+                icon BLOB,
+                label INTEGER DEFAULT 0
+            );
+            INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, label)
+            VALUES (1, 'legacy-pin-row', 12345, 'old text', 'old text', 'Text', 1);",
+        )
+        .unwrap();
+
+        db::validate_schema(&conn).unwrap();
+        db::init_schema(&conn).unwrap();
+
+        let (content, label, pinned, pinned_at): (String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT content, label, pinned, pinned_at FROM clipboard WHERE hash = 'legacy-pin-row'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(content, "old text");
+        assert_eq!(label, 1);
+        assert_eq!(pinned, 0);
+        assert_eq!(pinned_at, 0);
+
+        let user_version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 1);
+    }
+
+    #[test]
+    fn pinned_sorting_duplicate_touch_unpin_across_all_views_and_cursors() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config::default());
+        db::init();
+
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, search_index, source, title_color, label, pinned, pinned_at)
+             VALUES
+                (1, 'pin-older-fav', 1000, 'pin needle older', 'pin needle older', 'Text', 1, '', '', 1, 1, 5000),
+                (2, 'pin-newer-fav', 2000, 'pin needle newer', 'pin needle newer', 'Text', 1, '', '', 1, 1, 9000),
+                (3, 'normal-newest-fav', 9000, 'pin needle unpinned newest', 'pin needle unpinned newest', 'Text', 1, '', '', 1, 0, 0),
+                (4, 'normal-mid', 6000, 'pin needle unpinned mid', 'pin needle unpinned mid', 'Text', 1, '', '', 0, 0, 0),
+                (5, 'normal-oldest', 3000, 'pin needle unpinned oldest', 'pin needle unpinned oldest', 'Text', 1, '', '', 0, 0, 0),
+                (6, 'pin-other-type', 500, 'other image caption', 'other image caption', 'Image', 1, '', '', 0, 1, 4000);
+             INSERT INTO tags(id, name, created_at, updated_at) VALUES (1, 'Work', 1, 1);
+             INSERT INTO clipboard_tags(clipboard_id, tag_id, created_at) VALUES (1, 1, 1), (2, 1, 1), (3, 1, 1);",
+        )
+        .unwrap();
+        drop(conn);
+        crate::clipboard::rebuild_search_index().unwrap();
+
+        // 1. 全部视图四维游标逐页拉取（每次 2 条）不遗漏不重复且跨越置顶->未置顶边界。
+        let p1 = history_ref_page("", HistoryCursor::default(), 2, "__all", || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p1.list.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(),
+            vec!["pin-newer-fav", "pin-older-fav"]
+        );
+        assert!(p1.has_more);
+        let c1 = HistoryCursor {
+            pinned: p1.next_pinned,
+            pinned_at: p1.next_pinned_at,
+            time: p1.next_time,
+            id: p1.next_id,
+        };
+        let p2 = history_ref_page("", c1, 2, "__all", || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p2.list.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(),
+            vec!["pin-other-type", "normal-newest-fav"]
+        );
+        assert!(p2.has_more);
+        let c2 = HistoryCursor {
+            pinned: p2.next_pinned,
+            pinned_at: p2.next_pinned_at,
+            time: p2.next_time,
+            id: p2.next_id,
+        };
+        let p3 = history_ref_page("", c2, 2, "__all", || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p3.list.iter().map(|r| r.hash.as_str()).collect::<Vec<_>>(),
+            vec!["normal-mid", "normal-oldest"]
+        );
+        let c3 = HistoryCursor {
+            pinned: p3.next_pinned,
+            pinned_at: p3.next_pinned_at,
+            time: p3.next_time,
+            id: p3.next_id,
+        };
+        let p4 = history_ref_page("", c3, 2, "__all", || true)
+            .unwrap()
+            .unwrap();
+        assert!(p4.list.is_empty());
+        assert!(!p4.has_more);
+
+        // 2. 收藏 / 记录标签 / 自定义筛选页 / 关键词搜索视图统一置顶在先，且不混入不匹配条件的置顶卡。
+        for (filter, expected) in [
+            (
+                "__favorite",
+                vec!["pin-newer-fav", "pin-older-fav", "normal-newest-fav"],
+            ),
+            (
+                r#"__filter:{"record_tag_ids":[1]}"#,
+                vec!["pin-newer-fav", "pin-older-fav", "normal-newest-fav"],
+            ),
+            (
+                r#"__filter:{"mode":"custom","item_type":"Text"}"#,
+                vec![
+                    "pin-newer-fav",
+                    "pin-older-fav",
+                    "normal-newest-fav",
+                    "normal-mid",
+                    "normal-oldest",
+                ],
+            ),
+        ] {
+            let view = history_ref_page("", HistoryCursor::default(), 10, filter, || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                view.list
+                    .iter()
+                    .map(|r| r.hash.as_str())
+                    .collect::<Vec<_>>(),
+                expected,
+                "filter {filter}"
+            );
+        }
+        let searched = history_ref_page("needle", HistoryCursor::default(), 10, "__all", || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            searched
+                .list
+                .iter()
+                .map(|r| r.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "pin-newer-fav",
+                "pin-older-fav",
+                "normal-newest-fav",
+                "normal-mid",
+                "normal-oldest",
+            ]
+        );
+
+        let query = crate::history_views::HistoryQuery {
+            label: "__favorite".into(),
+            keywords: "needle".into(),
+        };
+        let anchor = crate::history_views::HistoryAnchor {
+            hash: "pin-older-fav".into(),
+            id: 1,
+            time: 1000,
+            pinned: true,
+            pinned_at: 5000,
+        };
+        assert_eq!(history_ref_seek(&query, &anchor, || true).unwrap().0, 1);
+        let mut cursor = HistoryCursor::default();
+        for expected in ["pin-newer-fav", "pin-older-fav", "normal-newest-fav"] {
+            let page = native_history_ref_page(&query.keywords, cursor, 1, &query.label, || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.list[0].hash, expected);
+            cursor = HistoryCursor {
+                pinned: page.next_pinned,
+                pinned_at: page.next_pinned_at,
+                time: page.next_time,
+                id: page.next_id,
+            };
+        }
+
+        // 3. 重复复制与粘贴 touch 保留 pinned 和原 pinned_at（置顶区顺序不被打乱）。
+        let dup_item = Item {
+            id: 0,
+            hash: "pin-older-fav".into(),
+            content: "pin needle older".into(),
+            item_type: ItemType::Text,
+            preview_content: "pin needle older".into(),
+            text_content: "pin needle older".into(),
+            rich_html: String::new(),
+            app_source: "Editor".into(),
+            source_metadata: Default::default(),
+            app_icon_path: String::new(),
+            title_color: String::new(),
+            time: 20_000,
+            search_index: 0,
+            label: 1,
+            pinned: false,
+            pinned_at: 0,
+            tags: vec![],
+        };
+        insert(&dup_item, "pin needle older");
+        touch("pin-older-fav").unwrap();
+        let (after_pin, after_pinned_at): (i64, u64) = db()
+            .query_row(
+                "SELECT pinned, pinned_at FROM clipboard WHERE hash = 'pin-older-fav'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after_pin, 1);
+        assert_eq!(after_pinned_at, 5000);
+
+        // 4. 取消置顶后按原/当前 time 回到时间线位置。
+        set_pin("pin-newer-fav", false).unwrap();
+        let unpinned_view = history_ref_page("", HistoryCursor::default(), 10, "__all", || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unpinned_view
+                .list
+                .iter()
+                .map(|r| r.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "pin-older-fav",
+                "pin-other-type",
+                "normal-newest-fav",
+                "normal-mid",
+                "normal-oldest",
+                "pin-newer-fav",
+            ]
+        );
+
+        crate::search::engine::shutdown_runtime_for_tests();
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn cleanup_paths_protect_pinned_items_and_exclude_from_count_quota() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config::default());
+        db::init();
+
+        let now = current_timestamp_millis();
+        let conn = db();
+        conn.execute_batch(&format!(
+            "INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, label, pinned, pinned_at)
+             VALUES
+                (1, 'pinned-old', 1000, 'pinned old', 'pinned old', 'Text', 0, 1, 8888),
+                (2, 'unpinned-old', 2000, 'unpinned old', 'unpinned old', 'Text', 0, 0, 0),
+                (3, 'unpinned-mid', {mid}, 'unpinned mid', 'unpinned mid', 'Text', 0, 0, 0),
+                (4, 'unpinned-new', {now}, 'unpinned new', 'unpinned new', 'Text', 0, 0, 0);",
+            mid = now - 100,
+            now = now
+        ))
+        .unwrap();
+        drop(conn);
+
+        // 手动与自动按天清理仅选中 unpinned-old，保护 pinned-old。
+        let manual = cleanup_candidates(1, false).unwrap();
+        assert_eq!(
+            manual.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(),
+            vec!["unpinned-old"]
+        );
+        let auto_days =
+            auto_cleanup_candidates(crate::config::AutoCleanupPolicy::Days(1), usize::MAX).unwrap();
+        assert_eq!(
+            auto_days
+                .iter()
+                .map(|c| c.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["unpinned-old"]
+        );
+
+        // 按条数保留 Count(2)：pinned-old 不占普通留存名额，unpinned-mid 与 unpinned-new 均保留，仅清理 unpinned-old。
+        let auto_count =
+            auto_cleanup_candidates(crate::config::AutoCleanupPolicy::Count(2), usize::MAX)
+                .unwrap();
+        assert_eq!(
+            auto_count
+                .iter()
+                .map(|c| c.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["unpinned-old"]
+        );
+
+        cleanup_older_than(1).unwrap();
+        let remaining: Vec<String> = db()
+            .prepare("SELECT hash FROM clipboard ORDER BY id ASC")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec!["pinned-old", "unpinned-mid", "unpinned-new"]
+        );
+
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }
 }
 

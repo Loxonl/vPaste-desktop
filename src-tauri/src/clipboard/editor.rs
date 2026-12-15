@@ -258,11 +258,13 @@ pub fn save(update: TextUpdate) -> Result<Item, String> {
     edited.time = time;
     edited.search_index = 0;
     let item = materialize_item(edited);
-    engine::insert(
+    engine::insert_with_pin(
         &captured_item_search_content(&item, &update.text, &source, &stored.app_source),
         &hash,
         &(update.id as u64),
         time,
+        stored.pinned,
+        stored.pinned_at,
     );
     delete_unreferenced_internal_paths(internal_paths_for_stored_item(&stored));
     Ok(item)

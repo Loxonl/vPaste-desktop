@@ -18,7 +18,10 @@ pub(super) const WORKER_ARG: &str = "--vpaste-image-ocr-worker";
 pub(super) const MAX_TEXT_BYTES: usize = 128 * 1024;
 const MAX_OCR_SIDE: u32 = 3200;
 const MAX_OCR_PIXELS: u64 = 4_000_000;
-const TIMEOUT: Duration = Duration::from_secs(15);
+// macOS Vision AOT-compiles ANE/E5RT model bundles cold (~22s per OS build /
+// shape bucket) before writing e5bundlecache; keep Windows at 15s.
+pub(super) const TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 15 });
 
 pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
     let bytes = crate::clipboard_budget::read_file_limited(
@@ -76,6 +79,11 @@ fn recognition_dimensions(width: u32, height: u32) -> (u32, u32) {
         ((width as f64 * scale).floor() as u32).max(1),
         ((height as f64 * scale).floor() as u32).max(1),
     )
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn is_worker_process() -> bool {
+    std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(WORKER_ARG))
 }
 
 pub(crate) fn run_if_requested() -> bool {
@@ -262,6 +270,14 @@ mod tests {
             .set_len(crate::clipboard_budget::IMAGE_SOURCE_BYTES as u64 + 1)
             .unwrap();
         assert!(matches!(prepare_image(&path), Err(OcrError::ResourceLimit)));
+    }
+
+    #[test]
+    fn worker_timeout_allows_cold_macos_vision_compilation_and_preserves_windows_timeout() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(TIMEOUT, Duration::from_secs(60));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(TIMEOUT, Duration::from_secs(15));
     }
 
     #[test]

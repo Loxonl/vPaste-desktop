@@ -3,6 +3,8 @@ use std::sync::{
     mpsc::{sync_channel, SyncSender},
     Mutex, MutexGuard, OnceLock,
 };
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -41,6 +43,10 @@ static WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
 static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static STORAGE: Mutex<()> = Mutex::new(());
+static WORKER_EXECUTION: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
+const MACOS_WARMUP_DELAY: Duration = Duration::from_secs(5);
 
 // macOS previously used Vision's fast model, which does not support Chinese.
 // Refresh those derived results only when requested; never backfill old images.
@@ -382,6 +388,118 @@ fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
     Ok(true)
 }
 
+fn format_ocr_completion_log(elapsed_ms: u128, result: &Result<String, OcrError>) -> String {
+    match result {
+        Ok(_) => format!("Image OCR completed elapsed_ms={elapsed_ms} success=true"),
+        Err(error) => {
+            format!("Image OCR completed elapsed_ms={elapsed_ms} success=false error={error:?}")
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_run_macos_warmup(
+    is_macos: bool,
+    ocr_enabled: bool,
+    engine: config::ImageOcrEngine,
+    is_worker_mode: bool,
+    is_headless_or_test: bool,
+) -> bool {
+    is_macos
+        && ocr_enabled
+        && engine == config::ImageOcrEngine::System
+        && !is_worker_mode
+        && !is_headless_or_test
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacosWarmupState {
+    deadline: Option<Instant>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacosWarmupState {
+    fn new(eligible: bool, now: Instant, delay: Duration) -> Self {
+        Self {
+            deadline: eligible.then(|| now + delay),
+        }
+    }
+
+    fn mark_warmed_up(&mut self) {
+        self.deadline = None;
+    }
+
+    fn next_wait(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn take_if_due(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn run_serialized_worker<T>(action: impl FnOnce() -> T) -> T {
+    let _guard = WORKER_EXECUTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    action()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_warmup_eligible_now() -> bool {
+    let current = config::get();
+    should_run_macos_warmup(
+        true,
+        current.image_ocr_enabled,
+        current.image_ocr_engine,
+        worker::is_worker_process(),
+        crate::local_acceptance_no_capture() || crate::memory_profile_active(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn create_macos_warmup_image() -> Result<tempfile::NamedTempFile, OcrError> {
+    let file = tempfile::Builder::new()
+        .prefix("vpaste-ocr-warmup-")
+        .suffix(".png")
+        .tempfile()
+        .map_err(|_| OcrError::Failed)?;
+    // Tiny synthetic image so Vision warms up ANE/E5RT model caches without
+    // touching the user's clipboard, history database, or UI.
+    let mut image = image::RgbaImage::from_pixel(64, 32, image::Rgba([255, 255, 255, 255]));
+    for x in 16..48 {
+        image.put_pixel(x, 16, image::Rgba([0, 0, 0, 255]));
+    }
+    image.save(file.path()).map_err(|_| OcrError::Failed)?;
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_warmup(stopped: &AtomicBool) {
+    let started = Instant::now();
+    let result = create_macos_warmup_image().and_then(|file| {
+        let path = file.path().to_str().ok_or(OcrError::Failed)?;
+        run_serialized_worker(|| worker::run(path, stopped)).map(|_| ())
+    });
+    match result {
+        Ok(()) => log::info!(
+            "macOS Vision OCR warm-up completed elapsed_ms={} success=true",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => log::warn!(
+            "macOS Vision OCR warm-up completed elapsed_ms={} success=false error={error:?}",
+            started.elapsed().as_millis()
+        ),
+    }
+}
+
 pub(crate) fn start(app: AppHandle) {
     let (sender, receiver) = sync_channel(1);
     if WAKE.set(sender).is_err() {
@@ -389,6 +507,12 @@ pub(crate) fn start(app: AppHandle) {
     }
     let thread = std::thread::spawn(move || {
         resume_requested_jobs();
+        #[cfg(target_os = "macos")]
+        let mut warmup = MacosWarmupState::new(
+            macos_warmup_eligible_now(),
+            Instant::now(),
+            MACOS_WARMUP_DELAY,
+        );
         while !STOPPED.load(Ordering::Acquire) {
             let next = {
                 let _storage = storage_guard();
@@ -401,14 +525,17 @@ pub(crate) fn start(app: AppHandle) {
                     let result = if job.version == 100 {
                         pool::run(&app, &job.path)
                     } else {
-                        worker::run(&job.path, &STOPPED)
+                        run_serialized_worker(|| worker::run(&job.path, &STOPPED))
                     };
                     #[cfg(not(windows))]
-                    let result = worker::run(&job.path, &STOPPED);
+                    let result = run_serialized_worker(|| worker::run(&job.path, &STOPPED));
+                    #[cfg(target_os = "macos")]
+                    if result.is_ok() {
+                        warmup.mark_warmed_up();
+                    }
                     log::info!(
-                        "Image OCR completed elapsed_ms={} success={}",
-                        started.elapsed().as_millis(),
-                        result.is_ok()
+                        "{}",
+                        format_ocr_completion_log(started.elapsed().as_millis(), &result)
                     );
                     if STOPPED.load(Ordering::Acquire) {
                         break;
@@ -422,6 +549,22 @@ pub(crate) fn start(app: AppHandle) {
                     }
                 }
                 Ok(None) => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(wait) = warmup.next_wait(Instant::now()) {
+                        if wait.is_zero() {
+                            if warmup.take_if_due(Instant::now())
+                                && macos_warmup_eligible_now()
+                                && !STOPPED.load(Ordering::Acquire)
+                            {
+                                run_macos_warmup(&STOPPED);
+                            }
+                            continue;
+                        }
+                        match receiver.recv_timeout(wait) {
+                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
                     #[cfg(windows)]
                     if let Some(timeout) = pool::idle_timeout() {
                         let _ = receiver.recv_timeout(timeout);

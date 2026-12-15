@@ -1,6 +1,11 @@
+use std::sync::Arc;
+
 use cocoa::base::{id, nil, BOOL, YES};
-use cocoa::foundation::{NSArray, NSAutoreleasePool, NSData, NSString};
-use image::RgbaImage;
+use cocoa::foundation::{NSArray, NSAutoreleasePool, NSString};
+use core_graphics::base::{kCGBitmapByteOrderDefault, kCGImageAlphaLast};
+use core_graphics::color_space::CGColorSpace;
+use core_graphics::data_provider::CGDataProvider;
+use core_graphics::image::CGImage;
 use objc::{class, msg_send, sel, sel_impl};
 
 use super::super::OcrError;
@@ -8,27 +13,54 @@ use super::MAX_TEXT_BYTES;
 
 // VNRequestTextRecognitionLevelAccurate = 0; Fast = 1 in the Vision SDK.
 const ACCURATE_RECOGNITION_LEVEL: usize = 0;
+// kCGRenderingIntentDefault = 0 in CoreGraphics.
+const RENDERING_INTENT_DEFAULT: u32 = 0;
 
 #[link(name = "Vision", kind = "framework")]
 extern "C" {}
 
+fn rgba_to_cgimage(image: image::RgbaImage) -> Result<CGImage, OcrError> {
+    let width = usize::try_from(image.width()).map_err(|_| OcrError::Failed)?;
+    let height = usize::try_from(image.height()).map_err(|_| OcrError::Failed)?;
+    if width == 0 || height == 0 {
+        return Err(OcrError::Failed);
+    }
+    let bytes_per_row = width.checked_mul(4).ok_or(OcrError::Failed)?;
+    let provider = CGDataProvider::from_buffer(Arc::new(image.into_raw()));
+    let colorspace = CGColorSpace::create_device_rgb();
+    Ok(CGImage::new(
+        width,
+        height,
+        8,
+        32,
+        bytes_per_row,
+        &colorspace,
+        kCGBitmapByteOrderDefault | kCGImageAlphaLast,
+        &provider,
+        false,
+        RENDERING_INTENT_DEFAULT,
+    ))
+}
+
 // All Objective-C objects belong to this worker's autorelease pool. Vision's
 // synchronous request runs outside AppKit and never touches a window.
-pub(super) fn recognize(image: RgbaImage) -> Result<String, OcrError> {
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(image)
-        .write_to(&mut png, image::ImageFormat::Png)
-        .map_err(|_| OcrError::Failed)?;
+pub(super) fn recognize(image: image::RgbaImage) -> Result<String, OcrError> {
+    let cg_image = rgba_to_cgimage(image)?;
     unsafe {
         let pool = NSAutoreleasePool::new(nil);
-        let result = recognize_data(png.get_ref());
+        let result = recognize_cgimage(&cg_image);
         let _: () = msg_send![pool, drain];
         result
     }
 }
 
-unsafe fn recognize_data(bytes: &[u8]) -> Result<String, OcrError> {
-    let data = NSData::dataWithBytes_length_(nil, bytes.as_ptr().cast(), bytes.len() as u64);
+unsafe fn recognize_cgimage(cg_image: &CGImage) -> Result<String, OcrError> {
+    // SAFETY: core_graphics::image::CGImage is a foreign_types transparent wrapper
+    // around CGImageRef, and `cg_image` remains alive across performRequests:error:.
+    let cg_image_ref: *mut std::ffi::c_void = std::mem::transmute_copy(cg_image);
+    if cg_image_ref.is_null() {
+        return Err(OcrError::Failed);
+    }
     let request: id = msg_send![class!(VNRecognizeTextRequest), new];
     let request: id = msg_send![request, autorelease];
     let _: () = msg_send![request, setRecognitionLevel: ACCURATE_RECOGNITION_LEVEL];
@@ -70,7 +102,7 @@ unsafe fn recognize_data(bytes: &[u8]) -> Result<String, OcrError> {
     }
     let options: id = msg_send![class!(NSDictionary), dictionary];
     let handler: id = msg_send![class!(VNImageRequestHandler), alloc];
-    let handler: id = msg_send![handler, initWithData: data options: options];
+    let handler: id = msg_send![handler, initWithCGImage: cg_image_ref options: options];
     let handler: id = msg_send![handler, autorelease];
     let requests = NSArray::arrayWithObjects(nil, &[request]);
     let success: BOOL = msg_send![handler, performRequests: requests error: &mut error];
@@ -102,6 +134,26 @@ unsafe fn recognize_data(bytes: &[u8]) -> Result<String, OcrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_to_cgimage_builds_valid_image_and_rejects_empty_dimensions() {
+        assert!(matches!(
+            rgba_to_cgimage(image::RgbaImage::new(0, 10)),
+            Err(OcrError::Failed)
+        ));
+        assert!(matches!(
+            rgba_to_cgimage(image::RgbaImage::new(10, 0)),
+            Err(OcrError::Failed)
+        ));
+        let cg = rgba_to_cgimage(image::RgbaImage::from_pixel(
+            64,
+            32,
+            image::Rgba([255, 255, 255, 255]),
+        ))
+        .unwrap();
+        assert_eq!(cg.width(), 64);
+        assert_eq!(cg.height(), 32);
+    }
 
     #[test]
     fn macos_ocr_reads_simplified_traditional_and_english_pixels() {

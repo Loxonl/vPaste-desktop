@@ -279,6 +279,7 @@ export default function Clipboard() {
     const selectedRef = useRef("");
     const deleteInFlightRef = useRef(false);
     const deleteClipboardItemRef = useRef<(item: Item) => Promise<void>>();
+    const togglePinRef = useRef<(item: Item) => Promise<void>>();
     const historyRefreshingRef = useRef(false);
     const restoreFocusedResultRef = useRef(false);
     const pageListRef = useRef<Item[]>([]);
@@ -1446,6 +1447,14 @@ export default function Clipboard() {
     }, []);
 
     useEffect(() => {
+        const unlisten = listen<{ hash: string; pinned: boolean; source?: string }>("clipboard-item-pinned", event => {
+            if (event.payload?.source === "webview") return;
+            void fetchHistoryWith(searchWordRef.current, activeTabRef.current, { preserveSelection: true });
+        });
+        return () => { void unlisten.then(dispose => dispose()); };
+    }, []);
+
+    useEffect(() => {
         const unlisten = listen<string>("image-ocr-updated", () => {
             if (searchWordRef.current.trim()) {
                 void fetchHistoryWith(searchWordRef.current, activeTabRef.current);
@@ -1473,7 +1482,7 @@ export default function Clipboard() {
 
             if (action.type === "navigate-tab" && (tutorialActiveRef.current || tabContextMenu !== null)) return;
 
-            if ((action.type === "delete-selected" || action.type === "edit-selected") && (
+            if ((action.type === "delete-selected" || action.type === "edit-selected" || action.type === "toggle-pin") && (
                 !document.hasFocus() || tutorialActiveRef.current
                 || historyRefreshingRef.current || isSearching
                 || showGateRef.current!.needsSync || showGateRef.current!.pending || showGateRef.current!.failed
@@ -1598,6 +1607,10 @@ export default function Clipboard() {
                 case "toggle-preview":
                     setContextMenu(null);
                     withSelectedItem(item => togglePreview(item));
+                    return;
+                case "toggle-pin":
+                    setContextMenu(null);
+                    withSelectedItem(item => togglePinRef.current?.(item));
                     return;
                 case "delete-selected":
                     withSelectedItem(item => deleteClipboardItemRef.current?.(item));
@@ -1842,6 +1855,32 @@ export default function Clipboard() {
         }).catch(reason => error(`Failed to restore selection after deletion: ${reason}`));
     };
 
+    const handlePinChanged = async (item: Item, pinned: boolean) => {
+        const hash = item.getHash();
+        const fallbackIndex = Math.max(
+            0,
+            historyStore.indexOf(hash) >= 0 ? historyStore.indexOf(hash) : selectedLogicalIndexRef.current,
+        );
+        if (pinned) {
+            selectedRef.current = hash;
+            setSelected(hash);
+            await fetchHistoryWith(searchWordRef.current, activeTabRef.current, { selectFirst: true });
+            if (mainWindowActiveRef.current && historyStore.indexOf(hash) >= 0) {
+                const index = historyStore.indexOf(hash);
+                selectedLogicalIndexRef.current = index;
+                selectedRef.current = hash;
+                setSelected(hash);
+                scrollCardIntoView(index);
+            }
+            return;
+        }
+        const refreshed = await fetchHistoryWith(searchWordRef.current, activeTabRef.current, { preserveSelection: true });
+        if (!refreshed || !mainWindowActiveRef.current) return;
+        if (historyStore.indexOf(hash) < 0 && selectedRef.current === hash) {
+            await selectCardAt(fallbackIndex, "auto", () => selectedRef.current === hash);
+        }
+    };
+
     const {
         assignExistingTag,
         copyColorValue,
@@ -1852,17 +1891,20 @@ export default function Clipboard() {
         removeAllAssignedTags,
         removeAssignedTag,
         toggleFavorite,
+        togglePin,
     } = createClipboardItemActions({
         closeContextMenu: () => setContextMenu(null),
         deleteInFlight: deleteInFlightRef,
         hideWindow: hideCurrentWindowWithAnimation,
         onDelete: removeDeletedItemFromPage,
+        onPinChanged: handlePinChanged,
         refreshHistory: fetchHistory,
         showToast,
         t,
         updateItemTags: updateItemTagsInPage,
     });
     deleteClipboardItemRef.current = deleteClipboardItem;
+    togglePinRef.current = togglePin;
 
     async function openTextEditor(item: Item) {
         if (!isEditableTextItem(item)) return;
@@ -1897,6 +1939,7 @@ export default function Clipboard() {
             onRemoveAllTags: removeAllAssignedTags,
             onRemoveTag: removeAssignedTag,
             onToggleFavorite: toggleFavorite,
+            onTogglePin: togglePin,
         },
         colorOptions,
         currentItemTags,

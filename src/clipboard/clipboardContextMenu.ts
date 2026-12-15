@@ -20,6 +20,7 @@ export type ClipboardContextMenuActions = {
     onRemoveAllTags: (item: Item) => MenuAction;
     onRemoveTag: (item: Item, tag: ItemTag) => MenuAction;
     onToggleFavorite: (item: Item) => MenuAction;
+    onTogglePin: (item: Item) => MenuAction;
 };
 
 type ClipboardContextMenuOptions = {
@@ -43,6 +44,11 @@ export function buildClipboardContextMenuOptions({
     const assignedTags = item.getTags().filter(tag => currentTagIds.has(tag.id));
     const options: ContextMenuOption[] = [
         { label: t("menu.preview"), action: () => actions.onPreview(item) },
+        {
+            label: item.isPinned() ? t("menu.unpinCard") : t("menu.pinCard"),
+            shortcut: "P",
+            action: () => actions.onTogglePin(item),
+        },
         {
             label: item.isFavorite() ? t("menu.removeFavorite") : t("menu.addFavorite"),
             action: () => actions.onToggleFavorite(item),

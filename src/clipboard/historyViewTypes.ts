@@ -5,7 +5,8 @@ import type { RichRenderPayload } from "./historyResourceTypes";
 export type HistoryQuery = { keywords: string; label: string };
 export type ViewToken = { viewId: string; revision: number };
 export type HistoryRef = {
-    id: number; hash: string; itemType: ItemType; time: number; label: number; tags: ItemTag[];
+    id: number; hash: string; itemType: ItemType; time: number; label: number;
+    pinned?: boolean; pinnedAt?: number; tags: ItemTag[];
     appSource: string; appIconPath: string; titleColor: string;
     sourceMetadata?: SourceMetadata;
 };

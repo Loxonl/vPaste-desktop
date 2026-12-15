@@ -32,7 +32,7 @@ describe("WinUI card action wiring", () => {
         expect(manifest.license).toBe("MIT");
         expect(manifest.viewBox).toBe(24);
         const expectedIds = [
-            "Paste", "PastePlain", "CopyFolder", "Favorite", "RemoveFavorite", "Delete",
+            "Paste", "PastePlain", "CopyFolder", "Pin", "PinOff", "Favorite", "RemoveFavorite", "Delete",
             "Preview", "Edit", "ScanText", "Tag", "OpenFolder", "ExportImage", "CopyColor", "Add",
             "Filter", "Update", "OpenMain", "Settings", "Quit",
         ];
@@ -103,6 +103,7 @@ describe("WinUI card action wiring", () => {
         expect(host).toContain("rightInset - leftInset");
         expect(host).toContain("SetCardMenuSubItemIcon(tagSlot, CardArtwork::Tag)");
         expect(host).toContain("SetCardMenuItemIcon(createTag, vpaste::winui::CardArtwork::Add)");
+        expect(host).toContain("SetCardShortcutIcon(button, pinArtwork(*pinIntent))");
         expect(host).toContain("SetCardShortcutIcon(button, favoriteArtwork(*favoriteIntent))");
     });
     it("dismisses commands before dispatch and describes the icon-only actions to assistive technology", () => {

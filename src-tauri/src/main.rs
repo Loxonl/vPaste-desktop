@@ -7359,6 +7359,21 @@ fn set_item_favorite(hash: String, favorite: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_item_pin(app: tauri::AppHandle, hash: String, pinned: bool) -> Result<u64, String> {
+    let pinned_at = clipboard::set_pin(&hash, pinned)?;
+    let _ = app.emit(
+        "clipboard-item-pinned",
+        serde_json::json!({
+            "hash": hash,
+            "pinned": pinned,
+            "pinnedAt": pinned_at,
+            "source": "webview",
+        }),
+    );
+    Ok(pinned_at)
+}
+
+#[tauri::command]
 fn get_tab_order() -> Result<Vec<String>, String> {
     clipboard::db::read_tab_order(&clipboard::db::db()).map_err(|err| err.to_string())
 }
@@ -8537,15 +8552,34 @@ fn merge_clipboard_database(
     clipboard::db::init_schema(&target_conn).map_err(|err| err.to_string())?;
     let transaction = target_conn.transaction().map_err(|err| err.to_string())?;
 
+    let source_columns = source_conn
+        .prepare("PRAGMA table_info(clipboard)")
+        .map_err(|err| err.to_string())?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| err.to_string())?
+        .collect::<Result<std::collections::HashSet<_>, _>>()
+        .map_err(|err| err.to_string())?;
+    let pinned_expr = if source_columns.contains("pinned") {
+        "coalesce(pinned, 0)"
+    } else {
+        "0"
+    };
+    let pinned_at_expr = if source_columns.contains("pinned_at") {
+        "coalesce(pinned_at, 0)"
+    } else {
+        "0"
+    };
+    let select_sql = format!(
+        "
+        select hash, time, content, preview_content, item_type, search_index, source,
+               app_source, app_icon_path, title_color, icon, label,
+               {pinned_expr} as pinned, {pinned_at_expr} as pinned_at
+        from clipboard
+        order by time asc, id asc
+        "
+    );
     let mut statement = source_conn
-        .prepare(
-            "
-            select hash, time, content, preview_content, item_type, search_index, source,
-                   app_source, app_icon_path, title_color, icon, label
-            from clipboard
-            order by time asc, id asc
-            ",
-        )
+        .prepare(&select_sql)
         .map_err(|err| err.to_string())?;
     let rows = statement
         .query_map([], |row| {
@@ -8562,6 +8596,8 @@ fn merge_clipboard_database(
                 row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 row.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 row.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(12)?.unwrap_or(0),
+                row.get::<_, Option<i64>>(13)?.unwrap_or(0),
             ))
         })
         .map_err(|err| err.to_string())?;
@@ -8583,7 +8619,11 @@ fn merge_clipboard_database(
             title_color,
             icon,
             label,
+            pinned_raw,
+            pinned_at_raw,
         ) = row.map_err(|err| err.to_string())?;
+        let pinned = i64::from(pinned_raw != 0);
+        let pinned_at = if pinned != 0 { pinned_at_raw.max(0) } else { 0 };
         if !matches!(item_type.as_str(), "Text" | "File") {
             content = rewrite_internal_storage_paths(content, rewrite_source_dir, target_dir);
             preview_content =
@@ -8600,9 +8640,9 @@ fn merge_clipboard_database(
                 "
                 insert or ignore into clipboard(
                     hash, time, content, preview_content, item_type, search_index, source,
-                    app_source, app_icon_path, title_color, icon, label
+                    app_source, app_icon_path, title_color, icon, label, pinned, pinned_at
                 )
-                values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                values(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                 ",
                 rusqlite::params![
                     hash,
@@ -8616,7 +8656,9 @@ fn merge_clipboard_database(
                     app_icon_path,
                     title_color,
                     icon,
-                    label
+                    label,
+                    pinned,
+                    pinned_at
                 ],
             )
             .map_err(|err| err.to_string())?;
@@ -8632,10 +8674,24 @@ fn merge_clipboard_database(
                         app_source = case when ?2 <> '' then ?2 else app_source end,
                         app_icon_path = case when ?3 <> '' then ?3 else app_icon_path end,
                         title_color = case when ?4 <> '' then ?4 else title_color end,
-                        label = max(label, ?5)
-                    where hash = ?6
+                        label = max(label, ?5),
+                        pinned = max(pinned, ?6),
+                        pinned_at = case
+                            when max(pinned, ?6) = 0 then 0
+                            else max(pinned_at, ?7)
+                        end
+                    where hash = ?8
                     ",
-                    rusqlite::params![time, app_source, app_icon_path, title_color, label, hash],
+                    rusqlite::params![
+                        time,
+                        app_source,
+                        app_icon_path,
+                        title_color,
+                        label,
+                        pinned,
+                        pinned_at,
+                        hash
+                    ],
                 )
                 .map_err(|err| err.to_string())?;
         }
@@ -14376,11 +14432,25 @@ async fn search(
     keywords: String,
     last_id: u64,
     last_time: Option<u64>,
+    last_pinned: Option<bool>,
+    last_pinned_at: Option<u64>,
     limit: usize,
     label: String,
     background: Option<bool>,
 ) -> Result<String, String> {
     let last_time = last_time.unwrap_or(0);
+    let last_pinned = last_pinned.unwrap_or(false);
+    let last_pinned_at = if last_pinned {
+        last_pinned_at.unwrap_or(0)
+    } else {
+        0
+    };
+    let cursor = clipboard::item::HistoryCursor {
+        pinned: last_pinned,
+        pinned_at: last_pinned_at,
+        time: last_time,
+        id: last_id,
+    };
     let resources = app
         .state::<background_resources::BackgroundResources>()
         .inner()
@@ -14399,10 +14469,13 @@ async fn search(
         if !is_current() {
             return Err("search superseded".to_string());
         }
-        info!("begin clipboard search {} {}", last_id, last_time);
+        info!(
+            "begin clipboard search {} {} {} {}",
+            last_id, last_time, last_pinned, last_pinned_at
+        );
         let start = Instant::now();
-        let Some(mut page) = clipboard::search_with_cancellation(
-            &keywords, last_id, last_time, limit, &label, is_current,
+        let Some(mut page) = clipboard::search_with_cursor_and_cancellation(
+            &keywords, cursor, limit, &label, is_current,
         )
         .map_err(|error_msg| {
             error!("{:?}", &error_msg);
@@ -16515,6 +16588,7 @@ fn main() {
             check_paste_accessibility_permission,
             open_accessibility_settings,
             set_item_favorite,
+            set_item_pin,
             get_tab_order,
             save_tab_order,
             reorder_tab,

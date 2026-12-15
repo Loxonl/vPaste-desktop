@@ -194,6 +194,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   private let textFade = CAGradientLayer()
   private var plainTextEnd = 0
   private let formatTag = NSTextField(labelWithString: "")
+  private let pinMark = PanelPinBadge()
   private let favoriteMark = PanelFavoriteBadge()
   private let iconCrop = NSView()
   private let kindIcon = NSImageView()
@@ -341,7 +342,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     iconCrop.layer?.masksToBounds = true
     iconCrop.addSubview(icon)
     for view in [
-      title, age, iconCrop, textScroll, image, dimensions, formatTag, favoriteMark, kindIcon,
+      title, age, iconCrop, textScroll, image, dimensions, formatTag, pinMark, favoriteMark, kindIcon,
       fileFormat, detailTitle, detailSubtitle,
     ] { content.addSubview(view) }
     for field in [formatTag, dimensions, fileFormat] {
@@ -485,9 +486,12 @@ final class PanelCardView: NSView, NSDraggingSource {
     queueCheck.contentTintColor = PanelStyle.accent(self)
     updateQueueCheck()
     let hasIcon = card.map { !$0.sourceIcon.isEmpty || $0.remote } ?? false
+    let showPin = card?.isPinned == true
+    let showFavorite = card?.favorite == true
     let available =
       bounds.width - 24 * scale - (hasIcon ? 48 * scale : 0)
-      - (card?.favorite == true ? 20 * scale : 0)
+      - (showPin ? 20 * scale : 0)
+      - (showFavorite ? 20 * scale : 0)
     let titleWidth = min(
       max(20 * scale, available),
       (title.stringValue as NSString).size(withAttributes: [.font: title.font!]).width + 6 * scale)
@@ -502,8 +506,13 @@ final class PanelCardView: NSView, NSDraggingSource {
     iconCrop.frame = NSRect(
       x: bounds.width - 56 * scale, y: 0, width: 56 * scale, height: 48 * scale)
     icon.frame = NSRect(x: -5 * scale, y: -12 * scale, width: 72 * scale, height: 72 * scale)
+    let trailingX = bounds.width - (hasIcon ? 76 : 28) * scale
     favoriteMark.frame = NSRect(
-      x: bounds.width - (hasIcon ? 76 : 28) * scale, y: 16 * scale, width: 18 * scale,
+      x: trailingX, y: 16 * scale, width: 18 * scale,
+      height: 18 * scale)
+    // 未收藏时直接占据最右槽位，已收藏时紧邻收藏星左侧且保持 2pt 间距。
+    pinMark.frame = NSRect(
+      x: trailingX - (showFavorite ? 20 * scale : 0), y: 16 * scale, width: 18 * scale,
       height: 18 * scale)
     image.frame = mediaRect
     let intrinsic = image.image?.size ?? .zero
@@ -670,6 +679,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     age.font = .systemFont(ofSize: 11 * scale, weight: .medium)
     formatTag.font = .systemFont(ofSize: 10 * scale, weight: .semibold)
     formatTag.layer?.cornerRadius = 8 * scale
+    pinMark.scale = scale
     favoriteMark.scale = scale
     dimensions.font = .systemFont(ofSize: 11 * scale)
     dimensions.textColor =
@@ -708,7 +718,7 @@ final class PanelCardView: NSView, NSDraggingSource {
       icon.image = nil
       dimensions.stringValue = ""
       for view in [
-        formatTag, favoriteMark, kindIcon, fileFormat, detailTitle, detailSubtitle, dimensions,
+        formatTag, pinMark, favoriteMark, kindIcon, fileFormat, detailTitle, detailSubtitle, dimensions,
       ] { view.isHidden = true }
       headerGradientEnd = nil
       needsDisplay = true
@@ -724,6 +734,7 @@ final class PanelCardView: NSView, NSDraggingSource {
         : (visualType == "TextFile" ? "Text" : visualType))
     formatTag.stringValue = !card.rich.isEmpty ? "Rich" : card.isGif ? "GIF" : ""
     formatTag.isHidden = formatTag.stringValue.isEmpty
+    pinMark.isHidden = !card.isPinned
     favoriteMark.isHidden = !card.favorite
     let date = Date(
       timeIntervalSince1970: Double(card.time) / (card.time > 100_000_000_000 ? 1000 : 1))
@@ -1022,7 +1033,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     for badge in tagBadges { badge.removeFromSuperview() }
     tagBadges.removeAll()
     for view in [
-      formatTag, favoriteMark, kindIcon, fileFormat, detailTitle, detailSubtitle, dimensions,
+      formatTag, pinMark, favoriteMark, kindIcon, fileFormat, detailTitle, detailSubtitle, dimensions,
     ] { view.isHidden = true }
     media = nil
     textScroll.contentView.scroll(to: .zero)

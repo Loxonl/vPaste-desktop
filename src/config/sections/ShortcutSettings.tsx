@@ -72,7 +72,7 @@ function isReservedPasteAsTextShortcut(value: string) {
     if (normalizeShortcutForPolicy(value) === (isMacPlatform() ? "backspace" : "delete")) return true;
 
     return parts.some(part => ["space", "arrowdown", "arrowleft", "arrowright", "tab", "esc"].includes(part))
-        || ["enter", "f2"].includes(normalizeShortcutForPolicy(value));
+        || ["enter", "f2", "p"].includes(normalizeShortcutForPolicy(value));
 }
 
 const MODIFIER_KEYS = new Set(["META", "CONTROL", "ALT", "SHIFT", "ALTGRAPH", "OS"]);
@@ -199,6 +199,10 @@ export default function ShortcutSettings({ bridge, config, t, onSave }: Settings
                     <FixedShortcutItem
                         label={t("settings.shortcuts.preview")}
                         value={t("settings.shortcuts.key.space")}
+                    />
+                    <FixedShortcutItem
+                        label={t("settings.shortcuts.pinCard")}
+                        value="P"
                     />
                     <FixedShortcutItem
                         label={t("settings.shortcuts.deleteRecord")}

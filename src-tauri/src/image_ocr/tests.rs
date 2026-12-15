@@ -88,6 +88,23 @@ fn opening_a_paused_automatic_job_promotes_it_to_manual_without_duplicating_work
 }
 
 #[test]
+fn ocr_completion_keeps_pin_rank_in_pending_search() {
+    let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+    let _root = seed();
+    image("older");
+    image("newer");
+    clipboard::set_pin("older", true).unwrap();
+    clipboard::rebuild_search_index().unwrap();
+    for hash in ["newer", "older"] {
+        assert!(finish(&job(hash), Ok("invoice".into())).unwrap());
+    }
+    assert_eq!(
+        engine::search_page("invoice", 0, 2).unwrap().hashes,
+        ["older", "newer"]
+    );
+}
+
+#[test]
 fn ocr_is_searchable_in_all_and_image_filters_and_survives_rebuild_without_changing_original() {
     let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
     let _root = seed();

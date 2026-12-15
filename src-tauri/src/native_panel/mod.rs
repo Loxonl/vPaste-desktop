@@ -674,6 +674,8 @@ struct Request {
     #[serde(default)]
     favorite: bool,
     #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
     tag_id: i64,
     #[serde(default)]
     tag_ids: Vec<i64>,
@@ -963,7 +965,8 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             }
             history::checkpoint(&r.view_id, r.checkpoint.clone());
             let (id, revision, known) = (r.view_id.clone(), r.revision, r.hashes.clone());
-            blocking(move || history::synchronize(&id, revision, &known)).await
+            let follow = r.hash.clone();
+            blocking(move || history::synchronize_following(&id, revision, &known, &follow)).await
         }
         "page" => {
             let (id, revision, page) = (r.view_id.clone(), r.revision, r.page);
@@ -1063,6 +1066,22 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             app.emit("listen_new_clipboard", ())
                 .map_err(|e| e.to_string())?;
             Ok(Value::Null)
+        }
+        "pin" => {
+            let pinned = r.pinned;
+            let event_hash = hash.clone();
+            let pinned_at = blocking(move || crate::clipboard::set_pin(&hash, pinned)).await?;
+            history::invalidate_record_tags();
+            let _ = app.emit(
+                "clipboard-item-pinned",
+                json!({
+                    "hash": event_hash,
+                    "pinned": pinned,
+                    "pinnedAt": pinned_at,
+                    "source": "native",
+                }),
+            );
+            Ok(json!({ "pinned": pinned, "pinnedAt": pinned_at }))
         }
         "delete" => {
             let record_id = r.record_id.filter(|&id| id > 0);
@@ -1444,6 +1463,8 @@ struct Card {
     time: u64,
     color: String,
     favorite: bool,
+    pinned: bool,
+    pinned_at: u64,
     tags: Vec<clipboard::item::ItemTag>,
     asset_path: String,
     animation_path: String,
@@ -1605,6 +1626,8 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         time: item.time,
         color: item.title_color,
         favorite: item.label & 1 != 0,
+        pinned: item.pinned,
+        pinned_at: item.pinned_at,
         tags: item.tags,
         asset_path,
         animation_path,

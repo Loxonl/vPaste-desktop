@@ -682,3 +682,141 @@ fn custom_tabs_cache_stays_consistent_across_save_import_and_dir_switch() {
     *GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root_b.path().to_string_lossy().into_owned());
     assert_eq!(get_custom_tabs().unwrap(), serde_json::json!([]));
 }
+
+#[test]
+fn merge_clipboard_database_supports_legacy_schema_without_pin_columns_and_merges_pin_state() {
+    let _guard = TEST_APP_DATA_LOCK.lock().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let legacy_source = workspace.path().join("legacy_source");
+    let modern_source = workspace.path().join("modern_source");
+    let target = workspace.path().join("target");
+    fs::create_dir_all(&legacy_source).unwrap();
+    fs::create_dir_all(&modern_source).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    *GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(target.to_string_lossy().into_owned());
+    config::save(config::Config {
+        storage_dir: target.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    clipboard::db::init();
+    clipboard::db::db()
+        .execute(
+            "INSERT INTO clipboard(hash, time, content, preview_content, item_type, label, pinned, pinned_at)
+             VALUES ('conflict-keep-pin', 1000, 'keep', 'keep', 'Text', 0, 1, 4000),
+                    ('conflict-gain-pin', 1000, 'gain', 'gain', 'Text', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+    // 1. 不包含 pinned / pinned_at 的老归档应安全兼容并保留目标端原有置顶状态。
+    let legacy_db = rusqlite::Connection::open(legacy_source.join("vpaste.db")).unwrap();
+    legacy_db
+        .execute_batch(
+            "CREATE TABLE clipboard(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                hash TEXT NOT NULL,
+                time INTEGER NOT NULL,
+                content TEXT,
+                preview_content TEXT,
+                item_type TEXT,
+                search_index INTEGER DEFAULT 0,
+                source TEXT,
+                app_source TEXT DEFAULT '',
+                app_icon_path TEXT DEFAULT '',
+                title_color TEXT DEFAULT '',
+                icon BLOB,
+                label INTEGER DEFAULT 0
+            );
+            CREATE UNIQUE INDEX hash ON clipboard(hash);
+            CREATE TABLE label(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, priority INTEGER DEFAULT 0);
+            CREATE TABLE tags(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, created_at INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0);
+            CREATE TABLE clipboard_tags(clipboard_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, created_at INTEGER DEFAULT 0, PRIMARY KEY(clipboard_id, tag_id));
+            CREATE TABLE paste_queue(
+                hash TEXT PRIMARY KEY NOT NULL,
+                position INTEGER NOT NULL,
+                queued_at INTEGER NOT NULL,
+                time INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                preview_content TEXT NOT NULL,
+                item_type TEXT NOT NULL,
+                search_index INTEGER DEFAULT 0,
+                source TEXT DEFAULT '',
+                app_source TEXT DEFAULT '',
+                app_icon_path TEXT DEFAULT '',
+                title_color TEXT DEFAULT '',
+                icon BLOB,
+                label INTEGER DEFAULT 0
+            );
+            INSERT INTO clipboard(hash, time, content, preview_content, item_type, label)
+            VALUES ('legacy-only', 2000, 'legacy', 'legacy', 'Text', 0),
+                   ('conflict-keep-pin', 5000, 'keep', 'keep', 'Text', 0);",
+        )
+        .unwrap();
+    drop(legacy_db);
+    assert_eq!(
+        merge_clipboard_database(
+            legacy_source.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "/old"
+        )
+        .unwrap(),
+        (1, 1, 0)
+    );
+    let dest = clipboard::db::db();
+    let legacy_only: (i64, i64) = dest
+        .query_row(
+            "SELECT pinned, pinned_at FROM clipboard WHERE hash = 'legacy-only'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(legacy_only, (0, 0));
+    let keep_after_legacy: (i64, i64) = dest
+        .query_row(
+            "SELECT pinned, pinned_at FROM clipboard WHERE hash = 'conflict-keep-pin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(keep_after_legacy, (1, 4000));
+
+    // 2. 新归档带置顶冲突合并时取置顶并集与最大 pinned_at。
+    let modern_db = rusqlite::Connection::open(modern_source.join("vpaste.db")).unwrap();
+    clipboard::db::init_schema(&modern_db).unwrap();
+    modern_db
+        .execute_batch(
+            "INSERT INTO clipboard(hash, time, content, preview_content, item_type, label, pinned, pinned_at)
+             VALUES ('conflict-keep-pin', 3000, 'keep', 'keep', 'Text', 0, 1, 6500),
+                    ('conflict-gain-pin', 3000, 'gain', 'gain', 'Text', 0, 1, 7200);",
+        )
+        .unwrap();
+    drop(modern_db);
+    assert_eq!(
+        merge_clipboard_database(
+            modern_source.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "/old"
+        )
+        .unwrap(),
+        (0, 2, 0)
+    );
+    let keep_merged: (i64, i64) = dest
+        .query_row(
+            "SELECT pinned, pinned_at FROM clipboard WHERE hash = 'conflict-keep-pin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let gain_merged: (i64, i64) = dest
+        .query_row(
+            "SELECT pinned, pinned_at FROM clipboard WHERE hash = 'conflict-gain-pin'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(keep_merged, (1, 6500));
+    assert_eq!(gain_merged, (1, 7200));
+
+    config::save(config::Config::default());
+    *GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+}

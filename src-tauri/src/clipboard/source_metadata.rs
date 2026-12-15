@@ -150,9 +150,15 @@ mod tests {
             .unwrap();
         assert!(stored.app_icon_path.is_empty());
         assert!(stored.title_color.is_empty());
-        let refs = crate::clipboard::history_ref_page("", 0, 0, 36, "__all", || true)
-            .unwrap()
-            .unwrap();
+        let refs = crate::clipboard::history_ref_page(
+            "",
+            crate::clipboard::item::HistoryCursor::default(),
+            36,
+            "__all",
+            || true,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(refs.list[0].source_metadata, remote);
         let payload = serde_json::to_value(&item).unwrap();
         assert_eq!(payload["sourceMetadata"]["isRemote"], true);

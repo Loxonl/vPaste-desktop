@@ -89,7 +89,9 @@ for (const reduced of [false, true]) {
         await expect(text).toHaveValue(/invoice 2048/);
         await expect(text).toBeEditable();
         await expect(dialog.getByRole("heading")).toHaveCount(0);
-        await expect(dialog.getByRole("button")).toHaveCount(2);
+        await expect(dialog.getByRole("button")).toHaveCount(3);
+        const retry = dialog.getByRole("button", { name: reduced ? "Recognize again" : "重新识别" });
+        await expect(retry).toBeInViewport();
         await expect(dialog.getByRole("button", { name: copy })).toBeInViewport();
         await expect(dialog.getByRole("button", { name: close })).toBeInViewport();
         for (const button of [dialog.getByRole("button", { name: copy }), dialog.getByRole("button", { name: close })]) {
@@ -97,12 +99,19 @@ for (const reduced of [false, true]) {
             await expect(button.locator("svg")).toHaveCount(1);
         }
         const fieldBox = (await text.boundingBox())!;
-        expect(fieldBox.height).toBeGreaterThan((reduced ? 360 : 560) * 0.4);
+        // The narrow preview wraps Recognize again onto a separate action row.
+        const retryBox = (await retry.boundingBox())!;
+        const copyBox = (await dialog.getByRole("button", { name: copy }).boundingBox())!;
+        if (reduced) {
+            expect(retryBox.y).toBeGreaterThan(fieldBox.y + fieldBox.height);
+            expect(copyBox.y).toBeGreaterThan(retryBox.y + retryBox.height);
+        }
+        const extraRow = reduced ? copyBox.y - retryBox.y : 0;
+        expect(fieldBox.height).toBeGreaterThan((reduced ? 360 : 560) * 0.4 - extraRow);
         const imageBox = (await image.boundingBox())!;
         expect(imageBox.x + imageBox.width).toBeLessThan(fieldBox.x);
         expect(imageBox.width / imageBox.height).toBeCloseTo(900 / 650, 1);
         expect(await text.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
-        const copyBox = (await dialog.getByRole("button", { name: copy }).boundingBox())!;
         const closeBox = (await dialog.getByRole("button", { name: close }).boundingBox())!;
         expect(copyBox.x).toBeGreaterThan((reduced ? 480 : 760) / 2);
         expect(copyBox.y).toBeGreaterThan(fieldBox.y + fieldBox.height);

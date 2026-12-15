@@ -15,7 +15,7 @@ fails. Ordinary Windows `npm run dev:debug` still defaults to WebView unless
 ## Initialization and messages
 
 Rust loads the adjacent DLL and checks `vpaste_winui_protocol_version` before
-initialization. Version 12 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
+initialization. Version 15 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
 A missing or incompatible version is a startup error with a rebuild instruction;
 an old DLL must not silently run against a new Rust host.
 
@@ -557,7 +557,7 @@ Keep icon families scoped by surface so native Windows and macOS chrome stay vis
 | WinUI header animated controls (Settings, Search, Tag Manager Back/Save) | Official WinUI `AnimatedIcon` (`AnimatedVisuals`) with `FallbackIconSource`. Do not replace with static custom paths. |
 | WinUI header Paste Queue button | `Segoe Fluent Icons` `ClipboardList` (`U+F0E3`). |
 | WinUI top category/tag strip glyphs & auxiliary titles | Existing monochrome `HeaderIcon` / `FontIcon` tokens (`WinUiHeaderArtwork.h`, `WinUiAppearance.h`). |
-| WinUI card context menu (14 actions: 18-DIP bottom shortcut row + 16-DIP list rows) | **Plan C duotone (`Base` + `Accent`)** driven from `src-tauri/native-demo/windows/winui/icons/card-icons.json` and rendered via `MakeCardIcon` / `SetCardShortcutIcon` / `SetCardMenuItemIcon` / `SetCardMenuSubItemIcon`. Never mix bare `SymbolIcon` or `FontIcon` into card context menu items. |
+| WinUI card context menu (16 actions: 18-DIP bottom shortcut row + 16-DIP list rows) | **Plan C duotone (`Base` + `Accent`)** driven from `src-tauri/native-demo/windows/winui/icons/card-icons.json` and rendered via `MakeCardIcon` / `SetCardShortcutIcon` / `SetCardMenuItemIcon` / `SetCardMenuSubItemIcon`. Never mix bare `SymbolIcon` or `FontIcon` into card context menu items. |
 | React WebView settings & fallback panels | Existing MUI `@mui/icons-material` icons. |
 | macOS native panel | Existing AppKit/SwiftUI SF Symbols (`NativePanelStyle.swift`, `NativePanelContextMenu.swift`). |
 

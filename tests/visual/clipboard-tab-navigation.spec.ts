@@ -31,6 +31,7 @@ async function openClipboard(page: Page, mac: boolean, extraTabs = 0, storedOrde
         }
         let nextId = 0;
         let previewVisible = false;
+        let pinnedHash = "";
         const callbacks = new Map<number, (event: unknown) => void>();
         const listeners = new Map<string, number>();
         const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
@@ -47,6 +48,10 @@ async function openClipboard(page: Page, mac: boolean, extraTabs = 0, storedOrde
                 invoke: async (command: string, args: Record<string, unknown> = {}) => {
                     calls.push({ command, args });
                     if (command === "get_config") return JSON.stringify({ multilingual: "Chinese", onboarding_completed: true, tab_quick_select_enabled: true });
+                    if (command === "set_item_pin") {
+                        pinnedHash = args.pinned ? String(args.hash) : "";
+                        return args.pinned ? 100 : 0;
+                    }
                     if (command === "search") {
                         const label = args.label as string;
                         const filter = label.startsWith("__filter:") ? JSON.parse(label.slice(9)) : {};
@@ -55,7 +60,9 @@ async function openClipboard(page: Page, mac: boolean, extraTabs = 0, storedOrde
                             id: 20 - i, hash: `${group}-${i}`, itemType: "Text", content: `${args.keywords || ""} ${group} record ${i}`,
                             previewContent: "", textContent: "", richHtml: "", time: 20 - i, label: 0, appSource: "", appIconPath: "", tags: [],
                         }));
-                        return JSON.stringify({ list, consumed: list.length, hasMore: false, nextId: 0, nextTime: 0 });
+                        const ranked = list.map(row => ({ ...row, pinned: row.hash === pinnedHash, pinnedAt: row.hash === pinnedHash ? 100 : 0 }))
+                            .sort((a, b) => b.pinnedAt - a.pinnedAt);
+                        return JSON.stringify({ list: ranked, consumed: list.length, hasMore: false, nextId: 0, nextTime: 0 });
                     }
                     if (command === "get_custom_tabs") return tabs;
                     if (command === "get_tab_order") return databaseOrder;
@@ -98,6 +105,26 @@ async function openClipboard(page: Page, mac: boolean, extraTabs = 0, storedOrde
 }
 
 for (const mac of [false, true]) {
+    test(`P follows the pinned card and leaves search input alone, reduced motion=${mac}`, async ({ page }, testInfo) => {
+        await openClipboard(page, mac);
+        await page.keyboard.press("ArrowRight");
+        await page.keyboard.press("p");
+        const first = cards(page).first();
+        await expect(first).toHaveAttribute("data-hash", "all-1");
+        await expect(first.locator('[data-motion-state="pin"]')).toBeVisible();
+        await page.screenshot({ path: testInfo.outputPath("pinned.png") });
+        await page.keyboard.press("p");
+        await expect(first).toHaveAttribute("data-hash", "all-0");
+        await page.keyboard.press("Control+f");
+        const search = page.getByRole("textbox");
+        await search.press("p");
+        await expect(search).toHaveValue("p");
+        expect(await page.evaluate(() => (window as NavigationProbe).__tabNavigation.calls
+            .filter(call => call.command === "set_item_pin").map(call => call.args))).toEqual([
+            { hash: "all-1", pinned: true }, { hash: "all-1", pinned: false },
+        ]);
+    });
+
     test(`Control+Tab follows visible category order and wraps (${mac ? "macOS reduced motion" : "Windows"})`, async ({ page }) => {
         await openClipboard(page, mac);
         const list = page.locator('[class*="cards-container"]');

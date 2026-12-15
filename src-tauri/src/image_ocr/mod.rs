@@ -371,11 +371,13 @@ fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
     drop(connection);
-    engine::insert(
+    engine::insert_with_pin(
         &clipboard::stored_item_search_content(&stored),
         &stored.hash,
         &(stored.id as u64),
         stored.time,
+        stored.pinned,
+        stored.pinned_at,
     );
     Ok(true)
 }

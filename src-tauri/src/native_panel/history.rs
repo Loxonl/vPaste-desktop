@@ -113,6 +113,8 @@ fn summarize(items: &[HistoryRef]) -> Vec<SentRef> {
                 hash: item.hash.clone(),
                 id: item.id,
                 time: item.time,
+                pinned: item.pinned,
+                pinned_at: item.pinned_at,
             },
             fingerprint: fingerprint(item),
         })
@@ -177,8 +179,19 @@ pub(super) fn invalidate_record_tags() {
 }
 
 pub(super) fn should_ignore_clipboard_event(name: &str, payload: &str) -> bool {
-    name == "listen_new_clipboard"
-        && serde_json::from_str::<&str>(payload).ok() == Some(super::NATIVE_HISTORY_REMOVAL)
+    (name == "listen_new_clipboard"
+        && serde_json::from_str::<&str>(payload).ok() == Some(super::NATIVE_HISTORY_REMOVAL))
+        || (name == "clipboard-item-pinned"
+            && serde_json::from_str::<Value>(payload)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("source")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
+                })
+                .as_deref()
+                == Some("native"))
 }
 
 pub(super) fn watch(app: &AppHandle) {
@@ -188,6 +201,7 @@ pub(super) fn watch(app: &AppHandle) {
     for name in [
         "listen_new_clipboard",
         "clipboard-item-edited",
+        "clipboard-item-pinned",
         "clipboard-resources-updated",
         "native-clipboard-resources-updated",
         "item-tags-changed",
@@ -375,13 +389,17 @@ pub(super) fn contains_preview(
 fn history_anchor(hash: &str) -> Result<Option<history_views::HistoryAnchor>, String> {
     clipboard::db::db()
         .query_row(
-            "select id,time from clipboard where hash = ?1",
+            "select id,time,coalesce(pinned,0),coalesce(pinned_at,0) from clipboard where hash = ?1",
             [hash],
             |row| {
+                let pinned = row.get::<_, i64>(2)? != 0;
+                let pinned_at = if pinned { row.get::<_, u64>(3)? } else { 0 };
                 Ok(history_views::HistoryAnchor {
                     hash: hash.to_owned(),
                     id: row.get(0)?,
                     time: row.get(1)?,
+                    pinned,
+                    pinned_at,
                 })
             },
         )
@@ -403,8 +421,12 @@ fn query_contains_anchor(
     // Seek directly to this record when it isn't among the first page's refs.
     let result = clipboard::native_history_ref_page(
         &query.keywords,
-        before,
-        anchor.time,
+        clipboard::item::HistoryCursor {
+            pinned: anchor.pinned,
+            pinned_at: if anchor.pinned { anchor.pinned_at } else { 0 },
+            time: anchor.time,
+            id: before,
+        },
         1,
         &query.label,
         is_current,
@@ -543,7 +565,17 @@ pub(super) fn mutate_removal<T>(
     Ok(value)
 }
 
-pub(super) fn synchronize(view_id: &str, revision: u64, known: &[String]) -> Result<Value, String> {
+#[cfg(test)]
+fn synchronize(view_id: &str, revision: u64, known: &[String]) -> Result<Value, String> {
+    synchronize_following(view_id, revision, known, "")
+}
+
+pub(super) fn synchronize_following(
+    view_id: &str,
+    revision: u64,
+    known: &[String],
+    follow: &str,
+) -> Result<Value, String> {
     let _operation = OPERATIONS.lock().unwrap_or_else(|err| err.into_inner());
     let token = STATE
         .lock()
@@ -554,7 +586,12 @@ pub(super) fn synchronize(view_id: &str, revision: u64, known: &[String]) -> Res
     if token.view_id != view_id {
         return Err("history view expired".into());
     }
-    snapshot(revision, known, revision != token.revision, None)
+    let anchor = if follow.is_empty() {
+        None
+    } else {
+        history_anchor(follow)?
+    };
+    snapshot(revision, known, revision != token.revision, anchor.as_ref())
 }
 
 fn changed_refs(old: &[SentRef], next: &[HistoryRef]) -> Vec<HistoryRef> {
@@ -1284,6 +1321,8 @@ mod tests {
                 hash: "record".into(),
                 id: 7,
                 time: 100,
+                pinned: false,
+                pinned_at: 0,
             }),
             ..Default::default()
         };
@@ -1409,6 +1448,8 @@ mod tests {
             item_type: clipboard::item::ItemType::Text,
             time,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
             tags: vec![],
             app_source: String::new(),
             app_icon_path: String::new(),
@@ -1419,5 +1460,56 @@ mod tests {
             link_resource: String::new(),
             has_ocr_text: false,
         }
+    }
+
+    #[test]
+    fn history_ref_seek_tracks_pinned_anchors_across_pin_toggle() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().display().to_string());
+        crate::config::save(crate::config::Config::default());
+        clipboard::db::init();
+        let conn = clipboard::db::db();
+        conn.execute_batch(
+            "INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, search_index, source, title_color, label, pinned, pinned_at)
+             VALUES
+                (101, 'p1', 100, 'p1', 'p1', 'Text', 1, '', '', 0, 1, 9000),
+                (102, 'p2', 200, 'p2', 'p2', 'Text', 1, '', '', 0, 1, 8000),
+                (103, 'n1', 5000, 'n1', 'n1', 'Text', 1, '', '', 0, 0, 0),
+                (104, 'n2', 4000, 'n2', 'n2', 'Text', 1, '', '', 0, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let anchor = history_anchor("p2").unwrap().unwrap();
+        assert!(anchor.pinned);
+        assert_eq!(anchor.pinned_at, 8000);
+
+        let query = HistoryQuery {
+            label: String::new(),
+            keywords: String::new(),
+        };
+        let (position, first, cursor) =
+            clipboard::history_ref_seek(&query, &anchor, || true).unwrap();
+        assert_eq!((position, first), (1, 0));
+        let page = clipboard::native_history_ref_page("", cursor, 3, "", || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            page.list
+                .iter()
+                .map(|r| r.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "p2", "n1"]
+        );
+
+        let mut after_pin = reference("n1", 5000);
+        after_pin.pinned = true;
+        after_pin.pinned_at = 9500;
+        let old = summarize(&[reference("n1", 5000)]);
+        assert_eq!(changed_refs(&old, &[after_pin]).len(), 1);
+
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }
 }

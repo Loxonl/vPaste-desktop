@@ -226,6 +226,71 @@ final class PanelFavoriteBadge: NSView {
   }
 }
 
+// 与 WebView `.pin-icon` 对等：18pt 圆形徽章，采用主题强调色系以区分收藏星标并适配 Liquid Glass / 高对比度。
+@MainActor
+final class PanelPinBadge: NSView {
+  private let pin = NSImageView()
+  var scale: CGFloat = 1 {
+    didSet { if oldValue != scale { updatePin() } }
+  }
+  private func updatePin() {
+    pin.image = PanelSymbol.image("pin.fill", fallback: "pin", pointSize: 9.5 * scale, weight: .semibold)
+    needsLayout = true
+  }
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layerContentsRedrawPolicy = .onSetNeedsDisplay
+    layer?.masksToBounds = false
+    pin.imageScaling = .scaleNone
+    pin.setAccessibilityElement(false)
+    addSubview(pin)
+    updatePin()
+    setAccessibilityElement(false)
+  }
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  override var isFlipped: Bool { true }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  var pinColor: NSColor {
+    if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+      return PanelStyle.text(self)
+    }
+    return PanelStyle.dark(self) ? PanelStyle.rgb(0xf7f8fa) : PanelStyle.accent(self)
+  }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsLayout = true
+    needsDisplay = true
+  }
+  override func layout() {
+    super.layout()
+    guard let layer else { return }
+    if #available(macOS 14.0, *) { clipsToBounds = false }
+    layer.masksToBounds = false
+    let dark = PanelStyle.dark(self)
+    let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    let accent = PanelStyle.accent(self)
+    layer.cornerRadius = bounds.height / 2
+    layer.backgroundColor = contrast
+      ? PanelStyle.control(self, hover: false).cgColor
+      : (dark ? PanelStyle.rgb(0x0c0e12, 0.72) : PanelStyle.rgb(0xffffff, 0.88)).cgColor
+    layer.borderWidth = scale
+    layer.borderColor = contrast
+      ? PanelStyle.text(self).withAlphaComponent(0.6).cgColor
+      : accent.withAlphaComponent(dark ? 0.56 : 0.42).cgColor
+    layer.shadowColor = NSColor.black.cgColor
+    layer.shadowOpacity = contrast ? 0 : (dark ? 0.36 : 0.16)
+    layer.shadowRadius = (dark ? 11 : 3.5) * scale
+    layer.shadowOffset = NSSize(width: 0, height: -(dark ? 8 : 2) * scale)
+    layer.shadowPath = CGPath(ellipseIn: bounds, transform: nil)
+    let size = pin.image?.size ?? .zero
+    pin.frame = NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+      width: size.width, height: size.height)
+    pin.contentTintColor = pinColor
+  }
+}
+
 @MainActor
 final class PanelInfoBar: NSView {
   let label = NSTextField(labelWithString: "")

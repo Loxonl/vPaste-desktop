@@ -3,6 +3,51 @@ use strum_macros::EnumString;
 
 use crate::clipboard::color;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HistoryCursor {
+    pub(crate) pinned: bool,
+    pub(crate) pinned_at: u64,
+    pub(crate) time: u64,
+    pub(crate) id: u64,
+}
+
+impl HistoryCursor {
+    pub(crate) fn is_start(self) -> bool {
+        self == Self::default()
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn to_sort_key(self) -> (u64, u64, u64, u64) {
+        if self.is_start() {
+            (1, u64::MAX, u64::MAX, u64::MAX)
+        } else {
+            (
+                u64::from(self.pinned),
+                if self.pinned { self.pinned_at } else { 0 },
+                self.time,
+                self.id,
+            )
+        }
+    }
+
+    pub(crate) fn to_sql_bounds(self) -> (i64, i64, i64, i64) {
+        if self.is_start() {
+            (1, i64::MAX, i64::MAX, i64::MAX)
+        } else {
+            (
+                i64::from(self.pinned),
+                if self.pinned {
+                    self.pinned_at as i64
+                } else {
+                    0
+                },
+                self.time as i64,
+                self.id as i64,
+            )
+        }
+    }
+}
+
 #[derive(serde::Serialize, Debug)]
 pub struct Page<T> {
     pub list: Vec<T>,
@@ -13,6 +58,10 @@ pub struct Page<T> {
     pub next_id: u64,
     #[serde(rename = "nextTime")]
     pub next_time: u64,
+    #[serde(rename = "nextPinned")]
+    pub next_pinned: bool,
+    #[serde(rename = "nextPinnedAt")]
+    pub next_pinned_at: u64,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -39,6 +88,9 @@ pub struct Item {
     pub time: u64,
     pub search_index: u8,
     pub label: u64,
+    pub pinned: bool,
+    #[serde(rename = "pinnedAt")]
+    pub pinned_at: u64,
     pub tags: Vec<ItemTag>,
 }
 

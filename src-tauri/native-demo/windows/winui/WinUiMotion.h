@@ -135,6 +135,7 @@ inline constexpr wchar_t FeedbackSlideAnimationResource[] = L"VPaste.FeedbackSli
 inline constexpr wchar_t SearchMotionScaleResource[] = L"VPaste.SearchMotionScale";
 inline constexpr wchar_t SearchMotionSlideResource[] = L"VPaste.SearchMotionSlide";
 inline constexpr wchar_t FavoriteBounceResource[] = L"VPaste.FavoriteBounce";
+inline constexpr wchar_t PinBounceResource[] = L"VPaste.PinBounce";
 inline constexpr wchar_t HoverBorderOpacityResource[] = L"VPaste.HoverBorderOpacity";
 inline constexpr wchar_t TraySwitchSlideResource[] = L"VPaste.TraySwitchSlide";
 

@@ -86,6 +86,7 @@ mod native_panel;
 mod office_test_fixtures;
 mod panel_animation;
 mod panel_size;
+mod panel_transparency;
 mod paste_queue;
 mod preview_behavior;
 mod release_changelog;
@@ -542,9 +543,13 @@ fn should_commit_clipboard_hide(
     )
 }
 
+fn is_settings_panel_previewing() -> bool {
+    panel_size::is_previewing() || panel_transparency::is_previewing()
+}
+
 fn clipboard_hide_blocked() -> bool {
     should_block_clipboard_hide(ONBOARDING_ACTIVE.load(Ordering::SeqCst))
-        || panel_size::is_previewing()
+        || is_settings_panel_previewing()
 }
 
 fn should_finish_clipboard_hide(
@@ -1951,7 +1956,7 @@ fn set_window_size_for_scale(
 
 #[cfg(target_os = "windows")]
 fn reapply_clipboard_size_after_scale_change(window: &tauri::WebviewWindow, scale_factor: f64) {
-    if panel_size::is_previewing() || CLIPBOARD_HIDING.load(Ordering::SeqCst) {
+    if is_settings_panel_previewing() || CLIPBOARD_HIDING.load(Ordering::SeqCst) {
         return;
     }
     let monitor = source_window_monitor(window).or_else(|| window.current_monitor().ok().flatten());
@@ -2578,7 +2583,7 @@ fn activate_native_window(_window: &tauri::WebviewWindow, _context: &str) {}
 
 fn focus_clipboard_window(window: &tauri::WebviewWindow, context: &str) {
     if memory_profile_active()
-        || panel_size::is_previewing()
+        || is_settings_panel_previewing()
         || !CLIPBOARD_VISIBLE.load(Ordering::SeqCst)
     {
         return;
@@ -2600,7 +2605,7 @@ fn hide_clipboard_window_with_onboarding_policy(
     window: &tauri::WebviewWindow,
     allow_onboarding_shortcut_demo: bool,
 ) {
-    if panel_size::is_previewing() {
+    if is_settings_panel_previewing() {
         return;
     }
     if should_block_clipboard_hide_for_shortcut_demo(
@@ -2667,7 +2672,7 @@ fn show_clipboard_window(window: &tauri::WebviewWindow) {
         }
         return;
     }
-    if panel_size::is_previewing() {
+    if is_settings_panel_previewing() {
         return;
     }
     let monitor = target_clipboard_monitor(window);
@@ -3116,6 +3121,7 @@ fn should_restore_winui_onboarding_on_config_close(
 #[tauri::command]
 fn close_config_window(app: tauri::AppHandle) -> Result<(), String> {
     panel_size::cancel(&app);
+    panel_transparency::cancel(&app);
     #[cfg(target_os = "windows")]
     if windows_main_shortcut::set_recording(false) {
         let _ = end_main_shortcut_recording(app.clone());
@@ -10736,8 +10742,9 @@ fn persist_settings_config(mut next: Config) -> Result<Config, String> {
         }
         next.last_update_check_at = current.last_update_check_at.clone();
         next.last_seen_changelog_version = current.last_seen_changelog_version.clone();
-        // Panel sizing can change after the Settings form took its snapshot.
+        // Panel sizing and WinUI transparency can change after the Settings form took its snapshot.
         next.clipboard_panel_size = current.clipboard_panel_size;
+        next.winui_panel_transparency = current.winui_panel_transparency;
         *current = next;
     })?;
     #[cfg(all(target_os = "macos", debug_assertions))]
@@ -15918,6 +15925,7 @@ fn main() {
                 && matches!(event, tauri::WindowEvent::Focused(false) | tauri::WindowEvent::Destroyed)
             {
                 panel_size::cancel(window.app_handle());
+                panel_transparency::cancel(window.app_handle());
             }
             if let tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
                 if window.label() == "clipboard" {
@@ -16367,6 +16375,10 @@ fn main() {
             panel_size::begin_clipboard_size_preview,
             panel_size::update_clipboard_size_preview,
             panel_size::finish_clipboard_size_preview,
+            panel_transparency::get_winui_panel_transparency_state,
+            panel_transparency::begin_winui_panel_transparency_preview,
+            panel_transparency::update_winui_panel_transparency_preview,
+            panel_transparency::finish_winui_panel_transparency_preview,
             startup_panel::clipboard_window_ready,
             wait_for_clipboard_capture,
             copy,

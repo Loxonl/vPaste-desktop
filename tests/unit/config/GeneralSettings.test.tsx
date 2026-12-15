@@ -259,4 +259,213 @@ describe("General settings accessibility", () => {
         );
         expect(screen.getByRole("button", { name: "settings.permissions.required" })).toHaveClass("MuiButton-outlinedWarning");
     });
+
+    it("hides panel transparency outside Windows or when WinUI 3 main panel is unavailable", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+        const macInvoke = vi.fn(async (command: string, args?: unknown) => bridge.invoke(command, args)) as SettingsBridge["invoke"];
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={{ ...bridge, invoke: macInvoke }}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+        await screen.findByRole("slider", { name: "settings.panelSize" });
+        expect(macInvoke).not.toHaveBeenCalledWith("get_winui_panel_transparency_state");
+        expect(screen.queryByRole("slider", { name: "settings.panelTransparency" })).not.toBeInTheDocument();
+
+        cleanup();
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        const webviewFallbackBridge: SettingsBridge = {
+            ...bridge,
+            invoke: vi.fn(async (command: string) => {
+                if (command === "get_winui_panel_transparency_state") {
+                    return { value: 50, supported: false, enabled: false, disabledReason: "unsupported" };
+                }
+                return bridge.invoke(command);
+            }) as SettingsBridge["invoke"],
+        };
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={webviewFallbackBridge}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+        await waitFor(() => expect(webviewFallbackBridge.invoke).toHaveBeenCalledWith("get_winui_panel_transparency_state"));
+        expect(screen.queryByRole("slider", { name: "settings.panelTransparency" })).not.toBeInTheDocument();
+    });
+
+    it.each([false, true])("renders WinUI transparency slider below height and supports live preview commit/escape (cancel=%s)", async cancel => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        const onSaved = vi.fn();
+        let savedValue = 50;
+        const invoke = vi.fn(async (command: string, args?: unknown) => {
+            if (command === "get_winui_panel_transparency_state") {
+                return { value: savedValue, supported: true, enabled: true, disabledReason: null };
+            }
+            if (command === "begin_winui_panel_transparency_preview") return 17;
+            if (command === "update_winui_panel_transparency_preview") return undefined;
+            if (command === "finish_winui_panel_transparency_preview") {
+                const transparency = (args as { transparency: number | null }).transparency;
+                if (typeof transparency === "number") savedValue = transparency;
+                return { value: savedValue, supported: true, enabled: true, disabledReason: null };
+            }
+            return bridge.invoke(command);
+        }) as SettingsBridge["invoke"];
+
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={{ ...bridge, invoke }}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        onPanelTransparencySaved={onSaved}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        const transparencySlider = await screen.findByRole("slider", { name: "settings.panelTransparency" });
+        const sizeSlider = screen.getByRole("slider", { name: "settings.panelSize" });
+        expect(
+            Boolean(sizeSlider.compareDocumentPosition(transparencySlider) & Node.DOCUMENT_POSITION_FOLLOWING),
+        ).toBe(true);
+
+        await waitFor(() => expect(transparencySlider).toBeEnabled());
+        expect(transparencySlider).toHaveAttribute("min", "0");
+        expect(transparencySlider).toHaveAttribute("max", "100");
+        expect(transparencySlider).toHaveAttribute("step", "5");
+        expect(transparencySlider).toHaveAttribute("aria-valuenow", "50");
+        expect(transparencySlider).toHaveAttribute("aria-valuetext", "50% · settings.panelTransparency.default");
+        expect(screen.queryByText("50%")).not.toBeInTheDocument();
+        expect(screen.getByText("settings.panelTransparency.default")).toBeVisible();
+
+        fireEvent.keyDown(transparencySlider, { key: "ArrowRight" });
+        fireEvent.change(transparencySlider, { target: { value: "75" } });
+        expect(transparencySlider).toHaveAttribute("aria-valuenow", "75");
+        expect(transparencySlider).toHaveAttribute("aria-valuetext", "75%");
+        expect(screen.queryByText("75%")).not.toBeInTheDocument();
+        if (cancel) fireEvent.keyDown(transparencySlider, { key: "Escape" });
+        fireEvent.keyUp(transparencySlider, { key: "ArrowRight" });
+
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+            "finish_winui_panel_transparency_preview",
+            { sessionId: 17, transparency: cancel ? null : 75 },
+        ));
+        expect(invoke).toHaveBeenCalledWith("begin_winui_panel_transparency_preview", { transparency: 50 });
+        await waitFor(() => expect(onSaved).toHaveBeenLastCalledWith(cancel ? 50 : 75));
+        expect(transparencySlider).toHaveAttribute("aria-valuenow", cancel ? "50" : "75");
+        expect(transparencySlider).toHaveAttribute(
+            "aria-valuetext",
+            cancel ? "50% · settings.panelTransparency.default" : "75%",
+        );
+        expect(screen.queryByText(cancel ? "50%" : "75%")).not.toBeInTheDocument();
+    });
+
+    it.each([
+        ["high_contrast", "settings.panelTransparency.disabledHighContrast"],
+        ["transparency_off", "settings.panelTransparency.disabledTransparencyOff"],
+    ] as const)("disables panel transparency with accessible reason for %s", async (disabledReason, expectedKey) => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        let capabilityHandler: ((event: { payload: unknown }) => void) | undefined;
+        const capabilityBridge: SettingsBridge = {
+            ...bridge,
+            listen: vi.fn(async (eventName: string, handler: (event: { payload: unknown }) => void) => {
+                if (eventName === "winui-panel-transparency-capabilities-changed") {
+                    capabilityHandler = handler;
+                }
+                return () => undefined;
+            }) as unknown as SettingsBridge["listen"],
+            invoke: vi.fn(async (command: string) => {
+                if (command === "get_winui_panel_transparency_state") {
+                    return { value: 50, supported: true, enabled: false, disabledReason };
+                }
+                return bridge.invoke(command);
+            }) as SettingsBridge["invoke"],
+        };
+
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={capabilityBridge}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        const slider = await screen.findByRole("slider", { name: "settings.panelTransparency" });
+        expect(slider).toBeDisabled();
+        expect(slider).toHaveAccessibleDescription(expectedKey);
+        expect(screen.getByText(expectedKey)).toBeVisible();
+
+        capabilityHandler?.({
+            payload: { value: 65, supported: true, enabled: true, disabledReason: null },
+        });
+        await waitFor(() => expect(slider).toBeEnabled());
+        expect(screen.queryByText(expectedKey)).not.toBeInTheDocument();
+    });
+
+    it("surfaces a clear error alert when panel transparency preview fails", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        const failingBridge: SettingsBridge = {
+            ...bridge,
+            invoke: vi.fn(async (command: string) => {
+                if (command === "get_winui_panel_transparency_state") {
+                    return { value: 50, supported: true, enabled: true, disabledReason: null };
+                }
+                if (command === "begin_winui_panel_transparency_preview") {
+                    throw new Error("preview failed");
+                }
+                return bridge.invoke(command);
+            }) as SettingsBridge["invoke"],
+        };
+
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={failingBridge}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        const slider = await screen.findByRole("slider", { name: "settings.panelTransparency" });
+        fireEvent.keyDown(slider, { key: "ArrowRight" });
+        fireEvent.change(slider, { target: { value: "55" } });
+
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("settings.panelTransparency.error");
+        expect(slider).toHaveAccessibleDescription("settings.panelTransparency.error");
+    });
 });

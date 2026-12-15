@@ -62,6 +62,9 @@ pub struct Config {
     // None follows the target screen; Some is a manual override, including Large.
     #[serde(default)]
     pub clipboard_panel_size: Option<crate::panel_size::PanelSize>,
+    // None uses the default 50% transparency; valid range is 0..=100 (Windows WinUI 3 only).
+    #[serde(default)]
+    pub winui_panel_transparency: Option<u8>,
     #[serde(default)]
     pub hover_preview_enabled: bool,
     #[serde(default = "default_true")]
@@ -101,6 +104,7 @@ impl Default for Config {
             image_ocr_enabled: true,
             mouse_paste_mode: MousePasteMode::Single,
             clipboard_panel_size: None,
+            winui_panel_transparency: None,
             hover_preview_enabled: false,
             sensitive_content_protection: true,
             quick_input_enabled: true,
@@ -361,5 +365,22 @@ mod tests {
     fn fresh_portable_config_requires_opt_in_for_startup() {
         assert!(!Config::for_runtime(true).startup);
         assert!(Config::for_runtime(false).startup);
+    }
+
+    #[test]
+    fn winui_panel_transparency_preserves_legacy_configs_and_round_trips() {
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("winui_panel_transparency");
+        let mut restored: Config = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.winui_panel_transparency, None);
+
+        restored.winui_panel_transparency = Some(75);
+        let saved = serde_json::to_value(&restored).unwrap();
+        assert_eq!(saved["winui_panel_transparency"], 75);
+        let round_trip: Config = serde_json::from_value(saved).unwrap();
+        assert_eq!(round_trip.winui_panel_transparency, Some(75));
     }
 }

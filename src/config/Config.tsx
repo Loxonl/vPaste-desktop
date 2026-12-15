@@ -79,6 +79,12 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
     const popoverMotion = useMotionPreset("popover");
     const [dir, setDir] = React.useState("");
     const [config, setConfig] = React.useState<ConfigData>(DEFAULT_CONFIG);
+    React.useEffect(() => {
+        const listener = bridge.listen<ConfigData["image_ocr_engine"]>("ocr-engine-changed", ({ payload }) => {
+            setConfig(current => ({ ...current, image_ocr_engine: payload }));
+        });
+        return () => { void listener.then(stop => stop()).catch(e => error(String(e))); };
+    }, [bridge]);
     const [storagePaths, setStoragePaths] = React.useState<StoragePaths | null>(null);
     const [blockingOperation, setBlockingOperation] = React.useState<SettingsBlockingOperation | null>(null);
     const [windowsControlsHoverReady, setWindowsControlsHoverReady] = React.useState(false);

@@ -20,7 +20,7 @@ pub(super) async fn open(
     super::reader::show(
         &app,
         json!({
-            "kind":"ocr", "rect":super::reader::geometry(size, surface.bounds),
+            "kind":"ocr", "copyHash":hash, "rect":super::reader::geometry(size, surface.bounds),
             "durationMs":0, "easing":[0.22,1,0.36,1]
         }),
         generation,
@@ -73,12 +73,19 @@ pub(super) async fn open(
             );
         }
     });
-    tauri::async_runtime::spawn(poll(hash, generation));
+    tauri::async_runtime::spawn(poll(hash, generation, false));
     Ok(json!({}))
 }
 
-async fn poll(hash: String, generation: u64) {
-    let mut record = crate::image_ocr::recognize_image_text(hash.clone(), false).await;
+pub(super) fn retry(argument: &str) -> Result<Value, String> {
+    if let Some((generation, hash)) = super::reader::image_ocr_target(argument) {
+        tauri::async_runtime::spawn(poll(hash, generation, true));
+    }
+    Ok(Value::Null)
+}
+
+async fn poll(hash: String, generation: u64, force: bool) {
+    let mut record = crate::image_ocr::recognize_image_text(hash.clone(), force).await;
     while super::reader::current(generation) {
         let (state, busy) = match record {
             Ok(record) => {

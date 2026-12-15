@@ -321,7 +321,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     bool systemCorners = false, captionMoved = false;
     struct Form {
         TextBox field;
-        Button primary, cancel;
+        Button primary, cancel, retry{nullptr};
         InfoBar status, copyError;
         Image image{nullptr};
         ProgressRing imageProgress{nullptr}, work{nullptr};
@@ -658,6 +658,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             form->resultTitle.Text(fieldLabel);
             Automation::AutomationProperties::SetName(form->field, fieldLabel);
             if (editorWindow) form->primary.Content(winrt::box_value(Text(L"保存", L"Save")));
+            if (form->retry) form->retry.Content(winrt::box_value(Text(L"重新识别", L"Recognize again")));
             if (editorWindow) form->cancel.Content(winrt::box_value(Text(L"取消", L"Cancel")));
             if (form->image) {
                 form->imageTitle.Text(Text(L"原始图片", L"Original image"));
@@ -965,6 +966,8 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             L"No OCR language is installed. Add text recognition in your system language settings.");
         if (key == L"unsupported") return Text(L"当前系统不支持图片文字识别", L"Image text recognition is unavailable on this system");
         if (key == L"resource_limit") return Text(L"图片超过识别大小限制", L"This image exceeds the recognition size limit");
+        if (key == L"stale") return Text(L"此结果来自其他引擎，可重新识别", L"Recognized with a different engine. You can recognize again.");
+        if (key == L"model_unavailable") return Text(L"请在设置中重新下载识别模型", L"Download the OCR model again in Settings.");
         if (key == L"timeout") return Text(L"识别超时", L"Recognition timed out");
         return Text(L"识别失败", L"Recognition failed");
     }
@@ -973,7 +976,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         const bool busy = form->statusKey == L"recognizing";
         form->status.IsOpen(!form->statusKey.empty() && !busy);
         if (!form->statusKey.empty()) form->status.Message(Message(form->statusKey));
-        form->status.Severity(form->statusKey == L"empty" ? InfoBarSeverity::Informational : InfoBarSeverity::Error);
+        form->status.Severity((form->statusKey == L"empty" || form->statusKey == L"stale") ? InfoBarSeverity::Informational : InfoBarSeverity::Error);
         if (form->work) {
             form->work.IsActive(busy);
             form->workStatus.Visibility(busy ? Visibility::Visible : Visibility::Collapsed);
@@ -986,6 +989,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         const auto value = NormalizedLines(form->field.Text());
         const bool dirty = value != form->original;
         const auto firstNonSpace = std::wstring_view{value}.find_first_not_of(L" \t\r\n");
+        if (form->retry) form->retry.IsEnabled(!dirty && !form->composing && form->statusKey != L"recognizing");
         form->primary.IsEnabled(editorWindow
             ? form->field.IsEnabled() && !form->composing && form->action == 0 && dirty &&
                 firstNonSpace != std::wstring_view::npos
@@ -1323,6 +1327,19 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             feedback.Children().Append(form->copyError);
             form->field.Visibility(Visibility::Collapsed);
             form->statusKey = L"recognizing";
+            form->retry = Button();
+            form->retry.Content(winrt::box_value(Text(L"重新识别", L"Recognize again")));
+            Automation::AutomationProperties::SetAutomationId(form->retry, L"reader-retry-ocr");
+            form->retry.Click([weak = weak_from_this(), generation](auto const &, auto const &) {
+                if (auto self = weak.lock(); self && self->latest == generation && self->committed == generation && self->form &&
+                    NormalizedLines(self->form->field.Text()) == self->form->original && self->Send(L"nativeOcrRetry")) {
+                    self->form->edited = false;
+                    self->form->statusKey = L"recognizing";
+                    self->ApplyFormStatus();
+                    self->UpdateFormActions();
+                }
+            });
+            actions.Children().Append(form->retry);
             form->copyContent.Attach(form->primary);
             Automation::AutomationProperties::SetAutomationId(form->primary, L"reader-copy-ocr");
             Automation::AutomationProperties::SetLiveSetting(form->copyContent.label, Automation::Peers::AutomationLiveSetting::Polite);
@@ -1381,6 +1398,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             else if (record.HasKey(L"error") && record.GetNamedValue(L"error").ValueType() == JsonValueType::String)
                 form->statusKey = record.GetNamedString(L"error");
             else if (status == L"empty") form->statusKey = L"empty";
+            else if (record.GetNamedBoolean(L"stale_engine", false)) form->statusKey = L"stale";
             // A poll may arrive before WinUI delivers the field's TextChanged event.
             const auto current = form->field.Text();
             if (NormalizedLines(current) != form->original) form->edited = true;

@@ -9,6 +9,7 @@ import type { LanguageOption, PermissionId, PermissionStatus, SettingsSectionPro
 import { SettingsRow, SettingsSection } from "../../ui/settings/SettingsPrimitives";
 import StatusBadge from "../../ui/StatusBadge";
 import { AnimatePresence, m, useMotionPreset } from "../../ui/motion";
+import OcrSettings from "./OcrSettings";
 import PanelSizeSetting from "./PanelSizeSetting";
 import PanelTransparencySetting from "./PanelTransparencySetting";
 import type { PanelSizePreference } from "../panelSizePreview";
@@ -274,6 +275,9 @@ export default function GeneralSettings({
                             />
                         )}
                     />
+                    {isWindowsPlatform() && config.image_ocr_enabled && (
+                        <OcrSettings bridge={bridge} config={config} onSave={onSave} t={t} />
+                    )}
                     <SettingsRow
                         labelId="settings-retain-search-label"
                         descriptionId="settings-retain-search-description"

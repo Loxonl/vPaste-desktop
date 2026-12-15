@@ -14,7 +14,7 @@ mod native;
 #[path = "macos.rs"]
 mod native;
 
-const WORKER_ARG: &str = "--vpaste-image-ocr-worker";
+pub(super) const WORKER_ARG: &str = "--vpaste-image-ocr-worker";
 pub(super) const MAX_TEXT_BYTES: usize = 128 * 1024;
 const MAX_OCR_SIDE: u32 = 3200;
 const MAX_OCR_PIXELS: u64 = 4_000_000;
@@ -53,10 +53,15 @@ pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
             .into_rgba8()
     };
     // Transparent screenshots need a visible canvas for both native engines.
+    let (light, weight) = image.pixels().fold((0u64, 0u64), |(sum, weight), p| {
+        let [r, g, b, a] = p.0.map(u64::from);
+        (sum + (299 * r + 587 * g + 114 * b) * a, weight + a)
+    });
+    let background = if light > 128_000 * weight { 0 } else { 255 };
     for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
         for channel in &mut pixel.0[..3] {
-            *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha)) / 255) as u8;
+            *channel = ((u32::from(*channel) * alpha + background * (255 - alpha)) / 255) as u8;
         }
         pixel[3] = 255;
     }
@@ -74,9 +79,17 @@ fn recognition_dimensions(width: u32, height: u32) -> (u32, u32) {
 }
 
 pub(crate) fn run_if_requested() -> bool {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
         return false;
+    }
+    #[cfg(windows)]
+    if args.peek().map(|s| s.as_os_str()) == Some(std::ffi::OsStr::new("--persistent")) {
+        args.next();
+        if let Some(root) = args.next() {
+            super::pool::serve(Path::new(&root));
+        }
+        std::process::exit(2);
     }
     let (Some(source), Some(output)) = (args.next(), args.next()) else {
         std::process::exit(2);
@@ -224,6 +237,20 @@ mod tests {
         let prepared = prepare_image(&path).unwrap();
         assert_eq!(prepared.dimensions(), (300, 100));
         assert_eq!(prepared.get_pixel(0, 0).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn transparent_text_uses_contrasting_background() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("alpha.png");
+        for (ink, background) in [(255, 0), (0, 255)] {
+            let mut image = RgbaImage::new(40, 40);
+            image.put_pixel(10, 10, image::Rgba([ink, ink, ink, 255]));
+            image.save(&path).unwrap();
+            let result = prepare_image(&path).unwrap();
+            assert_eq!(result.get_pixel(10, 10)[0], ink);
+            assert_eq!(result.get_pixel(0, 0)[0], background);
+        }
     }
 
     #[test]

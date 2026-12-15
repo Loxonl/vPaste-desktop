@@ -35,6 +35,15 @@ pub enum MousePasteMode {
     Double,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageOcrEngine {
+    #[default]
+    System,
+    #[serde(rename = "local_ppocr_v5")]
+    LocalPpocrV5,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
     pub startup: bool,
@@ -57,6 +66,8 @@ pub struct Config {
     pub link_auto_preview: bool,
     #[serde(default = "default_true")]
     pub image_ocr_enabled: bool,
+    #[serde(default)]
+    pub image_ocr_engine: ImageOcrEngine,
     #[serde(default)]
     pub mouse_paste_mode: MousePasteMode,
     // None follows the target screen; Some is a manual override, including Large.
@@ -102,6 +113,7 @@ impl Default for Config {
             retain_tab_position: false,
             link_auto_preview: true,
             image_ocr_enabled: true,
+            image_ocr_engine: ImageOcrEngine::System,
             mouse_paste_mode: MousePasteMode::Single,
             clipboard_panel_size: None,
             winui_panel_transparency: None,

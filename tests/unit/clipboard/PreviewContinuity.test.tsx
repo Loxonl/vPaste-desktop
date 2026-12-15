@@ -130,7 +130,8 @@ describe("continuous preview session", () => {
         const field = await screen.findByRole("textbox", { name: "ocr.title" });
         for (const key of ["ArrowLeft", "ArrowRight", "Tab", " "]) fireEvent.keyDown(field, { key });
         expect(tauri.invoke).not.toHaveBeenCalledWith("preview_navigate_selection", expect.anything());
-        expect(screen.getAllByRole("button")).toHaveLength(3);
+        expect(screen.getAllByRole("button")).toHaveLength(4);
+        expect(screen.getByRole("button", { name: "ocr.retry" })).toBeEnabled();
         await userEvent.click(screen.getByRole("button", { name: "common.close" }));
         expect(tauri.invoke).toHaveBeenCalledWith("hide_preview_window");
     });

@@ -60,7 +60,8 @@
   flex-shrink: 0;
   display: flex;
   justify-content: center;
-  gap: var(--ui-space-6);
+  gap: var(--ui-space-2);
+  flex-wrap: wrap;
 }
 
 .action.action {

@@ -127,7 +127,6 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
     const busy = loading || record?.status === "pending" || record?.status === "running";
     const message = loadError ?? (busy ? "ocr.recognizing"
         : record?.error ? `ocr.${record.error}`
-        : record?.stale_engine ? "ocr.stale"
         : record?.status === "empty" ? "ocr.empty" : null);
 
     return (

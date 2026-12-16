@@ -434,44 +434,103 @@ fn engine_switch_preserves_search_and_only_updates_requested_images() {
     let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
     let _root = seed();
     image("old");
+    image("untouched");
     image("new");
     clipboard::rebuild_search_index().unwrap();
     finish(&job("old"), Ok("original needle".into())).unwrap();
+    finish(&job("untouched"), Ok("untouched needle".into())).unwrap();
     config::update(|c| c.image_ocr_engine = config::ImageOcrEngine::LocalPpocrV5);
     let mut connection = clipboard::db::db();
-    let old = enqueue(&mut connection, "old", true, false).unwrap();
-    assert!(old.stale_engine);
-    assert_eq!(old.text, "original needle");
+    // 切换引擎本身绝不在后台自动批量重跑历史老图片，原有搜索索引继续保留。
     assert!(take_job(&mut connection, true).unwrap().is_none());
-    captured("new");
-    let fresh = take_job(&mut connection, true).unwrap().unwrap();
-    assert_eq!(fresh.version, 100);
-    finish(&fresh, Ok("local recognition".into())).unwrap();
-    assert!(!record(&connection, "new").unwrap().stale_engine);
-    enqueue(&mut connection, "old", true, true).unwrap();
-    let retry = take_job(&mut connection, true).unwrap().unwrap();
-    finish(&retry, Err(OcrError::ModelUnavailable)).unwrap();
-    let failed = record(&connection, "old").unwrap();
+    assert_eq!(
+        clipboard::search("untouched needle", 0, 0, 36, "__all")
+            .unwrap()
+            .list
+            .len(),
+        1
+    );
+
+    // 手动触发识别旧引擎缓存图片（force = false）时，自动用当前启用的新引擎重新入队，
+    // 且识别完成前不把旧引擎过期文本直接返回给 UI 展示。
+    let queued = enqueue(&mut connection, "old", true, false).unwrap();
+    assert_eq!(queued.status, "pending");
+    assert!(queued.text.is_empty());
+    let rerun = take_job(&mut connection, false).unwrap().unwrap();
+    assert_eq!(rerun.hash, "old");
+    assert_eq!(rerun.version, 100);
+    let running = record(&connection, "old").unwrap();
+    assert_eq!(running.status, "running");
+    assert!(running.text.is_empty());
+    drop(connection);
+
+    // 若重识别失败，正常记录错误并保留原历史搜索文本；用户仍可再次触发重试。
+    finish(&rerun, Err(OcrError::ModelUnavailable)).unwrap();
+    let failed = record(&clipboard::db::db(), "old").unwrap();
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.error, Some(OcrError::ModelUnavailable));
     assert!(failed.stale_engine);
-    assert_eq!(failed.text, old.text);
+    assert_eq!(failed.text, "original needle");
     assert_eq!(
-        clipboard::search("needle", 0, 0, 36, "__all")
+        clipboard::search("original needle", 0, 0, 36, "__all")
             .unwrap()
             .list
             .len(),
         1
     );
-    captured("old");
-    let repeated = take_job(&mut connection, true).unwrap().unwrap();
-    finish(&repeated, Ok("replacement".into())).unwrap();
-    assert!(!record(&connection, "old").unwrap().stale_engine);
+
+    // 再次手动识别并成功完成：写入新文本、更新 engine_version 并刷新 Tantivy 搜索索引。
+    let mut connection = clipboard::db::db();
+    let retry_queued = enqueue(&mut connection, "old", true, false).unwrap();
+    assert_eq!(retry_queued.status, "pending");
+    assert!(retry_queued.text.is_empty());
+    let retry = take_job(&mut connection, false).unwrap().unwrap();
+    assert_eq!(retry.version, 100);
+    drop(connection);
+    finish(&retry, Ok("ppocr fresh text".into())).unwrap();
+    let updated = record(&clipboard::db::db(), "old").unwrap();
+    assert_eq!(updated.status, "complete");
+    assert_eq!(updated.text, "ppocr fresh text");
+    assert!(!updated.stale_engine);
+    assert!(clipboard::search("original needle", 0, 0, 36, "__all")
+        .unwrap()
+        .list
+        .is_empty());
     assert_eq!(
-        clipboard::search("replacement", 0, 0, 36, "__all")
+        clipboard::search("ppocr fresh text", 0, 0, 36, "__all")
             .unwrap()
             .list
             .len(),
         1
     );
+
+    // 未被手动点击的历史图片仍未被后台重跑，新捕获图片自动用新引擎识别。
+    captured("new");
+    let mut connection = clipboard::db::db();
+    let fresh = take_job(&mut connection, true).unwrap().unwrap();
+    assert_eq!(fresh.hash, "new");
+    assert_eq!(fresh.version, 100);
+    drop(connection);
+    finish(&fresh, Ok("local recognition".into())).unwrap();
+    assert!(!record(&clipboard::db::db(), "new").unwrap().stale_engine);
+    assert!(take_job(&mut clipboard::db::db(), true).unwrap().is_none());
+
+    // 切回系统引擎后，手动识别先前由 PP-OCRv5 识别的图片同样自动以系统引擎（version = 0）重识别。
+    config::update(|c| c.image_ocr_engine = config::ImageOcrEngine::System);
+    let mut connection = clipboard::db::db();
+    assert!(take_job(&mut connection, true).unwrap().is_none());
+    let back_to_system = enqueue(&mut connection, "old", true, false).unwrap();
+    assert_eq!(back_to_system.status, "pending");
+    assert!(back_to_system.text.is_empty());
+    let system_job = take_job(&mut connection, false).unwrap().unwrap();
+    assert_eq!(system_job.hash, "old");
+    assert_eq!(system_job.version, 0);
+    drop(connection);
+    finish(&system_job, Ok("system re-recognized".into())).unwrap();
+    let system_updated = record(&clipboard::db::db(), "old").unwrap();
+    assert_eq!(system_updated.status, "complete");
+    assert_eq!(system_updated.text, "system re-recognized");
+    assert!(!system_updated.stale_engine);
     config::save(config::Config::default());
 }
 

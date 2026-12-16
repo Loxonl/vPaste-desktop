@@ -169,10 +169,11 @@ describe("Image text view in the shared preview window", () => {
         expect(screen.getByRole("button", { name: "common.close" })).toHaveFocus();
     });
 
-    it("keeps old text until explicitly retried and protects edited drafts", async () => {
+    it("supports explicit retry without showing redundant stale notice and protects edited drafts", async () => {
         invoke.mockResolvedValueOnce({ ...complete, stale_engine: true }).mockResolvedValueOnce({ ...complete, text: "updated" });
         show();
-        expect(await screen.findByText("ocr.stale")).toBeVisible();
+        await screen.findByDisplayValue(complete.text);
+        expect(screen.queryByText("ocr.stale")).not.toBeInTheDocument();
         expect(invoke).toHaveBeenCalledWith("recognize_image_text", { hash: "image", force: false });
         await userEvent.click(screen.getByRole("button", { name: "ocr.retry" }));
         expect(invoke).toHaveBeenCalledWith("recognize_image_text", { hash: "image", force: true });

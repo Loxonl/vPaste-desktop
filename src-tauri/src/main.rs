@@ -162,6 +162,7 @@ static IMAGE_PREVIEW_CACHE_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 static SEARCH_COMMAND_LOCK: Mutex<()> = Mutex::new(());
 static SEARCH_COMMAND_GENERATION: AtomicU64 = AtomicU64::new(0);
 static IMAGE_PREVIEW_CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_os = "macos"))]
 pub(crate) static CLIPBOARD_IGNORE_NEXT_CHANGE: AtomicBool = AtomicBool::new(false);
 pub(crate) static CLIPBOARD_HISTORY_PAUSED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
@@ -10265,6 +10266,10 @@ mod shortcut_policy_tests {
 
     #[test]
     fn normal_paste_command_exposes_failures_to_tauri() {
+        #[cfg(target_os = "macos")]
+        type PasteCommand =
+            fn(&str, Option<bool>, Option<String>, CopyReceipt) -> Result<(), String>;
+        #[cfg(not(target_os = "macos"))]
         type PasteCommand = fn(&str, Option<bool>, Option<String>) -> Result<(), String>;
         let _: PasteCommand = paste;
     }
@@ -10961,6 +10966,7 @@ fn get_app_data_dir() -> String {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn mark_next_clipboard_change_as_internal() {
     CLIPBOARD_IGNORE_NEXT_CHANGE.store(true, Ordering::SeqCst);
     let reset_delay_ms = {
@@ -12353,16 +12359,16 @@ fn copy(
     item: String,
     item_type: String,
     hash: Option<String>,
-) -> Result<(), String> {
+) -> Result<CopyReceipt, String> {
     let _cleanup = auto_cleanup::pause();
     let rich_meta = hash.as_deref().and_then(clipboard::rich_clipboard_meta);
-    copy_with_rich_meta(app, item, item_type, rich_meta)?;
+    let receipt = copy_with_rich_meta(app, item, item_type, rich_meta)?;
     if let Some(hash) = hash {
         if let Err(err) = clipboard::touch(&hash) {
             error!("Failed to update clipboard item recency: {err}");
         }
     }
-    Ok(())
+    Ok(receipt)
 }
 
 fn validate_rich_restore_budget(
@@ -12384,22 +12390,83 @@ fn validate_rich_restore_budget(
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+type CopyReceipt = ();
+
+#[cfg(target_os = "macos")]
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CopyReceipt {
+    change_count: isize,
+    target_pid: Option<i32>,
+}
+
+#[cfg(target_os = "macos")]
+fn require_macos_generation(expected: isize, current: isize) -> Result<(), String> {
+    if clipboard::macos::listen::same_snapshot(expected, current) {
+        Ok(())
+    } else {
+        Err("剪贴板内容已变化，已取消粘贴，请重试".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn require_macos_write(
+    expected: isize,
+    internal: Option<isize>,
+    current: isize,
+) -> Result<(), String> {
+    if internal != Some(expected) {
+        return Err("粘贴请求已失效，请重试".into());
+    }
+    require_macos_generation(expected, current)
+}
+
+#[cfg(target_os = "macos")]
+fn finish_macos_write(
+    write: Option<(std::sync::MutexGuard<'_, Option<isize>>, isize)>,
+    target_pid: Option<i32>,
+) -> Result<CopyReceipt, String> {
+    let (mut internal, expected) = write.ok_or("Missing pasteboard write")?;
+    let change_count = clipboard::macos::listen::pasteboard_change_count();
+    require_macos_generation(expected, change_count)?;
+    *internal = Some(change_count);
+    Ok(CopyReceipt {
+        change_count,
+        target_pid,
+    })
+}
+
 fn copy_with_rich_meta(
     app: tauri::AppHandle,
     item: String,
     item_type: String,
     rich_meta: Option<clipboard::RichClipboardMeta>,
-) -> Result<(), String> {
+) -> Result<CopyReceipt, String> {
     use tauri_plugin_clipboard_manager::ClipboardExt;
+    #[cfg(target_os = "macos")]
+    let target_pid = macos_recorded_paste_target();
 
     info!("Attempting to copy item of type: {}", item_type);
 
+    #[cfg(not(target_os = "macos"))]
     let mut marked_internal_clipboard_change = false;
+    #[cfg(not(target_os = "macos"))]
     let mut mark_internal = || {
         if !marked_internal_clipboard_change {
             mark_next_clipboard_change_as_internal();
             marked_internal_clipboard_change = true;
         }
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut write = None;
+    #[cfg(target_os = "macos")]
+    let mut mark_internal = || {
+        use clipboard::macos::listen::{pasteboard_change_count, INTERNAL_WRITE};
+        let guard = INTERNAL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        // Each writer clears the pasteboard once. Reject any intervening owner.
+        write = Some((guard, pasteboard_change_count() + 1));
     };
 
     if item_type == "Image" {
@@ -12528,7 +12595,11 @@ fn copy_with_rich_meta(
             validate_rich_restore_budget(&item, meta)?;
             info!("Copying rich text formats");
             mark_internal();
-            return copy_rich_to_clipboard(&item, meta);
+            copy_rich_to_clipboard(&item, meta)?;
+            #[cfg(target_os = "macos")]
+            return finish_macos_write(write, target_pid);
+            #[cfg(target_os = "windows")]
+            return Ok(());
         }
         if item.len() > clipboard_budget::TEXT_CAPTURE_BYTES {
             return Err(clipboard_budget::limit_error());
@@ -12544,6 +12615,9 @@ fn copy_with_rich_meta(
         })?;
     }
     info!("Copy successful");
+    #[cfg(target_os = "macos")]
+    return finish_macos_write(write, target_pid);
+    #[cfg(not(target_os = "macos"))]
     Ok(())
 }
 
@@ -12577,7 +12651,7 @@ async fn copy_history_record(
     app: tauri::AppHandle,
     hash: String,
     plain_text: bool,
-) -> Result<(), String> {
+) -> Result<CopyReceipt, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cleanup = auto_cleanup::pause();
         let item = clipboard::history_action_item(&hash)?;
@@ -12604,13 +12678,13 @@ async fn copy_history_record(
         } else {
             clipboard::rich_clipboard_meta(&hash)
         };
-        copy_with_rich_meta(app, content, item_type, rich)?;
+        let receipt = copy_with_rich_meta(app, content, item_type, rich)?;
         if should_touch {
             if let Err(err) = clipboard::touch(&hash) {
                 error!("Failed to update clipboard item recency: {err}");
             }
         }
-        Ok(())
+        Ok(receipt)
     })
     .await
     .map_err(|err| err.to_string())?
@@ -12656,7 +12730,7 @@ async fn copy_history_item(
     app: tauri::AppHandle,
     hash: String,
     plain_text: bool,
-) -> Result<(), String> {
+) -> Result<CopyReceipt, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cleanup = auto_cleanup::pause();
         let text = clipboard::plain_text_content(&hash)?;
@@ -12665,18 +12739,22 @@ async fn copy_history_item(
         } else {
             clipboard::rich_clipboard_meta(&hash)
         };
-        copy_with_rich_meta(app, text, "Text".to_string(), rich_meta)?;
+        let receipt = copy_with_rich_meta(app, text, "Text".to_string(), rich_meta)?;
         if let Err(err) = clipboard::touch(&hash) {
             error!("Failed to update clipboard item recency: {err}");
         }
-        Ok(())
+        Ok(receipt)
     })
     .await
     .map_err(|err| err.to_string())?
 }
 
 #[cfg(target_os = "macos")]
-fn simulate_paste_shortcut(target_pid: Option<i32>) -> Result<(), String> {
+fn simulate_paste_shortcut(
+    target_pid: Option<i32>,
+    change_count: isize,
+    session: Option<u64>,
+) -> Result<(), String> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 
@@ -12700,9 +12778,18 @@ fn simulate_paste_shortcut(target_pid: Option<i32>) -> Result<(), String> {
         EventField::EVENT_SOURCE_USER_DATA,
         PASTE_QUEUE_MAC_EVENT_MARKER,
     );
+    // Serialize with local writers before checking focus, through HID delivery.
+    use clipboard::macos::listen::{pasteboard_change_count, INTERNAL_WRITE};
+    let internal = INTERNAL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     dispatch_macos_paste_events(
         target_pid,
-        |pid| require_macos_paste_target(pid, false),
+        |pid| {
+            require_macos_paste_target(pid, false)?;
+            if let Some(session) = session {
+                native_panel::require_closed_session(session)?;
+            }
+            require_macos_write(change_count, *internal, pasteboard_change_count())
+        },
         || key_down.post(CGEventTapLocation::HID),
         std::thread::sleep,
         || key_up.post(CGEventTapLocation::HID),
@@ -12743,9 +12830,7 @@ fn dispatch_macos_paste_events(
     wait_hold: impl FnOnce(std::time::Duration),
     post_key_up: impl FnOnce(),
 ) -> Result<(), String> {
-    if let Some(pid) = target_pid {
-        verify_target(pid)?;
-    }
+    verify_target(target_pid.ok_or(MACOS_PASTE_TARGET_LOST)?)?;
     post_key_down();
     wait_hold(std::time::Duration::from_millis(MACOS_PASTE_KEY_HOLD_MS));
     post_key_up();
@@ -12753,8 +12838,8 @@ fn dispatch_macos_paste_events(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_paste_pre_restore_delay_ms(target_pid: Option<i32>) -> u64 {
-    if target_pid.is_some() {
+fn macos_paste_pre_restore_delay_ms(session: Option<u64>) -> u64 {
+    if session.is_some() {
         0
     } else {
         120
@@ -12783,6 +12868,24 @@ fn restore_macos_paste_target(target_pid: i32) -> Result<(), String> {
         activate_macos_app(target_pid);
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_paste_rejects_overwritten_payload_and_queue_close_timeout() {
+    assert!(require_macos_write(10, Some(10), 10).is_ok());
+    for (internal, current) in [(Some(10), 11), (Some(11), 11), (None, 10)] {
+        assert!(dispatch_macos_paste_events(
+            Some(123),
+            |_| require_macos_write(10, internal, current),
+            || panic!("stale paste key down"),
+            |_| panic!("stale paste hold"),
+            || panic!("stale paste key up"),
+        )
+        .is_err());
+    }
+    assert!(require_macos_queue_closed(true).is_err());
+    assert!(require_macos_queue_closed(false).is_ok());
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -12863,6 +12966,7 @@ fn macos_paste_hid_dispatch_verifies_target_and_holds_key_between_down_and_up() 
         ]
     );
 
+    assert!(dispatch_macos_paste_events(None, |_| Ok(()), || {}, |_| {}, || {}).is_err());
     let aborted = std::cell::RefCell::new(Vec::new());
     let lost = dispatch_macos_paste_events(
         Some(200),
@@ -12942,7 +13046,7 @@ fn simulate_paste_shortcut() -> Result<(), String> {
     Ok(())
 }
 
-fn restore_paste_queue_item(app: tauri::AppHandle, hash: &str) -> Result<(), String> {
+fn restore_paste_queue_item(app: tauri::AppHandle, hash: &str) -> Result<CopyReceipt, String> {
     let item = paste_queue::item(hash)?.ok_or_else(|| "粘贴项不存在".to_string())?;
     let rich_meta = paste_queue::rich_clipboard_meta(hash);
     let (content, item_type) = match item.item_type {
@@ -12970,6 +13074,14 @@ fn should_refresh_paste_queue_click_target(
     clipboard_visible: bool,
 ) -> bool {
     origin == PasteQueueRequestOrigin::QueueWindow && !clipboard_visible
+}
+
+#[cfg(target_os = "macos")]
+fn require_macos_queue_closed(visible: bool) -> Result<(), String> {
+    if visible {
+        return Err("面板关闭超时，粘贴项已保留，请重试".into());
+    }
+    Ok(())
 }
 
 fn prepare_paste_queue_click_target(
@@ -13019,7 +13131,10 @@ fn prepare_paste_queue_click_target(
         }
     }
     #[cfg(target_os = "macos")]
-    restore_macos_paste_target(target_pid)?;
+    {
+        require_macos_queue_closed(main_surface_visible())?;
+        restore_macos_paste_target(target_pid)?;
+    }
     #[cfg(not(target_os = "macos"))]
     restore_foreground_app_before_paste();
     std::thread::sleep(std::time::Duration::from_millis(40));
@@ -13090,7 +13205,7 @@ fn process_paste_queue_request_inner(app: &tauri::AppHandle, request: PasteQueue
             )?;
             target_pid
         };
-        restore_paste_queue_item(app.clone(), &hash)?;
+        let _receipt = restore_paste_queue_item(app.clone(), &hash)?;
         #[cfg(target_os = "macos")]
         prepare_paste_queue_click_target(app, request.origin, target_pid)?;
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -13104,8 +13219,17 @@ fn process_paste_queue_request_inner(app: &tauri::AppHandle, request: PasteQueue
         let result = simulate_paste_shortcut(
             #[cfg(target_os = "macos")]
             Some(target_pid),
+            #[cfg(target_os = "macos")]
+            _receipt.change_count,
+            #[cfg(target_os = "macos")]
+            None,
         );
         // Let the target read this clipboard payload before restoring the next item.
+        #[cfg(target_os = "macos")]
+        if result.is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        #[cfg(not(target_os = "macos"))]
         std::thread::sleep(std::time::Duration::from_millis(24));
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         PASTE_QUEUE_INTERNAL_PASTE.store(false, Ordering::SeqCst);
@@ -13505,7 +13629,7 @@ fn handle_paste_queue_macos_key_event(
     editor_focused: bool,
     native_panel_key: bool,
     foreground_pid: impl FnOnce() -> Option<i32>,
-    mut enqueue: impl FnMut(i32),
+    enqueue: impl FnOnce(i32) -> Result<(), String>,
 ) -> bool {
     if down {
         if !state.v_down {
@@ -13515,10 +13639,13 @@ fn handle_paste_queue_macos_key_event(
             .then(foreground_pid)
             .flatten()
             .filter(|&pid| pid != std::process::id() as i32);
-            state.swallow_v = target_pid.is_some();
-            if let Some(target_pid) = target_pid {
-                enqueue(target_pid);
-            }
+            state.swallow_v = target_pid.is_some_and(|pid| match enqueue(pid) {
+                Ok(()) => true,
+                Err(err) => {
+                    error!("Failed to enqueue macOS paste, passing Cmd+V through: {err}");
+                    false
+                }
+            });
         }
         state.v_down = true;
         state.swallow_v
@@ -13583,11 +13710,7 @@ unsafe extern "C" fn paste_queue_macos_event_callback(
         native_panel::is_key_window(),
         || macos_foreground_app_pid(),
         |target_pid| {
-            let _ = enqueue_paste_queue_request(
-                None,
-                PasteQueueRequestOrigin::Shortcut,
-                Some(target_pid),
-            );
+            enqueue_paste_queue_request(None, PasteQueueRequestOrigin::Shortcut, Some(target_pid))
         },
     );
     if intercept {
@@ -13614,8 +13737,33 @@ mod paste_queue_macos_keyboard_regression_tests {
             false,
             native_panel_key,
             || Some(4242),
-            |pid| requests.push(pid),
+            |pid| {
+                requests.push(pid);
+                Ok(())
+            },
         )
+    }
+
+    #[test]
+    fn failed_enqueue_passes_down_repeat_and_up_through() {
+        let mut state = PasteQueueMacInputState::default();
+        let mut attempts = 0;
+        for down in [true, true, false] {
+            assert!(!handle_paste_queue_macos_key_event(
+                &mut state,
+                down,
+                true,
+                true,
+                false,
+                false,
+                || Some(4242),
+                |_| {
+                    attempts += 1;
+                    Err("disconnected".into())
+                }
+            ));
+        }
+        assert_eq!(attempts, 1);
     }
 
     #[test]
@@ -14322,26 +14470,22 @@ fn undo_paste_queue_consume(app: tauri::AppHandle) -> Result<paste_queue::PasteQ
     paste_queue::state()
 }
 
+#[cfg(not(target_os = "macos"))]
 #[tauri::command]
 fn paste(
     _hash: &str,
     restore_alt: Option<bool>,
     trigger_key: Option<String>,
 ) -> Result<(), String> {
-    paste_to_target(
-        _hash,
-        restore_alt,
-        trigger_key,
-        #[cfg(target_os = "macos")]
-        None,
-    )
+    paste_to_target(_hash, restore_alt, trigger_key)
 }
 
 fn paste_to_target(
     hash: &str,
     restore_alt: Option<bool>,
     trigger_key: Option<String>,
-    #[cfg(target_os = "macos")] target_pid: Option<i32>,
+    #[cfg(target_os = "macos")] receipt: CopyReceipt,
+    #[cfg(target_os = "macos")] session: Option<u64>,
 ) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
     #[cfg(target_os = "windows")]
@@ -14357,7 +14501,7 @@ fn paste_to_target(
 
     // Wait for window to hide and focus to restore
     #[cfg(target_os = "macos")]
-    let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(target_pid);
+    let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session);
     #[cfg(not(target_os = "macos"))]
     let pre_restore_delay_ms = 120;
     if pre_restore_delay_ms > 0 {
@@ -14383,13 +14527,15 @@ fn paste_to_target(
         return Err(windows_paste_focus::PASTE_TARGET_LOST.into());
     }
     #[cfg(target_os = "macos")]
-    if let Some(pid) = target_pid {
+    {
+        let pid = receipt.target_pid.ok_or(MACOS_PASTE_TARGET_LOST)?;
+        if let Some(session) = session {
+            native_panel::require_closed_session(session)?;
+        }
         if macos_recorded_paste_target() != Some(pid) {
             return Err(MACOS_PASTE_TARGET_LOST.into());
         }
         restore_macos_paste_target(pid)?;
-    } else {
-        restore_foreground_app_before_paste();
     }
     #[cfg(not(target_os = "macos"))]
     restore_foreground_app_before_paste();
@@ -14407,12 +14553,27 @@ fn paste_to_target(
 
     if let Err(err) = simulate_paste_shortcut(
         #[cfg(target_os = "macos")]
-        target_pid,
+        receipt.target_pid,
+        #[cfg(target_os = "macos")]
+        receipt.change_count,
+        #[cfg(target_os = "macos")]
+        session,
     ) {
         error!("Failed to simulate paste shortcut: {}", err);
         return Err(err);
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn paste(
+    _hash: &str,
+    restore_alt: Option<bool>,
+    trigger_key: Option<String>,
+    receipt: CopyReceipt,
+) -> Result<(), String> {
+    paste_to_target(_hash, restore_alt, trigger_key, receipt, None)
 }
 
 #[tauri::command]

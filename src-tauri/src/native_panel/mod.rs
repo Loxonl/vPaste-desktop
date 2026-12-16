@@ -150,6 +150,31 @@ pub(crate) fn is_key_window() -> bool {
 fn current(session: u64) -> bool {
     ACTIVE.load(Ordering::Acquire) && SESSION.load(Ordering::Acquire) == session
 }
+// dispose advances SESSION once. A reopen (even followed by another close) invalidates the paste.
+fn paste_session_closed(request: u64, current: u64, active: bool) -> bool {
+    !active && current == request.wrapping_add(1)
+}
+
+pub(crate) fn require_closed_session(session: u64) -> Result<(), String> {
+    if paste_session_closed(
+        session,
+        SESSION.load(Ordering::Acquire),
+        ACTIVE.load(Ordering::Acquire),
+    ) {
+        Ok(())
+    } else {
+        Err("Native panel session changed".into())
+    }
+}
+
+#[test]
+fn paste_only_survives_its_own_close() {
+    assert!(!paste_session_closed(7, 7, true));
+    assert!(paste_session_closed(7, 8, false));
+    assert!(!paste_session_closed(7, 9, true));
+    assert!(!paste_session_closed(7, 10, false));
+}
+
 fn dispose() {
     *TAG_EDITOR_TARGET
         .lock()
@@ -888,8 +913,11 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| e.to_string())?
 }
-async fn begin_close(app: &AppHandle) -> Result<(), String> {
-    crate::auxiliary_windows::on_main_thread(app.clone(), || {
+async fn begin_close(app: &AppHandle, session: u64) -> Result<(), String> {
+    crate::auxiliary_windows::on_main_thread(app.clone(), move || {
+        if !current(session) {
+            return Err("Native panel session changed".into());
+        }
         // SAFETY: dispatched to AppKit. Completion disposes the native query.
         unsafe { vpaste_native_panel_close(true) };
         Ok(())
@@ -897,20 +925,19 @@ async fn begin_close(app: &AppHandle) -> Result<(), String> {
     .await
 }
 
-async fn close_for_action(app: &AppHandle) -> Result<(), String> {
-    let session = SESSION.load(Ordering::Acquire);
+async fn close_for_action(app: &AppHandle, session: u64) -> Result<(), String> {
     // Register before scheduling the close; reduced motion can finish in that
     // same main-thread turn. Auxiliary windows open after the panel is gone.
     let closed = CLOSED.notified();
     tokio::pin!(closed);
     closed.as_mut().enable();
-    begin_close(app).await?;
+    begin_close(app, session).await?;
     if current(session) {
         tokio::time::timeout(std::time::Duration::from_secs(2), closed)
             .await
             .map_err(|_| "Native panel did not finish closing".to_string())?;
     }
-    Ok(())
+    require_closed_session(session)
 }
 
 async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, String> {
@@ -957,7 +984,9 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             blocking(move || history::resume(panel_tabs()?, open, preserve, hash.as_deref())).await
         }
         #[cfg(debug_assertions)]
-        "developer" => developer::open(app.clone(), &r.target, &r.language, &r.theme).await,
+        "developer" => {
+            developer::open(app.clone(), r.session, &r.target, &r.language, &r.theme).await
+        }
         "onboarding" => onboarding::handle(app.clone(), r).await,
         "history-sync" => {
             if r.hashes.len() > 216 {
@@ -1029,15 +1058,21 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             if !info.missing_paths.is_empty() {
                 return Err(format!("Source file missing: {}", info.missing_paths[0]));
             }
-            crate::copy_history_record(app.clone(), hash.clone(), r.plain).await?;
+            let session = r.session;
+            if !current(session) {
+                return Err("Native panel session changed".into());
+            }
+            let mut receipt =
+                crate::copy_history_record(app.clone(), hash.clone(), r.plain).await?;
             if r.op == "paste" {
                 let allowed = crate::check_paste_accessibility_permission().granted;
                 // Wait for the non-activating native panel to finish closing and
                 // ordering out so WindowServer returns key-window focus to the
                 // target app (e.g. sandboxed WeChat) before Cmd+V is posted.
-                close_for_action(app).await?;
+                close_for_action(app, session).await?;
                 let handle = app.clone();
                 crate::auxiliary_windows::on_main_thread(handle.clone(), move || {
+                    require_closed_session(session)?;
                     if let Some(window) = handle.get_webview_window("clipboard") {
                         crate::hide_clipboard_window(&window);
                     }
@@ -1046,8 +1081,8 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
                 .await?;
                 if allowed {
                     let result = blocking(move || {
-                        let target_pid = paste_target.ok_or(crate::MACOS_PASTE_TARGET_LOST)?;
-                        crate::paste_to_target(&hash, None, None, Some(target_pid))
+                        receipt.target_pid = paste_target;
+                        crate::paste_to_target(&hash, None, None, receipt, Some(session))
                     })
                     .await;
                     if result.is_err() {
@@ -1267,7 +1302,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             let revealed = target.clone();
             blocking(move || crate::export_image_item(source, target)).await?;
             crate::reveal_file_in_folder(revealed)?;
-            begin_close(app).await?;
+            begin_close(app, r.session).await?;
             Ok(Value::Null)
         }
         "open-folder" => {
@@ -1328,7 +1363,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
         }
         "settings" => {
             let source = app.get_webview_window("clipboard");
-            close_for_action(app).await?;
+            close_for_action(app, r.session).await?;
             crate::open_config_window_from_source(app.clone(), source, None).await?;
             Ok(Value::Null)
         }
@@ -1375,12 +1410,12 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             if !current(r.session) {
                 return Ok(Value::Null);
             }
-            close_for_action(app).await?;
+            close_for_action(app, r.session).await?;
             crate::show_text_editor_window(app.clone(), hash, Some(Ok(document))).await?;
             Ok(Value::Null)
         }
         "ocr" => {
-            close_for_action(app).await?;
+            close_for_action(app, r.session).await?;
             crate::show_image_text_window(app.clone(), hash).await?;
             Ok(Value::Null)
         }

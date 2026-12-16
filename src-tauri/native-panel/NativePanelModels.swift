@@ -37,6 +37,7 @@ struct PanelConfiguration: Decodable {
   let hoverPreviewEnabled: Bool
   var linkAutoPreview: Bool? = nil
   let tabQuickSelectEnabled: Bool
+  var quickInputEnabled: Bool? = nil
   var plainTextShortcut: PanelMenuShortcut? = nil
   let dockedFrame: PanelFrame?
   let panelHeight: Double

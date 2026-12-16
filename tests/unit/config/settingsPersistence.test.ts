@@ -41,6 +41,16 @@ describe("persistSettings", () => {
         });
     });
 
+    it("keeps the committed config when refreshing paths fails", async () => {
+        const invoke = vi.fn().mockResolvedValueOnce("saved").mockRejectedValueOnce(new Error("paths"));
+        const applyConfig = vi.fn();
+        await expect(persistSettings({
+            bridge: createBridge(invoke), previousConfig: 1, nextConfig: 2,
+            applyConfig, applyStoragePaths: vi.fn(), serialize: JSON.stringify,
+        })).resolves.toBe("saved");
+        expect(applyConfig.mock.calls).toEqual([[2]]);
+    });
+
     it("restores the previous value when persistence fails", async () => {
         const failure = new Error("save failed");
         const bridge = createBridge(vi.fn().mockRejectedValue(failure) as SettingsBridge["invoke"]);

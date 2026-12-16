@@ -10,7 +10,32 @@ private let panelDiagnosticsEnabled: Bool = {
 import ObjectiveC
 import QuartzCore
 
+enum PanelLocalAction: Equatable {
+  case plain, quick(Int)
+
+  // Carbon virtual key codes follow physical positions even under another input source.
+  private static let keys: [UInt16: String] = [
+    0:"a", 1:"s", 2:"d", 3:"f", 4:"h", 5:"g", 6:"z", 7:"x", 8:"c", 9:"v", 11:"b",
+    12:"q", 13:"w", 14:"e", 15:"r", 16:"y", 17:"t", 18:"1", 19:"2", 20:"3", 21:"4",
+    22:"6", 23:"5", 24:"=", 25:"9", 26:"7", 27:"-", 28:"8", 29:"0", 30:"]", 31:"o",
+    32:"u", 33:"[", 34:"i", 35:"p", 36:"\r", 37:"l", 38:"j", 39:"'", 40:"k", 41:";",
+    42:"\\", 43:",", 44:"/", 45:"n", 46:"m", 47:".", 50:"`", 76:"\r",
+  ]
+
+  static func resolve(_ code: UInt16, _ flags: NSEvent.ModifierFlags, character: String?,
+    repeated: Bool, quickInput: Bool, plain: PanelMenuShortcut?) -> Self? {
+    let modifiers = flags.intersection([.command, .control, .option, .shift])
+    if quickInput, modifiers.subtracting(.shift) == .option, let key = keys[code],
+      let digit = Int(key), digit > 0 { return repeated ? nil : .quick(digit - 1) }
+    guard let plain, modifiers == plain.modifiers,
+      (keys[code] ?? character?.lowercased()) == plain.key || (code == 76 && plain.key == "\u{3}")
+    else { return nil }
+    return .plain
+  }
+}
+
 final class NativeHistoryPanel: NSPanel {
+  var localKeyHandler: ((NSEvent) -> Bool)?
   var keyHandler: ((NSEvent) -> Bool)?
   var pointerHandler: (() -> Void)?
   var interceptEditorInput: (() -> Bool)?
@@ -82,6 +107,7 @@ final class NativeHistoryPanel: NSPanel {
     if [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel].contains(event.type) {
       pointerHandler?()
     }
+    if event.type == .keyDown, localKeyHandler?(event) == true { return }
     super.sendEvent(event)
   }
   static func forwardStandardTextEditShortcut(_ event: NSEvent, to editor: NSTextView, sender: Any?) -> Bool {
@@ -111,6 +137,7 @@ final class NativeHistoryPanel: NSPanel {
   }
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     if interceptEditorInput?() == true { return true }
+    if localKeyHandler?(event) == true { return true }
     let editor = firstResponder as? NSTextView
     let composing = editor?.hasMarkedText() == true
     let command = event.modifierFlags.contains(.command)
@@ -295,7 +322,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var queryRequestId: UInt64?
   private var loadingQuery: Query?
   private var readyQuery: Query?
-  private var searchEnter: Query?
+  private var searchEnter: (query: Query, operation: String)?
   private var searchEditor: NSTextView? { search.currentEditor() as? NSTextView }
   private var currentQuery: Query {
     Query(keywords: searchEditor?.string ?? search.stringValue, label: filter, tabId: activeTabId)
@@ -368,6 +395,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     window.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 2)
     window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     window.delegate = self
+    window.localKeyHandler = { [weak self] event in self?.localKey(event) ?? false }
     window.keyHandler = { [weak self] event in self?.key(event) ?? false }
     window.pointerHandler = { [weak self] in self?.previews.cancelHover() }
     window.interceptEditorInput = { [weak self] in
@@ -985,6 +1013,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     list.dataSource = nil
     list.delegate = nil
     window.delegate = nil
+    window.localKeyHandler = nil
     window.keyHandler = nil
     window.pointerHandler = nil
     window.interceptEditorInput = nil
@@ -1130,13 +1159,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     loadingQuery = nil
     searchEnter = nil
   }
-  private func searchFirstResult() {
+  private func searchFirstResult(_ operation: String = "paste") {
     guard !busyAction, !hiding, !dragging, searchEditor?.hasMarkedText() != true,
       NSApp.currentEvent?.isARepeat != true else { return }
-    if hasCurrentResults { action("paste", at: 0); return }
+    if hasCurrentResults { action(operation, at: 0); return }
     let query = currentQuery
     if loadingQuery != query { reload() }
-    if loadingQuery == query { searchEnter = query }
+    if loadingQuery == query { searchEnter = (query, operation) }
   }
   private func showQueryLoading() {
     let title = local("Loading history…", "正在加载历史记录…")
@@ -1214,7 +1243,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       guard let self, self.generation == epoch, !self.closed, !self.hiding,
         self.currentQuery == query, self.searchEditor?.hasMarkedText() != true else { return }
       let openRequestId = self.queryRequestId ?? 0
-      let enter = self.searchEnter == query
+      let enter = self.searchEnter
       self.abandonQuery()
       do {
         var page = try panelDecode(PanelPage.self, result.get())
@@ -1229,8 +1258,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.scheduleViewport()
         // Resigning the window, app deactivation and ending field editing all
         // clear the intent; only the still-active field can consume the reply.
-        if enter, let editor = self.searchEditor,
-          self.window.firstResponder === editor { self.action("paste", at: 0) }
+        if let enter, enter.query == query, let editor = self.searchEditor,
+          self.window.firstResponder === editor { self.action(enter.operation, at: 0) }
         self.synchronizeHistoryIfNeeded()
       } catch {
         self.filterEntryPending = false
@@ -1941,6 +1970,26 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
     scheduleViewport()
   }
+  private func localKey(_ event: NSEvent) -> Bool {
+    guard onboarding == nil, !dragging, window.attachedSheet == nil, !hiding, !closed,
+      !(window.firstResponder is NSTextView) || searchEditor != nil,
+      searchEditor?.hasMarkedText() != true,
+      let local = PanelLocalAction.resolve(event.keyCode, event.modifierFlags,
+        character: event.charactersIgnoringModifiers, repeated: event.isARepeat,
+        quickInput: config.quickInputEnabled ?? true, plain: config.plainTextShortcut)
+    else { return false }
+    switch local {
+    case .quick(let index):
+      if hasCurrentResults, ref(index) != nil {
+        select(index, scroll: true)
+        action("paste", at: index)
+      }
+    case .plain:
+      if searchEditor != nil { searchFirstResult("paste-plain") }
+      else if !pasteQueue.active || queueKeyboardIndex != nil { action("paste-plain", at: selected) }
+    }
+    return true
+  }
   private func key(_ event: NSEvent) -> Bool {
     if let intro = onboarding {
       if event.keyCode == 53 { intro.model.perform("cancel"); return true }
@@ -2021,9 +2070,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   private func action(_ operation: String, at index: Int) {
     guard !busyAction, let entry = ref(index) else { return }
-    if operation == "paste", !hasCurrentResults { return }
+    let paste = operation == "paste" || operation == "paste-plain"
+    if paste, !hasCurrentResults { return }
     let hash = entry.hash
-    if operation == "paste" && pasteQueue.active {
+    if paste && pasteQueue.active {
       toggleQueueSelection(at: index)
       return
     }

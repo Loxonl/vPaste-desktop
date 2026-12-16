@@ -502,6 +502,7 @@ const enUS: LanguagePack = {
         "settings.shortcut.panelConflict": "This shortcut is already used inside the main panel. Choose another shortcut.",
         "settings.shortcut.invalid": "This key is not supported. Choose another shortcut.",
         "settings.shortcut.saveFailed": "Failed to save shortcut: {error}",
+        "settings.shortcut.restoreFailed": "Could not restore the global shortcut. {error}",
         "settings.shortcut.occupiedConflict": "Current shortcut is already used by another app.",
         "settings.about.title": "About",
         "settings.about.updateSection": "Version and Updates",

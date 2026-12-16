@@ -19,15 +19,19 @@ export async function persistSettings<TConfig, TSaveResult, TPaths>({
 }: PersistSettingsOptions<TConfig, TPaths>): Promise<TSaveResult> {
     applyConfig(nextConfig);
 
+    let saveResult: TSaveResult;
     try {
-        const saveResult = await bridge.invoke<TSaveResult>("save_config", {
+        saveResult = await bridge.invoke<TSaveResult>("save_config", {
             config: serialize(nextConfig),
         });
-        const storagePaths = await bridge.invoke<TPaths>("get_storage_paths", {});
-        applyStoragePaths(storagePaths);
-        return saveResult;
     } catch (cause) {
         applyConfig(previousConfig);
         throw cause;
     }
+    try {
+        applyStoragePaths(await bridge.invoke<TPaths>("get_storage_paths", {}));
+    } catch (cause) {
+        console.warn("Failed to refresh storage paths after saving settings", cause);
+    }
+    return saveResult;
 }

@@ -13,8 +13,6 @@ use std::fs;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicPtr;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
@@ -38,7 +36,7 @@ use tauri::utils::TitleBarStyle;
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 use WebviewUrl::App;
 
@@ -213,8 +211,9 @@ static PASTE_QUEUE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static PASTE_QUEUE_MENU_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PASTE_QUEUE_POINTER_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "macos")]
-static PASTE_QUEUE_MAC_EVENT_TAP: AtomicPtr<std::ffi::c_void> =
-    AtomicPtr::new(std::ptr::null_mut());
+static PASTE_QUEUE_MAC_EVENT_TAP: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
+static PASTE_QUEUE_TAP_ERROR: Mutex<Option<String>> = Mutex::new(None);
 #[cfg(all(target_os = "macos", debug_assertions))]
 static DEBUG_BACKGROUND_AGENT_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
@@ -3126,9 +3125,7 @@ fn close_config_window(app: tauri::AppHandle) -> Result<(), String> {
     panel_size::cancel(&app);
     panel_transparency::cancel(&app);
     #[cfg(target_os = "windows")]
-    if windows_main_shortcut::set_recording(false) {
-        let _ = end_main_shortcut_recording(app.clone());
-    }
+    finish_windows_recording(&app);
     if let Some(window) = app.get_webview_window("config") {
         auxiliary_windows::destroy(&window).map_err(|err| err.to_string())?;
     }
@@ -9931,171 +9928,184 @@ fn refresh_stored_autostart_from_system(app: &tauri::AppHandle) -> Result<bool, 
     Ok(actual_startup)
 }
 
-fn shortcut_policy_parts(shortcut: &str) -> Vec<String> {
-    shortcut
-        .split('+')
-        .map(|part| {
-            let trimmed = part.trim();
-            match trimmed.to_ascii_lowercase().as_str() {
-                "control" | "ctrl" => "ctrl".to_string(),
-                "option" | "alt" => "alt".to_string(),
-                "shift" => "shift".to_string(),
-                "command" | "cmd" | "meta" | "super" | "win" | "windows" => "super".to_string(),
-                "return" | "enter" => "enter".to_string(),
-                "escape" | "esc" => "esc".to_string(),
-                "space" | "spacebar" => "space".to_string(),
-                value => value.to_string(),
-            }
-        })
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-fn shortcut_policy_key(shortcut: &str) -> String {
-    let mut parts = shortcut_policy_parts(shortcut);
-    parts.sort();
-    parts.join("+")
-}
-
-fn shortcut_has_modifier(shortcut: &str) -> bool {
-    shortcut_policy_parts(shortcut)
-        .iter()
-        .any(|part| matches!(part.as_str(), "ctrl" | "alt" | "shift" | "super"))
-}
-
-fn is_blocked_main_shortcut(shortcut: &str) -> bool {
-    is_blocked_main_shortcut_for_platform(shortcut, cfg!(target_os = "windows"))
-}
-
-fn is_blocked_main_shortcut_for_platform(shortcut: &str, is_windows: bool) -> bool {
-    match shortcut_policy_key(shortcut).as_str() {
-        // Windows routes Win+V through the keyboard hook; Command+V is paste on macOS.
-        "super+v" => !is_windows,
-        "alt+space" | "space+super" | "super+tab" | "q+super" => true,
+fn is_blocked_main_shortcut_for_platform(shortcut: Shortcut, is_windows: bool) -> bool {
+    match shortcut.key {
+        Code::KeyV => {
+            shortcut.mods
+                == if is_windows {
+                    Modifiers::CONTROL
+                } else {
+                    Modifiers::SUPER
+                }
+        }
+        Code::Space => shortcut.mods == Modifiers::ALT || shortcut.mods == Modifiers::SUPER,
+        Code::Tab | Code::KeyQ => shortcut.mods == Modifiers::SUPER,
         _ => false,
     }
 }
 
-fn is_reserved_quick_input_shortcut_for_platform(shortcut: &str, is_macos: bool) -> bool {
-    if !is_macos {
-        return false;
-    }
-
-    let parts = shortcut_policy_parts(shortcut);
-    let has_alt = parts.iter().any(|part| part == "alt");
-    let has_non_quick_input_modifier = parts.iter().any(|part| part == "ctrl" || part == "super");
-    if !has_alt || has_non_quick_input_modifier {
-        return false;
-    }
-
-    parts.iter().any(|part| {
-        matches!(
-            part.as_str(),
-            "a" | "f" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-        )
-    })
-}
-
-fn is_reserved_quick_input_shortcut(shortcut: &str) -> bool {
-    is_reserved_quick_input_shortcut_for_platform(shortcut, cfg!(target_os = "macos"))
-}
-
-fn is_reserved_paste_as_text_shortcut(shortcut: &str) -> bool {
-    let parts = shortcut_policy_parts(shortcut);
-    let has_ctrl_or_super = parts.iter().any(|part| part == "ctrl" || part == "super");
-    if has_ctrl_or_super && parts.iter().any(|part| part == "f") {
-        return true;
-    }
-
-    parts.iter().any(|part| {
-        matches!(
-            part.as_str(),
-            "space" | "arrowdown" | "arrowleft" | "arrowright" | "tab" | "esc"
-        )
-    }) || shortcut_policy_key(shortcut) == "enter"
+fn is_reserved_quick_input_shortcut_for_platform(shortcut: Shortcut, is_macos: bool) -> bool {
+    shortcut.mods - Modifiers::SHIFT == Modifiers::ALT
+        && match shortcut.key {
+            Code::Digit1
+            | Code::Digit2
+            | Code::Digit3
+            | Code::Digit4
+            | Code::Digit5
+            | Code::Digit6
+            | Code::Digit7
+            | Code::Digit8
+            | Code::Digit9 => true,
+            Code::KeyA | Code::KeyF => is_macos,
+            _ => false,
+        }
 }
 
 fn parse_shortcut(shortcut: &str, label: &str) -> Result<Shortcut, String> {
-    shortcut
+    let normalized = shortcut
+        .split('+')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "meta" | "win" | "windows" => "Super",
+            "return" => "Enter",
+            "spacebar" => "Space",
+            _ => part.trim(),
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    normalized
         .parse::<Shortcut>()
         .map_err(|err| format!("{}快捷键无效或暂不支持：{} ({})", label, shortcut, err))
 }
 
-fn parse_optional_shortcut(
-    shortcut: Option<&str>,
-    label: &str,
-) -> Result<Option<Shortcut>, String> {
+type Binding = Result<Option<Shortcut>, String>;
+
+fn parse_optional_shortcut(shortcut: Option<&str>, label: &str) -> Binding {
     shortcut
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| parse_shortcut(value, label).map(Some))
-        .unwrap_or(Ok(None))
+        .map(|value| parse_shortcut(value, label))
+        .transpose()
 }
 
-fn validate_main_window_shortcut(shortcut: Option<&str>) -> Result<(), String> {
-    let Some(shortcut) = shortcut.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(());
+fn validate_main_window_shortcut(shortcut: Option<&str>) -> Binding {
+    let Some(key) = parse_optional_shortcut(shortcut, "唤起主窗口")? else {
+        return Ok(None);
     };
-
-    if !shortcut_has_modifier(shortcut) {
-        return Err("唤起主窗口快捷键至少需要包含一个修饰键".to_string());
+    if key.mods.is_empty() {
+        return Err("唤起主窗口快捷键至少需要包含一个修饰键".into());
     }
-    if is_blocked_main_shortcut(shortcut) {
-        return Err("该唤起主窗口快捷键被系统保留，请换一个快捷键".to_string());
+    if is_blocked_main_shortcut_for_platform(key, cfg!(target_os = "windows")) {
+        return Err("该唤起主窗口快捷键被系统保留，请换一个快捷键".into());
     }
-    if is_reserved_quick_input_shortcut(shortcut) {
-        return Err("该快捷键已保留给快捷输入，请换一个快捷键".to_string());
+    if is_reserved_quick_input_shortcut_for_platform(key, cfg!(target_os = "macos")) {
+        return Err("该快捷键已保留给快捷输入，请换一个快捷键".into());
     }
-    parse_shortcut(shortcut, "唤起主窗口")?;
-    Ok(())
+    Ok(Some(key))
 }
 
-fn validate_paste_as_text_shortcut(shortcut: Option<&str>) -> Result<(), String> {
-    let Some(shortcut) = shortcut.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(());
+fn validate_paste_as_text_shortcut(shortcut: Option<&str>) -> Binding {
+    let Some(key) = parse_optional_shortcut(shortcut, "粘贴为文本")? else {
+        return Ok(None);
     };
-
-    if is_reserved_quick_input_shortcut(shortcut) {
-        return Err("该快捷键已保留给快捷输入，请换一个快捷键".to_string());
+    if is_reserved_quick_input_shortcut_for_platform(key, cfg!(target_os = "macos")) {
+        return Err("该快捷键已保留给快捷输入，请换一个快捷键".into());
     }
-    if is_reserved_paste_as_text_shortcut(shortcut) {
-        return Err("该快捷键已被主窗口操作占用，请换一个快捷键".to_string());
-    }
-    parse_shortcut(shortcut, "粘贴为文本")?;
-    Ok(())
-}
-
-fn validate_paste_queue_shortcut(shortcut: Option<&str>) -> Result<(), String> {
-    let Some(shortcut) = shortcut.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(());
-    };
-    if !shortcut_has_modifier(shortcut) {
-        return Err("粘贴队列快捷键至少需要包含一个修饰键".to_string());
-    }
-    if is_blocked_main_shortcut(shortcut) || is_reserved_quick_input_shortcut(shortcut) {
-        return Err("该粘贴队列快捷键被系统或快捷输入占用，请换一个快捷键".to_string());
-    }
-    if matches!(shortcut_policy_key(shortcut).as_str(), "ctrl+v" | "super+v") {
-        return Err("Ctrl/Command+V 由激活后的粘贴队列自动接管".to_string());
-    }
-    parse_shortcut(shortcut, "开关粘贴队列")?;
-    Ok(())
-}
-
-fn validate_shortcut_config(config: &Config) -> Result<(), String> {
-    validate_main_window_shortcut(config.shortcut_keys.main_window.as_deref())?;
-    validate_paste_queue_shortcut(config.shortcut_keys.paste_queue_toggle.as_deref())?;
-    validate_paste_as_text_shortcut(config.shortcut_keys.paste_into_plain_text.as_deref())?;
-    if config
-        .shortcut_keys
-        .main_window
-        .as_deref()
-        .zip(config.shortcut_keys.paste_queue_toggle.as_deref())
-        .is_some_and(|(main, queue)| shortcut_policy_key(main) == shortcut_policy_key(queue))
+    if matches!(
+        key.key,
+        Code::Space
+            | Code::ArrowDown
+            | Code::ArrowLeft
+            | Code::ArrowRight
+            | Code::Tab
+            | Code::Escape
+    ) || (key.key == Code::KeyF && key.mods.intersects(Modifiers::CONTROL | Modifiers::SUPER))
+        || (key.mods.is_empty()
+            && (matches!(key.key, Code::Enter | Code::F2 | Code::KeyP)
+                || key.key
+                    == if cfg!(target_os = "macos") {
+                        Code::Backspace
+                    } else {
+                        Code::Delete
+                    }))
     {
-        return Err("唤起主窗口和粘贴队列不能使用同一个快捷键".to_string());
+        return Err("该快捷键已被主窗口操作占用，请换一个快捷键".into());
     }
-    Ok(())
+    Ok(Some(key))
+}
+
+fn validate_paste_queue_shortcut(shortcut: Option<&str>) -> Binding {
+    let Some(key) = parse_optional_shortcut(shortcut, "开关粘贴队列")? else {
+        return Ok(None);
+    };
+    if key.mods.is_empty() {
+        return Err("粘贴队列快捷键至少需要包含一个修饰键".into());
+    }
+    if key.key == Code::KeyV && (key.mods == Modifiers::CONTROL || key.mods == Modifiers::SUPER) {
+        return Err("Ctrl/Command+V 由激活后的粘贴队列自动接管".into());
+    }
+    if is_blocked_main_shortcut_for_platform(key, cfg!(target_os = "windows"))
+        || is_reserved_quick_input_shortcut_for_platform(key, cfg!(target_os = "macos"))
+    {
+        return Err("该粘贴队列快捷键被系统或快捷输入占用，请换一个快捷键".into());
+    }
+    Ok(Some(key))
+}
+
+fn shortcut_bindings(keys: &config::Shortcutkey) -> [Binding; 3] {
+    let bindings = [
+        validate_main_window_shortcut(keys.main_window.as_deref()),
+        validate_paste_queue_shortcut(keys.paste_queue_toggle.as_deref()),
+        validate_paste_as_text_shortcut(keys.paste_into_plain_text.as_deref()),
+    ];
+    std::array::from_fn(|i| {
+        let key = bindings[i].clone()?;
+        if key.is_some()
+            && bindings
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && other.as_ref().ok() == Some(&key))
+        {
+            return Err("唤起主窗口、粘贴队列和粘贴为文本不能使用同一个快捷键".into());
+        }
+        Ok(key)
+    })
+}
+
+fn validate_shortcut_config(config: &Config) -> Result<[Option<Shortcut>; 2], String> {
+    let [main, queue, plain] = shortcut_bindings(&config.shortcut_keys);
+    plain?;
+    Ok([main?, queue?])
+}
+
+fn replace_shortcuts<T>(
+    old: [Option<Shortcut>; 2],
+    new: [Option<Shortcut>; 2],
+    mut change: impl FnMut(Shortcut, bool) -> Result<(), String>,
+    commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut undo = Vec::new();
+    let result = (|| {
+        for (keys, keep, enable) in [(new, old, true), (old, new, false)] {
+            for key in keys
+                .into_iter()
+                .flatten()
+                .filter(|key| !keep.contains(&Some(*key)))
+            {
+                change(key, enable)?;
+                undo.push((key, !enable));
+            }
+        }
+        commit()
+    })();
+    result.map_err(|mut err| {
+        for (key, enable) in undo.into_iter().rev() {
+            if let Err(reason) = change(key, enable) {
+                error!("Shortcut rollback failed for {key:?}: {reason}");
+                err.push_str(&format!("；恢复快捷键失败：{reason}"));
+            }
+        }
+        err
+    })
 }
 
 fn register_main_window_shortcut(
@@ -10165,17 +10175,14 @@ fn unregister_main_window_shortcut(
     Ok(())
 }
 
-fn configured_main_window_shortcut() -> Result<Option<Shortcut>, String> {
-    let config = config::get();
-    parse_optional_shortcut(config.shortcut_keys.main_window.as_deref(), "唤起主窗口")
+fn configured_main_window_shortcut() -> Binding {
+    let [main, _, _] = shortcut_bindings(&config::get().shortcut_keys);
+    main
 }
 
-fn configured_paste_queue_shortcut() -> Result<Option<Shortcut>, String> {
-    let config = config::get();
-    parse_optional_shortcut(
-        config.shortcut_keys.paste_queue_toggle.as_deref(),
-        "开关粘贴队列",
-    )
+fn configured_paste_queue_shortcut() -> Binding {
+    let [_, queue, _] = shortcut_bindings(&config::get().shortcut_keys);
+    queue
 }
 
 #[tauri::command]
@@ -10201,19 +10208,27 @@ fn begin_main_shortcut_recording(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn end_main_shortcut_recording(app: tauri::AppHandle) -> Result<ShortcutRegistrationInfo, String> {
     #[cfg(target_os = "windows")]
-    {
-        windows_main_shortcut::set_recording(false);
-        // Saving can fail after registering Win+V but before committing the config.
-        windows_main_shortcut::set_enabled(false);
-    }
-    let current_shortcut = match configured_main_window_shortcut() {
-        Ok(shortcut) => shortcut,
-        Err(err) => {
-            error!("Skipping invalid current shortcut after recording: {}", err);
-            None
-        }
-    };
+    windows_main_shortcut::set_recording(false);
+    let current_shortcut = configured_main_window_shortcut()?;
     register_main_window_shortcut(&app, current_shortcut)
+}
+
+#[cfg(target_os = "windows")]
+fn finish_windows_recording(app: &tauri::AppHandle) {
+    if !windows_main_shortcut::set_recording(false) {
+        return;
+    }
+    let reason = match end_main_shortcut_recording(app.clone()) {
+        Ok(info) if !info.conflict => return,
+        Ok(_) => "快捷键已被其他应用占用".to_string(),
+        Err(err) => err,
+    };
+    error!("Failed to restore main shortcut: {reason}");
+    app.dialog()
+        .message(format!("未能恢复全局快捷键：{reason}"))
+        .title("vPaste")
+        .kind(MessageDialogKind::Error)
+        .show(|_| {});
 }
 
 #[tauri::command]
@@ -10225,7 +10240,7 @@ fn begin_paste_queue_shortcut_recording(app: tauri::AppHandle) -> Result<(), Str
 fn end_paste_queue_shortcut_recording(
     app: tauri::AppHandle,
 ) -> Result<ShortcutRegistrationInfo, String> {
-    register_main_window_shortcut(&app, configured_paste_queue_shortcut().unwrap_or(None))
+    register_main_window_shortcut(&app, configured_paste_queue_shortcut()?)
 }
 
 #[tauri::command]
@@ -10233,8 +10248,7 @@ fn check_paste_queue_shortcut_registration(
     app: tauri::AppHandle,
     shortcut: String,
 ) -> Result<ShortcutRegistrationInfo, String> {
-    validate_paste_queue_shortcut(Some(&shortcut))?;
-    let parsed = parse_optional_shortcut(Some(&shortcut), "开关粘贴队列")?;
+    let parsed = validate_paste_queue_shortcut(Some(&shortcut))?;
     let Some(parsed) = parsed else {
         return Ok(ShortcutRegistrationInfo {
             registered: false,
@@ -10259,8 +10273,7 @@ fn check_main_shortcut_registration(
     app: tauri::AppHandle,
     shortcut: String,
 ) -> Result<ShortcutRegistrationInfo, String> {
-    validate_main_window_shortcut(Some(shortcut.as_str()))?;
-    let parsed = parse_optional_shortcut(Some(shortcut.as_str()), "唤起主窗口")?;
+    let parsed = validate_main_window_shortcut(Some(&shortcut))?;
     let Some(shortcut) = parsed else {
         return Ok(ShortcutRegistrationInfo {
             registered: false,
@@ -10307,11 +10320,100 @@ mod shortcut_policy_tests {
 
     #[test]
     fn normalizes_modifier_aliases_for_policy_checks() {
-        assert_eq!(shortcut_policy_key("Control+V"), "ctrl+v");
-        assert_eq!(shortcut_policy_key("Ctrl+V"), "ctrl+v");
-        assert_eq!(shortcut_policy_key("Command+V"), "super+v");
-        assert_eq!(shortcut_policy_key("Meta+V"), "super+v");
-        assert_eq!(shortcut_policy_key("Windows+V"), "super+v");
+        assert_eq!(parsed("Control+V"), parsed("Ctrl+KeyV"));
+        for alias in ["Meta+V", "Windows+V", "Super+KeyV"] {
+            assert_eq!(parsed("Command+V"), parsed(alias));
+        }
+    }
+
+    fn parsed(value: &str) -> Shortcut {
+        parse_shortcut(value, "test").unwrap()
+    }
+
+    #[test]
+    fn shortcut_aliases_and_local_actions_cannot_collide() {
+        assert!(is_blocked_main_shortcut_for_platform(
+            parsed("Command+KeyV"),
+            false
+        ));
+        assert!(is_blocked_main_shortcut_for_platform(
+            parsed("Ctrl+KeyV"),
+            true
+        ));
+        assert!(is_reserved_quick_input_shortcut_for_platform(
+            parsed("Alt+Digit1"),
+            false
+        ));
+        assert!(validate_main_window_shortcut(Some("CommandOrControl+K")).is_ok());
+        let mut config = Config::default();
+        config.shortcut_keys.paste_into_plain_text = Some("Option+KeyV".into());
+        assert!(validate_shortcut_config(&config).is_err());
+        config.shortcut_keys.paste_into_plain_text = Some("Shift+Alt+KeyV".into());
+        assert!(validate_shortcut_config(&config).is_err());
+    }
+
+    #[test]
+    fn shortcut_changes_roll_back_partial_registration_and_commit_failures() {
+        let [a, b, c, d] =
+            ["Alt+J", "Alt+K", "Alt+L", "Alt+M"].map(|s| s.parse::<Shortcut>().unwrap());
+        let old = [Some(a), Some(b)];
+        for failure in [Some((d, true)), Some((b, false)), None] {
+            let mut active = vec![a, b];
+            let mut committed = false;
+            let result = replace_shortcuts(
+                old,
+                [Some(c), Some(d)],
+                |key, enable| {
+                    if failure == Some((key, enable)) {
+                        return Err("registration".into());
+                    }
+                    if enable {
+                        active.push(key);
+                    } else {
+                        active.retain(|k| *k != key);
+                    }
+                    Ok(())
+                },
+                || {
+                    committed = true;
+                    Err::<(), _>("commit".into())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(committed, failure.is_none());
+            assert!(active.len() == 2 && active.contains(&a) && active.contains(&b));
+        }
+        replace_shortcuts(
+            old,
+            [Some(b), Some(a)],
+            |_, _| panic!("swap must retain both keys"),
+            || Ok(()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn invalid_legacy_queue_is_repairable_and_duplicates_disable_both_bindings() {
+        let mut config = Config::default();
+        config.shortcut_keys.paste_queue_toggle = Some("Alt+Dead".into());
+        let [main, queue, _] = shortcut_bindings(&config.shortcut_keys);
+        let old = [main.ok().flatten(), queue.ok().flatten()];
+        config.shortcut_keys.paste_queue_toggle = Some("Alt+K".into());
+        let mut changes = Vec::new();
+        replace_shortcuts(
+            old,
+            validate_shortcut_config(&config).unwrap(),
+            |key, enabled| {
+                changes.push((key, enabled));
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(changes, [(parsed("Alt+K"), true)]);
+        config.shortcut_keys.paste_queue_toggle = Some("Option+KeyV".into());
+        let [main, queue, _] = shortcut_bindings(&config.shortcut_keys);
+        assert!(main.is_err() && queue.is_err());
     }
 
     #[test]
@@ -10332,16 +10434,25 @@ mod shortcut_policy_tests {
 
     #[test]
     fn allows_win_v_main_shortcut_only_on_windows() {
-        assert!(!is_blocked_main_shortcut_for_platform("Super+V", true));
-        assert!(!is_blocked_main_shortcut_for_platform("Windows+V", true));
-        assert!(is_blocked_main_shortcut_for_platform("Command+V", false));
+        assert!(!is_blocked_main_shortcut_for_platform(
+            parsed("Super+V"),
+            true
+        ));
+        assert!(!is_blocked_main_shortcut_for_platform(
+            parsed("Windows+V"),
+            true
+        ));
+        assert!(is_blocked_main_shortcut_for_platform(
+            parsed("Command+V"),
+            false
+        ));
         for platform_is_windows in [true, false] {
             assert!(is_blocked_main_shortcut_for_platform(
-                "Super+Tab",
+                parsed("Super+Tab"),
                 platform_is_windows
             ));
             assert!(is_blocked_main_shortcut_for_platform(
-                "Alt+Space",
+                parsed("Alt+Space"),
                 platform_is_windows
             ));
         }
@@ -10355,15 +10466,29 @@ mod shortcut_policy_tests {
 
     #[test]
     fn detects_macos_quick_input_reservations() {
-        assert!(is_reserved_quick_input_shortcut_for_platform("Alt+A", true));
-        assert!(is_reserved_quick_input_shortcut_for_platform("Alt+F", true));
-        assert!(is_reserved_quick_input_shortcut_for_platform("Alt+1", true));
-        assert!(is_reserved_quick_input_shortcut_for_platform("Alt+9", true));
-        assert!(!is_reserved_quick_input_shortcut_for_platform(
-            "Alt+V", true
+        assert!(is_reserved_quick_input_shortcut_for_platform(
+            parsed("Alt+A"),
+            true
+        ));
+        assert!(is_reserved_quick_input_shortcut_for_platform(
+            parsed("Alt+F"),
+            true
+        ));
+        assert!(is_reserved_quick_input_shortcut_for_platform(
+            parsed("Alt+1"),
+            true
+        ));
+        assert!(is_reserved_quick_input_shortcut_for_platform(
+            parsed("Alt+9"),
+            true
         ));
         assert!(!is_reserved_quick_input_shortcut_for_platform(
-            "Alt+A", false
+            parsed("Alt+V"),
+            true
+        ));
+        assert!(!is_reserved_quick_input_shortcut_for_platform(
+            parsed("Alt+A"),
+            false
         ));
     }
 
@@ -10856,7 +10981,8 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     if runtime_mode::is_portable() {
         config_struct.startup = false;
     }
-    validate_shortcut_config(&config_struct)?;
+    config_struct.shortcut_keys.plain_text_migrated = true;
+    let next_keys = validate_shortcut_config(&config_struct)?;
     config_struct.auto_cleanup.validate()?;
 
     let previous_config = config::get();
@@ -10870,62 +10996,84 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         &PathBuf::from(&next_history_dir).join(HISTORY_ARCHIVE_DB),
     )
     .map_err(|err| err.to_string())?;
-    let previous_main_shortcut = match parse_optional_shortcut(
-        previous_config.shortcut_keys.main_window.as_deref(),
-        "当前唤起主窗口",
-    ) {
-        Ok(shortcut) => shortcut,
-        Err(err) => {
-            error!(
-                "Ignoring invalid previous shortcut while saving config: {}",
-                err
-            );
-            None
-        }
-    };
-    let next_main_shortcut = parse_optional_shortcut(
-        config_struct.shortcut_keys.main_window.as_deref(),
-        "唤起主窗口",
-    )?;
-    let previous_paste_queue_shortcut = parse_optional_shortcut(
-        previous_config.shortcut_keys.paste_queue_toggle.as_deref(),
-        "当前粘贴队列",
-    )?;
-    let next_paste_queue_shortcut = parse_optional_shortcut(
-        config_struct.shortcut_keys.paste_queue_toggle.as_deref(),
-        "开关粘贴队列",
-    )?;
+    let [main, queue, _] = shortcut_bindings(&previous_config.shortcut_keys);
+    let configured = [main, queue].map(|binding| binding.ok().flatten());
+    let previous_keys = configured.map(|binding| {
+        binding.filter(|key| {
+            #[cfg(target_os = "windows")]
+            if windows_main_shortcut::matches(*key) {
+                return windows_main_shortcut::is_enabled();
+            }
+            app.global_shortcut().is_registered(*key)
+        })
+    });
     let automatic_updates_enabled = config_struct.update_check_enabled;
     let next_theme_mode = config_struct.theme_mode.clone();
-
-    // Release both old registrations before acquiring either new one. This keeps
-    // swapping the two shortcuts from unregistering the first newly registered key.
-    unregister_main_window_shortcut(&app, previous_main_shortcut)?;
-    unregister_main_window_shortcut(&app, previous_paste_queue_shortcut)?;
-    let registration_info = register_main_window_shortcut(&app, next_main_shortcut)?;
-    let paste_queue_registration_info =
-        register_main_window_shortcut(&app, next_paste_queue_shortcut)?;
-    let startup_changed = if runtime_mode::is_portable() {
-        previous_config.startup != config_struct.startup
+    let previous_startup = if runtime_mode::is_portable() {
+        previous_config.startup
     } else {
-        check_autostart_enabled(&app)? != config_struct.startup
+        check_autostart_enabled(&app)?
     };
-    if startup_changed {
-        let enabled = sync_autostart(&app, config_struct.startup)?;
-        if enabled != config_struct.startup {
-            return Err(if config_struct.startup {
-                "无法注册开机启动项，开关已保持关闭".to_string()
-            } else {
-                "无法移除开机启动项，开关状态未保存".to_string()
-            });
+    let startup_changed = previous_startup != config_struct.startup;
+    let previous_tray = TRAY_ICON_VISIBLE.load(Ordering::SeqCst);
+    let tray_changed = previous_tray != config_struct.display_tray_icon;
+    let change = |key, enable: bool| {
+        if !enable {
+            return unregister_main_window_shortcut(&app, Some(key));
         }
-    }
-    sync_tray_visibility(&app, config_struct.display_tray_icon)?;
-
+        if !register_main_window_shortcut(&app, Some(key))?.registered {
+            return Err(format!("快捷键 {key} 已被其他应用占用"));
+        }
+        Ok(())
+    };
+    let saved_config = replace_shortcuts(previous_keys, next_keys, change, || {
+        let result = (|| {
+            if startup_changed
+                && sync_autostart(&app, config_struct.startup)? != config_struct.startup
+            {
+                return Err(if config_struct.startup {
+                    "无法注册开机启动项，开关已保持关闭".to_string()
+                } else {
+                    "无法移除开机启动项，开关状态未保存".to_string()
+                });
+            }
+            if tray_changed {
+                sync_tray_visibility(&app, config_struct.display_tray_icon)?;
+            }
+            persist_settings_config(config_struct)
+        })();
+        result.map_err(|mut err| {
+            if tray_changed {
+                if let Err(reason) = sync_tray_visibility(&app, previous_tray) {
+                    err.push_str(&format!("；恢复托盘失败：{reason}"));
+                }
+            }
+            if startup_changed {
+                match sync_autostart(&app, previous_startup) {
+                    Ok(actual) if actual == previous_startup => (),
+                    other => err.push_str(&format!("；恢复自启失败：{other:?}")),
+                }
+            }
+            err
+        })
+    })
+    .map_err(|mut err| {
+        // The recorder may already have released its old key before saving.
+        for key in configured
+            .into_iter()
+            .flatten()
+            .filter(|key| !previous_keys.contains(&Some(*key)))
+        {
+            if let Err(reason) = change(key, true) {
+                error!("Failed to restore suspended shortcut {key}: {reason}");
+                err.push_str(&format!("；恢复快捷键失败：{reason}"));
+            }
+        }
+        err
+    })?;
     if previous_history_dir != next_history_dir {
         discard_native_history_removal();
     }
-    let saved_config = persist_settings_config(config_struct)?;
     image_ocr::settings_changed();
     app_updater::set_automatic_updates_enabled(automatic_updates_enabled);
     sync_tray_theme_for_mode(&app, &next_theme_mode);
@@ -10955,7 +11103,21 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
             err
         );
     }
-    clipboard::db::try_init().map_err(|err| err.to_string())?;
+    let saved = SettingsSaveInfo {
+        message: "配置已保存".into(),
+        shortcut_conflict: false,
+    };
+    if let Err(err) = clipboard::db::try_init() {
+        error!("Failed to initialize history after saving settings: {err}");
+        app.dialog()
+            .message(format!(
+                "Settings saved. Cannot open vPaste history:\n{err}"
+            ))
+            .title("vPaste")
+            .kind(MessageDialogKind::Error)
+            .show(|_| {});
+        return Ok(saved);
+    }
     let target_dir = history_storage_dir();
     if previous_history_dir != target_dir || !search::engine::is_ready() {
         if previous_history_dir != target_dir {
@@ -10970,14 +11132,7 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         let _ = app.emit("history-reset", ());
     }
     auto_cleanup::request();
-    Ok(SettingsSaveInfo {
-        message: if registration_info.conflict || paste_queue_registration_info.conflict {
-            "配置已保存，但快捷键被其他应用占用".to_string()
-        } else {
-            "配置已保存".to_string()
-        },
-        shortcut_conflict: registration_info.conflict || paste_queue_registration_info.conflict,
-    })
+    Ok(saved)
 }
 #[tauri::command]
 fn get_app_data_dir() -> String {
@@ -13627,6 +13782,7 @@ extern "C" {
         callback: PasteQueueMacEventTapCallback,
         user_info: *mut std::ffi::c_void,
     ) -> *mut std::ffi::c_void;
+    fn CGEventTapIsEnabled(tap: *mut std::ffi::c_void) -> bool;
     fn CGEventTapEnable(tap: *mut std::ffi::c_void, enable: bool);
     fn CGEventGetIntegerValueField(event: *mut std::ffi::c_void, field: u32) -> i64;
     fn CGEventGetFlags(event: *mut std::ffi::c_void) -> u64;
@@ -13648,6 +13804,8 @@ extern "C" {
         mode: *const std::ffi::c_void,
     );
     fn CFRunLoopRun();
+    fn CFRunLoopStop(loop_ref: *mut std::ffi::c_void);
+    fn CFRelease(object: *mut std::ffi::c_void);
     static kCFRunLoopCommonModes: *const std::ffi::c_void;
 }
 
@@ -13687,6 +13845,59 @@ fn handle_paste_queue_macos_key_event(
 }
 
 #[cfg(target_os = "macos")]
+fn recover_queue_tap(state: &mut PasteQueueMacInputState, enable: impl FnOnce() -> bool) -> bool {
+    *state = PasteQueueMacInputState::default();
+    enable()
+}
+
+#[cfg(target_os = "macos")]
+fn check_queue_tap(reset: bool) -> bool {
+    // Keep the owning loop alive until the last concurrent wake check finishes.
+    let slot = PASTE_QUEUE_MAC_EVENT_TAP.lock().unwrap();
+    let Some((tap, run_loop)) = *slot else {
+        return false;
+    };
+    let tap = tap as *mut std::ffi::c_void;
+    unsafe {
+        if !reset && CGEventTapIsEnabled(tap) {
+            return true;
+        }
+        let mut state = PASTE_QUEUE_MAC_INPUT_STATE
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if recover_queue_tap(&mut state, || {
+            CGEventTapEnable(tap, true);
+            CGEventTapIsEnabled(tap)
+        }) {
+            return true;
+        }
+        error!("Cannot re-enable the paste queue Event Tap, stopping its run loop");
+        CFRunLoopStop(run_loop as *mut _);
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn observe_queue_wake() {
+    use cocoa::base::{id, nil};
+    use objc::{class, msg_send, sel, sel_impl};
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSWorkspaceDidWakeNotification: id;
+    }
+    // NSWorkspace retains this observer for the application lifetime.
+    unsafe {
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let center: id = msg_send![workspace, notificationCenter];
+        let wake = block::ConcreteBlock::new(|_: id| {
+            check_queue_tap(true);
+        })
+        .copy();
+        let _: id = msg_send![center, addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil usingBlock:&*wake];
+    }
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" fn paste_queue_macos_event_callback(
     _proxy: *mut std::ffi::c_void,
     event_type: u32,
@@ -13708,10 +13919,7 @@ unsafe extern "C" fn paste_queue_macos_event_callback(
     const FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 
     if event_type == TAP_DISABLED_BY_TIMEOUT || event_type == TAP_DISABLED_BY_USER_INPUT {
-        let tap = PASTE_QUEUE_MAC_EVENT_TAP.load(Ordering::SeqCst);
-        if !tap.is_null() {
-            CGEventTapEnable(tap, true);
-        }
+        check_queue_tap(true);
         return event;
     }
     if event_type != KEY_DOWN && event_type != KEY_UP {
@@ -13776,6 +13984,19 @@ mod paste_queue_macos_keyboard_regression_tests {
     }
 
     #[test]
+    fn tap_recovery_forgets_a_missing_key_up() {
+        let mut state = PasteQueueMacInputState::default();
+        let mut requests = Vec::new();
+        assert!(key_event(&mut state, true, false, &mut requests));
+        assert!(!super::recover_queue_tap(&mut state, || false));
+        assert!(!key_event(&mut state, false, false, &mut requests));
+        assert!(key_event(&mut state, true, false, &mut requests));
+        assert!(super::recover_queue_tap(&mut state, || true));
+        assert!(key_event(&mut state, true, false, &mut requests));
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[test]
     fn failed_enqueue_passes_down_repeat_and_up_through() {
         let mut state = PasteQueueMacInputState::default();
         let mut attempts = 0;
@@ -13836,17 +14057,21 @@ fn run_paste_queue_interceptor() -> Result<(), String> {
         }
         let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
         if source.is_null() {
+            CFRelease(tap);
             return Err("macOS Event Tap RunLoop Source 创建失败".to_string());
         }
-        PASTE_QUEUE_MAC_EVENT_TAP.store(tap, Ordering::SeqCst);
         let run_loop = CFRunLoopGetCurrent();
         CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
-        PASTE_QUEUE_INTERCEPTOR_READY.store(true, Ordering::SeqCst);
-        CFRunLoopRun();
-        PASTE_QUEUE_MAC_EVENT_TAP.store(std::ptr::null_mut(), Ordering::SeqCst);
+        *PASTE_QUEUE_MAC_EVENT_TAP.lock().unwrap() = Some((tap as usize, run_loop as usize));
+        if check_queue_tap(true) {
+            PASTE_QUEUE_INTERCEPTOR_READY.store(true, Ordering::SeqCst);
+            CFRunLoopRun();
+        }
+        *PASTE_QUEUE_MAC_EVENT_TAP.lock().unwrap() = None;
+        CFRelease(source);
+        CFRelease(tap);
     }
-    Err("macOS Event Tap 已停止".to_string())
+    Err("macOS Event Tap 已停止或无法恢复".into())
 }
 
 #[cfg(target_os = "windows")]
@@ -14039,9 +14264,15 @@ fn run_paste_queue_interceptor() -> Result<(), String> {
 
 fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> {
     if PASTE_QUEUE_INTERCEPTOR_READY.load(Ordering::SeqCst) {
+        #[cfg(target_os = "macos")]
+        if !check_queue_tap(false) {
+            return Err("macOS Event Tap 无法恢复，请重新开启粘贴队列".into());
+        }
         return Ok(());
     }
     if !PASTE_QUEUE_INTERCEPTOR_STARTING.swap(true, Ordering::SeqCst) {
+        #[cfg(target_os = "macos")]
+        PASTE_QUEUE_TAP_ERROR.lock().unwrap().take();
         let app = app.clone();
         std::thread::spawn(move || {
             info!(
@@ -14053,6 +14284,20 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
             );
             let result = run_paste_queue_interceptor();
             let was_ready = PASTE_QUEUE_INTERCEPTOR_READY.swap(false, Ordering::SeqCst);
+            #[cfg(target_os = "macos")]
+            let result = result.map_err(|reason| {
+                error!("Paste queue interceptor failure: {reason}");
+                let message = format!("{reason}。请重新开启粘贴队列，若仍失败请重启 vPaste。");
+                *PASTE_QUEUE_TAP_ERROR.lock().unwrap() = Some(message.clone());
+                if was_ready && paste_queue::is_active() {
+                    app.dialog()
+                        .message(&message)
+                        .title("vPaste")
+                        .kind(MessageDialogKind::Error)
+                        .show(|_| {});
+                }
+                message
+            });
             PASTE_QUEUE_INTERCEPTOR_STARTING.store(false, Ordering::SeqCst);
             if let Err(err) = result {
                 if cfg!(target_os = "macos") && main_panel_mode::native() && !was_ready {
@@ -14074,6 +14319,10 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(err) = PASTE_QUEUE_TAP_ERROR.lock().unwrap().clone() {
+        return Err(err);
     }
     Err("无法启动系统粘贴快捷键拦截".to_string())
 }
@@ -16252,32 +16501,23 @@ fn main() {
                 .with_handler(move |app, shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         let config = config::get();
-                        if let Some(s) = config.shortcut_keys.main_window {
-                            if let Ok(parsed) = s.parse::<Shortcut>() {
-                                if shortcut == &parsed {
-                                    toggle_clipboard_window(&app);
-                                    return;
+                        let [main, queue, _] = shortcut_bindings(&config.shortcut_keys);
+                        if main == Ok(Some(*shortcut)) {
+                            toggle_clipboard_window(&app);
+                        } else if queue == Ok(Some(*shortcut)) {
+                            let request = PASTE_QUEUE_ACTIVATION
+                                .lock()
+                                .unwrap()
+                                .toggle(paste_queue::is_active());
+                            let app = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Err(err) =
+                                    apply_paste_queue_activation(&app, request).await
+                                {
+                                    paste_queue::set_error(None, err);
+                                    paste_queue::emit_state(&app);
                                 }
-                            }
-                        }
-                        if let Some(s) = config.shortcut_keys.paste_queue_toggle {
-                            if let Ok(parsed) = s.parse::<Shortcut>() {
-                                if shortcut == &parsed {
-                                    let request = PASTE_QUEUE_ACTIVATION
-                                        .lock()
-                                        .unwrap()
-                                        .toggle(paste_queue::is_active());
-                                    let app = app.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        if let Err(err) =
-                                            apply_paste_queue_activation(&app, request).await
-                                        {
-                                            paste_queue::set_error(None, err);
-                                            paste_queue::emit_state(&app);
-                                        }
-                                    });
-                                }
-                            }
+                            });
                         }
                     }
                 })
@@ -16460,9 +16700,7 @@ fn main() {
             if let tauri::WindowEvent::Focused(false) = event {
                 if window.label() == "config" {
                     #[cfg(target_os = "windows")]
-                    if windows_main_shortcut::set_recording(false) {
-                        let _ = end_main_shortcut_recording(window.app_handle().clone());
-                    }
+                    finish_windows_recording(window.app_handle());
                     handle_config_focus_lost(window.app_handle().clone());
                 }
             }
@@ -16615,24 +16853,6 @@ fn main() {
             if let Err(err) = sync_tray_visibility(app.handle(), config.display_tray_icon) {
                 error!("Failed to sync tray visibility at startup: {}", err);
             }
-            if !local_acceptance_no_capture() {
-                if let Some(s) = config.shortcut_keys.main_window.clone() {
-                    match parse_optional_shortcut(Some(s.as_str()), "唤起主窗口") {
-                        Ok(shortcut) => {
-                            let _ = register_main_window_shortcut(app.handle(), shortcut);
-                        }
-                        Err(err) => error!("Skipping invalid startup shortcut: {}", err),
-                    }
-                }
-                if let Some(s) = config.shortcut_keys.paste_queue_toggle.clone() {
-                    match parse_optional_shortcut(Some(s.as_str()), "开关粘贴队列") {
-                        Ok(shortcut) => {
-                            let _ = register_main_window_shortcut(app.handle(), shortcut);
-                        }
-                        Err(err) => error!("Skipping invalid paste queue shortcut: {}", err),
-                    }
-                }
-            }
             if let Err(err) = ensure_history_storage_dirs() {
                 panic!("创建历史存储目录时出错: {:?}", err);
             }
@@ -16660,6 +16880,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             hide_macos_dock_icon();
             initialize_paste_queue_worker(app.handle());
+            #[cfg(target_os = "macos")]
+            observe_queue_wake();
             get_app_data_dir();
             let handle = app.handle().clone();
 
@@ -16680,6 +16902,20 @@ fn main() {
                         .build(),
                 )
                 .expect("load log plugin error");
+            if !local_acceptance_no_capture() {
+                let [main, queue, plain] = shortcut_bindings(&config.shortcut_keys);
+                if let Err(err) = plain {
+                    error!("Invalid plain text shortcut: {err}");
+                }
+                for (label, binding) in [("main", main), ("paste queue", queue)] {
+                    match binding.and_then(|key| register_main_window_shortcut(&handle, key)) {
+                        Ok(info) if info.registered => info!("Registered {label} shortcut"),
+                        Ok(info) if info.conflict => error!("Startup {label} shortcut conflict"),
+                        Ok(_) => info!("No {label} shortcut configured"),
+                        Err(err) => error!("Cannot register {label} shortcut: {err}"),
+                    }
+                }
+            }
             #[cfg(all(target_os = "windows", feature = "winui"))]
             if main_panel_mode::winui() {
                 winui_panel::push_initial_app_state(&handle);
@@ -16937,6 +17173,10 @@ fn main() {
         .build(context)
         .expect("build vpaste failed")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(&event, tauri::RunEvent::Resumed) {
+                check_queue_tap(true);
+            }
             if let tauri::RunEvent::ExitRequested { code, api, .. } = &event {
                 // With no main WebView, the last auxiliary window can be Tauri's
                 // last window. Closing it must not stop the clipboard service.

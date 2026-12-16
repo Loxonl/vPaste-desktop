@@ -1,0 +1,21 @@
+[package]
+name = "cs-executor"
+description = "P3-02: the executor J as its own process. One child per run; stdin/stdout carry wire 1 frames only, stderr carries content-free diagnostics. The same session code also runs in-process for unit tests."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["quickjs"]
+quickjs = ["cs-engine/quickjs"]
+v8 = ["cs-engine/v8"]
+
+[dependencies]
+cs-contract = { path = "../contract" }
+cs-wire = { path = "../wire" }
+cs-engine = { path = "../engine", default-features = false }
+
+# The process entry is harness/src/bin/cs-executor.rs, so the cross-process tests in cs-harness
+# get its path from Cargo (CARGO_BIN_EXE_cs-executor). It uses only this crate.

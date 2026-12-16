@@ -1,0 +1,61 @@
+id	平台	格	保护对象	待证条件	插入时机	干扰	预期	云端	状态
+E04-W-copyText-before-doc	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检前	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-before-range	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检前	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-before-same	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检前	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-before-away	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检前	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-before-other	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检前	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-between-doc	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检后至生效	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-between-range	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检后至生效	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-between-same	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检后至生效	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-between-away	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检后至生效	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-between-other	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	末检后至生效	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-after-doc	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	生效后	换文档	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-after-range	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	生效后	换同文范围	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-after-same	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	生效后	同值复制	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-after-away	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	生效后	切走再回	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-copyText-after-other	windows	W-copyText	原目标身份及切换代次、原剪贴板代次	在排他写区重读序列和目标，证明至实际发布期间两者仍受保护；仅打开剪贴板不保护编辑器	生效后	另一任务先写	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-before-doc	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检前	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-before-range	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检前	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-before-same	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检前	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-before-away	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检前	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-before-other	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检前	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-between-doc	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检后至生效	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-between-range	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检后至生效	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-between-same	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检后至生效	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-between-away	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检后至生效	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-between-other	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	末检后至生效	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-after-doc	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	生效后	换文档	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-after-range	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	生效后	换同文范围	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-after-same	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	生效后	同值复制	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-after-away	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	生效后	切走再回	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-W-replaceText-after-other	windows	W-replaceText	同上，另含文档、控件、原文和选区范围	条件编辑适配器与剪贴板保护合并生效；UIA 读到范围或按键返回不够	生效后	另一任务先写	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-before-doc	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检前	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-before-range	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检前	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-before-same	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检前	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-before-away	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检前	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-before-other	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检前	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-between-doc	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检后至生效	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-between-range	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检后至生效	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-between-same	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检后至生效	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-between-away	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检后至生效	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-between-other	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	末检后至生效	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-after-doc	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	生效后	换文档	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-after-range	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	生效后	换同文范围	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-after-same	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	生效后	同值复制	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-after-away	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	生效后	切走再回	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-copyText-after-other	macos	M-copyText	原目标及切换代次、pasteboard 所有权和计数	需系统或协作方提供可证明的条件提交；前后读 changeCount 不够	生效后	另一任务先写	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-before-doc	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检前	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-before-range	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检前	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-before-same	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检前	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-before-away	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检前	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-before-other	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检前	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-between-doc	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检后至生效	换文档	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-between-range	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检后至生效	换同文范围	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-between-same	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检后至生效	同值复制	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-between-away	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检后至生效	切走再回	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-between-other	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	末检后至生效	另一任务先写	阻止旧操作，结果留窗，不误写、不丢新剪贴板	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-after-doc	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	生效后	换文档	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-after-range	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	生效后	换同文范围	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-after-same	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	生效后	同值复制	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-after-away	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	生效后	切走再回	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证
+E04-M-replaceText-after-other	macos	M-replaceText	同上，另含文档、控件、原文和选区范围	证明编辑版本、范围及剪贴板条件联合保护；AX 可写本身不够	生效后	另一任务先写	生效后的变化不得被自动恢复覆盖	仅宿主判定（24、26 合成剪贴板）	未验证

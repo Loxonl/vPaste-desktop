@@ -1,0 +1,22 @@
+[package]
+name = "cs-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# First release: QuickJS-NG only. V8 is an explicitly enabled comparison backend (decision 2026-12-15).
+default = ["quickjs"]
+quickjs = ["dep:rquickjs"]
+# rusty_v8 downloads a prebuilt static library from GitHub releases at build time.
+v8 = ["dep:v8"]
+
+[dependencies]
+cs-contract = { path = "../contract" }
+rquickjs = { version = "=0.15.0", optional = true, features = ["allocator"] }
+v8 = { version = "=158.1.0", optional = true }
+
+[dev-dependencies]
+cs-fixtures = { path = "../fixtures" }

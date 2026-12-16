@@ -1,0 +1,17 @@
+[package]
+name = "cs-checks"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cs-contract = { path = "../contract" }
+# crates.io, MIT. 0.116 is the newest line that builds on the CI toolchain (rustc 1.91).
+oxc_allocator = "=0.116.0"
+oxc_ast = "=0.116.0"
+oxc_ast_visit = "=0.116.0"
+oxc_parser = "=0.116.0"
+oxc_semantic = "=0.116.0"
+oxc_span = "=0.116.0"

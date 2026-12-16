@@ -1,0 +1,33 @@
+[package]
+name = "cs-harness"
+description = "Work order 26: one shared core driving the wire, an engine, SQLite and synthetic adapters, with a replayable step trace. Replaces the work-order-14 temporary host."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# The explicit comparison backend: also run every case on V8 and require identical frames.
+v8 = ["cs-engine/v8", "cs-executor/v8"]
+
+[dependencies]
+cs-contract = { path = "../contract" }
+cs-checks = { path = "../checks" }
+cs-wire = { path = "../wire" }
+cs-engine = { path = "../engine" }
+cs-executor = { path = "../executor" }
+cs-core = { path = "../core" }
+cs-store = { path = "../store" }
+cs-image = { path = "../adapters/image" }
+cs-document = { path = "../adapters/document" }
+cs-services = { path = "../adapters/services" }
+cs-tool = { path = "../adapters/tool" }
+rusqlite = { version = "=0.31.0", features = ["bundled"] }
+
+[[bin]]
+name = "cs-executor"
+path = "src/bin/cs-executor.rs"
+
+[dev-dependencies]
+cs-fixtures = { path = "../fixtures" }

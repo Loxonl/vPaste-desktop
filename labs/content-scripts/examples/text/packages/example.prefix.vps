@@ -1,0 +1,9 @@
+// @vpaste-script 1
+// @manifest {"id":"example.prefix","name":"添加前缀","description":"询问一个前缀并加在文字前面","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[{"op":"ui"}],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const answer = await ctx.ui.ask({
+    title: "添加前缀",
+    fields: [{ key: "prefix", label: "前缀", type: "text", required: true }]
+  });
+  return { type: "text", text: answer.prefix + ctx.input.text };
+}

@@ -1,0 +1,10 @@
+[package]
+name = "cs-contract"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2 = "=0.10.9"  # crates.io, MIT OR Apache-2.0; pinned like the others (review F-16)

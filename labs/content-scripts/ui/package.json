@@ -1,0 +1,10 @@
+{
+  "name": "cs-ui-preview",
+  "private": true,
+  "description": "Work orders 40-44: offline, dependency-free state machines and renderers for the content-script host windows. Lab only; not part of the vPaste build.",
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

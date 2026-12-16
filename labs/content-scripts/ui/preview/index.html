@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vPaste 内容脚本 · 离线界面预览（实验）</title>
+<link rel="stylesheet" href="styles.css">
+<script type="module" src="preview.js"></script>
+</head>
+<body>
+<div class="cs-toolbar" role="toolbar" aria-label="预览设置">
+  <label>场景 <select id="pv-scenario"></select></label>
+  <label>主题 <select id="pv-theme"><option value="">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+  <label>缩放 <select id="pv-zoom"><option value="1">100%</option><option value="1.5">150%</option><option value="2">200%</option></select></label>
+  <label>动态效果 <select id="pv-motion"><option value="">跟随系统</option><option value="reduce">减少</option><option value="full">完整</option></select></label>
+</div>
+<div id="pv-stage" class="cs-stage" role="region" aria-label="预览"></div>
+<p class="cs-meta" id="pv-log" role="log" aria-label="状态机事件"></p>
+</body>
+</html>

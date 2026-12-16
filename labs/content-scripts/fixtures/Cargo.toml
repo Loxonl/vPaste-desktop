@@ -1,0 +1,10 @@
+[package]
+name = "cs-fixtures"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cs-contract = { path = "../contract" }

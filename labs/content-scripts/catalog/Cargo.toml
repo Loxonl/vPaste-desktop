@@ -1,0 +1,17 @@
+[package]
+name = "cs-catalog"
+description = "Work orders 50-51: offline curated catalog (review gate, signed index) and local library (preview, install, update, rollback, revoke). Never executes a script."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cs-contract = { path = "../contract" }
+cs-checks = { path = "../checks" }
+# Catalog and review signatures (Ed25519). crates.io, same source as the rest of the lab.
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std", "zeroize"] }
+
+[dev-dependencies]
+cs-fixtures = { path = "../fixtures" }

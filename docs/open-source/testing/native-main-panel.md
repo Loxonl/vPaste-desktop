@@ -67,8 +67,13 @@ visible. Closing during an opening uses the current presentation position, and
 transition generations discard superseded completion callbacks. Repeated close
 requests do not restart a hide. Opening Settings, the editor or OCR waits
 asynchronously for close completion; ordinary item preview keeps the native main
-panel alive. Paste starts the hide concurrently with the existing focus/paste
-path so it does not acquire an extra animation delay.
+panel alive. For paste, the panel calls `resignKey` and waits for
+`close_for_action` to finish before restoring target focus and posting HID
+Cmd+V. Reopen during the copy, close or focus wait and verify the old request
+neither closes the new session nor sends keys. Switch apps or copy another
+item during the wait and verify the final PID and pasteboard `changeCount`
+checks cancel delivery. Repeat with the WebView fallback. In queue mode a
+changed pasteboard or a close timeout must leave the item available for retry.
 
 On macOS 26+, when built with a macOS 26+ SDK, the background is one native
 `NSGlassEffectView` using the clear Liquid Glass style. Controls are embedded

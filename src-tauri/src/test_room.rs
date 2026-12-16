@@ -1687,7 +1687,7 @@ pub fn copy_test_room_item_to_clipboard(
             ),
             _ => (stored.content, "Text".to_string(), None),
         };
-        crate::copy_with_rich_meta(app.clone(), content, item_type, rich_meta)
+        crate::copy_with_rich_meta(app.clone(), content, item_type, rich_meta).map(|_| ())
     })();
     finalize_test_room_clipboard_history(created_at_ms, &hash, result)?;
     let _ = app.emit("listen_new_clipboard", ());

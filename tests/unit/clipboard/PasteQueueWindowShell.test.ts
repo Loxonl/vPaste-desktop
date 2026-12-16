@@ -69,7 +69,7 @@ describe("paste queue native window", () => {
         const tap = mainSource.split("fn paste_queue_macos_event_callback")[1]
             .split("fn run_paste_queue_interceptor")[0];
         expect(click).toMatch(/macos_foreground_app_pid\(\)[\s\S]*enqueue_paste_queue_request\([\s\S]*target_pid,/);
-        expect(tap).toMatch(/macos_foreground_app_pid\(\)[\s\S]*enqueue_paste_queue_request\([\s\S]*Some\(target_pid\),/);
+        expect(tap).toMatch(/macos_foreground_app_pid\(\)[\s\S]*enqueue_paste_queue_request\([\s\S]*Some\(target_pid\)\)/);
     });
 
     it("rejects a changed macOS target before posting either HID event with a hold interval", () => {
@@ -103,8 +103,8 @@ describe("paste queue native window", () => {
         const nativeSource = readFileSync(join(process.cwd(), "src-tauri", "src", "native_panel", "mod.rs"), "utf8");
         const action = nativeSource.split('"copy" | "paste" =>')[1].split('"favorite" =>')[0];
         const paste = mainSource.split("fn paste_to_target(")[1]?.split("fn record_text_history")[0] ?? "";
-        expect(action).toMatch(/macos_recorded_paste_target\(\)[\s\S]*copy_history_record[\s\S]*paste_to_target\(&hash, None, None, Some\(target_pid\)\)/);
-        expect(paste).toMatch(/restore_macos_paste_target\(pid\)\?;[\s\S]*simulate_paste_shortcut\([\s\S]*target_pid,/);
+        expect(action).toMatch(/macos_recorded_paste_target\(\)[\s\S]*copy_history_record[\s\S]*close_for_action\(app, session\)[\s\S]*require_closed_session\(session\)[\s\S]*receipt.target_pid = paste_target;[\s\S]*paste_to_target\(&hash, None, None, receipt, Some\(session\)\)/);
+        expect(paste).toMatch(/restore_macos_paste_target\(pid\)\?;[\s\S]*simulate_paste_shortcut\([\s\S]*receipt.target_pid,[\s\S]*receipt.change_count,/);
     });
 
     it("keeps ordinary Windows paste bound to the recorded window even without a UI Automation snapshot", () => {

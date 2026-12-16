@@ -237,7 +237,12 @@ pub(crate) fn completed_hashes<'a>(
     completed
 }
 
+#[cfg(target_os = "macos")]
+static CANCEL_WARMUP: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn wake() {
+    #[cfg(target_os = "macos")]
+    CANCEL_WARMUP.store(true, Ordering::Release);
     if let Some(sender) = WAKE.get() {
         let _ = sender.try_send(());
     }
@@ -514,6 +519,9 @@ pub(crate) fn start(app: AppHandle) {
             MACOS_WARMUP_DELAY,
         );
         while !STOPPED.load(Ordering::Acquire) {
+            // Arm before checking the queue so a concurrent enqueue cannot be lost.
+            #[cfg(target_os = "macos")]
+            CANCEL_WARMUP.store(false, Ordering::Release);
             let next = {
                 let _storage = storage_guard();
                 take_job(&mut clipboard::db::db(), config::get().image_ocr_enabled)
@@ -555,8 +563,9 @@ pub(crate) fn start(app: AppHandle) {
                             if warmup.take_if_due(Instant::now())
                                 && macos_warmup_eligible_now()
                                 && !STOPPED.load(Ordering::Acquire)
+                                && !CANCEL_WARMUP.load(Ordering::Acquire)
                             {
-                                run_macos_warmup(&STOPPED);
+                                run_macos_warmup(&CANCEL_WARMUP);
                             }
                             continue;
                         }

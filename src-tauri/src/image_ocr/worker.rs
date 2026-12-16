@@ -281,6 +281,34 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn real_work_interrupts_and_reaps_running_warmup() {
+        let mut child = WorkerChild(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = child.0.id();
+        use super::super::{wake, CANCEL_WARMUP};
+        CANCEL_WARMUP.store(false, Ordering::Release);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                wake();
+            });
+            assert!(matches!(
+                wait_for_child(&mut child.0, TIMEOUT, &CANCEL_WARMUP),
+                Err(OcrError::Failed)
+            ));
+        });
+        drop(child);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
     fn timed_out_workers_are_killed_and_reaped() {
         #[cfg(target_os = "windows")]
         let mut command = {

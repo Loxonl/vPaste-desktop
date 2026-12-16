@@ -502,6 +502,7 @@ const zhCN: LanguagePack = {
         "settings.shortcut.panelConflict": "该快捷键已被主窗口操作占用，请换一个快捷键",
         "settings.shortcut.invalid": "该按键暂不支持，请换一个快捷键",
         "settings.shortcut.saveFailed": "快捷键保存失败：{error}",
+        "settings.shortcut.restoreFailed": "未能恢复全局快捷键。{error}",
         "settings.shortcut.occupiedConflict": "当前快捷键已被其他应用占用",
         "settings.about.title": "关于",
         "settings.about.updateSection": "版本与更新",

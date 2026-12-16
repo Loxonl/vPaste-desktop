@@ -525,6 +525,20 @@ final class NativePanelSearchTests: XCTestCase {
     }
   }
 
+  func testPlainReturnWhileSearchingWaitsForTheNewResult() throws {
+    try withPanel { controller, search, editor in
+      let window = try XCTUnwrap(search.window)
+      editor.string = "bravo"
+      changed(controller, search)
+      window.sendEvent(try key(36, characters: "\r", window: window, flags: .shift))
+      XCTAssertTrue(actions.isEmpty)
+      let request = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "open" })
+      reply(controller, request, data: page("B"))
+      XCTAssertEqual(actions.compactMap { $0["hash"] as? String }, ["B"])
+      XCTAssertEqual(actions.first?["plain"] as? Bool, true)
+    }
+  }
+
   func testNewQueryDiscardsPendingEnterAndOlderReply() throws {
     try withPanel { controller, search, editor in
       editor.string = "bravo"
@@ -691,12 +705,13 @@ final class NativePanelSearchTests: XCTestCase {
     nonAnimatedStartup: Bool = false, _ body: (NativePanelController, NSSearchField, NSTextView) throws -> Void
   ) throws {
     _ = NSApplication.shared
-    let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+    var config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
       {"session":42,"sizePreview":false,"language":"English","theme":"light","scale":1,
        "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
        "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
        "showCurve":[],"hideCurve":[],"developerReconfigure":\(nonAnimatedStartup)}
       """.utf8))
+    config.plainTextShortcut = PanelMenuShortcut(key: "\r", shift: true)
     searchRequests = []
     let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
       guard let bytes, let value = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))

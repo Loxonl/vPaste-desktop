@@ -103,6 +103,45 @@ final class NativePanelHistoryTests: XCTestCase {
     XCTAssertTrue(last.inserted.isEmpty)
   }
 
+  func testLocalPastePrecedesReturnAndUsesPhysicalOptionDigits() {
+    let plain = PanelMenuShortcut(key: "\r", shift: true)
+    func resolve(_ code: UInt16, _ flags: NSEvent.ModifierFlags, enabled: Bool = true,
+      repeatKey: Bool = false, shortcut: PanelMenuShortcut = plain) -> PanelLocalAction? {
+      PanelLocalAction.resolve(code, flags, character: "y", repeated: repeatKey,
+        quickInput: enabled, plain: shortcut)
+    }
+    XCTAssertEqual(resolve(36, .shift), .plain)
+    XCTAssertNil(resolve(36, []))
+    XCTAssertNil(resolve(36, [.control, .shift]))
+    XCTAssertEqual(resolve(6, .command, shortcut: PanelMenuShortcut(key: "z", command: true)), .plain)
+    for (index, code) in [18,19,20,21,23,22,26,28,25].enumerated() {
+      XCTAssertEqual(resolve(UInt16(code), .option), .quick(index))
+    }
+    XCTAssertNil(resolve(18, .option, enabled: false))
+    XCTAssertNil(resolve(18, .option, repeatKey: true))
+    XCTAssertNil(resolve(18, [.command, .option]))
+    XCTAssertNil(resolve(29, .option))
+  }
+
+  func testPanelDispatchesPlainReturnAndOptionDigitsBeforeOrdinaryPaste() throws {
+    try withHistoryPanel(hashes: ["A", "B"]) { controller, list, _ in
+      let window = try XCTUnwrap(list.window)
+      window.sendEvent(try key(36, characters: "\r", window: window, flags: .shift))
+      let plain = try XCTUnwrap(historyRequests(op: "paste").last)
+      XCTAssertEqual(plain["hash"] as? String, "A")
+      XCTAssertEqual(plain["plain"] as? Bool, true)
+      replyHistory(controller, plain, data: [:])
+      XCTAssertTrue(window.performKeyEquivalent(with: try key(19, characters: "™", window: window, flags: .option)))
+      let quick = try XCTUnwrap(historyRequests(op: "paste").last)
+      XCTAssertEqual(quick["hash"] as? String, "B")
+      XCTAssertEqual(quick["plain"] as? Bool, false)
+      replyHistory(controller, quick, data: [:])
+      XCTAssertTrue(window.performKeyEquivalent(with: try key(36, characters: "\r", window: window)))
+      XCTAssertEqual(historyRequests(op: "paste").count, 3)
+      XCTAssertEqual(historyRequests(op: "paste").last?["plain"] as? Bool, false)
+    }
+  }
+
   func testRapidSequentialDeletionsRemoveImmediatelyAndDrainInOrderWithOneTrailingSync() throws {
     try withHistoryPanel(hashes: ["A", "B", "C", "D", "E"]) { controller, list, _ in
       let window = try XCTUnwrap(list.window as? NativeHistoryPanel)
@@ -712,13 +751,14 @@ final class NativePanelHistoryTests: XCTestCase {
     _ body: (NativePanelController, PanelList, PanelScroll) throws -> Void
   ) throws {
     _ = NSApplication.shared
-    let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+    var config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
       {"session":77,"sizePreview":false,"language":"English","theme":"light","scale":1,
        "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
        "dockedFrame":{"x":0,"y":0,"width":\(width),"height":302},
        "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":\(hideDuration),
        "showCurve":[],"hideCurve":[],"developerReconfigure":true}
       """.utf8))
+    config.plainTextShortcut = PanelMenuShortcut(key: "\r", shift: true)
     historyPanelRequests = []
     let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
       guard let bytes, let value = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))

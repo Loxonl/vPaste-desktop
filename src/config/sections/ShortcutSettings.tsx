@@ -43,6 +43,7 @@ function hasShortcutModifier(value: string) {
 function isBlockedMainShortcut(value: string) {
     const normalized = normalizeShortcutForPolicy(value);
     return (normalized === "super+v" && !isWindowsPlatform())
+        || (normalized === "ctrl+v" && isWindowsPlatform())
         || normalized === "alt+space"
         || normalized === "space+super"
         || normalized === "super+tab"
@@ -50,14 +51,12 @@ function isBlockedMainShortcut(value: string) {
 }
 
 function isReservedQuickInputShortcut(value: string) {
-    if (!isMacPlatform()) return false;
-
     const parts = normalizeShortcutForPolicy(value).split("+");
     const hasAlt = parts.includes("alt");
     const hasNonQuickInputModifier = parts.includes("ctrl") || parts.includes("super");
     if (!hasAlt || hasNonQuickInputModifier) return false;
 
-    return parts.some(part => ["a", "f", "1", "2", "3", "4", "5", "6", "7", "8", "9"].includes(part));
+    return parts.some(part => /^[1-9]$/.test(part) || (isMacPlatform() && ["a", "f"].includes(part)));
 }
 
 function isReservedQuickInputShortcutEvent(event?: React.KeyboardEvent) {
@@ -147,7 +146,7 @@ export default function ShortcutSettings({ bridge, config, t, onSave }: Settings
                         nativeRecordingBridge={isWindowsPlatform() ? bridge : undefined}
                         onChange={(v) => handleShortcutChange('main_window', v)}
                         onRecordingStart={() => bridge.invoke('begin_main_shortcut_recording')}
-                        onRecordingCancel={() => bridge.invoke('end_main_shortcut_recording')}
+                        onRecordingCancel={() => bridge.invoke<ShortcutRegistrationInfo>('end_main_shortcut_recording')}
                         checkRegistration={(v) => bridge.invoke<ShortcutRegistrationInfo>('check_main_shortcut_registration', { shortcut: v })}
                         validate={validateMainWindowShortcut}
                         t={t}
@@ -157,7 +156,7 @@ export default function ShortcutSettings({ bridge, config, t, onSave }: Settings
                         value={config.shortcut_keys.paste_queue_toggle}
                         onChange={(v) => handleShortcutChange('paste_queue_toggle', v)}
                         onRecordingStart={() => bridge.invoke('begin_paste_queue_shortcut_recording')}
-                        onRecordingCancel={() => bridge.invoke('end_paste_queue_shortcut_recording')}
+                        onRecordingCancel={() => bridge.invoke<ShortcutRegistrationInfo>('end_paste_queue_shortcut_recording')}
                         checkRegistration={(v) => bridge.invoke<ShortcutRegistrationInfo>('check_paste_queue_shortcut_registration', { shortcut: v })}
                         validate={validatePasteQueueShortcut}
                         t={t}
@@ -242,7 +241,7 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
     nativeRecordingBridge?: SettingsBridge,
     onChange: (v: string) => void | Promise<SettingsSaveInfo | null | void>,
     onRecordingStart?: () => void | Promise<unknown>,
-    onRecordingCancel?: () => void | Promise<unknown>,
+    onRecordingCancel?: () => Promise<ShortcutRegistrationInfo>,
     checkRegistration?: (v: string) => Promise<ShortcutRegistrationInfo>,
     validate?: (v: string, event?: React.KeyboardEvent) => string | null,
     t: TFunction
@@ -264,7 +263,7 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
         nativeUnlisten.current?.();
         if (recordingActive.current) {
             recordingActive.current = false;
-            void Promise.resolve(cancelRef.current?.()).catch(e => error(`Failed to restore shortcut after recording: ${e}`));
+            void restoreRecordedShortcut();
         }
     }, []);
 
@@ -274,9 +273,19 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
         }
     }, [recording]);
 
-    const restoreRecordedShortcut = () => {
-        if (!onRecordingCancel) return;
-        void Promise.resolve(onRecordingCancel()).catch(e => error(`Failed to restore shortcut after recording: ${e}`));
+    const restoreRecordedShortcut = async () => {
+        try {
+            const result = await cancelRef.current?.();
+            if (result?.conflict || (result?.registered === false && value?.trim())) {
+                throw new Error(t("settings.shortcut.occupiedConflict"));
+            }
+        } catch (cause) {
+            const message = getErrorText(cause);
+            const warning = t("settings.shortcut.restoreFailed", { error: message });
+            if (recorderRef.current) setErrorMessage(warning);
+            else window.alert(warning);
+            void error(`Failed to restore shortcut after recording: ${message}`).catch(console.error);
+        }
     };
 
     const stopRecordingAndRestore = () => {
@@ -369,16 +378,16 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
         void Promise.resolve(checkRegistration?.(shortcut))
             .then(registrationInfo => {
                 if (session.current !== currentSession) return null;
-                const conflictMessage = registrationInfo?.conflict ? t("settings.shortcut.occupiedConflict") : null;
-                return Promise.resolve(onChange(shortcut)).then(saveInfo => ({ conflictMessage, saveInfo }));
+                if (registrationInfo?.conflict) {
+                    setErrorMessage(t("settings.shortcut.occupiedConflict"));
+                    return;
+                }
+                return onChange(shortcut);
             })
-            .then(result => {
-                if (!result || session.current !== currentSession) return;
-                const { conflictMessage, saveInfo } = result;
-                const nextErrorMessage = saveInfo?.shortcut_conflict
-                    ? t("settings.shortcut.occupiedConflict")
-                    : conflictMessage;
-                setErrorMessage(nextErrorMessage);
+            .then(saveInfo => {
+                if (session.current === currentSession && saveInfo?.shortcut_conflict) {
+                    setErrorMessage(t("settings.shortcut.occupiedConflict"));
+                }
             })
             .catch((saveError: unknown) => {
                 if (session.current !== currentSession) return;

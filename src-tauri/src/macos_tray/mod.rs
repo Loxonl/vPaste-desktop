@@ -108,8 +108,7 @@ impl Menu {
 fn main_shortcut(configured: Option<&str>) -> Option<Value> {
     use tauri_plugin_global_shortcut::Code;
 
-    crate::validate_main_window_shortcut(configured).ok()?;
-    let shortcut = crate::parse_optional_shortcut(configured, "唤起主窗口").ok()??;
+    let shortcut = crate::validate_main_window_shortcut(configured).ok()??;
     let native_key = match shortcut.key {
         Code::Space => " ",
         Code::Tab => "\t",

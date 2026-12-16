@@ -25,18 +25,8 @@ use tauri::{AppHandle, Emitter, Listener, Manager};
 
 // Reuse the settings validator and parser, and translate the parsed key to AppKit.
 fn plain_text_menu_shortcut(keys: &crate::config::Shortcutkey) -> Option<Value> {
-    let shortcut = keys.paste_into_plain_text.as_deref();
-    crate::validate_paste_as_text_shortcut(shortcut).ok()?;
-    let shortcut = crate::parse_optional_shortcut(shortcut, "粘贴为文本").ok()??;
-    if [&keys.main_window, &keys.paste_queue_toggle]
-        .into_iter()
-        .filter_map(|key| key.as_deref()?.trim().parse::<crate::Shortcut>().ok())
-        .any(|global| global == shortcut)
-    {
-        return None;
-    }
-
-    menu_shortcut(shortcut)
+    let [_, _, plain] = crate::shortcut_bindings(keys);
+    menu_shortcut(plain.ok()??)
 }
 
 pub(crate) fn menu_shortcut(shortcut: crate::Shortcut) -> Option<Value> {
@@ -461,6 +451,7 @@ fn present(
                 "hoverPreviewEnabled": config.hover_preview_enabled,
                 "linkAutoPreview": config.link_auto_preview,
                 "tabQuickSelectEnabled": config.tab_quick_select_enabled,
+                "quickInputEnabled": config.quick_input_enabled,
                 "plainTextShortcut": plain_text_menu_shortcut(&config.shortcut_keys),
                 "dockedFrame": main_docked_frame(&app),
                 "panelHeight": crate::CLIPBOARD_WINDOW_HEIGHT * scale,

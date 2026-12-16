@@ -188,6 +188,10 @@ fn sync_mode() {
     }
 }
 
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::SeqCst)
+}
+
 pub fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::SeqCst);
     sync_mode();

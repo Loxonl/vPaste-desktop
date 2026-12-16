@@ -83,7 +83,7 @@ export function resolveShortcutEventKey(event: KeyboardEvent): string | null {
     const rawKey = event.key || "";
     if (shouldIgnoreShortcutEvent(event) || isUnresolvedShortcutKey(rawKey)) return null;
 
-    if (isMacOption(event)) {
+    if (isMacPlatform()) {
         const physicalKey = resolveShortcutKeyFromCode(event.code);
         if (physicalKey) return physicalKey;
     }

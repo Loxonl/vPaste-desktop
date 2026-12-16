@@ -350,6 +350,16 @@ final class NativePasteQueueWindowTests: XCTestCase {
       return root.convert(location, from: nil)
     }
 
+    try mouse(.leftMouseDown, row: 0)
+    try mouse(.leftMouseUp, row: 0)
+    XCTAssertTrue(queue.window.canBecomeKey)
+    XCTAssertEqual((queue.window.firstResponder as? NSButton)?.accessibilityLabel(), "Drag to reorder")
+    queue.window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+      modifierFlags: [], timestamp: 0, windowNumber: queue.window.windowNumber, context: nil,
+      characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125)))
+    XCTAssertEqual(committed, [["b", "a", "c"]])
+    committed.removeAll()
+
     try mouse(.mouseMoved, row: 0)
     XCTAssertEqual(NSCursor.current, .openHand)
     try mouse(.mouseMoved, row: 0, x: 100)

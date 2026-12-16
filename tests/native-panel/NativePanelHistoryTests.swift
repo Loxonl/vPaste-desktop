@@ -117,6 +117,8 @@ final class NativePanelHistoryTests: XCTestCase {
     for (index, code) in [18,19,20,21,23,22,26,28,25].enumerated() {
       XCTAssertEqual(resolve(UInt16(code), .option), .quick(index))
     }
+    XCTAssertNil(resolve(0, .option, enabled: false))
+    XCTAssertNil(resolve(3, .option, enabled: false))
     XCTAssertNil(resolve(18, .option, enabled: false))
     XCTAssertNil(resolve(18, .option, repeatKey: true))
     XCTAssertNil(resolve(18, [.command, .option]))
@@ -139,6 +141,57 @@ final class NativePanelHistoryTests: XCTestCase {
       XCTAssertTrue(window.performKeyEquivalent(with: try key(36, characters: "\r", window: window)))
       XCTAssertEqual(historyRequests(op: "paste").count, 3)
       XCTAssertEqual(historyRequests(op: "paste").last?["plain"] as? Bool, false)
+    }
+  }
+
+  func testListReturnWithWindowFocusAndModifiedDeletion() throws {
+    try withHistoryPanel(hashes: ["A"]) { controller, list, _ in
+      let window = try XCTUnwrap(list.window)
+      for flags: NSEvent.ModifierFlags in [.option, .control, .command, .shift] {
+        for code: UInt16 in [51, 117] {
+          window.sendEvent(try key(code, characters: "\u{7f}", window: window, flags: flags))
+        }
+      }
+      XCTAssertTrue(historyRequests(op: "delete").isEmpty)
+      window.makeFirstResponder(nil)
+      window.sendEvent(try key(36, characters: "\r", window: window))
+      XCTAssertEqual(historyRequests(op: "paste").last?["plain"] as? Bool, false)
+    }
+  }
+
+  func testReservedCommandsBeatCustomPlainPaste() throws {
+    for (code, letter): (UInt16, String) in [(0,"a"), (8,"c"), (9,"v"), (7,"x"), (6,"z")] {
+      try withHistoryPanel(hashes: ["A"], shortcut: PanelMenuShortcut(key: letter, command: true)) { _, list, _ in
+        let window = try XCTUnwrap(list.window as? NativeHistoryPanel)
+        let event = try key(code, characters: letter, window: window, flags: .command)
+        if letter == "c" || letter == "z" {
+          _ = window.performKeyEquivalent(with: event)
+          if letter == "c" { XCTAssertEqual(historyRequests(op: "copy").count, 1) }
+          XCTAssertTrue(historyRequests(op: "paste").isEmpty)
+        }
+        _ = window.performKeyEquivalent(with: try key(3, characters: "f", window: window, flags: .command))
+        let focused = expectation(description: "Search focus request completed")
+        DispatchQueue.main.async { focused.fulfill() }
+        wait(for: [focused], timeout: 2)
+        XCTAssertTrue(window.firstResponder is NSTextView)
+        XCTAssertEqual(window.localKeyHandler?(event), false)
+      }
+    }
+  }
+
+  func testEditAndOptionHintsUseVisibleCards() throws {
+    try withHistoryPanel(hashes: ["A", "B"]) { controller, list, _ in
+      loadCards(controller, hashes: ["A", "B"])
+      let window = try XCTUnwrap(list.window)
+      for flags: NSEvent.ModifierFlags in [.option, []] {
+        window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+          modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+          characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 58)))
+        let labels = allHistoryViews(list).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertEqual(labels.contains("⌥2"), flags == .option)
+      }
+      window.sendEvent(try key(120, characters: "\u{f705}", window: window, flags: .function))
+      XCTAssertEqual(historyRequests(op: "edit").last?["hash"] as? String, "A")
     }
   }
 
@@ -748,6 +801,7 @@ final class NativePanelHistoryTests: XCTestCase {
 
   private func withHistoryPanel(
     hashes: [String], width: Double = 1280, hideDuration: Double = 0,
+    shortcut: PanelMenuShortcut = PanelMenuShortcut(key: "\r", shift: true),
     _ body: (NativePanelController, PanelList, PanelScroll) throws -> Void
   ) throws {
     _ = NSApplication.shared
@@ -758,7 +812,7 @@ final class NativePanelHistoryTests: XCTestCase {
        "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":\(hideDuration),
        "showCurve":[],"hideCurve":[],"developerReconfigure":true}
       """.utf8))
-    config.plainTextShortcut = PanelMenuShortcut(key: "\r", shift: true)
+    config.plainTextShortcut = shortcut
     historyPanelRequests = []
     let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
       guard let bytes, let value = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))

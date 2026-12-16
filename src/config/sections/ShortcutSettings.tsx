@@ -193,7 +193,7 @@ export default function ShortcutSettings({ bridge, config, t, onSave }: Settings
                     />
                     <FixedShortcutItem
                         label={t("settings.shortcuts.search")}
-                        value="Ctrl + F"
+                        value={isMacPlatform() ? "⌘F" : "Ctrl + F"}
                     />
                     <FixedShortcutItem
                         label={t("settings.shortcuts.preview")}

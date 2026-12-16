@@ -193,6 +193,17 @@ pub(super) fn begin(request: u64) {
     super::send_response(0, "nativeReaderBegin", Ok(json!({"generation":request})));
 }
 
+fn apply_show_focus_guards(mode: crate::PreviewMode, is_ocr: bool) {
+    if mode.takes_focus() {
+        crate::PREVIEW_PINNED.store(false, Ordering::SeqCst);
+        crate::WINUI_IMAGE_TEXT_PREVIEW.store(is_ocr, Ordering::SeqCst);
+        crate::begin_preview_opening_grace(true);
+        crate::begin_preview_focus_handoff();
+    } else {
+        crate::begin_preview_opening_grace(false);
+    }
+}
+
 pub(super) fn show(
     app: &tauri::AppHandle,
     mut body: Value,
@@ -217,11 +228,7 @@ pub(super) fn show(
     crate::PREVIEW_REQUESTS.cancel();
     crate::WINUI_PDF_PREVIEW.store(false, Ordering::SeqCst);
     *pending = None;
-    if mode.takes_focus() {
-        crate::PREVIEW_PINNED.store(false, Ordering::SeqCst);
-        crate::WINUI_IMAGE_TEXT_PREVIEW.store(body["kind"] == "ocr", Ordering::SeqCst);
-        crate::begin_preview_focus_handoff();
-    }
+    apply_show_focus_guards(mode, body["kind"] == "ocr");
     NATIVE.store(request, Ordering::Release);
     // 操作绑定后端已经接受的图片，原始路径和记录 ID 无需回传自界面。
     let copy_hash = body
@@ -703,5 +710,53 @@ mod tests {
                 "oversized rich text must fall back to the shared preview to show the formatting notice in mode {mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn ocr_reader_show_arms_opening_grace_against_transient_clipboard_blur() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        crate::PREVIEW_IGNORE_BLUR_UNTIL.store(0, Ordering::SeqCst);
+        crate::PREVIEW_FOCUS_HANDOFF_UNTIL.store(0, Ordering::SeqCst);
+        crate::WINUI_IMAGE_TEXT_PREVIEW.store(false, Ordering::SeqCst);
+
+        apply_show_focus_guards(crate::PreviewMode::Manual, true);
+
+        let now = crate::now_millis();
+        let opening_grace = now < crate::PREVIEW_IGNORE_BLUR_UNTIL.load(Ordering::SeqCst);
+        assert!(
+            opening_grace,
+            "原生 OCR 窗口打开后必须开启失焦宽限期，避免右键菜单异步还焦瞬态触发直接关闭"
+        );
+        let blur_action = crate::preview_focus::decide(
+            crate::preview_focus::State {
+                close_on_clipboard_focus: crate::WINUI_IMAGE_TEXT_PREVIEW.load(Ordering::SeqCst),
+                clipboard_foreground: true,
+                focus_handoff: now < crate::PREVIEW_FOCUS_HANDOFF_UNTIL.load(Ordering::SeqCst),
+                ..crate::preview_focus::State::default()
+            },
+            crate::preview_focus::Phase::Initial { opening_grace },
+        );
+        assert_eq!(blur_action, crate::preview_focus::Action::Recheck);
+
+        // 悬停预览不应延长开窗宽限期。
+        apply_show_focus_guards(crate::PreviewMode::Hover, false);
+        assert_eq!(crate::PREVIEW_IGNORE_BLUR_UNTIL.load(Ordering::SeqCst), 0);
+        crate::WINUI_IMAGE_TEXT_PREVIEW.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn focus_watch_does_not_pull_focus_back_to_panel_during_ocr_opening_handoff() {
+        // OCR 冷启动打开交接期内，即使预览窗尚未稳定成为 foreground，也禁止 focus_watch 抢回主面板焦点。
+        assert!(!crate::focus_watch_clipboard_available(
+            true, false, true, false, true, false
+        ));
+        // OCR 窗口已在前台时同样禁止 focus_watch 抢焦。
+        assert!(!crate::focus_watch_clipboard_available(
+            true, false, true, true, false, false
+        ));
+        // 交接期结束后且 OCR 未在前台（例如固定 OCR 后从外部应用移回主面板），恢复正常光标跟随聚焦。
+        assert!(crate::focus_watch_clipboard_available(
+            true, false, true, false, false, false
+        ));
     }
 }

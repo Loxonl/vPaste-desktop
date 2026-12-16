@@ -30,6 +30,7 @@ winrt::Windows::Foundation::IAsyncAction CaptureNativeView(
     winrt::Windows::Storage::StorageFolder folder, winrt::hstring name);
 #endif
 #include <winrt/Microsoft.UI.Content.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
 #include "WinUiBackdrop.h"
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Interop.h>
@@ -340,7 +341,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     std::jthread movement;
     std::atomic<bool> framePosted{false};
     std::uint64_t latest = 0, committed = 0;
-    bool english = false, takesFocus = false, retired = false, hover = false, placing = false;
+    bool english = false, takesFocus = false, retired = false, hover = false, placing = false, activating = false;
     ElementTheme theme = ElementTheme::Default;
     RECT target{}, from{}, pendingTarget{};
     std::array<double, 4> easing{}, pendingEasing{};
@@ -465,7 +466,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 if (self->editorWindow && self->committed && !self->retired)
                     self->Send(LOWORD(wparam) == WA_INACTIVE ? L"nativeEditorFocusOut" : L"nativeEditorFocusIn");
                 else if (LOWORD(wparam) == WA_INACTIVE && self->committed && !self->retired &&
-                         !self->HasOcrDraft())
+                         !self->activating && !self->HasOcrDraft())
                     self->Send(L"nativeReaderBlur");
                 break;
             case WM_DPICHANGED: {
@@ -877,19 +878,40 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                     self->StartContentTransition(generation, true);
             });
         } else displayed.Opacity(1);
-        if (!visible) {
-            RECT inherited{}; DWORD process = 0;
-            if (handoffWindow) GetWindowThreadProcessId(handoffWindow, &process);
-            const bool handoff = process == GetCurrentProcessId() && IsWindowVisible(handoffWindow) &&
-                GetWindowRect(handoffWindow, &inherited);
-            Place(handoff ? inherited : target);
-            ShowWindow(window, SW_SHOWNOACTIVATE);
-            if (form) FadeFeedback(contentFocus, NativeAnimationsEnabled() && !HighContrastEnabled());
+        {
+            // 提交显示、降层与前台激活期间屏蔽重入瞬态失焦，避免刚打开的 OCR 窗口被误判关闭。
+            activating = true;
+            struct ClearActivating { bool &flag; ~ClearActivating() { flag = false; } } clearActivating{activating};
+            if (!visible) {
+                RECT inherited{}; DWORD process = 0;
+                if (handoffWindow) GetWindowThreadProcessId(handoffWindow, &process);
+                const bool handoff = process == GetCurrentProcessId() && IsWindowVisible(handoffWindow) &&
+                    GetWindowRect(handoffWindow, &inherited);
+                Place(handoff ? inherited : target);
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                if (form) FadeFeedback(contentFocus, NativeAnimationsEnabled() && !HighContrastEnabled());
+            }
+            MoveToTarget(NativeAnimationsEnabled());
+            if (takesFocus) {
+                (void)ActivateWindowFromBackground(window);
+                FocusContent();
+            }
         }
-        MoveToTarget(NativeAnimationsEnabled());
-        if (takesFocus) {
-            (void)ActivateWindowFromBackground(window);
-            FocusContent();
+        if (takesFocus && form && !editorWindow && owner && root && root.DispatcherQueue()) {
+            // 右键菜单 MenuFlyout.Hide() 会在后续 UI 帧异步归还焦点给宿主主面板；
+            // 若下一帧前台被拉回宿主主面板，立即将焦点归还给当前 OCR 窗口。
+            root.DispatcherQueue().TryEnqueue([weak = weak_from_this(), generation] {
+                const auto self = weak.lock();
+                if (!self || self->latest != generation || self->committed != generation ||
+                    self->retired || !self->form || !self->window || !IsWindowVisible(self->window)) return;
+                const auto foreground = GetForegroundWindow();
+                if (foreground == self->owner || IsChild(self->owner, foreground)) {
+                    self->activating = true;
+                    struct ClearActivating { bool &flag; ~ClearActivating() { flag = false; } } clearActivating{self->activating};
+                    (void)ActivateWindowFromBackground(self->window);
+                    self->FocusContent();
+                }
+            });
         }
         if (!editorWindow) Send(L"nativeReaderReady");
     }
@@ -966,7 +988,6 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             L"No OCR language is installed. Add text recognition in your system language settings.");
         if (key == L"unsupported") return Text(L"当前系统不支持图片文字识别", L"Image text recognition is unavailable on this system");
         if (key == L"resource_limit") return Text(L"图片超过识别大小限制", L"This image exceeds the recognition size limit");
-        if (key == L"stale") return Text(L"此结果来自其他引擎，可重新识别", L"Recognized with a different engine. You can recognize again.");
         if (key == L"model_unavailable") return Text(L"请在设置中重新下载识别模型", L"Download the OCR model again in Settings.");
         if (key == L"timeout") return Text(L"识别超时", L"Recognition timed out");
         return Text(L"识别失败", L"Recognition failed");
@@ -976,7 +997,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         const bool busy = form->statusKey == L"recognizing";
         form->status.IsOpen(!form->statusKey.empty() && !busy);
         if (!form->statusKey.empty()) form->status.Message(Message(form->statusKey));
-        form->status.Severity((form->statusKey == L"empty" || form->statusKey == L"stale") ? InfoBarSeverity::Informational : InfoBarSeverity::Error);
+        form->status.Severity(form->statusKey == L"empty" ? InfoBarSeverity::Informational : InfoBarSeverity::Error);
         if (form->work) {
             form->work.IsActive(busy);
             form->workStatus.Visibility(busy ? Visibility::Visible : Visibility::Collapsed);
@@ -1398,7 +1419,6 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             else if (record.HasKey(L"error") && record.GetNamedValue(L"error").ValueType() == JsonValueType::String)
                 form->statusKey = record.GetNamedString(L"error");
             else if (status == L"empty") form->statusKey = L"empty";
-            else if (record.GetNamedBoolean(L"stale_engine", false)) form->statusKey = L"stale";
             // A poll may arrive before WinUI delivers the field's TextChanged event.
             const auto current = form->field.Text();
             if (NormalizedLines(current) != form->original) form->edited = true;
@@ -1653,6 +1673,7 @@ void Reader::SetAppearance(bool english, ElementTheme theme) {
     impl_->english = english; impl_->theme = theme; impl_->ApplyAppearance();
 }
 std::uint64_t Reader::Generation() const noexcept { return impl_->committed; }
+bool Reader::IsOcrActive() const noexcept { return impl_ && !impl_->editorWindow && !impl_->retired && impl_->form.has_value(); }
 bool Reader::HasOcrDraft() const { return impl_->HasOcrDraft(); }
 void Reader::CloseOcrDraft(std::function<void()> discardAction) {
     if (!impl_->HasOcrDraft()) return;
@@ -2286,17 +2307,25 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     ocr.GetNamedObject(L"data").Insert(L"kind", JsonValue::CreateStringValue(L"ocr"));
     reader.Receive(ocr);
     co_await NextNativeFrame();
-    winrt::check_hresult(state->window == handle && state->form && state->form->work.IsActive() &&
+    winrt::check_hresult(state->window == handle && reader.IsOcrActive() && state->form && state->form->work.IsActive() &&
         !state->body.Background() && state->windowClose.Visibility() == Visibility::Visible &&
         state->captionIcon.Visibility() == Visibility::Visible && state->captionIcon.as<PathIcon>().Data() &&
         !state->pin.IsChecked().Value() ? S_OK : E_FAIL);
+    // 提交/激活期间的瞬态 WA_INACTIVE 不得误发 nativeReaderBlur。
+    {
+        const auto eventsBeforeActivatingBlur = events.size();
+        state->activating = true;
+        SendMessageW(handle, WM_ACTIVATE, WA_INACTIVE, 0);
+        state->activating = false;
+        winrt::check_hresult(events.size() == eventsBeforeActivatingBlur ? S_OK : E_FAIL);
+    }
     reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":205,"record":{"status":"running","text":"","error":null}}})"));
     auto field = state->form->field;
     winrt::check_hresult(field.Visibility() == Visibility::Visible && !state->HandleKey(VK_LEFT, false, false, false, false, false, field) &&
         !state->HandleKey(VK_SPACE, false, false, false, false, false, field) ? S_OK : E_FAIL);
-    reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":205,"record":{"status":"complete","text":"原始结果","error":null}}})"));
+    reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":205,"record":{"status":"complete","text":"原始结果","stale_engine":true,"error":null}}})"));
     co_await NextNativeFrame();
-    winrt::check_hresult(field.Text() == L"原始结果" ? S_OK : E_FAIL);
+    winrt::check_hresult(field.Text() == L"原始结果" && !state->form->status.IsOpen() ? S_OK : E_FAIL);
     auto originalImage = message(L"nativeOcrImage", 205);
     originalImage.GetNamedObject(L"data").Insert(L"path", JsonValue::CreateStringValue(fixture.path));
     reader.Receive(originalImage);
@@ -2404,7 +2433,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     winrt::check_hresult(events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeReaderClose", 205} ? S_OK : E_FAIL);
     reader.Receive(message(L"nativeReaderHide", 206));
     reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":205,"record":{"status":"complete","text":"after close","error":null}}})"));
-    winrt::check_hresult(!state->form && !IsWindowVisible(handle) ? S_OK : E_FAIL);
+    winrt::check_hresult(!reader.IsOcrActive() && !state->form && !IsWindowVisible(handle) ? S_OK : E_FAIL);
 
     stage = 1247;
     {

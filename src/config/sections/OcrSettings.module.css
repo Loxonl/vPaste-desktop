@@ -1,20 +1,38 @@
-.model {
+.control {
   display: grid;
-  width: 100%;
+  justify-items: end;
   gap: var(--ui-space-2);
+}
+
+.progress {
+  display: grid;
+  width: 200px;
+  gap: var(--ui-space-1);
+}
+
+.progressRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2);
+}
+
+.status {
   color: var(--settings-muted);
-  overflow-wrap: anywhere;
   font-size: 12px;
 }
 
-.actions {
+.errorRow {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--ui-space-2);
+  max-width: 280px;
 }
 
 .error {
   color: var(--ui-danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  text-align: right;
 }

@@ -1707,10 +1707,12 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     if (wcscmp(operation, L"query") == 0 || wcscmp(operation, L"queryMore") == 0 ||
         wcscmp(operation, L"paste") == 0 || wcscmp(operation, L"quickPaste") == 0 ||
         wcscmp(operation, L"edit") == 0 || wcscmp(operation, L"delete") == 0 ||
+        wcscmp(operation, L"imageText") == 0 || wcscmp(operation, L"nativeReaderImageText") == 0 ||
         wcscmp(operation, L"previewToggle") == 0 || wcscmp(operation, L"previewSelect") == 0 ||
         wcscmp(operation, L"previewClose") == 0 || wcscmp(operation, L"previewDismiss") == 0) CancelHoverPreview();
     if (wcscmp(operation, L"paste") == 0 || wcscmp(operation, L"copy") == 0 || wcscmp(operation, L"quickPaste") == 0 ||
         wcscmp(operation, L"edit") == 0 || wcscmp(operation, L"delete") == 0 ||
+        wcscmp(operation, L"imageText") == 0 || wcscmp(operation, L"nativeReaderImageText") == 0 ||
         wcscmp(operation, L"previewToggle") == 0 || wcscmp(operation, L"modalBegin") == 0 ||
         op == L"pastePlain" || op == L"dismiss") g_searchSubmitRequestId = 0;
     using namespace winrt::Windows::Data::Json;
@@ -1720,6 +1722,7 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     request.Insert(L"op", JsonValue::CreateStringValue(operation));
     if (wcscmp(operation, L"hoverPreview") == 0) g_latestHoverRequestId = id;
     if (wcscmp(operation, L"hoverDismiss") == 0 || wcscmp(operation, L"previewToggle") == 0 ||
+        wcscmp(operation, L"imageText") == 0 || wcscmp(operation, L"nativeReaderImageText") == 0 ||
         wcscmp(operation, L"previewClose") == 0 || wcscmp(operation, L"previewDismiss") == 0 ||
         wcscmp(operation, L"dismiss") == 0) g_latestHoverRequestId = 0;
     if (wcscmp(operation, L"previewToggle") == 0 || wcscmp(operation, L"previewSelect") == 0) {
@@ -3820,7 +3823,8 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
         if (!g_panel.root || (!create && !keyboard)) return;
         g_panel.root.DispatcherQueue().TryEnqueue([target, create] {
             const auto card = FindCard(target);
-            if (!card || !PanelVisible() || NativeEditorOpen() || g_deleteConfirmationOpen) return;
+            if (!card || !PanelVisible() || NativeEditorOpen() || g_deleteConfirmationOpen ||
+                (g_panel.reader && g_panel.reader->IsOcrActive())) return;
             if (create && !g_queueSelectionMode && HistoryRowsCurrent()) {
                 ShowRecordTagEditor(0, target.hash);
             } else if (!create && GetForegroundWindow() == g_panel.window) {
@@ -5996,6 +6000,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return S_OK;
     case kFocusHistory: {
         if (g_hiddenForCardDrag) return S_OK;
+        // 识别图片文字窗口打开期间，忽略来自预览/光标跟随的异步归还焦点消息，避免抢回主面板焦点导致识别窗误关。
+        if (lparam == kPreviewFocusReturn && g_panel.reader && g_panel.reader->IsOcrActive()) return S_OK;
         if (PanelVisible() && !g_panel.onboarding && !g_panel.textEditor && !IsIconic(window) &&
             !g_panel.tagManagerViewActive && !g_deleteConfirmationOpen &&
             !NativeEditorOpen() && g_panel.history && g_panel.history.IsLoaded() &&

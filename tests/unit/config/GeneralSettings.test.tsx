@@ -63,35 +63,113 @@ describe("General settings accessibility", () => {
         await userEvent.click(control);
         expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_enabled: false });
     });
-    it("shows model progress, cancellation, switching and confirmed deletion on Windows", async () => {
+    it("renders a single OCR engine row on Windows, prompts to download when missing, auto-enables after download, and omits disk/delete UI", async () => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
         let notify: (event: unknown) => void = () => undefined;
+        let finishDownload!: () => void;
+        let failDownload!: (reason?: unknown) => void;
         const listen = vi.fn(async (event, handler) => {
             if (event === "ocr-model-progress") notify = handler;
             return () => undefined;
         });
         const invoke = vi.fn(async (command: string) => {
-            if (command === "ocr_model_status") return { stage: "missing", diskBytes: 0 };
+            if (command === "ocr_model_status") return { stage: "missing", downloadedBytes: 0, totalBytes: 0, diskBytes: 0 };
+            if (command === "download_ocr_model") {
+                return new Promise<void>((resolve, reject) => {
+                    finishDownload = resolve;
+                    failDownload = reject;
+                });
+            }
             return bridge.invoke(command);
         });
         const onSave = vi.fn(async () => null);
         const api = { ...bridge, listen, invoke } as SettingsBridge;
-        render(<AppThemeProvider><MotionTestProvider><GeneralSettings bridge={api} config={DEFAULT_CONFIG} languages={[]} t={key => key} onSave={onSave} /></MotionTestProvider></AppThemeProvider>);
-        const download = await screen.findByRole("button", { name: "ocr.download" });
-        await waitFor(() => expect(download).toBeEnabled());
-        await userEvent.click(download);
+        const user = userEvent.setup();
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={api}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        t={(key, params) => params?.percent !== undefined ? `${key}:${params.percent}` : key}
+                        onSave={onSave}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        // 仅展示单行识别引擎设置，不渲染删除按钮与空间占用信息。
+        const select = await screen.findByRole("combobox", { name: "ocr.engine" });
+        expect(screen.queryByRole("button", { name: "ocr.remove" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "ocr.download" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
+
+        // 两个选项始终可选；未就绪时选择高精度模型弹出确认框，点取消保持系统默认。
+        await user.click(select);
+        const localOption = screen.getByRole("option", { name: "ocr.local" });
+        expect(localOption).not.toHaveAttribute("aria-disabled", "true");
+        await user.click(localOption);
+        expect(await screen.findByText("ocr.downloadConfirmTitle")).toBeVisible();
+        expect(screen.getByText("ocr.downloadConfirmDesc")).toBeVisible();
+        await user.click(screen.getByRole("button", { name: "common.cancel" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        expect(invoke).not.toHaveBeenCalledWith("download_ocr_model");
+        expect(onSave).not.toHaveBeenCalled();
+
+        // 再次选择并确认「下载并启用」，展示简洁进度条且不含镜像名/文件计数/磁盘占用；取消后回退原引擎。
+        await user.click(select);
+        await user.click(screen.getByRole("option", { name: "ocr.local" }));
+        await user.click(await screen.findByRole("button", { name: "ocr.download" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
         expect(invoke).toHaveBeenCalledWith("download_ocr_model");
-        act(() => notify({ payload: { stage: "downloading", activeSource: "ModelScope", downloadedBytes: 5, totalBytes: 10, speedBytesPerSec: 1000000 } }));
-        expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
-        await userEvent.click(screen.getByRole("button", { name: "common.cancel" }));
+        act(() => notify({
+            payload: {
+                stage: "downloading",
+                activeSource: "ModelScope",
+                fileIndex: 1,
+                fileCount: 3,
+                downloadedBytes: 5,
+                totalBytes: 10,
+                speedBytesPerSec: 1_000_000,
+                diskBytes: 12_345_678,
+            },
+        }));
+        expect(await screen.findByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+        expect(screen.getByRole("status")).toHaveTextContent("ocr.downloading:50");
+        expect(screen.queryByText(/ModelScope/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/1\/3/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: "common.cancel" }));
         expect(invoke).toHaveBeenCalledWith("cancel_ocr_model");
-        act(() => notify({ payload: { stage: "ready", diskBytes: 33866974 } }));
-        await userEvent.click(screen.getByRole("button", { name: "ocr.enable" }));
-        expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_engine: "local_ppocr_v5" });
-        await userEvent.click(screen.getByRole("button", { name: "ocr.remove" }));
-        expect(invoke).not.toHaveBeenCalledWith("delete_ocr_model");
-        await userEvent.click(screen.getByRole("button", { name: "ocr.remove" }));
-        expect(invoke).toHaveBeenCalledWith("delete_ocr_model");
+        await act(async () => {
+            notify({ payload: { stage: "cancelled", downloadedBytes: 5, totalBytes: 10 } });
+            failDownload("cancelled");
+        });
+        expect(onSave).not.toHaveBeenCalled();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+        // 下载失败时显示简洁错误提示与重试按钮；重试成功后自动保存切换为 local_ppocr_v5。
+        await user.click(select);
+        await user.click(screen.getByRole("option", { name: "ocr.local" }));
+        await user.click(await screen.findByRole("button", { name: "ocr.download" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        await act(async () => {
+            notify({ payload: { stage: "error", downloadedBytes: 0, totalBytes: 10, error: "network failed" } });
+            failDownload("network failed");
+        });
+        expect(await screen.findByRole("alert")).toHaveTextContent("network failed");
+        await user.click(screen.getByRole("button", { name: "common.retry" }));
+        act(() => notify({ payload: { stage: "extracting", downloadedBytes: 10, totalBytes: 10 } }));
+        expect(screen.getByRole("status")).toHaveTextContent("ocr.extracting");
+        await act(async () => {
+            notify({ payload: { stage: "ready", downloadedBytes: 10, totalBytes: 10, diskBytes: 33_866_974 } });
+            finishDownload();
+        });
+        await waitFor(() => expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_engine: "local_ppocr_v5" }));
+        expect(screen.queryByRole("button", { name: "ocr.remove" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
     });
 
     it("loads the native automatic panel size without entering an error state", async () => {

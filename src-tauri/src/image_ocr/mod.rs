@@ -134,12 +134,21 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
                     });
                 }
                 let error: Option<String> = row.get(2)?;
+                let raw_status: Option<String> = row.get(0)?;
+                let status = raw_status
+                    .clone()
+                    .unwrap_or_else(|| "unrecognized".into());
+                // 旧引擎缓存正在用当前引擎重新识别时，完成前不把过期旧文本直接暴露为识别结果，
+                // 同时数据库中的旧文本仍保留至新识别成功（失败时可保留历史搜索与回退）。
+                let text = if stale && matches!(status.as_str(), "pending" | "running") {
+                    String::new()
+                } else {
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default()
+                };
                 Ok(OcrRecord {
-                    stale_engine: stale && row.get::<_, Option<String>>(0)?.is_some(),
-                    status: row
-                        .get::<_, Option<String>>(0)?
-                        .unwrap_or_else(|| "unrecognized".into()),
-                    text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    stale_engine: stale && raw_status.is_some(),
+                    status,
+                    text,
                     error: error.and_then(|value| serde_json::from_str(&value).ok()),
                 })
             },
@@ -166,8 +175,9 @@ fn enqueue(
         )
         .map_err(|_| "image_missing".to_string())?;
     let current = record(&transaction, hash)?;
+    // 手动触发历史图片识别或重复捕获时，若缓存来自旧引擎（stale_engine），均按需以当前启用引擎重新入队。
     if current.status == "unrecognized"
-        || ((force || (!manual && current.stale_engine))
+        || ((force || current.stale_engine)
             && !matches!(current.status.as_str(), "pending" | "running"))
     {
         transaction.execute(

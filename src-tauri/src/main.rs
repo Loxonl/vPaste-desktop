@@ -185,6 +185,8 @@ static PREVIEW_FOCUS_HANDOFF_UNTIL: AtomicU64 = AtomicU64::new(0);
 // Long enough for the 35 ms + 120 ms preview blur checks to see a deliberate
 // clipboard <-> preview focus move, including asynchronous macOS activation.
 const PREVIEW_FOCUS_HANDOFF_MS: u64 = 400;
+// 与共享 WebView 预览一致的开窗失焦保护宽限期，避免首次打开 WinUI 原生 OCR 窗口或右键菜单异步还焦时被误关。
+const PREVIEW_OPENING_GRACE_MS: u64 = 1800;
 static FOCUS_WATCH_RUNNING: AtomicBool = AtomicBool::new(false);
 // Cursor sampling while the clipboard is shown. Each tick reads the cursor and
 // window bounds; focus state is read only after the cursor enters a window.
@@ -4660,6 +4662,18 @@ fn begin_preview_focus_handoff() {
     );
 }
 
+/// 为非悬停预览及 WinUI 原生 OCR 窗口设置开窗失焦保护宽限期；悬停预览清零宽限期。
+fn begin_preview_opening_grace(takes_focus: bool) {
+    PREVIEW_IGNORE_BLUR_UNTIL.store(
+        if takes_focus {
+            now_millis().saturating_add(PREVIEW_OPENING_GRACE_MS)
+        } else {
+            0
+        },
+        Ordering::SeqCst,
+    );
+}
+
 fn focus_preview_window(window: &tauri::WebviewWindow, context: &str) -> Result<(), String> {
     begin_preview_focus_handoff();
     if browser_preview::focus_under_cursor(window.app_handle())? {
@@ -4757,14 +4771,37 @@ fn other_vpaste_window_focused(app: &tauri::AppHandle) -> bool {
     })
 }
 
+/// 判断光标进入主面板时 focus_watch 是否允许将焦点拉回主面板。
+/// WinUI 图片文字识别窗在前台或刚打开交接期内，禁止 focus_watch 把焦点抢回主面板，避免瞬态失焦关闭识别窗。
+fn focus_watch_clipboard_available(
+    main_surface_visible: bool,
+    clipboard_hiding: bool,
+    winui_image_text_preview: bool,
+    preview_foreground: bool,
+    ocr_opening_or_handoff: bool,
+    other_vpaste_window_focused: bool,
+) -> bool {
+    main_surface_visible
+        && !clipboard_hiding
+        && !(winui_image_text_preview && (preview_foreground || ocr_opening_or_handoff))
+        && !other_vpaste_window_focused
+}
+
 fn focus_watch_state(app: &tauri::AppHandle) -> preview_focus::WatchState {
     let clipboard_foreground = app_window_is_foreground(app, "clipboard", "focus watch");
     let preview_foreground = app_window_is_foreground(app, "clipboardPreview", "focus watch");
+    let now = now_millis();
+    let ocr_opening_or_handoff = now < PREVIEW_FOCUS_HANDOFF_UNTIL.load(Ordering::SeqCst)
+        || now < PREVIEW_IGNORE_BLUR_UNTIL.load(Ordering::SeqCst);
     preview_focus::WatchState {
-        clipboard_available: main_surface_visible()
-            && !CLIPBOARD_HIDING.load(Ordering::SeqCst)
-            && !(preview_foreground && WINUI_IMAGE_TEXT_PREVIEW.load(Ordering::SeqCst))
-            && !other_vpaste_window_focused(app),
+        clipboard_available: focus_watch_clipboard_available(
+            main_surface_visible(),
+            CLIPBOARD_HIDING.load(Ordering::SeqCst),
+            WINUI_IMAGE_TEXT_PREVIEW.load(Ordering::SeqCst),
+            preview_foreground,
+            ocr_opening_or_handoff,
+            other_vpaste_window_focused(app),
+        ),
         clipboard_foreground,
         preview_follows: preview_window_visible(app) && !PREVIEW_HOVER.load(Ordering::SeqCst),
         preview_foreground,
@@ -5920,10 +5957,7 @@ async fn prepare_preview_window(
             return Ok(());
         }
         PREVIEW_WINDOW_GENERATION.fetch_add(1, Ordering::SeqCst);
-        PREVIEW_IGNORE_BLUR_UNTIL.store(
-            now_millis().saturating_add(if mode == PreviewMode::Hover { 0 } else { 1800 }),
-            Ordering::SeqCst,
-        );
+        begin_preview_opening_grace(mode != PreviewMode::Hover);
         let position = if image_text {
             centered_preview_position(bounds, size)
         } else {

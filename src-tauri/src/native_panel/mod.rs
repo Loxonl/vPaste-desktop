@@ -1032,9 +1032,10 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             crate::copy_history_record(app.clone(), hash.clone(), r.plain).await?;
             if r.op == "paste" {
                 let allowed = crate::check_paste_accessibility_permission().granted;
-                // As in the original main panel, focus restoration/paste runs
-                // alongside the hide animation instead of adding its duration.
-                begin_close(app).await?;
+                // Wait for the non-activating native panel to finish closing and
+                // ordering out so WindowServer returns key-window focus to the
+                // target app (e.g. sandboxed WeChat) before Cmd+V is posted.
+                close_for_action(app).await?;
                 let handle = app.clone();
                 crate::auxiliary_windows::on_main_thread(handle.clone(), move || {
                     if let Some(window) = handle.get_webview_window("clipboard") {

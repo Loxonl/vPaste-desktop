@@ -12700,16 +12700,13 @@ fn simulate_paste_shortcut(target_pid: Option<i32>) -> Result<(), String> {
         EventField::EVENT_SOURCE_USER_DATA,
         PASTE_QUEUE_MAC_EVENT_MARKER,
     );
-    if let Some(pid) = target_pid {
-        // Pin delivery to the checked process even if focus moves as the events are posted.
-        require_macos_paste_target(pid, false)?;
-        key_down.post_to_pid(pid);
-        key_up.post_to_pid(pid);
-    } else {
-        key_down.post(CGEventTapLocation::HID);
-        key_up.post(CGEventTapLocation::HID);
-    }
-    Ok(())
+    dispatch_macos_paste_events(
+        target_pid,
+        |pid| require_macos_paste_target(pid, false),
+        || key_down.post(CGEventTapLocation::HID),
+        std::thread::sleep,
+        || key_up.post(CGEventTapLocation::HID),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -12736,15 +12733,56 @@ fn require_macos_paste_target(target_pid: i32, allow_own_app: bool) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
-fn restore_macos_paste_target(target_pid: i32) -> Result<(), String> {
-    match macos_foreground_app_pid() {
-        Some(pid) if pid == target_pid => Ok(()),
-        Some(pid) if pid == std::process::id() as i32 => {
-            activate_macos_app(target_pid);
-            Ok(())
-        }
+const MACOS_PASTE_KEY_HOLD_MS: u64 = 15;
+
+#[cfg(target_os = "macos")]
+fn dispatch_macos_paste_events(
+    target_pid: Option<i32>,
+    verify_target: impl FnOnce(i32) -> Result<(), String>,
+    post_key_down: impl FnOnce(),
+    wait_hold: impl FnOnce(std::time::Duration),
+    post_key_up: impl FnOnce(),
+) -> Result<(), String> {
+    if let Some(pid) = target_pid {
+        verify_target(pid)?;
+    }
+    post_key_down();
+    wait_hold(std::time::Duration::from_millis(MACOS_PASTE_KEY_HOLD_MS));
+    post_key_up();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_paste_pre_restore_delay_ms(target_pid: Option<i32>) -> u64 {
+    if target_pid.is_some() {
+        0
+    } else {
+        120
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_paste_target_should_activate(
+    target_pid: i32,
+    foreground_pid: Option<i32>,
+    own_pid: i32,
+) -> Result<bool, String> {
+    match foreground_pid {
+        Some(pid) if pid == target_pid || pid == own_pid => Ok(true),
         _ => Err(MACOS_PASTE_TARGET_LOST.into()),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn restore_macos_paste_target(target_pid: i32) -> Result<(), String> {
+    if macos_paste_target_should_activate(
+        target_pid,
+        macos_foreground_app_pid(),
+        std::process::id() as i32,
+    )? {
+        activate_macos_app(target_pid);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -12760,6 +12798,81 @@ fn macos_paste_rejects_a_different_frontmost_app_at_either_stage() {
         assert!(!macos_paste_target_matches(target, foreground, true));
         assert!(!macos_paste_target_matches(target, foreground, false));
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_paste_target_restore_activates_even_when_target_is_already_frontmost() {
+    let own_pid = 100;
+    let target = 200;
+    let other = 300;
+    // Non-activating panels keep target frontmost while stealing key-window focus;
+    // restoring must still activate target so WindowServer returns key focus.
+    assert_eq!(
+        macos_paste_target_should_activate(target, Some(target), own_pid),
+        Ok(true)
+    );
+    assert_eq!(
+        macos_paste_target_should_activate(target, Some(own_pid), own_pid),
+        Ok(true)
+    );
+    assert_eq!(
+        macos_paste_target_should_activate(target, Some(other), own_pid),
+        Err(MACOS_PASTE_TARGET_LOST.to_string())
+    );
+    assert_eq!(
+        macos_paste_target_should_activate(target, None, own_pid),
+        Err(MACOS_PASTE_TARGET_LOST.to_string())
+    );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_paste_pre_restore_delay_skips_redundant_wait_for_closed_native_panel() {
+    assert_eq!(macos_paste_pre_restore_delay_ms(Some(200)), 0);
+    assert_eq!(macos_paste_pre_restore_delay_ms(None), 120);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_paste_hid_dispatch_verifies_target_and_holds_key_between_down_and_up() {
+    assert!((10..=20).contains(&MACOS_PASTE_KEY_HOLD_MS));
+    let events = std::cell::RefCell::new(Vec::new());
+    let result = dispatch_macos_paste_events(
+        Some(200),
+        |pid| {
+            events.borrow_mut().push(format!("verify:{pid}"));
+            Ok(())
+        },
+        || events.borrow_mut().push("down".to_string()),
+        |duration| {
+            events
+                .borrow_mut()
+                .push(format!("hold:{}ms", duration.as_millis()))
+        },
+        || events.borrow_mut().push("up".to_string()),
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            "verify:200".to_string(),
+            "down".to_string(),
+            format!("hold:{MACOS_PASTE_KEY_HOLD_MS}ms"),
+            "up".to_string(),
+        ]
+    );
+
+    let aborted = std::cell::RefCell::new(Vec::new());
+    let lost = dispatch_macos_paste_events(
+        Some(200),
+        |_| Err(MACOS_PASTE_TARGET_LOST.to_string()),
+        || aborted.borrow_mut().push("down"),
+        |_| aborted.borrow_mut().push("hold"),
+        || aborted.borrow_mut().push("up"),
+    );
+    assert_eq!(lost, Err(MACOS_PASTE_TARGET_LOST.to_string()));
+    assert!(aborted.borrow().is_empty());
 }
 
 #[cfg(target_os = "windows")]
@@ -14243,7 +14356,13 @@ fn paste_to_target(
     }
 
     // Wait for window to hide and focus to restore
-    std::thread::sleep(std::time::Duration::from_millis(120));
+    #[cfg(target_os = "macos")]
+    let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(target_pid);
+    #[cfg(not(target_os = "macos"))]
+    let pre_restore_delay_ms = 120;
+    if pre_restore_delay_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(pre_restore_delay_ms));
+    }
 
     let alt_released = if restore_alt {
         // Alt quick input is triggered while the user is often still holding Alt

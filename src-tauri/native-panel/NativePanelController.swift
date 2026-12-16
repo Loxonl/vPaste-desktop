@@ -912,10 +912,18 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     if animated {
       guard !hiding else { return }
       hiding = true
+      if window.isKeyWindow {
+        window.resignKey()
+      }
+      bridge.setKey(false)
       bridge.send("preview-cancel-pending")
       animate(show: false) { [weak self] in self?.window.close() }
     } else {
       transition &+= 1
+      if window.isKeyWindow {
+        window.resignKey()
+      }
+      bridge.setKey(false)
       window.close()
     }
   }

@@ -22,6 +22,7 @@ public:
     void Receive(winrt::Windows::Data::Json::JsonObject const &response);
     void SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme);
     std::uint64_t Generation() const noexcept;
+    bool IsOcrActive() const noexcept;
     bool HasOcrDraft() const;
     void CloseOcrDraft(std::function<void()> discardAction = {});
 #ifdef _DEBUG

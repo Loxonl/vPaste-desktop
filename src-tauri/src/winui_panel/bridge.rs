@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-pub(super) const PROTOCOL_VERSION: u32 = 13;
+pub(super) const PROTOCOL_VERSION: u32 = 15;
 pub(super) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 // An editor document can use the full clipboard text budget. A JSON control
@@ -40,11 +40,17 @@ pub(super) struct Request {
     #[serde(default)]
     pub favorite: bool,
     #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
     pub tag_id: i64,
     #[serde(default)]
     pub last_id: u64,
     #[serde(default)]
     pub last_time: u64,
+    #[serde(default)]
+    pub last_pinned: bool,
+    #[serde(default)]
+    pub last_pinned_at: u64,
     #[serde(default)]
     pub navigation_direction: i8,
     #[serde(default)]
@@ -107,6 +113,8 @@ mod tests {
         assert!(check_version(10).is_err());
         assert!(check_version(11).is_err());
         assert!(check_version(12).is_err());
+        assert!(check_version(13).is_err());
+        assert!(check_version(14).is_err());
         assert!(check_version(0).unwrap_err().contains("rebuild"));
         assert!(check_version(PROTOCOL_VERSION + 1).is_err());
     }

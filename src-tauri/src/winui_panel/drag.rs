@@ -147,6 +147,8 @@ mod tests {
             time: 0,
             search_index: 0,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
             tags: Vec::new(),
         }
     }

@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 enum PanelMenuAction: Equatable {
   case copyAndPaste, pastePlainText
-  case preview, editText, viewImageText, favorite(Bool), createTag, retryTags
+  case preview, editText, viewImageText, pin(Bool), favorite(Bool), createTag, retryTags
   case assignTag(PanelTag), removeAllTags, removeTag(PanelTag)
   case exportImage, openFolder, copyFolder, copyColor(String), delete
 }
@@ -58,6 +58,8 @@ enum PanelContextMenu {
     "preview": ("Preview", "预览"),
     "editText": ("Edit text", "编辑文本"),
     "imageText": ("Recognize text in image", "识别图片文字"),
+    "pin": ("Pin", "置顶"),
+    "unpin": ("Unpin", "取消置顶"),
     "addFavorite": ("Add favorite", "收藏"),
     "removeFavorite": ("Remove favorite", "取消收藏"),
     "tags": ("Tags", "标签"),
@@ -229,8 +231,12 @@ enum PanelContextMenu {
         icon: .symbol("text.viewfinder", fallback: "doc.text.viewfinder")))
     }
 
-    var organize = [PanelMenuOption(title: l(card.favorite ? "removeFavorite" : "addFavorite"),
-      action: .favorite(!card.favorite), icon: .symbol(card.favorite ? "star.slash" : "star"))]
+    var organize = [
+      PanelMenuOption(title: l(card.isPinned ? "unpin" : "pin"),
+        action: .pin(!card.isPinned), icon: .symbol(card.isPinned ? "pin.slash" : "pin", fallback: "pin")),
+      PanelMenuOption(title: l(card.favorite ? "removeFavorite" : "addFavorite"),
+        action: .favorite(!card.favorite), icon: .symbol(card.favorite ? "star.slash" : "star")),
+    ]
 
     let tagOptions: [PanelMenuOption]
     switch tags {
@@ -327,10 +333,11 @@ enum PanelContextMenu {
     switch action {
     case .copyAndPaste: return PanelMenuShortcut(key: "\r")
     case .preview: return PanelMenuShortcut(key: " ")
+    case .pin: return PanelMenuShortcut(key: "p")
     case .delete: return PanelMenuShortcut(key: "\u{8}")
     case .pastePlainText:
       guard let plainText else { return nil }
-      if plainText.modifiers.isEmpty, ["\r", "\u{3}", " ", "\u{8}", "\u{7f}", "\u{f728}"].contains(plainText.key) {
+      if plainText.modifiers.isEmpty, ["\r", "\u{3}", " ", "\u{8}", "\u{7f}", "\u{f728}", "p"].contains(plainText.key.lowercased()) {
         return nil
       }
       if plainText.modifiers == .command, ["c", "f", "r", "z"].contains(plainText.key) { return nil }

@@ -10,6 +10,7 @@
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 
 namespace vpaste::winui {
@@ -40,6 +41,16 @@ inline bool HighContrastEnabled() {
     HIGHCONTRASTW settings{sizeof(HIGHCONTRASTW)};
     winrt::check_bool(SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0));
     return (settings.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
+inline bool SystemTransparencyEffectsEnabled() noexcept {
+    try {
+        using winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController;
+        using winrt::Windows::UI::ViewManagement::UISettings;
+        return UISettings().AdvancedEffectsEnabled() && DesktopAcrylicController::IsSupported();
+    } catch (...) {
+        return false;
+    }
 }
 
 // WinRT structs are aggregates, unlike XAML's uniform "8" shorthand.
@@ -106,6 +117,8 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="#C42B1C"/>
               <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="#18000000"/>
               <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="#FFD54F"/>
+              <SolidColorBrush x:Key="VPaste.PinBadgeBackgroundBrush" Color="#EBFFFFFF"/>
+              <SolidColorBrush x:Key="VPaste.PinBadgeForegroundBrush" Color="{ThemeResource SystemAccentColorDark1}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#A3FFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1C1C2321"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#E01864D2"/>
@@ -122,6 +135,8 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="#FF99A4"/>
               <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="#1FFFFFFF"/>
               <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="#FFD54F"/>
+              <SolidColorBrush x:Key="VPaste.PinBadgeBackgroundBrush" Color="#EB1D2229"/>
+              <SolidColorBrush x:Key="VPaste.PinBadgeForegroundBrush" Color="{ThemeResource SystemAccentColorLight2}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="#9E1A1F26"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1EFFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#EB70A6FF"/>
@@ -138,6 +153,8 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.TrayIconDangerAccent" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.TraySeparatorBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.FavoriteStarFillBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.PinBadgeBackgroundBrush" Color="{ThemeResource SystemColorButtonFaceColor}"/>
+              <SolidColorBrush x:Key="VPaste.PinBadgeForegroundBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarSurface" Color="{ThemeResource SystemColorButtonFaceColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>

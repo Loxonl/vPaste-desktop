@@ -432,8 +432,8 @@ AcrylicTunerWindow::AcrylicTunerWindow(
     TunerCallbacks cb)
     : mainWindow(mainPanelWindow),
       callbacks(std::move(cb)),
-      lightProfile(MakeTunerPreset(0, false)),
-      darkProfile(MakeTunerPreset(0, true)),
+      lightProfile(callbacks.fallbackProfile ? callbacks.fallbackProfile(false) : MakeTunerPreset(0, false)),
+      darkProfile(callbacks.fallbackProfile ? callbacks.fallbackProfile(true) : MakeTunerPreset(0, true)),
       activeDark(initialDark) {
     WNDCLASSEXW cls{sizeof(WNDCLASSEXW)};
     cls.lpfnWndProc = WindowProc;
@@ -660,6 +660,7 @@ void AcrylicTunerWindow::BuildUi() {
         modeDefaultBtn.Click([this](auto const &, auto const &) {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.mode = AcrylicMaterialMode::Default;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdateModeHighlights();
             UpdatePresetHighlights();
@@ -675,6 +676,7 @@ void AcrylicTunerWindow::BuildUi() {
         modeThinBtn.Click([this](auto const &, auto const &) {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.mode = AcrylicMaterialMode::Thin;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdateModeHighlights();
             UpdatePresetHighlights();
@@ -691,6 +693,7 @@ void AcrylicTunerWindow::BuildUi() {
         modeCustomBtn.Click([this](auto const &, auto const &) {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.mode = AcrylicMaterialMode::Custom;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdateModeHighlights();
             UpdatePresetHighlights();
@@ -712,6 +715,7 @@ void AcrylicTunerWindow::BuildUi() {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.luminosityOpacity = std::clamp(args.NewValue(), 0.0, 1.0);
             p.mode = AcrylicMaterialMode::Custom;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             luminosityValue.Text(FormatFixed2(p.luminosityOpacity));
             UpdateModeHighlights();
@@ -727,6 +731,7 @@ void AcrylicTunerWindow::BuildUi() {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.tintOpacity = std::clamp(args.NewValue(), 0.0, 1.0);
             p.mode = AcrylicMaterialMode::Custom;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             tintOpacityValue.Text(FormatFixed2(p.tintOpacity));
             UpdateModeHighlights();
@@ -795,6 +800,7 @@ void AcrylicTunerWindow::BuildUi() {
             if (updatingUi) return;
             auto &p = activeDark ? darkProfile : lightProfile;
             p.headerGradientEnabled = headerGradientSwitch.IsOn();
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -813,6 +819,7 @@ void AcrylicTunerWindow::BuildUi() {
                 ScopedFlag guard(updatingUi);
                 headerGradientSwitch.IsOn(true);
             }
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -830,6 +837,7 @@ void AcrylicTunerWindow::BuildUi() {
                 ScopedFlag guard(updatingUi);
                 headerGradientSwitch.IsOn(true);
             }
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -843,6 +851,7 @@ void AcrylicTunerWindow::BuildUi() {
             if (updatingUi) return;
             auto &p = activeDark ? darkProfile : lightProfile;
             p.headerBottomDivider = true;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -851,6 +860,7 @@ void AcrylicTunerWindow::BuildUi() {
             if (updatingUi) return;
             auto &p = activeDark ? darkProfile : lightProfile;
             p.headerBottomDivider = false;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -865,6 +875,7 @@ void AcrylicTunerWindow::BuildUi() {
             if (updatingUi) return;
             auto &p = activeDark ? darkProfile : lightProfile;
             p.headerTopHighlight = true;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -873,6 +884,7 @@ void AcrylicTunerWindow::BuildUi() {
             if (updatingUi) return;
             auto &p = activeDark ? darkProfile : lightProfile;
             p.headerTopHighlight = false;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -897,6 +909,7 @@ void AcrylicTunerWindow::BuildUi() {
             if (updatingUi) return;
             auto &p = activeDark ? darkProfile : lightProfile;
             p.canvasOverlayEnabled = canvasOverlaySwitch.IsOn();
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -915,6 +928,7 @@ void AcrylicTunerWindow::BuildUi() {
                 ScopedFlag guard(updatingUi);
                 canvasOverlaySwitch.IsOn(true);
             }
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -932,6 +946,7 @@ void AcrylicTunerWindow::BuildUi() {
                 ScopedFlag guard(updatingUi);
                 canvasOverlaySwitch.IsOn(true);
             }
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -953,6 +968,7 @@ void AcrylicTunerWindow::BuildUi() {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.cardOpacityPct = static_cast<int>(std::clamp(std::lround(args.NewValue()), 55L, 100L));
             cardOpacityValue.Text(FormatPercent(p.cardOpacityPct, true));
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdatePresetHighlights();
             ApplyCurrentProfile();
@@ -976,6 +992,7 @@ void AcrylicTunerWindow::BuildUi() {
         borderDefaultBtn.Click([this](auto const &, auto const &) {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.cardBorderStyle = CardBorderStyle::SystemDefault;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdateBorderStyleHighlights();
             UpdatePresetHighlights();
@@ -990,6 +1007,7 @@ void AcrylicTunerWindow::BuildUi() {
         borderSoftGlassBtn.Click([this](auto const &, auto const &) {
             auto &p = activeDark ? darkProfile : lightProfile;
             p.cardBorderStyle = CardBorderStyle::SoftGlass;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdateBorderStyleHighlights();
             UpdatePresetHighlights();
@@ -1106,6 +1124,7 @@ void AcrylicTunerWindow::RebuildColorSwatches() {
             p.tintG = opt.g;
             p.tintB = opt.b;
             p.mode = AcrylicMaterialMode::Custom;
+            (activeDark ? darkOverridden : lightOverridden) = true;
             (activeDark ? activeDarkPreset : activeLightPreset) = -1;
             UpdateModeHighlights();
             UpdatePresetHighlights();
@@ -1236,9 +1255,21 @@ void AcrylicTunerWindow::SyncExternalTheme(bool dark) {
     SyncControlsFromProfile();
 }
 
+void AcrylicTunerWindow::SyncUnoverriddenThemeProfile(bool dark, TunerProfile const &profile) {
+    if (HasOverrideFor(dark)) return;
+    (dark ? darkProfile : lightProfile) = profile;
+    if (activeDark == dark) {
+        SyncControlsFromProfile();
+    }
+}
+
 void AcrylicTunerWindow::LoadPreset(int presetIndex) {
     auto &target = activeDark ? darkProfile : lightProfile;
-    target = MakeTunerPreset(presetIndex, activeDark);
+    const bool clearOverride = presetIndex == 0;
+    (activeDark ? darkOverridden : lightOverridden) = !clearOverride;
+    target = (clearOverride && callbacks.fallbackProfile)
+        ? callbacks.fallbackProfile(activeDark)
+        : MakeTunerPreset(presetIndex, activeDark);
     (activeDark ? activeDarkPreset : activeLightPreset) = presetIndex;
     SyncControlsFromProfile();
     ApplyCurrentProfile();
@@ -1253,7 +1284,7 @@ void AcrylicTunerWindow::ApplyPresetForTest(int presetIndex) {
 
 void AcrylicTunerWindow::ResetCurrentTheme() {
     LoadPreset(0);
-    SetStatusMessage(activeDark ? L"已重置深色主题为正式默认 (2.0)" : L"已重置浅色主题为正式默认 (2.0)");
+    SetStatusMessage(activeDark ? L"已重置深色主题并回落设置页通透度配方" : L"已重置浅色主题并回落设置页通透度配方");
 }
 
 void AcrylicTunerWindow::SaveToTempJson() {

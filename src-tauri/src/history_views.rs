@@ -4,7 +4,7 @@ use std::sync::{
     Arc, LazyLock, Mutex,
 };
 
-use crate::clipboard::item::{Item, ItemTag, ItemType};
+use crate::clipboard::item::{HistoryCursor, Item, ItemTag, ItemType};
 use crate::rich_card_assets::RichRenderPayload;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,8 @@ pub(crate) struct HistoryRef {
     pub(crate) item_type: ItemType,
     pub(crate) time: u64,
     pub(crate) label: u64,
+    pub(crate) pinned: bool,
+    pub(crate) pinned_at: u64,
     pub(crate) tags: Vec<ItemTag>,
     pub(crate) app_source: String,
     pub(crate) app_icon_path: String,
@@ -125,7 +127,7 @@ struct CachedPage {
 struct Cache {
     pages: BTreeMap<usize, CachedPage>,
     order: VecDeque<usize>,
-    anchors: BTreeMap<usize, (u64, u64)>,
+    anchors: BTreeMap<usize, HistoryCursor>,
     known_count: usize,
     terminal: Option<usize>,
     bytes: usize,
@@ -192,7 +194,7 @@ pub(crate) fn open_for_owner(
         cache: Mutex::new(Cache {
             pages: BTreeMap::new(),
             order: VecDeque::new(),
-            anchors: BTreeMap::from([(0, (0, 0))]),
+            anchors: BTreeMap::from([(0, HistoryCursor::default())]),
             known_count: 0,
             terminal: None,
             bytes: 0,
@@ -262,8 +264,7 @@ pub(crate) fn read_page(id: &str, revision: u64, index: usize) -> Result<History
             let page = if view.owner == ViewOwner::NativeExperiment {
                 crate::clipboard::native_history_ref_page(
                     &view.query.keywords,
-                    cursor.0,
-                    cursor.1,
+                    cursor,
                     PAGE_SIZE,
                     &view.query.label,
                     current,
@@ -271,8 +272,7 @@ pub(crate) fn read_page(id: &str, revision: u64, index: usize) -> Result<History
             } else {
                 crate::clipboard::history_ref_page(
                     &view.query.keywords,
-                    cursor.0,
-                    cursor.1,
+                    cursor,
                     PAGE_SIZE,
                     &view.query.label,
                     current,
@@ -281,8 +281,7 @@ pub(crate) fn read_page(id: &str, revision: u64, index: usize) -> Result<History
             #[cfg(not(target_os = "macos"))]
             let page = crate::clipboard::history_ref_page(
                 &view.query.keywords,
-                cursor.0,
-                cursor.1,
+                cursor,
                 PAGE_SIZE,
                 &view.query.label,
                 current,
@@ -296,7 +295,12 @@ pub(crate) fn read_page(id: &str, revision: u64, index: usize) -> Result<History
             if !page.has_more {
                 cache.terminal = Some(start.saturating_add(page.list.len()));
             }
-            cursor = (page.next_id, page.next_time);
+            cursor = HistoryCursor {
+                pinned: page.next_pinned,
+                pinned_at: page.next_pinned_at,
+                time: page.next_time,
+                id: page.next_id,
+            };
             if page.has_more {
                 cache.anchors.insert(scan_index + 1, cursor);
                 while cache.anchors.len() > ANCHOR_LIMIT {
@@ -429,12 +433,14 @@ pub(crate) fn reserve_native_open() -> u64 {
         + 1
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Clone, Debug)]
 pub(crate) struct HistoryAnchor {
     pub(crate) hash: String,
     pub(crate) id: usize,
     pub(crate) time: u64,
+    pub(crate) pinned: bool,
+    pub(crate) pinned_at: u64,
 }
 
 // Rebase only the retained page window after a mutation. Replacing the view
@@ -450,7 +456,7 @@ pub(crate) fn refresh_native(
         Some(anchor) => crate::clipboard::history_ref_seek(&old.query, anchor, || {
             !old.closed.load(Ordering::Acquire)
         })?,
-        None => (0, 0, (0, 0)),
+        None => (0, 0, HistoryCursor::default()),
     };
     let token = ViewToken {
         view_id: id.into(),
@@ -465,7 +471,7 @@ pub(crate) fn refresh_native(
         cache: Mutex::new(Cache {
             pages: BTreeMap::new(),
             order: VecDeque::new(),
-            anchors: BTreeMap::from([(0, (0, 0)), (first, cursor)]),
+            anchors: BTreeMap::from([(0, HistoryCursor::default()), (first, cursor)]),
             known_count: first * PAGE_SIZE,
             terminal: None,
             bytes: 0,

@@ -310,4 +310,24 @@ describe("clipboardKeyDownAction", () => {
         }
         expect(clipboardKeyDownAction(keyDown("1", { altKey: true, code: "Digit1" }, confirm), context())).toBeNull();
     });
+
+    it("toggles pin only on unmodified non-repeated P outside text inputs, menus, and dialogs", () => {
+        expect(clipboardKeyDownAction(keyDown("p", { code: "KeyP" }), context())).toEqual({ type: "toggle-pin" });
+        expect(clipboardKeyDownAction(keyDown("P", { code: "KeyP" }), context())).toEqual({ type: "toggle-pin" });
+        for (const init of [
+            { repeat: true, code: "KeyP" },
+            { ctrlKey: true, code: "KeyP" },
+            { metaKey: true, code: "KeyP" },
+            { altKey: true, code: "KeyP" },
+            { shiftKey: true, code: "KeyP" },
+            { isComposing: true, code: "KeyP" },
+        ]) {
+            expect(clipboardKeyDownAction(keyDown("p", init), context())).toBeNull();
+        }
+        expect(clipboardKeyDownAction(keyDown("p", { code: "KeyP" }), context({ contextMenuOpen: true }))).toBeNull();
+        expect(clipboardKeyDownAction(keyDown("p", { code: "KeyP" }, document.createElement("input")), context())).toBeNull();
+        const dialog = document.createElement("div");
+        dialog.setAttribute("role", "dialog");
+        expect(clipboardKeyDownAction(keyDown("p", { code: "KeyP" }, dialog), context())).toBeNull();
+    });
 });

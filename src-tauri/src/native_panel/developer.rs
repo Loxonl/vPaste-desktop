@@ -67,6 +67,7 @@ fn validate(action: &str, developer: bool, language: &str, theme: &str) -> Resul
 
 pub(super) async fn open(
     app: AppHandle,
+    session: u64,
     action: &str,
     language: &str,
     theme: &str,
@@ -171,7 +172,7 @@ pub(super) async fn open(
                 "shortcut": crate::config::get().shortcut_keys.main_window.unwrap_or_else(|| "Alt+V".into())});
             // The real tutorial requires a main WebView. Preview only its existing
             // component here; filter/onboarding preferences remain untouched.
-            super::close_for_action(&app).await?;
+            super::close_for_action(&app, session).await?;
             crate::auxiliary_windows::on_main_thread(app.clone(), move || {
                 if !crate::auxiliary_windows::is_open(&window) {
                     return Err("Tutorial preview closed while opening".into());

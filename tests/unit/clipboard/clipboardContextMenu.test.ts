@@ -10,11 +10,15 @@ function item(
     {
         content = "content",
         favorite = false,
+        pinned = false,
+        pinnedAt = 0,
         previewContent = "",
         tags = [],
     }: {
         content?: string;
         favorite?: boolean;
+        pinned?: boolean;
+        pinnedAt?: number;
         previewContent?: string;
         tags?: ItemTag[];
     } = {},
@@ -33,6 +37,11 @@ function item(
         "",
         "",
         tags,
+        undefined,
+        false,
+        undefined,
+        pinned,
+        pinnedAt,
     );
 }
 
@@ -52,6 +61,7 @@ function actions(): ClipboardContextMenuActions {
         onRemoveAllTags: vi.fn(),
         onRemoveTag: vi.fn(),
         onToggleFavorite: vi.fn(),
+        onTogglePin: vi.fn(),
     };
 }
 
@@ -86,6 +96,7 @@ describe("buildClipboardContextMenuOptions", () => {
         expect(options.map(option => option.label)).toEqual([
             "menu.preview",
             "menu.editText",
+            "menu.pinCard",
             "menu.removeFavorite",
             "menu.addRecordTag",
             "menu.pastePlainText",
@@ -96,6 +107,8 @@ describe("buildClipboardContextMenuOptions", () => {
         expect(callbacks.onPreview).toHaveBeenCalledWith(target);
         expect(callbacks.onEditText).toHaveBeenCalledWith(target);
         expect(options.find(option => option.label === "menu.editText")).not.toHaveProperty("shortcut");
+        expect(options.find(option => option.label === "menu.pinCard")?.shortcut).toBe("P");
+        expect(callbacks.onTogglePin).toHaveBeenCalledWith(target);
         expect(callbacks.onToggleFavorite).toHaveBeenCalledWith(target);
         expect(callbacks.onCreateRecordTag).toHaveBeenCalledWith(target);
         expect(callbacks.onPastePlainText).toHaveBeenCalledWith(target);
@@ -149,6 +162,7 @@ describe("buildClipboardContextMenuOptions", () => {
 
         expect(options.map(option => option.label)).toEqual([
             "menu.preview",
+            "menu.pinCard",
             "menu.addFavorite",
             "menu.addRecordTag",
             "menu.exportImage",
@@ -193,5 +207,25 @@ describe("buildClipboardContextMenuOptions", () => {
 
         expect(options.find(option => option.label === "menu.convertColor")?.children)
             .toEqual([expect.objectContaining({ label: "clipboard.colorUnsupported" })]);
+    });
+
+    it("renders unpin right above favorite when item is pinned", () => {
+        const callbacks = actions();
+        const pinnedTarget = item(ItemType.Text, { pinned: true, pinnedAt: 1234 });
+        const options = buildClipboardContextMenuOptions({
+            actions: callbacks,
+            colorOptions: [],
+            currentItemTags: [],
+            item: pinnedTarget,
+            t,
+        });
+
+        const unpinIndex = options.findIndex(option => option.label === "menu.unpinCard");
+        const favIndex = options.findIndex(option => option.label === "menu.addFavorite");
+        expect(unpinIndex).toBeGreaterThan(0);
+        expect(favIndex).toBe(unpinIndex + 1);
+        expect(options[unpinIndex].shortcut).toBe("P");
+        void options[unpinIndex].action?.();
+        expect(callbacks.onTogglePin).toHaveBeenCalledWith(pinnedTarget);
     });
 });

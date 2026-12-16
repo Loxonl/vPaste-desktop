@@ -4,6 +4,7 @@ import type { SettingsBridge } from "./SettingsBridge";
 import { DEFAULT_CONFIG } from "./settingsTypes";
 import type { UpdateState } from "../update";
 import { isPanelSize, type PanelSizeState } from "./panelSizePreview";
+import { DEFAULT_WINUI_PANEL_TRANSPARENCY, normalizeWinuiPanelTransparency, type WinuiPanelTransparencyState } from "./panelTransparencyPreview";
 
 function readPreviewConfig() {
     const params = new URLSearchParams(window.location.search);
@@ -36,7 +37,10 @@ const previewUpdateState: UpdateState = {
 function createPreviewBridge(): SettingsBridge {
     let config = readPreviewConfig();
     let sizeSession = 0;
-    const requestedSize = new URLSearchParams(window.location.search).get("panel-recommendation");
+    let transparencySession = 0;
+    const params = new URLSearchParams(window.location.search);
+    const requestedSize = params.get("panel-recommendation");
+    const requestedTransparency = params.get("winui-transparency");
     const recommended = isPanelSize(requestedSize) ? requestedSize : "large";
     // Fixed screen fixtures for the development preview; native Rust owns selection.
     const display = {
@@ -50,6 +54,19 @@ function createPreviewBridge(): SettingsBridge {
         effective: config.clipboard_panel_size ?? recommended,
         display,
     });
+    const transparencyState = (): WinuiPanelTransparencyState => {
+        const value = config.winui_panel_transparency ?? DEFAULT_WINUI_PANEL_TRANSPARENCY;
+        if (requestedTransparency === "high_contrast") {
+            return { value, supported: true, enabled: false, disabledReason: "high_contrast" };
+        }
+        if (requestedTransparency === "transparency_off") {
+            return { value, supported: true, enabled: false, disabledReason: "transparency_off" };
+        }
+        if (requestedTransparency === "1") {
+            return { value, supported: true, enabled: true, disabledReason: null };
+        }
+        return { value, supported: false, enabled: false, disabledReason: "unsupported" };
+    };
 
     const invoke: SettingsBridge["invoke"] = async <T,>(
         command: string,
@@ -77,6 +94,25 @@ function createPreviewBridge(): SettingsBridge {
                 result = panelSizeState();
                 break;
             }
+            case "get_winui_panel_transparency_state":
+                result = transparencyState();
+                break;
+            case "begin_winui_panel_transparency_preview":
+                result = ++transparencySession;
+                break;
+            case "update_winui_panel_transparency_preview":
+                result = null;
+                break;
+            case "finish_winui_panel_transparency_preview": {
+                const transparency = normalizeWinuiPanelTransparency(
+                    (args as { transparency?: unknown } | undefined)?.transparency,
+                );
+                if (transparency !== null) {
+                    config = { ...config, winui_panel_transparency: transparency };
+                }
+                result = transparencyState();
+                break;
+            }
             case "get_config":
                 result = JSON.stringify(config);
                 break;
@@ -84,7 +120,11 @@ function createPreviewBridge(): SettingsBridge {
                 result = [];
                 break;
             case "save_config":
-                config = { ...JSON.parse(String((args as { config?: unknown } | undefined)?.config)), clipboard_panel_size: config.clipboard_panel_size };
+                config = {
+                    ...JSON.parse(String((args as { config?: unknown } | undefined)?.config)),
+                    clipboard_panel_size: config.clipboard_panel_size,
+                    winui_panel_transparency: config.winui_panel_transparency,
+                };
                 result = {
                     message: "",
                 };

@@ -34,20 +34,31 @@ final class NativePanelContextMenuTests: XCTestCase {
   func testBaseActionsKeepExplicitFavoriteIntentAndSeparateDelete() {
     let menu = options(card("Text", favorite: true))
     XCTAssertEqual(menu.map(\.title), [
-      "Copy and paste", "Paste as plain text", "", "Preview", "Edit text", "", "Remove favorite", "Tags", "", "Delete record",
+      "Copy and paste", "Paste as plain text", "", "Preview", "Edit text", "", "Pin", "Remove favorite", "Tags", "", "Delete record",
     ])
     XCTAssertEqual(menu.map(\.action), [
-      .copyAndPaste, .pastePlainText, nil, .preview, .editText, nil, .favorite(false), nil, nil, .delete,
+      .copyAndPaste, .pastePlainText, nil, .preview, .editText, nil, .pin(true), .favorite(false), nil, nil, .delete,
     ])
     XCTAssertTrue(options(card("Text")).contains { $0.action == .favorite(true) })
     XCTAssertTrue(menu.dropLast().last?.isSeparator == true)
     XCTAssertFalse(menu.map(\.title).contains("Copy as plain text"))
   }
 
+  func testUnpinMenuPreservesFavoriteAndUsesTemplateSymbol() throws {
+    var pinned = card("Text", favorite: true)
+    pinned.pinned = true
+    XCTAssertEqual(options(pinned, chinese: true).first { $0.action == .pin(false) }?.title, "取消置顶")
+    let menu = PanelContextMenu.menu(options(pinned), handler: PanelMenuHandler { _ in })
+    let item = try XCTUnwrap(menu.item(withTitle: "Unpin"))
+    XCTAssertEqual(item.keyEquivalent, "p")
+    XCTAssertTrue(item.image?.isTemplate == true)
+    XCTAssertNotNil(menu.item(withTitle: "Remove favorite"))
+  }
+
   func testUsesNativeParityChineseLabels() {
     let menu = options(card("Text"), chinese: true)
     XCTAssertEqual(menu.filter { !$0.isSeparator }.map(\.title), [
-      "复制并粘贴", "粘贴为纯文本", "预览", "编辑文本", "收藏", "标签", "删除记录",
+      "复制并粘贴", "粘贴为纯文本", "预览", "编辑文本", "置顶", "收藏", "标签", "删除记录",
     ])
     XCTAssertEqual(options(card("Image"), chinese: true).first { $0.action == .viewImageText }?.title, "识别图片文字")
     XCTAssertEqual(options(card("Image")).first { $0.action == .viewImageText }?.title, "Recognize text in image")
@@ -95,7 +106,7 @@ final class NativePanelContextMenuTests: XCTestCase {
         XCTAssertEqual(sections.count, queue && !PanelContextMenu.isTextLike(card.itemType) ? 3 : 4)
         XCTAssertTrue(sections.allSatisfy { !$0.isEmpty })
         XCTAssertEqual(sections.dropLast(2).last?.first?.title, "Preview")
-        XCTAssertEqual(sections.dropLast().last?.first?.title, "Add favorite")
+        XCTAssertEqual(sections.dropLast().last?.prefix(2).map(\.title), ["Pin", "Add favorite"])
         XCTAssertEqual(sections.last?.map(\.title), ["Delete record"])
         XCTAssertTrue(menu.items.filter { !$0.isSeparatorItem }.allSatisfy { $0.image?.isTemplate == true })
         XCTAssertEqual(menu.item(withTitle: "Tags")?.submenu?.items.map { $0.image?.isTemplate }, [true, true])
@@ -152,7 +163,7 @@ final class NativePanelContextMenuTests: XCTestCase {
       plainTextShortcut: PanelMenuShortcut(key: "\r", shift: true))
     for (title, key, modifiers): (String, String, NSEvent.ModifierFlags) in [
       ("Copy and paste", "\r", []), ("Paste as plain text", "\r", [.shift]),
-      ("Preview", " ", []), ("Delete record", "\u{8}", []), ("Edit text", "", []),
+      ("Preview", " ", []), ("Pin", "p", []), ("Delete record", "\u{8}", []), ("Edit text", "", []),
     ] {
       let item = try XCTUnwrap(menu.item(withTitle: title))
       XCTAssertEqual(item.keyEquivalent, key)
@@ -163,7 +174,7 @@ final class NativePanelContextMenuTests: XCTestCase {
     let item = try XCTUnwrap(custom.item(withTitle: "Paste as plain text"))
     XCTAssertEqual(item.keyEquivalent, "j")
     XCTAssertEqual(item.keyEquivalentModifierMask, [.command, .control, .option, .shift])
-    for shortcut in [nil, PanelMenuShortcut(key: "\r"), PanelMenuShortcut(key: "c", command: true)] {
+    for shortcut in [nil, PanelMenuShortcut(key: "\r"), PanelMenuShortcut(key: "p"), PanelMenuShortcut(key: "c", command: true)] {
       let menu = PanelContextMenu.menu(options, handler: handler, plainTextShortcut: shortcut)
       XCTAssertEqual(menu.item(withTitle: "Paste as plain text")?.keyEquivalent, "")
     }
@@ -260,7 +271,7 @@ final class NativePanelContextMenuTests: XCTestCase {
 
   func testAddsExportAndFolderActionsForASingleImageFile() {
     XCTAssertEqual(options(card("File", exportImage: true)).map(\.action), [
-      .copyAndPaste, nil, .preview, nil, .favorite(true), nil, .exportImage, .copyFolder, .openFolder, nil, .delete,
+      .copyAndPaste, nil, .preview, nil, .pin(true), .favorite(true), nil, .exportImage, .copyFolder, .openFolder, nil, .delete,
     ])
     XCTAssertFalse(options(card("File")).contains { $0.action == .exportImage })
     XCTAssertTrue(options(card("Image", exportImage: true)).contains { $0.action == .exportImage })

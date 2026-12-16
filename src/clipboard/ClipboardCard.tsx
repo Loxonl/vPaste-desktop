@@ -2,6 +2,7 @@ import React, { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, use
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import DevicesRoundedIcon from "@mui/icons-material/DevicesRounded";
 import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import PushPinRoundedIcon from "@mui/icons-material/PushPinRounded";
 import styles from "./Clipboard.module.css";
 import { classes } from "../ui/classNames";
 import { formatRelativeTime } from "../lang";
@@ -564,6 +565,23 @@ const ClipboardCardComponent = forwardRef<HTMLDivElement, ClipboardCardProps>(fu
                     <span className={classes(styles, "card-timestamp")}>{timestamp}</span>
                 </div>
                 <span className={classes(styles, "card-meta")}>
+                    <AnimatePresence mode="wait" initial={false}>
+                        {item.isPinned() && (
+                            <m.span
+                                key="pin"
+                                className={classes(styles, "pin-icon")}
+                                data-motion-preset="stateIndicator"
+                                data-motion-state="pin"
+                                variants={stateIndicatorMotion}
+                                initial="initial"
+                                animate="animate"
+                                exit="exit"
+                                title={t("clipboard.pinned")}
+                            >
+                                <PushPinRoundedIcon fontSize="inherit" />
+                            </m.span>
+                        )}
+                    </AnimatePresence>
                     <AnimatePresence mode="wait" initial={false}>
                         {item.isFavorite() && (
                             <m.span

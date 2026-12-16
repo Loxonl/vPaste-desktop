@@ -9,12 +9,26 @@ import type { LanguageOption, PermissionId, PermissionStatus, SettingsSectionPro
 import { SettingsRow, SettingsSection } from "../../ui/settings/SettingsPrimitives";
 import StatusBadge from "../../ui/StatusBadge";
 import { AnimatePresence, m, useMotionPreset } from "../../ui/motion";
+import OcrSettings from "./OcrSettings";
 import PanelSizeSetting from "./PanelSizeSetting";
+import PanelTransparencySetting from "./PanelTransparencySetting";
 import type { PanelSizePreference } from "../panelSizePreview";
 
 const PENDING_PERMISSION_WINDOW_KEY = "vpaste.pendingOnboardingPermission.v1";
 
-export default function GeneralSettings({ bridge, config, languages, t, onSave, onPanelSizeSaved }: SettingsSectionProps & { languages: LanguageOption[]; onPanelSizeSaved?: (size: PanelSizePreference) => void }) {
+export default function GeneralSettings({
+    bridge,
+    config,
+    languages,
+    t,
+    onSave,
+    onPanelSizeSaved,
+    onPanelTransparencySaved,
+}: SettingsSectionProps & {
+    languages: LanguageOption[];
+    onPanelSizeSaved?: (size: PanelSizePreference) => void;
+    onPanelTransparencySaved?: (transparency: number) => void;
+}) {
     const [permissionStatus, setPermissionStatus] = React.useState<PermissionStatus | null>(null);
     const permissionStatusMotion = useMotionPreset("stateIndicator");
     const { state: updateState } = useAppUpdateState(bridge);
@@ -213,6 +227,7 @@ export default function GeneralSettings({ bridge, config, languages, t, onSave, 
 
             <SettingsSection title={t("settings.section.personalization")}>
                     <PanelSizeSetting bridge={bridge} value={config.clipboard_panel_size} onSaved={onPanelSizeSaved} t={t} />
+                    <PanelTransparencySetting bridge={bridge} value={config.winui_panel_transparency} onSaved={onPanelTransparencySaved} t={t} />
                     <SettingsRow
                         labelId="settings-mouse-paste-label"
                         label={t("settings.mousePaste")}
@@ -260,6 +275,9 @@ export default function GeneralSettings({ bridge, config, languages, t, onSave, 
                             />
                         )}
                     />
+                    {isWindowsPlatform() && config.image_ocr_enabled && (
+                        <OcrSettings bridge={bridge} config={config} onSave={onSave} t={t} />
+                    )}
                     <SettingsRow
                         labelId="settings-retain-search-label"
                         descriptionId="settings-retain-search-description"

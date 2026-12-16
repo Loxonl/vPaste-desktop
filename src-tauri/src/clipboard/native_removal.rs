@@ -8,7 +8,8 @@ use std::sync::{
 };
 
 const ITEM_COLUMNS: &str = "id, hash, time, content, preview_content, item_type, search_index,
-    source, app_source, app_icon_path, source_is_remote, source_bundle_id, title_color, icon, label";
+    source, app_source, app_icon_path, source_is_remote, source_bundle_id, title_color, icon, label,
+    pinned, pinned_at";
 const OCR_COLUMNS: &str = "hash, clipboard_id, status, text, error, manual, requested_at,
     request_id, engine_version";
 
@@ -373,5 +374,60 @@ mod tests {
             captured.sort_unstable();
             assert_eq!(captured, schema, "undo snapshot columns for {table}");
         }
+    }
+
+    #[test]
+    fn native_history_removal_undo_restores_pinned_state_and_search_order() {
+        let _test = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().display().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().display().to_string(),
+            ..Default::default()
+        });
+        db::init();
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO clipboard(id, hash, time, content, preview_content, item_type, search_index, title_color, label, pinned, pinned_at)
+             VALUES
+                (21, 'pinned-undo', 100, 'pin restore needle', 'pin restore needle', 'Text', 1, '', 0, 1, 987654),
+                (22, 'normal-newer', 999999, 'pin restore needle', 'pin restore needle', 'Text', 1, '', 0, 0, 0);",
+        )
+        .unwrap();
+        rebuild_search_index().unwrap();
+        assert_eq!(
+            engine::search_page("pin restore needle", 0, 10)
+                .unwrap()
+                .hashes,
+            vec!["pinned-undo", "normal-newer"]
+        );
+
+        let undo_id = remove("pinned-undo", Some(21)).unwrap();
+        assert_eq!(
+            engine::search_page("pin restore needle", 0, 10)
+                .unwrap()
+                .hashes,
+            vec!["normal-newer"]
+        );
+        assert!(restore(undo_id).unwrap());
+
+        let (pinned, pinned_at): (i64, u64) = conn
+            .query_row(
+                "SELECT pinned, pinned_at FROM clipboard WHERE hash = 'pinned-undo'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((pinned, pinned_at), (1, 987654));
+        assert_eq!(
+            engine::search_page("pin restore needle", 0, 10)
+                .unwrap()
+                .hashes,
+            vec!["pinned-undo", "normal-newer"]
+        );
+
+        engine::shutdown_runtime_for_tests();
+        crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }
 }

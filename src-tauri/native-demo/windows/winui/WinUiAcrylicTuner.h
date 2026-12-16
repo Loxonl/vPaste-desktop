@@ -24,6 +24,7 @@ struct TunerCallbacks {
     std::function<void(bool locked)> onLockChanged;
     std::function<void()> onShowMainPanel;
     std::function<void(bool visible)> onVisibilityChanged;
+    std::function<TunerProfile(bool dark)> fallbackProfile;
 };
 
 // 6 档预设索引：0=正式默认(2.0), 1=旧版默认(Base), 2=方案1 官方Thin, 3=方案2 平衡通透, 4=方案3 致敬1.7, 5=方案4 透底实卡。
@@ -46,6 +47,7 @@ public:
     bool IsVisible() const noexcept { return window != nullptr && IsWindowVisible(window) != FALSE; }
     bool LockEnabled() const noexcept { return lockEnabled; }
     bool ActiveDark() const noexcept { return activeDark; }
+    bool HasOverrideFor(bool dark) const noexcept { return dark ? darkOverridden : lightOverridden; }
     TunerProfile const &ActiveProfile() const noexcept { return activeDark ? darkProfile : lightProfile; }
     TunerProfile const &ProfileFor(bool dark) const noexcept { return dark ? darkProfile : lightProfile; }
     winrt::Microsoft::UI::Xaml::FrameworkElement RootElement() const noexcept { return root; }
@@ -53,6 +55,7 @@ public:
     void Show();
     void Hide();
     void SyncExternalTheme(bool dark);
+    void SyncUnoverriddenThemeProfile(bool dark, TunerProfile const &profile);
     void ApplyPresetForTest(int presetIndex);
 
 private:
@@ -84,6 +87,8 @@ private:
 
     TunerProfile lightProfile;
     TunerProfile darkProfile;
+    bool lightOverridden = false;
+    bool darkOverridden = false;
     bool activeDark = false;
     bool lockEnabled = true;
     bool updatingUi = false;

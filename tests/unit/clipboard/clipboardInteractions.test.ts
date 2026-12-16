@@ -109,12 +109,12 @@ describe("clipboard input interactions", () => {
         }), "Alt+V")).toBe(true);
     });
 
-    it.each(["Win32", "MacIntel"])("does not turn AZERTY ù input into an apostrophe shortcut on %s", platform => {
+    it.each(["Win32", "MacIntel"])("matches AZERTY ù by physical position only on macOS (%s)", platform => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
         expect(matchesKeyboardShortcut(new KeyboardEvent("keydown", {
             key: "ù",
             code: "Quote",
-        }), "'")).toBe(false);
+        }), "'")).toBe(platform === "MacIntel");
         expect(matchesKeyboardShortcut(new KeyboardEvent("keydown", {
             key: "'",
             code: "Quote",

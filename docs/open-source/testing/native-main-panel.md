@@ -48,6 +48,21 @@ DEV `"tutorial-mac"` action isolated as an in-memory preview. Switching back to
 | Match show/hide behavior | Use the shared 150/200 ms durations and easing values, pre-position content before ordering front, animate one glass/content layer, and finish immediately with Reduce Motion |
 | Keep the host fixed | Borderless, nonmovable panel with no background dragging or AppKit default ordering animation; retain clipboard-item dragging |
 
+## Keyboard acceptance
+
+| Scenario | Expected result |
+| --- | --- |
+| Search | ⌘F and Control-F focus search. Restoring a query reveals the field without requesting focus. Switching categories preserves an active editor. Down stays in the field. Marked text retains candidate selection, confirmation and cancellation. |
+| Conflicting paste binding | Standard text editing wins in the field. List copy and undo retain ⌘C and ⌘Z. Return pastes the selected card and the configured plain-text shortcut defaults to Shift-Return. |
+| Quick input enabled | Hold Option to see positions 1–9 in place of card ages. Option-A and Option-F select All and Favorites. Option-digits wait for the current search and cancel on query change or focus loss. During initial history restoration or background sync, AppKit retains the keystroke. |
+| Card actions | F2 opens editable text. Delete and Backspace require a bare, non-repeated press outside an editor. |
+| Floating queue | Click a reorder grip and use Up or Down to move the item. Opening the queue alone leaves the previous window focused. |
+
+**S** Compare `clipboardKeyboard.ts`, `Clipboard.tsx` and the Rust native panel dispatcher.
+**U** Shortcut settings and native shortcut resolution cover platform labels and bindings.
+**X** The history, search and queue XCTest suites use AppKit windows, synthetic events and bridge replies.
+**A/M pending** Verify the running app with external paste targets, a physical keyboard and Chinese IME on both toolbar implementations.
+
 ## Ownership and lifecycle
 
 `src-tauri/native-panel/` implements an AppKit `NSPanel`, `NSCollectionView` and
@@ -67,8 +82,13 @@ visible. Closing during an opening uses the current presentation position, and
 transition generations discard superseded completion callbacks. Repeated close
 requests do not restart a hide. Opening Settings, the editor or OCR waits
 asynchronously for close completion; ordinary item preview keeps the native main
-panel alive. Paste starts the hide concurrently with the existing focus/paste
-path so it does not acquire an extra animation delay.
+panel alive. For paste, the panel calls `resignKey` and waits for
+`close_for_action` to finish before restoring target focus and posting HID
+Cmd+V. Reopen during the copy, close or focus wait and verify the old request
+neither closes the new session nor sends keys. Switch apps or copy another
+item during the wait and verify the final PID and pasteboard `changeCount`
+checks cancel delivery. Repeat with the WebView fallback. In queue mode a
+changed pasteboard or a close timeout must leave the item available for retry.
 
 On macOS 26+, when built with a macOS 26+ SDK, the background is one native
 `NSGlassEffectView` using the clear Liquid Glass style. Controls are embedded

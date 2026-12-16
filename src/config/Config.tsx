@@ -79,6 +79,12 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
     const popoverMotion = useMotionPreset("popover");
     const [dir, setDir] = React.useState("");
     const [config, setConfig] = React.useState<ConfigData>(DEFAULT_CONFIG);
+    React.useEffect(() => {
+        const listener = bridge.listen<ConfigData["image_ocr_engine"]>("ocr-engine-changed", ({ payload }) => {
+            setConfig(current => ({ ...current, image_ocr_engine: payload }));
+        });
+        return () => { void listener.then(stop => stop()).catch(e => error(String(e))); };
+    }, [bridge]);
     const [storagePaths, setStoragePaths] = React.useState<StoragePaths | null>(null);
     const [blockingOperation, setBlockingOperation] = React.useState<SettingsBlockingOperation | null>(null);
     const [windowsControlsHoverReady, setWindowsControlsHoverReady] = React.useState(false);
@@ -150,7 +156,11 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
     const saveConfig = async (newConfig: ConfigData): Promise<SettingsSaveInfo | null> => {
         const previousConfig = config;
         const applyConfig = (nextConfig: ConfigData) => {
-            setConfig(current => ({ ...nextConfig, clipboard_panel_size: current.clipboard_panel_size }));
+            setConfig(current => ({
+                ...nextConfig,
+                clipboard_panel_size: current.clipboard_panel_size,
+                winui_panel_transparency: current.winui_panel_transparency,
+            }));
             setLanguageCode(nextConfig.multilingual || DEFAULT_CONFIG.multilingual);
             applyThemeMode(nextConfig.theme_mode || DEFAULT_CONFIG.theme_mode);
         };
@@ -185,7 +195,8 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
         || ("__TAURI_INTERNALS__" in window && isWindowsPlatform());
     const activeSection = [
         <GeneralSettings bridge={bridge} config={config} languages={languages} t={t} onSave={saveConfig}
-            onPanelSizeSaved={size => setConfig(current => ({ ...current, clipboard_panel_size: size }))} />,
+            onPanelSizeSaved={size => setConfig(current => ({ ...current, clipboard_panel_size: size }))}
+            onPanelTransparencySaved={transparency => setConfig(current => ({ ...current, winui_panel_transparency: transparency }))} />,
         <DataSettings bridge={bridge} config={config} storagePaths={storagePaths} t={t} onSave={saveConfig} onBlockingOperationChange={setBlockingOperation} dialogBackdropClassName={nativeWindowsSurface ? layout.windowSurfaceBackdrop : undefined} />,
         <ShortcutSettings bridge={bridge} config={config} t={t} onSave={saveConfig} />,
         <AboutSettings bridge={bridge} config={config} dir={dir} t={t} onSave={saveConfig} dialogBackdropClassName={nativeWindowsSurface ? layout.windowSurfaceBackdrop : undefined} />,

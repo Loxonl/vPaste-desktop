@@ -93,6 +93,10 @@ final class NativePanelSearchTests: XCTestCase {
       editor.setMarkedText("中文", selectedRange: NSRange(location: 2, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0))
       XCTAssertTrue(editor.hasMarkedText())
+      XCTAssertFalse(controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:))))
+      let optionF = try key(3, characters: "ƒ", window: window, flags: .option)
+      XCTAssertEqual(window.localKeyHandler?(optionF), false)
+      XCTAssertEqual(window.keyHandler?(try key(36, characters: "\r", window: window)), false)
       toolbar.displayOptions = PanelDisplayOptions(reducedTransparency: true, increasedContrast: true)
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
       XCTAssertTrue(search.superview === capsule)
@@ -114,6 +118,48 @@ final class NativePanelSearchTests: XCTestCase {
       XCTAssertTrue(search.isHiddenOrHasHiddenAncestor)
       XCTAssertFalse(window.firstResponder === editor)
       XCTAssertTrue(window.isVisible)
+    }
+  }
+
+  private func focusList(_ window: NSWindow) throws {
+    let list = try XCTUnwrap(allViews(try XCTUnwrap(window.contentView)).first { $0 is PanelList })
+    XCTAssertTrue(window.makeFirstResponder(list))
+  }
+
+  func testSearchShortcutsAndFiltersKeepEditorAndDownWithTextInput() throws {
+    try withPanel(keywords: "fixture") { controller, search, editor in
+      let window = try XCTUnwrap(search.window)
+      XCTAssertFalse(controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:))))
+      XCTAssertTrue(window.firstResponder === editor)
+      for (code, label): (UInt16, String) in [(3, "__favorite"), (0, "")] {
+        XCTAssertTrue(window.performKeyEquivalent(with: try key(code, characters: "ƒ", window: window, flags: .option)))
+        XCTAssertEqual(searchRequests.last { $0["op"] as? String == "open" }?["label"] as? String, label)
+        XCTAssertTrue(window.firstResponder === editor)
+      }
+      for flags: NSEvent.ModifierFlags in [.control, .command] {
+        try focusList(window)
+        XCTAssertTrue(window.performKeyEquivalent(with: try key(3, characters: "f", window: window, flags: flags)))
+        let focused = expectation(description: "Search focus request completed")
+        DispatchQueue.main.async { focused.fulfill() }
+        wait(for: [focused], timeout: 2)
+        XCTAssertTrue(window.firstResponder === search.currentEditor())
+      }
+    }
+  }
+
+  func testOptionDigitWaitsForFreshResults() throws {
+    try withPanel { controller, search, editor in
+      let window = try XCTUnwrap(search.window)
+      editor.string = "bravo"
+      changed(controller, search)
+      window.sendEvent(try key(19, characters: "™", window: window, flags: .option))
+      XCTAssertTrue(actions.isEmpty)
+      let open = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "open" })
+      var results = page("B")
+      results["items"] = [ref("B"), ref("C")]
+      results["knownCount"] = 2
+      reply(controller, open, data: results)
+      XCTAssertEqual(actions.compactMap { $0["hash"] as? String }, ["C"])
     }
   }
 
@@ -154,7 +200,7 @@ final class NativePanelSearchTests: XCTestCase {
         editor.string = "bravo"
         changed(controller, search)
         let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
-        _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+        try focusList(window)
         _ = window.keyHandler?(try key(code, characters: characters, window: window))
         XCTAssertTrue(actions.isEmpty)
       }
@@ -164,7 +210,7 @@ final class NativePanelSearchTests: XCTestCase {
   func testListCommandCUsesOriginalFormatAndShiftCommandCDoesNotCopy() throws {
     try withPanel { controller, search, editor in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
-      _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+      try focusList(window)
       _ = window.performKeyEquivalent(with: try key(8, characters: "c", window: window, flags: .command))
       let copy = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "copy" })
       XCTAssertEqual(copy["hash"] as? String, "A")
@@ -180,7 +226,7 @@ final class NativePanelSearchTests: XCTestCase {
   func testDeleteSendsOneImmediateRequestAndIgnoresKeyRepeat() throws {
     try withPanel { controller, search, editor in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
-      _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+      try focusList(window)
       _ = window.keyHandler?(try key(51, characters: "\u{7f}", window: window, repeating: true))
       XCTAssertNil(window.attachedSheet)
       XCTAssertTrue(actions.isEmpty)
@@ -224,7 +270,7 @@ final class NativePanelSearchTests: XCTestCase {
   func testCardThatSlidesAfterDeleteUsesItsCurrentIndexForMouseSelection() throws {
     try withPanel(hashes: ["A", "B", "C"]) { controller, search, editor in
       let window = try XCTUnwrap(search.window)
-      _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+      try focusList(window)
       let cards = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "cards" })
       reply(controller, cards, data: ["cards": ["A", "B", "C"].map(card)])
       let root = try XCTUnwrap(window.contentView)
@@ -334,7 +380,7 @@ final class NativePanelSearchTests: XCTestCase {
   func testQueueSelectionDoesNotFollowPreviewButSpaceStillDoes() throws {
     try withPanel(hashes: ["A", "B"]) { controller, search, editor in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
-      _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+      try focusList(window)
       controller.bridge.receive(["session": 42, "event": "paste-queue-state", "active": true,
         "revision": 1, "activationEpoch": 1, "selectedHashes": ["A"], "selectionRevision": 1,
         "selectionBusy": false])
@@ -463,7 +509,7 @@ final class NativePanelSearchTests: XCTestCase {
   func testQueueListEnterRequiresAnExplicitCardInTheCurrentActivation() throws {
     try withPanel(hashes: ["A", "B"]) { controller, search, editor in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
-      _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+      try focusList(window)
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
       let cards = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "cards" })
       reply(controller, cards, data: ["cards": [card("A"), card("B")]])
@@ -522,6 +568,20 @@ final class NativePanelSearchTests: XCTestCase {
       enter(controller, search, editor)
       let open = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "open" })
       XCTAssertEqual(open["keywords"] as? String, "候選")
+    }
+  }
+
+  func testPlainReturnWhileSearchingWaitsForTheNewResult() throws {
+    try withPanel { controller, search, editor in
+      let window = try XCTUnwrap(search.window)
+      editor.string = "bravo"
+      changed(controller, search)
+      window.sendEvent(try key(36, characters: "\r", window: window, flags: .shift))
+      XCTAssertTrue(actions.isEmpty)
+      let request = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "open" })
+      reply(controller, request, data: page("B"))
+      XCTAssertEqual(actions.compactMap { $0["hash"] as? String }, ["B"])
+      XCTAssertEqual(actions.first?["plain"] as? Bool, true)
     }
   }
 
@@ -610,7 +670,7 @@ final class NativePanelSearchTests: XCTestCase {
     let review: [String: Any] = ["id": "record:7", "name": "Review", "label": "review", "record": true]
     try withPanel(tab: review, keywords: "result") { controller, search, editor in
       let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
-      _ = controller.control(search, textView: editor, doCommandBy: #selector(NSResponder.moveDown(_:)))
+      try focusList(window)
       _ = window.keyHandler?(try key(49, characters: " ", window: window))
       XCTAssertEqual(searchRequests.last { $0["op"] as? String == "preview-toggle" }?["hash"] as? String, "A")
       searchRequests.removeAll()
@@ -691,12 +751,13 @@ final class NativePanelSearchTests: XCTestCase {
     nonAnimatedStartup: Bool = false, _ body: (NativePanelController, NSSearchField, NSTextView) throws -> Void
   ) throws {
     _ = NSApplication.shared
-    let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+    var config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
       {"session":42,"sizePreview":false,"language":"English","theme":"light","scale":1,
        "mousePasteMode":"double","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
        "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
        "showCurve":[],"hideCurve":[],"developerReconfigure":\(nonAnimatedStartup)}
       """.utf8))
+    config.plainTextShortcut = PanelMenuShortcut(key: "\r", shift: true)
     searchRequests = []
     let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
       guard let bytes, let value = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))
@@ -706,19 +767,25 @@ final class NativePanelSearchTests: XCTestCase {
     let controller = NativePanelController(callbacks: callbacks, config: config)
     defer { controller.dismiss(animated: false) }
     controller.present()
+    let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
     let initial = try XCTUnwrap(searchRequests.first { $0["op"] as? String == "history-resume" })
+    if !keywords.isEmpty {
+      _ = window.performKeyEquivalent(with: try key(3, characters: "f", window: window, flags: .command))
+    }
     reply(controller, initial, data: ["tabs": tab.map { [$0] } ?? [], "tabId": tab?["id"] as? String ?? "all",
       "keywords": keywords, "label": tab?["label"] as? String ?? "", "delta": [
       "token": ["viewId": "old", "revision": 1], "baseRevision": 0, "full": true,
       "pages": [["pageIndex": 0, "hashes": hashes]], "refs": hashes.map(ref), "knownCount": hashes.count,
       "hasMore": false, "anchorIndex": 0, "selectedIndex": 0, "offset": 0,
       "viewportRevision": 0, "invalidated": [], "resourcesChanged": false]])
-    let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
-    _ = window.performKeyEquivalent(with: try key(3, characters: "f", window: window, flags: .command))
+    if keywords.isEmpty {
+      _ = window.performKeyEquivalent(with: try key(3, characters: "f", window: window, flags: .command))
+    }
     let searchReady = expectation(description: "Toolbar installed the field editor")
     DispatchQueue.main.async { searchReady.fulfill() }
     wait(for: [searchReady], timeout: 1)
     let search = try XCTUnwrap(allViews(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSSearchField }.first)
+    if !keywords.isEmpty { XCTAssertTrue(search.currentEditor() === window.firstResponder) }
     if search.currentEditor() !== window.firstResponder { _ = window.makeFirstResponder(search) }
     let editor = try XCTUnwrap(search.currentEditor() as? NSTextView)
     try body(controller, search, editor)

@@ -34,7 +34,7 @@ export class Item {
     private readonly label: number;
     private readonly tags: ItemTag[];
 
-    constructor(id: number, hash: string, type: ItemType, content: string, time: number, titleColor?: string, previewContent: string = "", textContent: string = "", label: number = 0, appSource: string = "", appIconPath: string = "", richHtml: string = "", tags: ItemTag[] = [], private readonly richRender?: RichRenderPayload, private readonly historyRecord = false, private readonly sourceMetadata?: SourceMetadata) {
+    constructor(id: number, hash: string, type: ItemType, content: string, time: number, titleColor?: string, previewContent: string = "", textContent: string = "", label: number = 0, appSource: string = "", appIconPath: string = "", richHtml: string = "", tags: ItemTag[] = [], private readonly richRender?: RichRenderPayload, private readonly historyRecord = false, private readonly sourceMetadata?: SourceMetadata, private readonly pinned: boolean = false, private readonly pinnedAt: number = 0) {
         this.id = id;
         this.hash = hash;
         this.type = type;
@@ -120,6 +120,14 @@ export class Item {
         return this.label === 1;
     }
 
+    isPinned() {
+        return this.pinned;
+    }
+
+    getPinnedAt() {
+        return this.pinnedAt;
+    }
+
     getTags() {
         return this.tags;
     }
@@ -142,6 +150,8 @@ export class Item {
             this.richRender,
             this.historyRecord,
             this.sourceMetadata,
+            this.pinned,
+            this.pinnedAt,
         );
     }
 }

@@ -40,3 +40,22 @@ it("presents the Swift tray as the status item's system pull-down", () => {
     );
     expect(swift).not.toContain("menu.popUp(");
 });
+
+it("wires card pin badges, context menu actions, and P shortcut across macOS Swift sources", () => {
+    const models = readFileSync(join(process.cwd(), "src-tauri/native-panel/NativePanelModels.swift"), "utf8");
+    const style = readFileSync(join(process.cwd(), "src-tauri/native-panel/NativePanelStyle.swift"), "utf8");
+    const cards = readFileSync(join(process.cwd(), "src-tauri/native-panel/NativePanelCards.swift"), "utf8");
+    const menu = readFileSync(join(process.cwd(), "src-tauri/native-panel/NativePanelContextMenu.swift"), "utf8");
+    const controller = readFileSync(join(process.cwd(), "src-tauri/native-panel/NativePanelController.swift"), "utf8");
+
+    expect(models).toContain("var pinned: Bool? = nil");
+    expect(models).toContain("var pinnedAt: UInt64? = nil");
+    expect(style).toContain("final class PanelPinBadge: NSView");
+    expect(style).toContain('PanelSymbol.image("pin.fill"');
+    expect(cards).toContain("private let pinMark = PanelPinBadge()");
+    expect(cards).toContain("trailingX - (showFavorite ? 20 * scale : 0)");
+    expect(menu).toContain("case preview, editText, viewImageText, pin(Bool), favorite(Bool)");
+    expect(menu).toContain('case .pin: return PanelMenuShortcut(key: "p")');
+    expect(controller).toContain('event.charactersIgnoringModifiers?.lowercased() == "p"');
+    expect(controller).toContain('menuRun("pin", ["hash": hash, "pinned": pinned]');
+});

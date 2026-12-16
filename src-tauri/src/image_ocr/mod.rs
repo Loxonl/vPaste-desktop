@@ -3,6 +3,8 @@ use std::sync::{
     mpsc::{sync_channel, SyncSender},
     Mutex, MutexGuard, OnceLock,
 };
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -11,14 +13,40 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{clipboard, config, search::engine};
 
+#[cfg(windows)]
+pub(crate) mod models;
+#[cfg(windows)]
+mod pool;
+#[cfg(windows)]
+mod ppocr;
 #[cfg(test)]
 mod tests;
 pub(crate) mod worker;
+
+fn version() -> i64 {
+    #[cfg(windows)]
+    if config::get().image_ocr_engine == config::ImageOcrEngine::LocalPpocrV5 {
+        return 100;
+    }
+    ENGINE_VERSION
+}
+
+pub(crate) fn settings_changed() {
+    #[cfg(windows)]
+    if version() != 100 || !config::get().image_ocr_enabled {
+        pool::stop();
+    }
+    wake();
+}
 
 static WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
 static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static STORAGE: Mutex<()> = Mutex::new(());
+static WORKER_EXECUTION: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
+const MACOS_WARMUP_DELAY: Duration = Duration::from_secs(5);
 
 // macOS previously used Vision's fast model, which does not support Chinese.
 // Refresh those derived results only when requested; never backfill old images.
@@ -27,6 +55,7 @@ const ENGINE_VERSION: i64 = if cfg!(target_os = "macos") { 1 } else { 0 };
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OcrError {
+    ModelUnavailable,
     LanguageUnavailable,
     Unsupported,
     ResourceLimit,
@@ -36,12 +65,14 @@ pub(crate) enum OcrError {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct OcrRecord {
+    pub stale_engine: bool,
     pub status: String,
     pub text: String,
     pub error: Option<OcrError>,
 }
 
 struct Job {
+    version: i64,
     database: String,
     hash: String,
     id: i64,
@@ -93,19 +124,31 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
          ON o.hash = c.hash AND o.clipboard_id = c.id WHERE c.hash = ?1 AND c.item_type = 'Image'",
             [hash],
             |row| {
-                if row.get::<_, i64>(3)? != ENGINE_VERSION {
+                let stale = row.get::<_, i64>(3)? != version();
+                if cfg!(target_os = "macos") && stale {
                     return Ok(OcrRecord {
+                        stale_engine: false,
                         status: "unrecognized".into(),
                         text: String::new(),
                         error: None,
                     });
                 }
                 let error: Option<String> = row.get(2)?;
+                let raw_status: Option<String> = row.get(0)?;
+                let status = raw_status
+                    .clone()
+                    .unwrap_or_else(|| "unrecognized".into());
+                // 旧引擎缓存正在用当前引擎重新识别时，完成前不把过期旧文本直接暴露为识别结果，
+                // 同时数据库中的旧文本仍保留至新识别成功（失败时可保留历史搜索与回退）。
+                let text = if stale && matches!(status.as_str(), "pending" | "running") {
+                    String::new()
+                } else {
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default()
+                };
                 Ok(OcrRecord {
-                    status: row
-                        .get::<_, Option<String>>(0)?
-                        .unwrap_or_else(|| "unrecognized".into()),
-                    text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    stale_engine: stale && raw_status.is_some(),
+                    status,
+                    text,
                     error: error.and_then(|value| serde_json::from_str(&value).ok()),
                 })
             },
@@ -132,16 +175,18 @@ fn enqueue(
         )
         .map_err(|_| "image_missing".to_string())?;
     let current = record(&transaction, hash)?;
+    // 手动触发历史图片识别或重复捕获时，若缓存来自旧引擎（stale_engine），均按需以当前启用引擎重新入队。
     if current.status == "unrecognized"
-        || (force && !matches!(current.status.as_str(), "pending" | "running"))
+        || ((force || current.stale_engine)
+            && !matches!(current.status.as_str(), "pending" | "running"))
     {
         transaction.execute(
             "INSERT INTO image_ocr(hash,clipboard_id,status,manual,requested_at,request_id,engine_version)
              VALUES(?1,?2,'pending',?3,?4,?5,?6) ON CONFLICT(hash) DO UPDATE SET
              clipboard_id=excluded.clipboard_id,status='pending',error=NULL,
-             text=CASE WHEN image_ocr.engine_version<>excluded.engine_version THEN '' ELSE image_ocr.text END,
-             engine_version=excluded.engine_version,manual=excluded.manual,requested_at=excluded.requested_at,request_id=excluded.request_id",
-            params![hash,id,manual,chrono::Utc::now().timestamp_millis(),rand::random::<i64>(),ENGINE_VERSION],
+             text=CASE WHEN ?7 AND image_ocr.engine_version<>excluded.engine_version THEN '' ELSE image_ocr.text END,
+             engine_version=CASE WHEN ?7 OR image_ocr.text='' THEN excluded.engine_version ELSE image_ocr.engine_version END,manual=excluded.manual,requested_at=excluded.requested_at,request_id=excluded.request_id",
+            params![hash,id,manual,chrono::Utc::now().timestamp_millis(),rand::random::<i64>(),version(),cfg!(target_os="macos")],
         ).map_err(|error| error.to_string())?;
     } else if manual && current.status == "pending" {
         transaction
@@ -202,7 +247,12 @@ pub(crate) fn completed_hashes<'a>(
     completed
 }
 
+#[cfg(target_os = "macos")]
+static CANCEL_WARMUP: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn wake() {
+    #[cfg(target_os = "macos")]
+    CANCEL_WARMUP.store(true, Ordering::Release);
     if let Some(sender) = WAKE.get() {
         let _ = sender.try_send(());
     }
@@ -272,6 +322,7 @@ fn take_job(connection: &mut Connection, automatic: bool) -> Result<Option<Job>,
             [automatic],
             |row| {
                 Ok(Job {
+                    version: version(),
                     database,
                     id: row.get(0)?,
                     hash: row.get(1)?,
@@ -286,9 +337,9 @@ fn take_job(connection: &mut Connection, automatic: bool) -> Result<Option<Job>,
         transaction
             .execute(
                 "UPDATE image_ocr SET status='running',
-                 text=CASE WHEN engine_version<>?3 THEN '' ELSE text END,engine_version=?3
+                 text=CASE WHEN ?4 AND engine_version<>?3 THEN '' ELSE text END,engine_version=CASE WHEN ?4 OR text='' THEN ?3 ELSE engine_version END
                  WHERE hash=?1 AND request_id=?2",
-                params![job.hash, job.request_id, ENGINE_VERSION],
+                params![job.hash, job.request_id, job.version, cfg!(target_os = "macos")],
             )
             .map_err(|error| error.to_string())?;
     }
@@ -318,10 +369,10 @@ fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
         Err(error) => ("failed", None, Some(error)),
     };
     let changed = transaction.execute(
-        "UPDATE image_ocr SET status=?1,text=COALESCE(?2,text),error=?3
+        "UPDATE image_ocr SET status=?1,text=COALESCE(?2,text),error=?3,engine_version=CASE WHEN ?2 IS NULL THEN engine_version ELSE ?8 END
          WHERE hash=?4 AND clipboard_id=?5 AND request_id=?6 AND status='running'
          AND EXISTS(SELECT 1 FROM clipboard WHERE hash=?4 AND id=?5 AND content=?7 AND item_type='Image')",
-        params![status,text,error.map(|error| serde_json::to_string(&error).unwrap()),job.hash,job.id,job.request_id,job.path],
+        params![status,text,error.map(|error| serde_json::to_string(&error).unwrap()),job.hash,job.id,job.request_id,job.path,job.version],
     ).map_err(|error| error.to_string())?;
     if changed == 0 {
         return Ok(false);
@@ -341,13 +392,127 @@ fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
     drop(connection);
-    engine::insert(
+    engine::insert_with_pin(
         &clipboard::stored_item_search_content(&stored),
         &stored.hash,
         &(stored.id as u64),
         stored.time,
+        stored.pinned,
+        stored.pinned_at,
     );
     Ok(true)
+}
+
+fn format_ocr_completion_log(elapsed_ms: u128, result: &Result<String, OcrError>) -> String {
+    match result {
+        Ok(_) => format!("Image OCR completed elapsed_ms={elapsed_ms} success=true"),
+        Err(error) => {
+            format!("Image OCR completed elapsed_ms={elapsed_ms} success=false error={error:?}")
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn should_run_macos_warmup(
+    is_macos: bool,
+    ocr_enabled: bool,
+    engine: config::ImageOcrEngine,
+    is_worker_mode: bool,
+    is_headless_or_test: bool,
+) -> bool {
+    is_macos
+        && ocr_enabled
+        && engine == config::ImageOcrEngine::System
+        && !is_worker_mode
+        && !is_headless_or_test
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacosWarmupState {
+    deadline: Option<Instant>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacosWarmupState {
+    fn new(eligible: bool, now: Instant, delay: Duration) -> Self {
+        Self {
+            deadline: eligible.then(|| now + delay),
+        }
+    }
+
+    fn mark_warmed_up(&mut self) {
+        self.deadline = None;
+    }
+
+    fn next_wait(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn take_if_due(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn run_serialized_worker<T>(action: impl FnOnce() -> T) -> T {
+    let _guard = WORKER_EXECUTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    action()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_warmup_eligible_now() -> bool {
+    let current = config::get();
+    should_run_macos_warmup(
+        true,
+        current.image_ocr_enabled,
+        current.image_ocr_engine,
+        worker::is_worker_process(),
+        crate::local_acceptance_no_capture() || crate::memory_profile_active(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn create_macos_warmup_image() -> Result<tempfile::NamedTempFile, OcrError> {
+    let file = tempfile::Builder::new()
+        .prefix("vpaste-ocr-warmup-")
+        .suffix(".png")
+        .tempfile()
+        .map_err(|_| OcrError::Failed)?;
+    // Tiny synthetic image so Vision warms up ANE/E5RT model caches without
+    // touching the user's clipboard, history database, or UI.
+    let mut image = image::RgbaImage::from_pixel(64, 32, image::Rgba([255, 255, 255, 255]));
+    for x in 16..48 {
+        image.put_pixel(x, 16, image::Rgba([0, 0, 0, 255]));
+    }
+    image.save(file.path()).map_err(|_| OcrError::Failed)?;
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_warmup(stopped: &AtomicBool) {
+    let started = Instant::now();
+    let result = create_macos_warmup_image().and_then(|file| {
+        let path = file.path().to_str().ok_or(OcrError::Failed)?;
+        run_serialized_worker(|| worker::run(path, stopped)).map(|_| ())
+    });
+    match result {
+        Ok(()) => log::info!(
+            "macOS Vision OCR warm-up completed elapsed_ms={} success=true",
+            started.elapsed().as_millis()
+        ),
+        Err(error) => log::warn!(
+            "macOS Vision OCR warm-up completed elapsed_ms={} success=false error={error:?}",
+            started.elapsed().as_millis()
+        ),
+    }
 }
 
 pub(crate) fn start(app: AppHandle) {
@@ -357,7 +522,16 @@ pub(crate) fn start(app: AppHandle) {
     }
     let thread = std::thread::spawn(move || {
         resume_requested_jobs();
+        #[cfg(target_os = "macos")]
+        let mut warmup = MacosWarmupState::new(
+            macos_warmup_eligible_now(),
+            Instant::now(),
+            MACOS_WARMUP_DELAY,
+        );
         while !STOPPED.load(Ordering::Acquire) {
+            // Arm before checking the queue so a concurrent enqueue cannot be lost.
+            #[cfg(target_os = "macos")]
+            CANCEL_WARMUP.store(false, Ordering::Release);
             let next = {
                 let _storage = storage_guard();
                 take_job(&mut clipboard::db::db(), config::get().image_ocr_enabled)
@@ -365,11 +539,21 @@ pub(crate) fn start(app: AppHandle) {
             match next {
                 Ok(Some(job)) => {
                     let started = Instant::now();
-                    let result = worker::run(&job.path, &STOPPED);
+                    #[cfg(windows)]
+                    let result = if job.version == 100 {
+                        pool::run(&app, &job.path)
+                    } else {
+                        run_serialized_worker(|| worker::run(&job.path, &STOPPED))
+                    };
+                    #[cfg(not(windows))]
+                    let result = run_serialized_worker(|| worker::run(&job.path, &STOPPED));
+                    #[cfg(target_os = "macos")]
+                    if result.is_ok() {
+                        warmup.mark_warmed_up();
+                    }
                     log::info!(
-                        "Image OCR completed elapsed_ms={} success={}",
-                        started.elapsed().as_millis(),
-                        result.is_ok()
+                        "{}",
+                        format_ocr_completion_log(started.elapsed().as_millis(), &result)
                     );
                     if STOPPED.load(Ordering::Acquire) {
                         break;
@@ -383,6 +567,28 @@ pub(crate) fn start(app: AppHandle) {
                     }
                 }
                 Ok(None) => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(wait) = warmup.next_wait(Instant::now()) {
+                        if wait.is_zero() {
+                            if warmup.take_if_due(Instant::now())
+                                && macos_warmup_eligible_now()
+                                && !STOPPED.load(Ordering::Acquire)
+                                && !CANCEL_WARMUP.load(Ordering::Acquire)
+                            {
+                                run_macos_warmup(&CANCEL_WARMUP);
+                            }
+                            continue;
+                        }
+                        match receiver.recv_timeout(wait) {
+                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    #[cfg(windows)]
+                    if let Some(timeout) = pool::idle_timeout() {
+                        let _ = receiver.recv_timeout(timeout);
+                        continue;
+                    }
                     if receiver.recv().is_err() {
                         break;
                     }
@@ -404,6 +610,8 @@ pub(crate) fn start(app: AppHandle) {
 
 pub(crate) fn stop() {
     STOPPED.store(true, Ordering::Release);
+    #[cfg(windows)]
+    pool::stop();
     wake();
     if let Some(thread) = THREAD.lock().unwrap().take() {
         let _ = thread.join();

@@ -23,6 +23,7 @@ type ClipboardItemActionsOptions = {
     deleteInFlight: { current: boolean };
     hideWindow: () => Promise<void>;
     onDelete: (item: Item) => void;
+    onPinChanged?: (item: Item, pinned: boolean) => void | Promise<void>;
     refreshHistory: () => Promise<void>;
     showToast: (
         message: string,
@@ -60,6 +61,30 @@ export function createClipboardItemActions(
             await options.refreshHistory();
         } catch (actionError) {
             error(`Failed to update favorite: ${actionError}`);
+            actionFailed(actionError);
+        }
+    };
+
+    const togglePin = async (item: Item) => {
+        options.closeContextMenu();
+        const pinned = !item.isPinned();
+        try {
+            await invoke("set_item_pin", {
+                hash: item.getHash(),
+                pinned,
+            });
+            options.showToast(
+                pinned
+                    ? options.t("clipboard.pinAdded")
+                    : options.t("clipboard.pinRemoved"),
+            );
+            if (options.onPinChanged) {
+                await options.onPinChanged(item, pinned);
+            } else {
+                await options.refreshHistory();
+            }
+        } catch (actionError) {
+            error(`Failed to update pin: ${actionError}`);
             actionFailed(actionError);
         }
     };
@@ -255,5 +280,6 @@ export function createClipboardItemActions(
         removeAllAssignedTags,
         removeAssignedTag,
         toggleFavorite,
+        togglePin,
     };
 }

@@ -447,6 +447,7 @@ pub async fn begin_clipboard_size_preview(
         if !source_window.is_focused().unwrap_or(false) {
             return Err("Focus the settings window before previewing panel sizes".into());
         }
+        crate::panel_transparency::cancel(&app);
         let _transition = crate::CLIPBOARD_WINDOW_TRANSITION_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());

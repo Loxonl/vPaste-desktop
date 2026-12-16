@@ -37,6 +37,7 @@ struct PanelConfiguration: Decodable {
   let hoverPreviewEnabled: Bool
   var linkAutoPreview: Bool? = nil
   let tabQuickSelectEnabled: Bool
+  var quickInputEnabled: Bool? = nil
   var plainTextShortcut: PanelMenuShortcut? = nil
   let dockedFrame: PanelFrame?
   let panelHeight: Double
@@ -109,6 +110,9 @@ struct PanelRef: Decodable {
   let appSource: String
   let titleColor: String
   var id: Int64? = nil
+  var pinned: Bool? = nil
+  var pinnedAt: UInt64? = nil
+  var isPinned: Bool { pinned ?? false }
 }
 struct PanelPage: Decodable {
   let token: PanelToken
@@ -313,6 +317,9 @@ struct PanelCard: Decodable {
   let time: UInt64
   let color: String
   let favorite: Bool
+  var pinned: Bool? = nil
+  var pinnedAt: UInt64? = nil
+  var isPinned: Bool { pinned ?? false }
   let tags: [PanelTag]
   let assetPath: String
   let animationPath: String

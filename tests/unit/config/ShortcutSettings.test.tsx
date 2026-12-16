@@ -19,6 +19,7 @@ describe("Shortcut settings recorder", () => {
             invoke: vi.fn(), listen: vi.fn(), open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(),
         } as unknown as SettingsBridge;
         render(<AppThemeProvider><ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={vi.fn()} t={key => key} /></AppThemeProvider>);
+        expect(screen.getByText(platform === "MacIntel" ? "⌘F" : "Ctrl + F")).toBeVisible();
         const label = screen.getByText("settings.shortcuts.switchCategory");
         const row = label.parentElement!.parentElement!;
         expect(row).toHaveTextContent(key);
@@ -53,6 +54,22 @@ describe("Shortcut settings recorder", () => {
         await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.pasteText/ }));
         fireEvent.keyDown(screen.getByRole("button", { name: /settings\.shortcuts\.pasteText.*settings\.shortcut\.recording/ }), { key });
         expect(await screen.findByRole("alert")).toHaveTextContent("settings.shortcut.panelConflict");
+        expect(onSave).not.toHaveBeenCalled();
+    });
+
+    it.each(["check", "end", "exception"])("reports %s failures without committing a rejected shortcut", async phase => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        const invoke = vi.fn(async (name: string) => {
+            if (phase === "exception" && name.startsWith("end")) throw new Error("restore failed");
+            return { registered: !name.startsWith(phase), conflict: name.startsWith(phase) };
+        });
+        const bridge = { invoke } as unknown as SettingsBridge;
+        const onSave = vi.fn();
+        render(<AppThemeProvider><ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={onSave} t={key => key} /></AppThemeProvider>);
+        await userEvent.setup().click(screen.getByRole("button", { name: /settings\.shortcuts\.main/ }));
+        const recorder = await screen.findByRole("button", { name: /main.*recording/ });
+        fireEvent.keyDown(recorder, phase === "check" ? { key: "q", altKey: true, code: "KeyQ" } : { key: "Escape" });
+        expect(await screen.findByRole("alert")).toHaveTextContent(phase === "check" ? "settings.shortcut.occupiedConflict" : "settings.shortcut.restoreFailed");
         expect(onSave).not.toHaveBeenCalled();
     });
 
@@ -277,6 +294,7 @@ describe("Shortcut settings recorder", () => {
     });
 
     it.each([
+        [{ key: "y", code: "KeyZ", metaKey: true }, "Command+Z", "Command + Z"],
         [{ key: "!", code: "Digit1", ctrlKey: true, shiftKey: true }, "Control+Shift+1", "Ctrl + Shift + 1"],
         [{ key: "+", code: "Equal", ctrlKey: true, shiftKey: true }, "Control+Shift+=", "Ctrl + Shift + ="],
         [{ key: "√", code: "KeyV", altKey: true }, "Alt+V", "Option + V"],

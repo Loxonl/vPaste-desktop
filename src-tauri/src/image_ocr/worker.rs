@@ -14,11 +14,14 @@ mod native;
 #[path = "macos.rs"]
 mod native;
 
-const WORKER_ARG: &str = "--vpaste-image-ocr-worker";
+pub(super) const WORKER_ARG: &str = "--vpaste-image-ocr-worker";
 pub(super) const MAX_TEXT_BYTES: usize = 128 * 1024;
 const MAX_OCR_SIDE: u32 = 3200;
 const MAX_OCR_PIXELS: u64 = 4_000_000;
-const TIMEOUT: Duration = Duration::from_secs(15);
+// macOS Vision AOT-compiles ANE/E5RT model bundles cold (~22s per OS build /
+// shape bucket) before writing e5bundlecache; keep Windows at 15s.
+pub(super) const TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 15 });
 
 pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
     let bytes = crate::clipboard_budget::read_file_limited(
@@ -53,10 +56,15 @@ pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
             .into_rgba8()
     };
     // Transparent screenshots need a visible canvas for both native engines.
+    let (light, weight) = image.pixels().fold((0u64, 0u64), |(sum, weight), p| {
+        let [r, g, b, a] = p.0.map(u64::from);
+        (sum + (299 * r + 587 * g + 114 * b) * a, weight + a)
+    });
+    let background = if light > 128_000 * weight { 0 } else { 255 };
     for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
         for channel in &mut pixel.0[..3] {
-            *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha)) / 255) as u8;
+            *channel = ((u32::from(*channel) * alpha + background * (255 - alpha)) / 255) as u8;
         }
         pixel[3] = 255;
     }
@@ -73,10 +81,23 @@ fn recognition_dimensions(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn is_worker_process() -> bool {
+    std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(WORKER_ARG))
+}
+
 pub(crate) fn run_if_requested() -> bool {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
         return false;
+    }
+    #[cfg(windows)]
+    if args.peek().map(|s| s.as_os_str()) == Some(std::ffi::OsStr::new("--persistent")) {
+        args.next();
+        if let Some(root) = args.next() {
+            super::pool::serve(Path::new(&root));
+        }
+        std::process::exit(2);
     }
     let (Some(source), Some(output)) = (args.next(), args.next()) else {
         std::process::exit(2);
@@ -227,6 +248,20 @@ mod tests {
     }
 
     #[test]
+    fn transparent_text_uses_contrasting_background() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("alpha.png");
+        for (ink, background) in [(255, 0), (0, 255)] {
+            let mut image = RgbaImage::new(40, 40);
+            image.put_pixel(10, 10, image::Rgba([ink, ink, ink, 255]));
+            image.save(&path).unwrap();
+            let result = prepare_image(&path).unwrap();
+            assert_eq!(result.get_pixel(10, 10)[0], ink);
+            assert_eq!(result.get_pixel(0, 0)[0], background);
+        }
+    }
+
+    #[test]
     fn oversized_sources_are_rejected_before_decoding() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("oversized.png");
@@ -235,6 +270,42 @@ mod tests {
             .set_len(crate::clipboard_budget::IMAGE_SOURCE_BYTES as u64 + 1)
             .unwrap();
         assert!(matches!(prepare_image(&path), Err(OcrError::ResourceLimit)));
+    }
+
+    #[test]
+    fn worker_timeout_allows_cold_macos_vision_compilation_and_preserves_windows_timeout() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(TIMEOUT, Duration::from_secs(60));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn real_work_interrupts_and_reaps_running_warmup() {
+        let mut child = WorkerChild(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = child.0.id();
+        use super::super::{wake, CANCEL_WARMUP};
+        CANCEL_WARMUP.store(false, Ordering::Release);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                wake();
+            });
+            assert!(matches!(
+                wait_for_child(&mut child.0, TIMEOUT, &CANCEL_WARMUP),
+                Err(OcrError::Failed)
+            ));
+        });
+        drop(child);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
     }
 
     #[test]

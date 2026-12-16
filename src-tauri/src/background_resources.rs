@@ -1171,6 +1171,8 @@ mod tests {
             time: 1,
             search_index: 1,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
             tags: Vec::new(),
         }
     }

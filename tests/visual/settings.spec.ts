@@ -116,7 +116,8 @@ test.describe("settings preview", () => {
 
         const valueColumns = page.locator("[class*='shortcut-static']");
         await expect(valueColumns.filter({ hasText: /^F2$/ })).toHaveCount(1);
-        await expect(valueColumns).toHaveCount(9);
+        await expect(valueColumns.filter({ hasText: /^P$/ })).toHaveCount(1);
+        await expect(valueColumns).toHaveCount(10);
         const columnBoxes = await valueColumns.evaluateAll(elements => elements.map(element => {
             const box = element.getBoundingClientRect();
             return { center: box.left + box.width / 2 };

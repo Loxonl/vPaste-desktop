@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import GeneralSettings from "../../../src/config/sections/GeneralSettings";
@@ -63,6 +63,115 @@ describe("General settings accessibility", () => {
         await userEvent.click(control);
         expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_enabled: false });
     });
+    it("renders a single OCR engine row on Windows, prompts to download when missing, auto-enables after download, and omits disk/delete UI", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        let notify: (event: unknown) => void = () => undefined;
+        let finishDownload!: () => void;
+        let failDownload!: (reason?: unknown) => void;
+        const listen = vi.fn(async (event, handler) => {
+            if (event === "ocr-model-progress") notify = handler;
+            return () => undefined;
+        });
+        const invoke = vi.fn(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "missing", downloadedBytes: 0, totalBytes: 0, diskBytes: 0 };
+            if (command === "download_ocr_model") {
+                return new Promise<void>((resolve, reject) => {
+                    finishDownload = resolve;
+                    failDownload = reject;
+                });
+            }
+            return bridge.invoke(command);
+        });
+        const onSave = vi.fn(async () => null);
+        const api = { ...bridge, listen, invoke } as SettingsBridge;
+        const user = userEvent.setup();
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={api}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        t={(key, params) => params?.percent !== undefined ? `${key}:${params.percent}` : key}
+                        onSave={onSave}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        // 仅展示单行识别引擎设置，不渲染删除按钮与空间占用信息。
+        const select = await screen.findByRole("combobox", { name: "ocr.engine" });
+        expect(screen.queryByRole("button", { name: "ocr.remove" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "ocr.download" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
+
+        // 两个选项始终可选；未就绪时选择高精度模型弹出确认框，点取消保持系统默认。
+        await user.click(select);
+        const localOption = screen.getByRole("option", { name: "ocr.local" });
+        expect(localOption).not.toHaveAttribute("aria-disabled", "true");
+        await user.click(localOption);
+        expect(await screen.findByText("ocr.downloadConfirmTitle")).toBeVisible();
+        expect(screen.getByText("ocr.downloadConfirmDesc")).toBeVisible();
+        await user.click(screen.getByRole("button", { name: "common.cancel" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        expect(invoke).not.toHaveBeenCalledWith("download_ocr_model");
+        expect(onSave).not.toHaveBeenCalled();
+
+        // 再次选择并确认「下载并启用」，展示简洁进度条且不含镜像名/文件计数/磁盘占用；取消后回退原引擎。
+        await user.click(select);
+        await user.click(screen.getByRole("option", { name: "ocr.local" }));
+        await user.click(await screen.findByRole("button", { name: "ocr.download" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        expect(invoke).toHaveBeenCalledWith("download_ocr_model");
+        act(() => notify({
+            payload: {
+                stage: "downloading",
+                activeSource: "ModelScope",
+                fileIndex: 1,
+                fileCount: 3,
+                downloadedBytes: 5,
+                totalBytes: 10,
+                speedBytesPerSec: 1_000_000,
+                diskBytes: 12_345_678,
+            },
+        }));
+        expect(await screen.findByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+        expect(screen.getByRole("status")).toHaveTextContent("ocr.downloading:50");
+        expect(screen.queryByText(/ModelScope/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/1\/3/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: "common.cancel" }));
+        expect(invoke).toHaveBeenCalledWith("cancel_ocr_model");
+        await act(async () => {
+            notify({ payload: { stage: "cancelled", downloadedBytes: 5, totalBytes: 10 } });
+            failDownload("cancelled");
+        });
+        expect(onSave).not.toHaveBeenCalled();
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+        // 下载失败时显示简洁错误提示与重试按钮；重试成功后自动保存切换为 local_ppocr_v5。
+        await user.click(select);
+        await user.click(screen.getByRole("option", { name: "ocr.local" }));
+        await user.click(await screen.findByRole("button", { name: "ocr.download" }));
+        await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+        await act(async () => {
+            notify({ payload: { stage: "error", downloadedBytes: 0, totalBytes: 10, error: "network failed" } });
+            failDownload("network failed");
+        });
+        expect(await screen.findByRole("alert")).toHaveTextContent("network failed");
+        await user.click(screen.getByRole("button", { name: "common.retry" }));
+        act(() => notify({ payload: { stage: "extracting", downloadedBytes: 10, totalBytes: 10 } }));
+        expect(screen.getByRole("status")).toHaveTextContent("ocr.extracting");
+        await act(async () => {
+            notify({ payload: { stage: "ready", downloadedBytes: 10, totalBytes: 10, diskBytes: 33_866_974 } });
+            finishDownload();
+        });
+        await waitFor(() => expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_engine: "local_ppocr_v5" }));
+        expect(screen.queryByRole("button", { name: "ocr.remove" })).not.toBeInTheDocument();
+        expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
+    });
+
     it("loads the native automatic panel size without entering an error state", async () => {
         render(<AppThemeProvider><MotionTestProvider><GeneralSettings bridge={bridge} config={DEFAULT_CONFIG} languages={[]} onSave={vi.fn(async () => null)} t={key => key} /></MotionTestProvider></AppThemeProvider>);
 
@@ -258,5 +367,214 @@ describe("General settings accessibility", () => {
             "stateIndicator",
         );
         expect(screen.getByRole("button", { name: "settings.permissions.required" })).toHaveClass("MuiButton-outlinedWarning");
+    });
+
+    it("hides panel transparency outside Windows or when WinUI 3 main panel is unavailable", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+        const macInvoke = vi.fn(async (command: string, args?: unknown) => bridge.invoke(command, args)) as SettingsBridge["invoke"];
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={{ ...bridge, invoke: macInvoke }}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+        await screen.findByRole("slider", { name: "settings.panelSize" });
+        expect(macInvoke).not.toHaveBeenCalledWith("get_winui_panel_transparency_state");
+        expect(screen.queryByRole("slider", { name: "settings.panelTransparency" })).not.toBeInTheDocument();
+
+        cleanup();
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        const webviewFallbackBridge: SettingsBridge = {
+            ...bridge,
+            invoke: vi.fn(async (command: string) => {
+                if (command === "get_winui_panel_transparency_state") {
+                    return { value: 50, supported: false, enabled: false, disabledReason: "unsupported" };
+                }
+                return bridge.invoke(command);
+            }) as SettingsBridge["invoke"],
+        };
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={webviewFallbackBridge}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+        await waitFor(() => expect(webviewFallbackBridge.invoke).toHaveBeenCalledWith("get_winui_panel_transparency_state"));
+        expect(screen.queryByRole("slider", { name: "settings.panelTransparency" })).not.toBeInTheDocument();
+    });
+
+    it.each([false, true])("renders WinUI transparency slider below height and supports live preview commit/escape (cancel=%s)", async cancel => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        const onSaved = vi.fn();
+        let savedValue = 50;
+        const invoke = vi.fn(async (command: string, args?: unknown) => {
+            if (command === "get_winui_panel_transparency_state") {
+                return { value: savedValue, supported: true, enabled: true, disabledReason: null };
+            }
+            if (command === "begin_winui_panel_transparency_preview") return 17;
+            if (command === "update_winui_panel_transparency_preview") return undefined;
+            if (command === "finish_winui_panel_transparency_preview") {
+                const transparency = (args as { transparency: number | null }).transparency;
+                if (typeof transparency === "number") savedValue = transparency;
+                return { value: savedValue, supported: true, enabled: true, disabledReason: null };
+            }
+            return bridge.invoke(command);
+        }) as SettingsBridge["invoke"];
+
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={{ ...bridge, invoke }}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        onPanelTransparencySaved={onSaved}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        const transparencySlider = await screen.findByRole("slider", { name: "settings.panelTransparency" });
+        const sizeSlider = screen.getByRole("slider", { name: "settings.panelSize" });
+        expect(
+            Boolean(sizeSlider.compareDocumentPosition(transparencySlider) & Node.DOCUMENT_POSITION_FOLLOWING),
+        ).toBe(true);
+
+        await waitFor(() => expect(transparencySlider).toBeEnabled());
+        expect(transparencySlider).toHaveAttribute("min", "0");
+        expect(transparencySlider).toHaveAttribute("max", "100");
+        expect(transparencySlider).toHaveAttribute("step", "5");
+        expect(transparencySlider).toHaveAttribute("aria-valuenow", "50");
+        expect(transparencySlider).toHaveAttribute("aria-valuetext", "50% · settings.panelTransparency.default");
+        expect(screen.queryByText("50%")).not.toBeInTheDocument();
+        expect(screen.getByText("settings.panelTransparency.default")).toBeVisible();
+
+        fireEvent.keyDown(transparencySlider, { key: "ArrowRight" });
+        fireEvent.change(transparencySlider, { target: { value: "75" } });
+        expect(transparencySlider).toHaveAttribute("aria-valuenow", "75");
+        expect(transparencySlider).toHaveAttribute("aria-valuetext", "75%");
+        expect(screen.queryByText("75%")).not.toBeInTheDocument();
+        if (cancel) fireEvent.keyDown(transparencySlider, { key: "Escape" });
+        fireEvent.keyUp(transparencySlider, { key: "ArrowRight" });
+
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith(
+            "finish_winui_panel_transparency_preview",
+            { sessionId: 17, transparency: cancel ? null : 75 },
+        ));
+        expect(invoke).toHaveBeenCalledWith("begin_winui_panel_transparency_preview", { transparency: 50 });
+        await waitFor(() => expect(onSaved).toHaveBeenLastCalledWith(cancel ? 50 : 75));
+        expect(transparencySlider).toHaveAttribute("aria-valuenow", cancel ? "50" : "75");
+        expect(transparencySlider).toHaveAttribute(
+            "aria-valuetext",
+            cancel ? "50% · settings.panelTransparency.default" : "75%",
+        );
+        expect(screen.queryByText(cancel ? "50%" : "75%")).not.toBeInTheDocument();
+    });
+
+    it.each([
+        ["high_contrast", "settings.panelTransparency.disabledHighContrast"],
+        ["transparency_off", "settings.panelTransparency.disabledTransparencyOff"],
+    ] as const)("disables panel transparency with accessible reason for %s", async (disabledReason, expectedKey) => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        let capabilityHandler: ((event: { payload: unknown }) => void) | undefined;
+        const capabilityBridge: SettingsBridge = {
+            ...bridge,
+            listen: vi.fn(async (eventName: string, handler: (event: { payload: unknown }) => void) => {
+                if (eventName === "winui-panel-transparency-capabilities-changed") {
+                    capabilityHandler = handler;
+                }
+                return () => undefined;
+            }) as unknown as SettingsBridge["listen"],
+            invoke: vi.fn(async (command: string) => {
+                if (command === "get_winui_panel_transparency_state") {
+                    return { value: 50, supported: true, enabled: false, disabledReason };
+                }
+                return bridge.invoke(command);
+            }) as SettingsBridge["invoke"],
+        };
+
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={capabilityBridge}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        const slider = await screen.findByRole("slider", { name: "settings.panelTransparency" });
+        expect(slider).toBeDisabled();
+        expect(slider).toHaveAccessibleDescription(expectedKey);
+        expect(screen.getByText(expectedKey)).toBeVisible();
+
+        capabilityHandler?.({
+            payload: { value: 65, supported: true, enabled: true, disabledReason: null },
+        });
+        await waitFor(() => expect(slider).toBeEnabled());
+        expect(screen.queryByText(expectedKey)).not.toBeInTheDocument();
+    });
+
+    it("surfaces a clear error alert when panel transparency preview fails", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        const failingBridge: SettingsBridge = {
+            ...bridge,
+            invoke: vi.fn(async (command: string) => {
+                if (command === "get_winui_panel_transparency_state") {
+                    return { value: 50, supported: true, enabled: true, disabledReason: null };
+                }
+                if (command === "begin_winui_panel_transparency_preview") {
+                    throw new Error("preview failed");
+                }
+                return bridge.invoke(command);
+            }) as SettingsBridge["invoke"],
+        };
+
+        render(
+            <AppThemeProvider>
+                <MotionTestProvider>
+                    <GeneralSettings
+                        bridge={failingBridge}
+                        config={DEFAULT_CONFIG}
+                        languages={[]}
+                        onSave={vi.fn(async () => null)}
+                        t={key => key}
+                    />
+                </MotionTestProvider>
+            </AppThemeProvider>,
+        );
+
+        const slider = await screen.findByRole("slider", { name: "settings.panelTransparency" });
+        fireEvent.keyDown(slider, { key: "ArrowRight" });
+        fireEvent.change(slider, { target: { value: "55" } });
+
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("settings.panelTransparency.error");
+        expect(slider).toHaveAccessibleDescription("settings.panelTransparency.error");
     });
 });

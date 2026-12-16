@@ -20,6 +20,7 @@ export type ClipboardKeyDownAction =
     | { type: "navigate-tab"; direction: -1 | 1 }
     | { type: "open-selected-context-menu" }
     | { type: "toggle-preview" }
+    | { type: "toggle-pin" }
     | { type: "delete-selected" }
     | { type: "edit-selected" }
     | { type: "paste-selected"; plainText: boolean };
@@ -159,6 +160,14 @@ export function clipboardKeyDownAction(
     if (event.key === " " || event.key === "Spacebar") {
         if (event.repeat) return null;
         return { type: "toggle-preview" };
+    }
+    if ((event.key === "p" || event.key === "P" || event.code === "KeyP")
+        && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        if (event.repeat || context.contextMenuOpen || isKeyboardPassthroughTarget(event.target)
+            || isKeyboardPassthroughTarget(event.target, '[role="dialog"], [role="alertdialog"], [aria-modal="true"]')) {
+            return null;
+        }
+        return { type: "toggle-pin" };
     }
     if (event.key === (context.isMac ? "Backspace" : "Delete")) {
         if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey

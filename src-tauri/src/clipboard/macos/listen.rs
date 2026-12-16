@@ -1,7 +1,5 @@
 use crate::clipboard::source_metadata::SourceMetadata;
-use crate::{
-    app_runtime_dir, clipboard, config, CLIPBOARD_HISTORY_PAUSED, CLIPBOARD_IGNORE_NEXT_CHANGE,
-};
+use crate::{app_runtime_dir, clipboard, config, CLIPBOARD_HISTORY_PAUSED};
 use arboard::Clipboard;
 use cocoa::base::{id, nil};
 use cocoa::foundation::NSString;
@@ -119,14 +117,15 @@ fn poll_clipboard_once(
     system_clipboard: &mut Clipboard,
     last_change_count: &mut isize,
 ) -> Option<(String, bool)> {
-    if consume_internal_clipboard_ignore(last_change_count, pasteboard_change_count) {
-        return None;
-    }
-
-    let current_change_count = pasteboard_change_count();
-    if current_change_count == *last_change_count {
-        return None;
-    }
+    let current_change_count = {
+        // Never sample between clearContents and publication of a local write.
+        let internal = INTERNAL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let count = pasteboard_change_count();
+        if !should_capture(*last_change_count, count, *internal) {
+            return None;
+        }
+        count
+    };
     *last_change_count = current_change_count;
 
     if is_clipboard_history_paused() {
@@ -136,7 +135,7 @@ fn poll_clipboard_once(
 
     let start = Instant::now();
     let queue_only = crate::paste_queue::is_active();
-    if let Some(hash) = parse_with_retry(app, system_clipboard, queue_only) {
+    if let Some(hash) = parse_with_retry(app, system_clipboard, queue_only, current_change_count) {
         info!("clipboard parsed in {}ms", start.elapsed().as_millis());
         Some((hash, queue_only))
     } else {
@@ -149,9 +148,13 @@ fn parse_with_retry(
     app: &AppHandle,
     system_clipboard: &mut Clipboard,
     queue_only: bool,
+    snapshot: isize,
 ) -> Option<String> {
     for attempt in 0..READ_ATTEMPTS {
-        match parse(system_clipboard, queue_only) {
+        if !same_snapshot(snapshot, pasteboard_change_count()) {
+            return None;
+        }
+        match parse(system_clipboard, queue_only, snapshot) {
             Ok(hash) => return hash,
             Err(err) => {
                 if crate::clipboard_budget::is_limit_error(&err) {
@@ -180,7 +183,11 @@ fn parse_with_retry(
     None
 }
 
-fn parse(_system_clipboard: &mut Clipboard, queue_only: bool) -> Result<Option<String>, String> {
+fn parse(
+    _system_clipboard: &mut Clipboard,
+    queue_only: bool,
+    snapshot: isize,
+) -> Result<Option<String>, String> {
     let app_source = clipboard_app_source();
     if config::get().sensitive_content_protection
         && SENSITIVE_PASTEBOARD_TYPES
@@ -210,12 +217,12 @@ fn parse(_system_clipboard: &mut Clipboard, queue_only: bool) -> Result<Option<S
         pasteboard_contains_type("public.png") || pasteboard_contains_type("public.tiff"),
         has_rich_or_text,
     ) {
-        if let Some(hash) = insert_image_if_present(&app_source, queue_only)? {
+        if let Some(hash) = insert_image_if_present(&app_source, queue_only, snapshot)? {
             return Ok(Some(hash));
         }
     }
 
-    if let Some(hash) = insert_file_if_present(&app_source, queue_only) {
+    if let Some(hash) = insert_file_if_present(&app_source, queue_only, snapshot) {
         return Ok(Some(hash));
     }
 
@@ -226,6 +233,9 @@ fn parse(_system_clipboard: &mut Clipboard, queue_only: bool) -> Result<Option<S
     remaining -= html.as_ref().map_or(0, Vec::len);
     let rtf = read_pasteboard_data(RTF_PASTEBOARD_TYPES, remaining)?;
 
+    if !same_snapshot(snapshot, pasteboard_change_count()) {
+        return Ok(None);
+    }
     if let Some(hash) =
         insert_rich_text_if_present(text_content.as_deref(), html, rtf, &app_source, queue_only)?
     {
@@ -242,7 +252,7 @@ fn parse(_system_clipboard: &mut Clipboard, queue_only: bool) -> Result<Option<S
         ));
     }
 
-    if let Some(hash) = insert_image_if_present(&app_source, queue_only)? {
+    if let Some(hash) = insert_image_if_present(&app_source, queue_only, snapshot)? {
         return Ok(Some(hash));
     }
 
@@ -273,16 +283,14 @@ fn clipboard_app_source() -> AppSource {
     )
 }
 
-fn consume_internal_clipboard_ignore(
-    last_change_count: &mut isize,
-    current_change_count: impl FnOnce() -> isize,
-) -> bool {
-    if CLIPBOARD_IGNORE_NEXT_CHANGE.swap(false, Ordering::SeqCst) {
-        info!("skip internal clipboard change");
-        *last_change_count = current_change_count();
-        return true;
-    }
-    false
+pub(crate) static INTERNAL_WRITE: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
+
+fn should_capture(last: isize, current: isize, internal: Option<isize>) -> bool {
+    current >= 0 && current != last && internal != Some(current)
+}
+
+pub(crate) fn same_snapshot(expected: isize, current: isize) -> bool {
+    expected >= 0 && expected == current
 }
 
 fn clipboard_app_source_for(remote: bool, declared: Option<&str>) -> AppSource {
@@ -445,11 +453,18 @@ fn cache_app_source(key: String, source: AppSource) {
     }
 }
 
-fn insert_file_if_present(app_source: &AppSource, queue_only: bool) -> Option<String> {
+fn insert_file_if_present(
+    app_source: &AppSource,
+    queue_only: bool,
+    snapshot: isize,
+) -> Option<String> {
     let Some(files) = read_file_paths_from_pasteboard() else {
         return None;
     };
 
+    if !same_snapshot(snapshot, pasteboard_change_count()) {
+        return None;
+    }
     info!("New file clipboard content detected");
     clipboard::capture_file_from_app(
         &files,
@@ -553,6 +568,7 @@ fn insert_rich_text_if_present(
 fn insert_image_if_present(
     app_source: &AppSource,
     queue_only: bool,
+    snapshot: isize,
 ) -> Result<Option<String>, String> {
     // Check NSData length before copying; do not ask arboard to decode an unbounded raster.
     let Some(bytes) = read_pasteboard_data(
@@ -569,6 +585,9 @@ fn insert_image_if_present(
     };
     crate::image_preview::metadata_from_bytes("", &bytes)?;
 
+    if !same_snapshot(snapshot, pasteboard_change_count()) {
+        return Ok(None);
+    }
     info!("New image clipboard content detected");
     Ok(clipboard::capture_image_with_text_and_app(
         &bytes,
@@ -588,7 +607,7 @@ fn emit_clipboard_event(app: &AppHandle, queue_only: bool) {
     }
 }
 
-fn pasteboard_change_count() -> isize {
+pub(crate) fn pasteboard_change_count() -> isize {
     unsafe {
         let pasteboard: id = msg_send![class!(NSPasteboard), generalPasteboard];
         if pasteboard == nil {
@@ -1173,6 +1192,31 @@ mod tests {
     }
 
     #[test]
+    fn private_pasteboard_preserves_a_write_generation_until_another_copy() {
+        objc::rc::autoreleasepool(|| unsafe {
+            use cocoa::base::{id, nil};
+            use cocoa::foundation::NSString;
+            use objc::{class, msg_send, sel, sel_impl};
+            let board: id = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            assert_ne!(board, nil);
+            let before: isize = msg_send![board, changeCount];
+            let _: isize = msg_send![board, clearContents];
+            let text = NSString::alloc(nil).init_str("synthetic");
+            let items: id = msg_send![class!(NSArray), arrayWithObject:text];
+            let ok: bool = msg_send![board, writeObjects:items];
+            let _: () = msg_send![text, release];
+            assert!(ok);
+            let written: isize = msg_send![board, changeCount];
+            assert_eq!(written, before + 1);
+            assert!(!super::should_capture(before, written, Some(written)));
+            let changed: isize = msg_send![board, clearContents];
+            assert!(super::should_capture(before, changed, Some(written)));
+            assert!(!super::same_snapshot(written, changed));
+            let _: () = msg_send![board, releaseGlobally];
+        });
+    }
+
+    #[test]
     fn universal_clipboard_reads_declared_source_from_a_native_pasteboard() {
         objc::rc::autoreleasepool(|| unsafe {
             use cocoa::base::{id, nil};
@@ -1447,28 +1491,13 @@ mod tests {
     }
 
     #[test]
-    fn internal_clipboard_ignore_guard_skips_writeback_and_advances_change_count() {
-        let _guard = crate::TEST_APP_DATA_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let previous =
-            crate::CLIPBOARD_IGNORE_NEXT_CHANGE.swap(true, std::sync::atomic::Ordering::SeqCst);
-        let mut last_change_count = 10;
-
-        assert!(super::consume_internal_clipboard_ignore(
-            &mut last_change_count,
-            || 11
-        ));
-        assert_eq!(last_change_count, 11);
-        assert!(!crate::CLIPBOARD_IGNORE_NEXT_CHANGE.load(std::sync::atomic::Ordering::SeqCst));
-
-        assert!(!super::consume_internal_clipboard_ignore(
-            &mut last_change_count,
-            || 12
-        ));
-        assert_eq!(last_change_count, 11);
-
-        crate::CLIPBOARD_IGNORE_NEXT_CHANGE.store(previous, std::sync::atomic::Ordering::SeqCst);
+    fn internal_write_skips_only_its_generation_and_rejects_mixed_snapshots() {
+        assert!(!super::should_capture(10, 10, Some(11)));
+        assert!(!super::should_capture(10, 11, Some(11)));
+        assert!(super::should_capture(10, 12, Some(11)));
+        assert!(super::same_snapshot(12, 12));
+        assert!(!super::same_snapshot(12, 13));
+        assert!(!super::same_snapshot(-1, -1));
     }
 
     #[test]

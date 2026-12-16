@@ -13,6 +13,8 @@ type PasteAccessibilityPermissionStatus = {
     needs_settings: boolean;
 };
 
+type CopyReceipt = { changeCount: number; targetPid: number | null } | null;
+
 type PasteCommandArgs = {
     hash: string;
     restoreAlt?: boolean;
@@ -80,9 +82,9 @@ export function createClipboardPasteRuntime(
         });
     };
 
-    const invokePaste = async (args: PasteCommandArgs) => {
+    const invokePaste = async (args: PasteCommandArgs, receipt: CopyReceipt) => {
         try {
-            await invoke("paste", args);
+            await invoke("paste", receipt ? { ...args, receipt } : args);
         } catch (pasteError) {
             await showPasteFallbackNotice();
             throw pasteError;
@@ -116,11 +118,11 @@ export function createClipboardPasteRuntime(
                 await waitForQuickInputModifierRelease(triggerKey);
             }
             const hide = info.itemType === "Image" && hasPermission && !restoreAlt ? options.hideWindow() : null;
-            await invoke("copy_history_record", { hash, plainText });
+            const receipt = await invoke<CopyReceipt>("copy_history_record", { hash, plainText });
             if (hide) await hide;
             else if (hasPermission && !restoreAlt) await options.hideWindow();
             if (!hasPermission) { await finishCopyWithoutAutoPaste(restoreAlt); return; }
-            await invokePaste({ hash, restoreAlt, triggerKey });
+            await invokePaste({ hash, restoreAlt, triggerKey }, receipt);
             await options.refreshHistory();
         } catch (pasteError) {
             error(`Failed to copy/paste history record: ${pasteError}`);
@@ -176,8 +178,9 @@ export function createClipboardPasteRuntime(
                 await options.hideWindow();
                 await waitForQuickInputModifierRelease(triggerKey);
             }
+            let receipt: CopyReceipt;
             if (copyFromHistory) {
-                await invoke("copy_history_item", {
+                receipt = await invoke<CopyReceipt>("copy_history_item", {
                     hash: item.getHash(),
                     plainText,
                 });
@@ -186,10 +189,10 @@ export function createClipboardPasteRuntime(
                 }
             } else if (itemType === "Image" && hasPermission && !restoreAlt) {
                 const hidePromise = options.hideWindow();
-                await invoke("copy", { item: content, itemType, hash: copyHash });
+                receipt = await invoke<CopyReceipt>("copy", { item: content, itemType, hash: copyHash });
                 await hidePromise;
             } else {
-                await invoke("copy", { item: content, itemType, hash: copyHash });
+                receipt = await invoke<CopyReceipt>("copy", { item: content, itemType, hash: copyHash });
                 if (hasPermission && !restoreAlt) {
                     await options.hideWindow();
                 }
@@ -198,7 +201,7 @@ export function createClipboardPasteRuntime(
                 await finishCopyWithoutAutoPaste(restoreAlt);
                 return;
             }
-            await invokePaste({ hash, restoreAlt, triggerKey });
+            await invokePaste({ hash, restoreAlt, triggerKey }, receipt);
             await options.refreshHistory();
         } catch (pasteError) {
             error(`Failed to copy/paste: ${pasteError}`);
@@ -238,7 +241,7 @@ export function createClipboardPasteRuntime(
         options.closeContextMenu();
         options.selectItem(item.getHash());
         try {
-            await invoke("copy_history_item", {
+            const receipt = await invoke<CopyReceipt>("copy_history_item", {
                 hash: item.getHash(),
                 plainText: true,
             });
@@ -247,7 +250,7 @@ export function createClipboardPasteRuntime(
                 return;
             }
             await options.hideWindow();
-            await invokePaste({ hash: item.getHash(), triggerKey: "" });
+            await invokePaste({ hash: item.getHash(), triggerKey: "" }, receipt);
         } catch (pasteError) {
             error(`Failed to paste plain text: ${pasteError}`);
             options.showToast(

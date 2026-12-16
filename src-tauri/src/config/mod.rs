@@ -35,6 +35,15 @@ pub enum MousePasteMode {
     Double,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageOcrEngine {
+    #[default]
+    System,
+    #[serde(rename = "local_ppocr_v5")]
+    LocalPpocrV5,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
     pub startup: bool,
@@ -58,10 +67,15 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub image_ocr_enabled: bool,
     #[serde(default)]
+    pub image_ocr_engine: ImageOcrEngine,
+    #[serde(default)]
     pub mouse_paste_mode: MousePasteMode,
     // None follows the target screen; Some is a manual override, including Large.
     #[serde(default)]
     pub clipboard_panel_size: Option<crate::panel_size::PanelSize>,
+    // None uses the default 50% transparency; valid range is 0..=100 (Windows WinUI 3 only).
+    #[serde(default)]
+    pub winui_panel_transparency: Option<u8>,
     #[serde(default)]
     pub hover_preview_enabled: bool,
     #[serde(default = "default_true")]
@@ -99,8 +113,10 @@ impl Default for Config {
             retain_tab_position: false,
             link_auto_preview: true,
             image_ocr_enabled: true,
+            image_ocr_engine: ImageOcrEngine::System,
             mouse_paste_mode: MousePasteMode::Single,
             clipboard_panel_size: None,
+            winui_panel_transparency: None,
             hover_preview_enabled: false,
             sensitive_content_protection: true,
             quick_input_enabled: true,
@@ -147,6 +163,8 @@ pub struct Shortcutkey {
     pub translate: Option<String>,
     pub preview: Option<String>,
     pub paste_into_plain_text: Option<String>,
+    #[serde(default)]
+    pub plain_text_migrated: bool,
     pub quick_selection: Option<String>,
 }
 
@@ -160,6 +178,7 @@ impl Default for Shortcutkey {
             translate: None,
             preview: None,
             paste_into_plain_text: Some("Shift+Enter".to_string()),
+            plain_text_migrated: true,
             quick_selection: None,
         }
     }
@@ -207,8 +226,16 @@ pub fn get() -> Config {
     });
     if config.shortcut_keys.paste_into_plain_text.is_none() {
         config.shortcut_keys.paste_into_plain_text = Shortcutkey::default().paste_into_plain_text;
-    } else if config.shortcut_keys.paste_into_plain_text.as_deref() == Some("Control+Enter") {
-        config.shortcut_keys.paste_into_plain_text = Some("Shift+Enter".to_string());
+    }
+    if !config.shortcut_keys.plain_text_migrated {
+        config.shortcut_keys.plain_text_migrated = true;
+        if config.shortcut_keys.paste_into_plain_text.as_deref() == Some("Control+Enter") {
+            config.shortcut_keys.paste_into_plain_text =
+                Shortcutkey::default().paste_into_plain_text;
+        }
+        if let Err(err) = persist_atomic(&config) {
+            log::error!("Failed to persist shortcut migration: {err}");
+        }
     }
     if config.shortcut_keys.main_window.is_none() {
         config.shortcut_keys.main_window = Shortcutkey::default().main_window;
@@ -270,17 +297,22 @@ where
         .ok_or("Configuration is unavailable")?
         .clone();
     mutate(&mut next);
+    persist_atomic(&next)?;
+    *cache = Some(next.clone());
+    Ok(next)
+}
+
+fn persist_atomic(next: &Config) -> Result<(), String> {
     let config_path = path();
     let parent = Path::new(&config_path)
         .parent()
         .ok_or("Invalid configuration path")?;
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|err| err.to_string())?;
-    let bytes = serde_json::to_vec_pretty(&next).map_err(|err| err.to_string())?;
+    let bytes = serde_json::to_vec_pretty(next).map_err(|err| err.to_string())?;
     file.write_all(&bytes).map_err(|err| err.to_string())?;
     file.as_file().sync_all().map_err(|err| err.to_string())?;
     file.persist(&config_path).map_err(|err| err.to_string())?;
-    *cache = Some(next.clone());
-    Ok(next)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -353,6 +385,39 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_migration_survives_cold_load_and_respects_later_choice() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(dir.path().to_string_lossy().into());
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        legacy["shortcut_keys"]["paste_into_plain_text"] = "Control+Enter".into();
+        legacy["shortcut_keys"]
+            .as_object_mut()
+            .unwrap()
+            .remove("plain_text_migrated");
+        std::fs::write(super::path(), legacy.to_string()).unwrap();
+        *super::CACHE.write().unwrap() = None;
+        assert_eq!(
+            super::get().shortcut_keys.paste_into_plain_text.as_deref(),
+            Some("Shift+Enter")
+        );
+        let mut saved: Config =
+            serde_json::from_slice(&std::fs::read(super::path()).unwrap()).unwrap();
+        assert_eq!(
+            saved.shortcut_keys.paste_into_plain_text.as_deref(),
+            Some("Shift+Enter")
+        );
+        saved.shortcut_keys.paste_into_plain_text = Some("Control+Enter".into());
+        super::save(saved);
+        *super::CACHE.write().unwrap() = None;
+        assert_eq!(
+            super::get().shortcut_keys.paste_into_plain_text.as_deref(),
+            Some("Control+Enter")
+        );
+        super::save(Config::default());
+    }
+
+    #[test]
     fn startup_is_enabled_by_default() {
         assert!(Config::default().startup);
     }
@@ -361,5 +426,22 @@ mod tests {
     fn fresh_portable_config_requires_opt_in_for_startup() {
         assert!(!Config::for_runtime(true).startup);
         assert!(Config::for_runtime(false).startup);
+    }
+
+    #[test]
+    fn winui_panel_transparency_preserves_legacy_configs_and_round_trips() {
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("winui_panel_transparency");
+        let mut restored: Config = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.winui_panel_transparency, None);
+
+        restored.winui_panel_transparency = Some(75);
+        let saved = serde_json::to_value(&restored).unwrap();
+        assert_eq!(saved["winui_panel_transparency"], 75);
+        let round_trip: Config = serde_json::from_value(saved).unwrap();
+        assert_eq!(round_trip.winui_panel_transparency, Some(75));
     }
 }

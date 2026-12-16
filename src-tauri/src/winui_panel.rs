@@ -41,6 +41,9 @@ type PanelSetLayout = unsafe extern "C" fn(*const layout::PanelLayout) -> i32;
 type PanelGetLayout = unsafe extern "C" fn(*mut layout::PanelLayout) -> i32;
 type PanelSetPreviewLayout = unsafe extern "C" fn(*const layout::PanelLayout) -> i32;
 type PanelSizePreview = unsafe extern "C" fn(bool, bool) -> i32;
+type PanelSetTransparency = unsafe extern "C" fn(u32) -> i32;
+type PanelTransparencyPreview = unsafe extern "C" fn(bool, u32, bool) -> i32;
+type PanelGetTransparencyCapabilities = unsafe extern "C" fn(*mut bool, *mut bool) -> i32;
 type PanelSetLanguage = unsafe extern "C" fn(bool) -> i32;
 type PanelShutdown = unsafe extern "C" fn();
 type PanelRequest = unsafe extern "C" fn(*const u8, usize);
@@ -66,6 +69,9 @@ struct PanelApi {
     get_layout: PanelGetLayout,
     set_preview_layout: PanelSetPreviewLayout,
     size_preview: PanelSizePreview,
+    set_transparency: PanelSetTransparency,
+    transparency_preview: PanelTransparencyPreview,
+    get_transparency_capabilities: PanelGetTransparencyCapabilities,
     set_language: PanelSetLanguage,
     set_click_mode: PanelSetClickMode,
     set_behavior: PanelSetBehavior,
@@ -378,6 +384,33 @@ fn load_panel_api() -> Result<PanelApi, String> {
     if size_preview.is_null() {
         return Err("WinUI size-preview export is missing; rebuild the native app".into());
     }
+    let set_transparency =
+        unsafe { GetProcAddress(module, b"vpaste_winui_set_transparency\0".as_ptr().cast()) };
+    if set_transparency.is_null() {
+        return Err("WinUI transparency export is missing; rebuild the native app".into());
+    }
+    let transparency_preview = unsafe {
+        GetProcAddress(
+            module,
+            b"vpaste_winui_transparency_preview\0".as_ptr().cast(),
+        )
+    };
+    if transparency_preview.is_null() {
+        return Err("WinUI transparency-preview export is missing; rebuild the native app".into());
+    }
+    let get_transparency_capabilities = unsafe {
+        GetProcAddress(
+            module,
+            b"vpaste_winui_get_transparency_capabilities\0"
+                .as_ptr()
+                .cast(),
+        )
+    };
+    if get_transparency_capabilities.is_null() {
+        return Err(
+            "WinUI transparency-capabilities export is missing; rebuild the native app".into(),
+        );
+    }
     // SAFETY: the symbol name is NUL-terminated; the module stays loaded.
     let set_behavior =
         unsafe { GetProcAddress(module, b"vpaste_winui_set_behavior\0".as_ptr().cast()) };
@@ -422,6 +455,17 @@ fn load_panel_api() -> Result<PanelApi, String> {
             std::mem::transmute::<*mut c_void, PanelSetPreviewLayout>(set_preview_layout)
         },
         size_preview: unsafe { std::mem::transmute::<*mut c_void, PanelSizePreview>(size_preview) },
+        set_transparency: unsafe {
+            std::mem::transmute::<*mut c_void, PanelSetTransparency>(set_transparency)
+        },
+        transparency_preview: unsafe {
+            std::mem::transmute::<*mut c_void, PanelTransparencyPreview>(transparency_preview)
+        },
+        get_transparency_capabilities: unsafe {
+            std::mem::transmute::<*mut c_void, PanelGetTransparencyCapabilities>(
+                get_transparency_capabilities,
+            )
+        },
         set_language: unsafe { set_language_symbol(module)? },
         set_click_mode: unsafe { set_click_mode_symbol(module)? },
         // SAFETY: matches the synchronous byte-buffer C ABI in WinUiPanel.cpp.
@@ -490,6 +534,7 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
     if let Err(error) =
         initialize_native_with_diagnostics(english, single_click_paste, Some(&diagnostics_log_path))
             .and_then(|()| apply_behavior())
+            .and_then(|()| apply_transparency())
             .and_then(|()| layout::before_show(&app))
     {
         shutdown();
@@ -528,6 +573,21 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
     app.listen_any("item-tags-changed", move |_| {
         refresh_tags();
     });
+    app.listen_any("clipboard-item-pinned", move |event| {
+        let from_winui = serde_json::from_str::<serde_json::Value>(event.payload())
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("source")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            })
+            .as_deref()
+            == Some("winui");
+        if !from_winui {
+            refresh();
+        }
+    });
     app.listen_any("tab-order-changed", move |event| {
         if let Ok(order) = serde_json::from_str::<serde_json::Value>(event.payload()) {
             send_response(0, "tabOrderChanged", Ok(order));
@@ -565,6 +625,9 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         }
         if let Err(error) = apply_theme() {
             log::debug!("WinUI theme update deferred: {error}");
+        }
+        if let Err(error) = apply_transparency() {
+            log::debug!("WinUI transparency update deferred: {error}");
         }
         if let Err(error) = apply_click_mode() {
             log::debug!("WinUI click-mode update deferred: {error}");
@@ -843,6 +906,85 @@ pub(crate) fn finish_size_preview() -> Result<bool, String> {
     Ok(snapshot.was_visible)
 }
 
+pub(crate) fn show_transparency_preview(
+    source: &tauri::WebviewWindow,
+    panel_scale: f64,
+    transparency: u8,
+) -> Result<(), String> {
+    let panel = api()?;
+    let mut original = layout::PanelLayout::default();
+    check_hresult("transparency preview layout snapshot", unsafe {
+        (panel.get_layout)(&mut original)
+    })?;
+    let mut preview = SIZE_PREVIEW
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if preview.is_none() {
+        *preview = Some(SizePreviewSnapshot {
+            layout: original,
+            was_visible: crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst),
+        });
+    }
+    drop(preview);
+
+    layout::apply_size_preview(source, panel_scale)?;
+    apply_theme()?;
+    check_hresult("transparency preview apply", unsafe {
+        (panel.transparency_preview)(true, u32::from(transparency.min(100)), true)
+    })?;
+    check_hresult("transparency preview show", unsafe {
+        (panel.size_preview)(true, false)
+    })
+}
+
+pub(crate) fn update_transparency_preview(transparency: u8) -> Result<(), String> {
+    let panel = api()?;
+    check_hresult("transparency preview update", unsafe {
+        (panel.transparency_preview)(true, u32::from(transparency.min(100)), true)
+    })
+}
+
+pub(crate) fn finish_transparency_preview(configured: u8) -> Result<bool, String> {
+    let panel = api()?;
+    let snapshot = SIZE_PREVIEW
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    let (was_visible, layout_result, visibility_result) = match snapshot {
+        Some(snapshot) => {
+            let layout_result = check_hresult("transparency preview layout restore", unsafe {
+                (panel.set_preview_layout)(&snapshot.layout)
+            });
+            let visibility_result = check_hresult("transparency preview restore", unsafe {
+                (panel.size_preview)(false, snapshot.was_visible)
+            });
+            (snapshot.was_visible, layout_result, visibility_result)
+        }
+        None => (
+            crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst),
+            Ok(()),
+            Ok(()),
+        ),
+    };
+    let transparency_result = check_hresult("transparency preview end", unsafe {
+        (panel.transparency_preview)(false, u32::from(configured.min(100)), false)
+    });
+    layout_result?;
+    visibility_result?;
+    transparency_result?;
+    Ok(was_visible)
+}
+
+pub(crate) fn transparency_capabilities() -> Result<(bool, bool), String> {
+    let panel = api()?;
+    let mut high_contrast = false;
+    let mut transparency_supported = false;
+    check_hresult("transparency capabilities", unsafe {
+        (panel.get_transparency_capabilities)(&mut high_contrast, &mut transparency_supported)
+    })?;
+    Ok((high_contrast, transparency_supported))
+}
+
 pub(crate) fn hide_for_queue_paste() -> Result<(), String> {
     let panel = api()?;
     // SAFETY: the DLL hides the panel without discarding its queue return state.
@@ -906,6 +1048,7 @@ fn show_on_ui_thread() -> Result<(), String> {
     }
     apply_behavior()?;
     apply_theme()?;
+    apply_transparency()?;
     PENDING_CAPTURE_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: the DLL marshals this call to its dedicated UI thread.
     check_hresult("show", unsafe { (panel.show)() })?;
@@ -934,6 +1077,7 @@ fn toggle_on_ui_thread() -> Result<(), String> {
     let panel = api()?;
     apply_behavior()?;
     apply_theme()?;
+    apply_transparency()?;
     // SAFETY: the DLL marshals this call to its dedicated UI thread.
     if !crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) {
         crate::windows_paste_focus::capture_foreground();
@@ -982,6 +1126,17 @@ fn apply_theme() -> Result<(), String> {
     let panel = api()?;
     // SAFETY: the DLL synchronously applies the theme on the WinUI UI thread.
     check_hresult("theme update", unsafe { (panel.set_theme)(theme) })
+}
+
+pub(crate) fn apply_transparency() -> Result<(), String> {
+    let transparency = crate::panel_transparency::effective_transparency(
+        crate::config::get().winui_panel_transparency,
+    );
+    let panel = api()?;
+    // SAFETY: the DLL synchronously applies the configured panel transparency on the WinUI UI thread.
+    check_hresult("transparency update", unsafe {
+        (panel.set_transparency)(u32::from(transparency))
+    })
 }
 
 fn apply_language() -> Result<(), String> {
@@ -1079,6 +1234,13 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         if !tuner_lock_active() {
             focus::lost(app);
         }
+        return;
+    }
+    if op == "transparencyCapabilitiesChanged" {
+        let capabilities_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::panel_transparency::handle_capabilities_changed(&capabilities_app);
+        });
         return;
     }
     #[cfg(debug_assertions)]
@@ -1243,8 +1405,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                     request.query,
                     request.filter,
                     request.tag_name,
-                    0,
-                    0,
+                    crate::clipboard::item::HistoryCursor::default(),
                     request.limit,
                     query_generation,
                 )
@@ -1255,8 +1416,16 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                     request.query,
                     request.filter,
                     request.tag_name,
-                    request.last_id,
-                    request.last_time,
+                    crate::clipboard::item::HistoryCursor {
+                        pinned: request.last_pinned,
+                        pinned_at: if request.last_pinned {
+                            request.last_pinned_at
+                        } else {
+                            0
+                        },
+                        time: request.last_time,
+                        id: request.last_id,
+                    },
                     36,
                     query_generation,
                 )
@@ -1289,6 +1458,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 }
             }
             "imageText" => ocr::open(app.clone(), request.hash, preview_request.unwrap()).await,
+            "nativeOcrRetry" => ocr::retry(&request.argument),
             "nativeOcrCopy" => ocr::copy(app.clone(), payload).await,
             "nativeReaderCopy" => reader::copy_image(app.clone(), &request.argument).await,
             "openFolder" | "copyFolder" | "copyColor" | "clearTags" | "exportPrepare"
@@ -1296,6 +1466,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 actions::dispatch(app.clone(), op.clone(), request.hash, request.argument).await
             }
             "favorite" => update_favorite(app.clone(), request.hash, request.favorite).await,
+            "pin" => update_pin(app.clone(), request.hash, request.pinned).await,
             "delete" => delete_history_item(request.hash, request.record_id).await,
             "undoDelete" => undo_history_removal(request.removal_undo).await,
             "edit" => editor::open(app.clone(), request.hash).await,
@@ -1374,6 +1545,8 @@ fn history_summary(item: crate::history_views::HistoryRef) -> serde_json::Value 
         "appSource": item.app_source,
         "time": item.time,
         "favorite": item.label & 1 != 0,
+        "pinned": item.pinned,
+        "pinnedAt": item.pinned_at,
         "tags": item.tags,
         "isRichText": item.is_rich_text,
         "linkResource": item.link_resource,
@@ -1415,12 +1588,12 @@ async fn query_history(
     query: String,
     filter: String,
     tag_name: String,
-    last_id: u64,
-    last_time: u64,
+    cursor: crate::clipboard::item::HistoryCursor,
     limit: usize,
     query_generation: u64,
 ) -> Result<serde_json::Value, String> {
-    let sync_pending_capture = last_id == 0
+    let is_first_page = cursor.is_start();
+    let sync_pending_capture = is_first_page
         && PENDING_CAPTURE_SYNC.swap(false, std::sync::atomic::Ordering::SeqCst)
         && !crate::local_acceptance_no_capture();
     let limit = query_page_size(limit)?;
@@ -1435,8 +1608,7 @@ async fn query_history(
         let resolved = resolve_history_query(query, &filter, tag_name)?;
         let page = crate::clipboard::history_ref_page_for_winui(
             &resolved.keywords,
-            last_id,
-            last_time,
+            cursor,
             limit,
             &resolved.label,
             move || is_query_generation_current(query_generation),
@@ -1446,15 +1618,20 @@ async fn query_history(
     .await
     .map_err(|error| error.to_string())??;
     let page = page.ok_or_else(|| "Clipboard history query was cancelled".to_string())?;
+    let next_cursor = crate::clipboard::item::HistoryCursor {
+        pinned: page.next_pinned,
+        pinned_at: page.next_pinned_at,
+        time: page.next_time,
+        id: page.next_id,
+    };
     let mut payload = pack_history_query_page(
         page.list,
         page.has_more,
-        page.next_id,
-        page.next_time,
+        next_cursor,
         highlight_terms,
         MAX_QUERY_PAYLOAD_BYTES,
     );
-    if last_id == 0 {
+    if is_first_page {
         set_history_removal_state(&mut payload);
     }
     Ok(payload)
@@ -1465,8 +1642,7 @@ const MAX_QUERY_PAYLOAD_BYTES: usize = 3 * 1024 * 1024 + 512 * 1024;
 fn pack_history_query_page(
     list: Vec<crate::history_views::HistoryRef>,
     has_more: bool,
-    next_id: u64,
-    next_time: u64,
+    next_cursor: crate::clipboard::item::HistoryCursor,
     highlight_terms: Vec<String>,
     max_payload_bytes: usize,
 ) -> serde_json::Value {
@@ -1477,13 +1653,16 @@ fn pack_history_query_page(
     let mut used = overhead;
     let mut items = Vec::with_capacity(list.len());
     let mut effective_has_more = has_more;
-    let mut effective_next_id = next_id;
-    let mut effective_next_time = next_time;
-    let mut last_cursor: Option<(u64, u64)> = None;
+    let mut effective_next = next_cursor;
+    let mut last_cursor: Option<crate::clipboard::item::HistoryCursor> = None;
 
     for item in list {
-        let item_id = item.id as u64;
-        let item_time = item.time;
+        let item_cursor = crate::clipboard::item::HistoryCursor {
+            pinned: item.pinned,
+            pinned_at: if item.pinned { item.pinned_at } else { 0 },
+            time: item.time,
+            id: item.id as u64,
+        };
         let mut summary = history_summary(item);
         let mut item_bytes = serde_json::to_vec(&summary)
             .map(|bytes| bytes.len())
@@ -1510,15 +1689,14 @@ fn pack_history_query_page(
         }
         if !items.is_empty() && used.saturating_add(item_bytes + 1) > max_payload_bytes {
             effective_has_more = true;
-            if let Some((cursor_id, cursor_time)) = last_cursor {
-                effective_next_id = cursor_id;
-                effective_next_time = cursor_time;
+            if let Some(cursor) = last_cursor {
+                effective_next = cursor;
             }
             break;
         }
         used = used.saturating_add(item_bytes + 1);
         items.push(summary);
-        last_cursor = Some((item_id, item_time));
+        last_cursor = Some(item_cursor);
     }
 
     let count = items.len();
@@ -1526,8 +1704,10 @@ fn pack_history_query_page(
         "items": items,
         "knownCount": count,
         "hasMore": effective_has_more,
-        "nextId": effective_next_id,
-        "nextTime": effective_next_time,
+        "nextId": effective_next.id,
+        "nextTime": effective_next.time,
+        "nextPinned": effective_next.pinned,
+        "nextPinnedAt": effective_next.pinned_at,
         "highlightTerms": highlight_terms,
     })
 }
@@ -1586,6 +1766,29 @@ async fn update_favorite(
         return Err("Clipboard item was not found".to_string());
     }
     Ok(json!({ "favorite": favorite }))
+}
+
+async fn update_pin(
+    app: AppHandle,
+    hash: String,
+    pinned: bool,
+) -> Result<serde_json::Value, String> {
+    let target_hash = hash.clone();
+    let pinned_at = tauri::async_runtime::spawn_blocking(move || {
+        crate::clipboard::set_pin(&target_hash, pinned)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let _ = app.emit(
+        "clipboard-item-pinned",
+        json!({
+            "hash": hash,
+            "pinned": pinned,
+            "pinnedAt": pinned_at,
+            "source": "winui",
+        }),
+    );
+    Ok(json!({ "pinned": pinned, "pinnedAt": pinned_at }))
 }
 
 async fn update_item_tag(
@@ -2118,6 +2321,8 @@ mod tests {
                 item_type: crate::clipboard::item::ItemType::Text,
                 time: 123,
                 label: 1,
+                pinned: false,
+                pinned_at: 0,
                 tags: vec![crate::clipboard::item::ItemTag {
                     id: 7,
                     name: "Work".into(),
@@ -2492,6 +2697,8 @@ mod tests {
             item_type: crate::clipboard::item::ItemType::Link,
             time: 99,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
             tags: vec![],
             app_source: "Browser".into(),
             app_icon_path: String::new(),
@@ -2527,6 +2734,8 @@ mod tests {
                 item_type: crate::clipboard::item::ItemType::Text,
                 time: (5000 - idx) as u64,
                 label: 0,
+                pinned: false,
+                pinned_at: 0,
                 tags: vec![],
                 app_source: "Code.exe".into(),
                 app_icon_path: String::new(),
@@ -2541,8 +2750,12 @@ mod tests {
         let payload = super::pack_history_query_page(
             refs,
             false,
-            781,
-            4781,
+            crate::clipboard::item::HistoryCursor {
+                pinned: false,
+                pinned_at: 0,
+                time: 4781,
+                id: 781,
+            },
             vec!["alpha".into()],
             super::MAX_QUERY_PAYLOAD_BYTES,
         );
@@ -2679,6 +2892,8 @@ mod tests {
             time: id as u64,
             search_index: 1,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
             tags: Vec::new(),
         };
         resources.test_enqueue_links(&[make_link(1), make_link(2)]);
@@ -2771,6 +2986,8 @@ mod tests {
             time: id as u64,
             search_index: 1,
             label: 0,
+            pinned: false,
+            pinned_at: 0,
             tags: Vec::new(),
         };
 
@@ -2878,5 +3095,92 @@ mod tests {
             result.is_ok(),
             "native material tuner dev probe failed: {result:?}"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[ignore = "requires the Windows App SDK runtime and an interactive desktop"]
+    fn native_transparency_slider_probe() {
+        let result = (|| -> Result<(), String> {
+            super::initialize_native(false, true)?;
+            let panel = super::api()?;
+            let test = unsafe {
+                super::GetProcAddress(
+                    panel._module.as_ptr(),
+                    b"vpaste_winui_test_transparency_slider\0".as_ptr().cast(),
+                )
+            };
+            if test.is_null() {
+                return Err("WinUI transparency slider probe export is missing".to_string());
+            }
+            let test: unsafe extern "C" fn(*mut u32) -> i32 = unsafe { std::mem::transmute(test) };
+            let mut stage = 0;
+            let status = unsafe { test(&mut stage) };
+            eprintln!(
+                "WinUI transparency slider probe: stage={stage}, HRESULT=0x{:08X}",
+                status as u32
+            );
+            super::check_hresult(&format!("transparency slider probe stage {stage}"), status)
+        })();
+        super::shutdown();
+        assert!(
+            result.is_ok(),
+            "native transparency slider probe failed: {result:?}"
+        );
+    }
+
+    #[test]
+    fn winui_bridge_v15_pin_summary_and_cursor_pagination() {
+        assert_eq!(super::bridge::PROTOCOL_VERSION, 15);
+        let parsed: super::bridge::Request = serde_json::from_str(
+            r#"{"id":9,"op":"pin","hash":"pin-h","pinned":true,"lastPinned":true,"lastPinnedAt":4444,"lastTime":3333,"lastId":22}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.op, "pin");
+        assert!(parsed.pinned);
+        assert!(parsed.last_pinned);
+        assert_eq!(parsed.last_pinned_at, 4444);
+        assert_eq!(parsed.last_time, 3333);
+        assert_eq!(parsed.last_id, 22);
+
+        let pinned_ref = crate::history_views::HistoryRef {
+            id: 50,
+            hash: "pin-h".into(),
+            item_type: crate::clipboard::item::ItemType::Text,
+            time: 1000,
+            label: 0,
+            pinned: true,
+            pinned_at: 9999,
+            tags: vec![],
+            app_source: "Notes".into(),
+            app_icon_path: String::new(),
+            source_metadata: Default::default(),
+            title_color: String::new(),
+            preview_text: "pinned card".into(),
+            is_rich_text: false,
+            link_resource: String::new(),
+            has_ocr_text: false,
+        };
+        let summary = super::history_summary(pinned_ref.clone());
+        assert_eq!(summary["pinned"], true);
+        assert_eq!(summary["pinnedAt"], 9999);
+
+        let page = super::pack_history_query_page(
+            vec![pinned_ref],
+            true,
+            crate::clipboard::item::HistoryCursor {
+                pinned: true,
+                pinned_at: 9999,
+                time: 1000,
+                id: 50,
+            },
+            vec![],
+            super::MAX_QUERY_PAYLOAD_BYTES,
+        );
+        assert_eq!(page["nextPinned"], true);
+        assert_eq!(page["nextPinnedAt"], 9999);
+        assert_eq!(page["nextTime"], 1000);
+        assert_eq!(page["nextId"], 50);
+        assert_eq!(page["hasMore"], true);
     }
 }

@@ -39,6 +39,20 @@ function options(items: Item[]) {
 }
 
 describe("clipboard paste runtime", () => {
+    it.each(["ordinary", "quick", "plain", "history"])("forwards the macOS write receipt for %s paste", async entry => {
+        const target = item();
+        const receipt = { changeCount: 42, targetPid: 123 };
+        tauri.invoke.mockImplementation(async (command: string) => {
+            if (command === "check_paste_accessibility_permission") return { granted: true };
+            if (command === "history_item_action_info") return { itemType: "Text", missingPaths: [] };
+            if (command.startsWith("copy")) return receipt;
+        });
+        const runtime = createClipboardPasteRuntime({ ...options([target]), nativeHistory: () => entry === "history" });
+        if (entry === "plain") await runtime.pastePlainTextItem(target);
+        else await runtime.pasteItem(target.getHash(), false, entry === "quick");
+        expect(tauri.invoke).toHaveBeenCalledWith("paste", expect.objectContaining({ receipt }));
+    });
+
     it("pastes an evicted selection by hash without requesting its body from the main window", async () => {
         const callbacks = { ...options([]), nativeHistory: () => true };
         tauri.invoke.mockImplementation(async (command: string) => {

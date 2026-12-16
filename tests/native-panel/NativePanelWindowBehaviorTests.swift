@@ -4,6 +4,7 @@ import XCTest
 import UniformTypeIdentifiers
 
 @MainActor private var dragHistoryRequest: UInt64?
+@MainActor private var dismissKeyStates: [Bool] = []
 
 // Compile alongside the native-panel sources. These cases do not use a WebView
 // or the user's clipboard/database. Window focus requires a foreground XCTest host.
@@ -731,5 +732,27 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     XCTAssertTrue(view.linkMediaVisible)
     XCTAssertFalse(view.linkImageHidden)
     XCTAssertGreaterThan(view.linkTitleFrame.minY, 150)
+  }
+
+  func testAnimatedDismissReleasesKeyStatusBeforeSlideFinishes() throws {
+    _ = NSApplication.shared
+    let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+      {"session":1,"sizePreview":false,"language":"English","theme":"light","scale":1,
+       "mousePasteMode":"single","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
+       "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":200,
+       "showCurve":[],"hideCurve":[0.42,0,0.58,1],"developerReconfigure":true}
+      """.utf8))
+    dismissKeyStates = []
+    let callbacks = VPastePanelCallbacks(abi_version: 1, request: { _, _ in }, set_key: { key in
+      MainActor.assumeIsolated { dismissKeyStates.append(key) }
+    })
+    let controller = NativePanelController(callbacks: callbacks, config: config)
+    defer { controller.dismiss(animated: false) }
+    controller.present()
+    let window = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
+
+    controller.dismiss(animated: true)
+    XCTAssertFalse(window.isKeyWindow)
+    XCTAssertEqual(dismissKeyStates.last, false)
   }
 }

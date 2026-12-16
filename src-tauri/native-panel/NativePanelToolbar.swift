@@ -16,6 +16,7 @@ protocol PanelToolbarContent: AnyObject {
   var onUpdate: ((PanelUpdateAction) -> Void)? { get set }
   var onDiagnostics: (() -> Void)? { get set }
   var onDeveloper: ((String) -> Void)? { get set }
+  func showSearch()
   func beginSearch()
   func endEmptySearch()
   func setSearchMaterial(_ options: PanelDisplayOptions, liquidGlass: Bool)
@@ -133,6 +134,7 @@ final class PanelToolbar: NSView {
     content = view
     view.setSearchMaterial(displayOptions, liquidGlass: usesLiquidGlass)
   }
+  func showSearch() { content?.showSearch() }
   func beginSearch() { content?.beginSearch() }
   func endEmptySearch() { content?.endEmptySearch() }
   func setSelection(_ index: Int) { content?.setSelection(index) }
@@ -520,8 +522,9 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
   var onUpdate: ((PanelUpdateAction) -> Void)? { get { state.onUpdate } set { state.onUpdate = newValue } }
   var onDiagnostics: (() -> Void)? { get { state.onDiagnostics } set { state.onDiagnostics = newValue } }
   var onDeveloper: ((String) -> Void)? { get { state.onDeveloper } set { state.onDeveloper = newValue } }
+  func showSearch() { state.beginSearch() }
   func beginSearch() {
-    state.beginSearch()
+    showSearch()
     focusRequest &+= 1
     let request = focusRequest
     DispatchQueue.main.async { [weak self] in

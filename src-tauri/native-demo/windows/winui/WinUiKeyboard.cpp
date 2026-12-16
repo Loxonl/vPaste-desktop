@@ -112,6 +112,7 @@ MainKeyResult ResolveMainKey(PanelBehavior const &behavior, MainKeyInput const &
         ((input.key == VK_APPS && !input.shift) || (input.key == VK_F10 && input.shift)))
         return {input.repeated ? Action::Ignore : Action::OpenCardMenu};
     if (!input.control && !input.shift && !input.alt && !input.meta) {
+        if (input.key == 'P') return {input.repeated ? Action::Ignore : Action::TogglePin};
         if (input.key == VK_HOME) return {Action::FirstCard};
         if (input.key == VK_END) return {Action::LastCard};
         if (input.key == VK_NEXT) return {Action::NextPage};

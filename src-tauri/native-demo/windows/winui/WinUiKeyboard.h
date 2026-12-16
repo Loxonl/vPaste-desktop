@@ -35,7 +35,7 @@ enum class MainKeyAction {
     None, Ignore, ShowHints, FocusSearch, NextCategory, PreviousCategory,
     NextCard, PreviousCard, PasteCard, PastePlain, SearchPaste, SearchPastePlain,
     QuickAll, QuickFavorite, QuickItem, ClearSearch, CloseSearch,
-    FirstCard, LastCard, NextPage, PreviousPage, OpenCardMenu, Dismiss,
+    FirstCard, LastCard, NextPage, PreviousPage, OpenCardMenu, Dismiss, TogglePin,
 };
 struct MainKeyResult { MainKeyAction action = MainKeyAction::None; int index = -1; };
 MainKeyResult ResolveMainKey(PanelBehavior const &behavior, MainKeyInput const &input);

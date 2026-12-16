@@ -186,6 +186,20 @@ constexpr UINT kSetPreviewLayout = WM_APP + 19;
 constexpr UINT kSetSizePreview = WM_APP + 20;
 constexpr UINT kDockRevealReady = WM_APP + 21;
 constexpr UINT kSyncVisibleLinkPreviews = WM_APP + 22;
+constexpr UINT kSetTransparency = WM_APP + 23;
+constexpr UINT kSetTransparencyPreview = WM_APP + 24;
+constexpr UINT kGetTransparencyCapabilities = WM_APP + 25;
+
+struct TransparencyPreviewArgs {
+    bool active;
+    int transparencyPct;
+    bool forceInputActive;
+};
+
+struct TransparencyCapabilities {
+    bool highContrast;
+    bool transparencySupported;
+};
 
 struct PanelLayout {
     std::int32_t x, y, width, height;
@@ -204,6 +218,7 @@ struct HistoryRowVisual {
     winrt::hstring sourceName;
     winrt::Microsoft::UI::Xaml::Controls::TextBlock tags{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock dimensions{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Button pinButton{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button favoriteButton{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Border mediaFrame{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Border colorSwatch{nullptr};
@@ -253,6 +268,7 @@ struct HistoryRowVisual {
     std::shared_ptr<vpaste::winui::AutoScrollCardPreview> autoPreview, richAutoPreview;
     std::shared_ptr<vpaste::winui::CardRecordTags> recordTags;
     bool isRichText = false;
+    bool pinned = false;
     bool favorite = false;
     winrt::Microsoft::UI::Xaml::Controls::MenuFlyout contextMenu{nullptr};
     winrt::Windows::Data::Json::JsonObject pendingMenuActions{nullptr};
@@ -376,7 +392,7 @@ struct HistoryViewState {
     winrt::hstring renderedItems;
     std::optional<Restore> restore;
     std::optional<vpaste::winui::HistoryQuery> removedTabFallback;
-    std::optional<std::pair<std::uint64_t, std::uint64_t>> lastAutoCursor;
+    std::optional<std::tuple<bool, std::uint64_t, std::uint64_t, std::uint64_t>> lastAutoCursor;
     // Text changes retire in-flight requests before the next debounce dispatches.
     std::uint64_t visibleQueryId = 0, discardThrough = 0;
     double parkedOffset = 0;
@@ -483,6 +499,11 @@ bool g_applyingLayout = false;
 bool g_layoutPending = false;
 bool g_sizePreviewActive = false;
 bool g_sizePreviewRestoreHitTestVisible = true;
+int g_configuredTransparencyPct = 50;
+std::optional<int> g_previewTransparencyPct;
+bool g_transparencyPreviewActive = false;
+winrt::Windows::UI::ViewManagement::UISettings g_panelUiSettings{nullptr};
+winrt::Windows::UI::ViewManagement::UISettings::AdvancedEffectsEnabledChanged_revoker g_advancedEffectsChanged;
 bool g_historyRefreshAfterDrag = false;
 bool g_hiddenForCardDrag = false;
 bool g_suppressDragTap = false;
@@ -527,11 +548,16 @@ bool g_queueSelectionAdding = false;
 std::vector<std::wstring> g_queueSubmittedHashes;
 std::vector<bool> g_favorites;
 std::optional<std::pair<std::wstring, bool>> g_pendingFavoriteBounce;
+std::vector<bool> g_pinned;
+std::optional<std::pair<std::wstring, bool>> g_pendingPinBounce;
+std::optional<std::wstring> g_pendingPinSelection;
 std::vector<std::int64_t> g_tagIds;
 std::vector<std::wstring> g_tagNames;
 vpaste::winui::SearchTerms g_highlightTerms;
 std::int64_t g_selectedTagId = 0;
 std::wstring g_selectedTagName;
+bool g_nextPinned = false;
+std::uint64_t g_nextPinnedAt = 0;
 std::uint64_t g_nextId = 0;
 std::uint64_t g_nextTime = 0;
 bool g_hasMore = false;
@@ -905,11 +931,12 @@ bool ConfigureAcrylicBackdrop(bool enabled) {
 
 vpaste::winui::PanelMaterialProfile ActivePanelMaterialProfile(bool dark) noexcept {
 #ifdef _DEBUG
-    if (g_panel.acrylicTuner) {
+    if (g_panel.acrylicTuner && g_panel.acrylicTuner->HasOverrideFor(dark)) {
         return g_panel.acrylicTuner->ProfileFor(dark);
     }
 #endif
-    return vpaste::winui::DefaultPanelMaterialProfile(dark);
+    const int pct = g_previewTransparencyPct.value_or(g_configuredTransparencyPct);
+    return vpaste::winui::MaterialProfileForTransparency(pct, dark);
 }
 
 void ApplyPanelCardSurface(
@@ -1058,6 +1085,21 @@ void ApplyPanelMaterial(
             ApplyPanelCardSurface(row.surface, dark, contrast);
         }
     }
+}
+
+void RefreshPanelMaterialVisuals() {
+    if (!g_panel.root) return;
+    const bool dark = IsDarkTheme();
+    const bool contrast = vpaste::winui::HighContrastEnabled();
+    ApplyPanelMaterial(dark, ActivePanelMaterialProfile(dark), contrast, true);
+#ifdef _DEBUG
+    if (g_panel.acrylicTuner && !g_panel.acrylicTuner->HasOverrideFor(dark)) {
+        g_panel.acrylicTuner->SyncUnoverriddenThemeProfile(
+            dark,
+            vpaste::winui::MaterialProfileForTransparency(
+                g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark));
+    }
+#endif
 }
 
 #ifdef _DEBUG
@@ -1211,6 +1253,36 @@ void UpdateFavoriteButtonVisibility(HistoryRowVisual const &row) {
     row.favoriteButton.Visibility((row.favorite || row.pointerOver) ? Visibility::Visible : Visibility::Collapsed);
 }
 
+// 统一更新卡片图钉图标与底盘胶囊：已置顶使用主题强调色配半透明圆底，悬停未置顶呈柔和图钉轮廓，高对比度回退系统色。
+void StylePinGlyph(HistoryRowVisual const &row, bool contrast) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    if (!row.pinButton) return;
+    const auto pinGlyph = row.pinButton.Content().try_as<FontIcon>();
+    if (!pinGlyph) return;
+    pinGlyph.Glyph(row.pinned ? L"\uE842" : L"\uE718");
+    row.pinButton.CornerRadius(vpaste::winui::UniformRadius(12));
+    if (contrast) {
+        row.pinButton.ClearValue(Control::BackgroundProperty());
+        pinGlyph.ClearValue(IconElement::ForegroundProperty());
+        vpaste::winui::ApplyStyle(pinGlyph, L"VPaste.Glyph");
+    } else if (row.pinned) {
+        const auto resources = Application::Current().Resources();
+        row.pinButton.Background(resources.Lookup(winrt::box_value(L"VPaste.PinBadgeBackgroundBrush")).as<Media::Brush>());
+        pinGlyph.Foreground(resources.Lookup(winrt::box_value(L"VPaste.PinBadgeForegroundBrush")).as<Media::Brush>());
+    } else {
+        row.pinButton.Background(nullptr);
+        pinGlyph.Foreground(Media::SolidColorBrush{winrt::Windows::UI::Color{217, 255, 255, 255}});
+    }
+    pinGlyph.FontSize(12);
+}
+
+void UpdatePinButtonVisibility(HistoryRowVisual const &row) {
+    using winrt::Microsoft::UI::Xaml::Visibility;
+    if (!row.pinButton) return;
+    row.pinButton.Visibility((row.pinned || row.pointerOver) ? Visibility::Visible : Visibility::Collapsed);
+}
+
 // 深/浅色卡片悬停 1px 高亮边框平滑过渡：仅作用于无 ThemeShadow 的独立覆盖边框，严禁触碰 surface 的 GetElementVisual。
 void UpdateCardHoverVisual(HistoryRowVisual const &row, bool contrast, bool animate) {
     using winrt::Microsoft::UI::Xaml::Visibility;
@@ -1261,6 +1333,8 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
             ? nullptr : vpaste::winui::TransparencyBrush(EffectivePanelTheme(g_panel.root.RequestedTheme()) == winrt::Microsoft::UI::Xaml::ElementTheme::Dark));
         row.preview.ClearValue(winrt::Microsoft::UI::Xaml::Controls::TextBlock::ForegroundProperty());
         if (!contrast && row.itemType == L"Color") row.preview.Foreground(Brush(40, 40, 40));
+        StylePinGlyph(row, contrast);
+        UpdatePinButtonVisibility(row);
         StyleFavoriteGlyph(row, contrast);
         UpdateFavoriteButtonVisibility(row);
         ApplyFormatBadgeColors(row, contrast);
@@ -1633,10 +1707,12 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     if (wcscmp(operation, L"query") == 0 || wcscmp(operation, L"queryMore") == 0 ||
         wcscmp(operation, L"paste") == 0 || wcscmp(operation, L"quickPaste") == 0 ||
         wcscmp(operation, L"edit") == 0 || wcscmp(operation, L"delete") == 0 ||
+        wcscmp(operation, L"imageText") == 0 || wcscmp(operation, L"nativeReaderImageText") == 0 ||
         wcscmp(operation, L"previewToggle") == 0 || wcscmp(operation, L"previewSelect") == 0 ||
         wcscmp(operation, L"previewClose") == 0 || wcscmp(operation, L"previewDismiss") == 0) CancelHoverPreview();
     if (wcscmp(operation, L"paste") == 0 || wcscmp(operation, L"copy") == 0 || wcscmp(operation, L"quickPaste") == 0 ||
         wcscmp(operation, L"edit") == 0 || wcscmp(operation, L"delete") == 0 ||
+        wcscmp(operation, L"imageText") == 0 || wcscmp(operation, L"nativeReaderImageText") == 0 ||
         wcscmp(operation, L"previewToggle") == 0 || wcscmp(operation, L"modalBegin") == 0 ||
         op == L"pastePlain" || op == L"dismiss") g_searchSubmitRequestId = 0;
     using namespace winrt::Windows::Data::Json;
@@ -1646,6 +1722,7 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     request.Insert(L"op", JsonValue::CreateStringValue(operation));
     if (wcscmp(operation, L"hoverPreview") == 0) g_latestHoverRequestId = id;
     if (wcscmp(operation, L"hoverDismiss") == 0 || wcscmp(operation, L"previewToggle") == 0 ||
+        wcscmp(operation, L"imageText") == 0 || wcscmp(operation, L"nativeReaderImageText") == 0 ||
         wcscmp(operation, L"previewClose") == 0 || wcscmp(operation, L"previewDismiss") == 0 ||
         wcscmp(operation, L"dismiss") == 0) g_latestHoverRequestId = 0;
     if (wcscmp(operation, L"previewToggle") == 0 || wcscmp(operation, L"previewSelect") == 0) {
@@ -1668,6 +1745,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
         const bool sameRange = !g_historyView.resetOnShow && g_historyView.requestedQuery == g_historyView.visibleQuery;
         request.Insert(L"limit", JsonValue::CreateNumberValue(static_cast<double>(std::max<std::size_t>(36, sameRange ? g_hashes.size() : 0))));
     } else if (op == L"queryMore") {
+        request.Insert(L"lastPinned", JsonValue::CreateBooleanValue(g_nextPinned));
+        request.Insert(L"lastPinnedAt", JsonValue::CreateNumberValue(static_cast<double>(g_nextPinnedAt)));
         request.Insert(L"lastId", JsonValue::CreateNumberValue(static_cast<double>(g_nextId)));
         request.Insert(L"lastTime", JsonValue::CreateNumberValue(static_cast<double>(g_nextTime)));
     }
@@ -1677,6 +1756,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     if (!argument.empty()) request.Insert(L"argument", JsonValue::CreateStringValue(argument));
     if (wcscmp(operation, L"favorite") == 0) {
         request.Insert(L"favorite", JsonValue::CreateBooleanValue(favorite));
+    } else if (wcscmp(operation, L"pin") == 0) {
+        request.Insert(L"pinned", JsonValue::CreateBooleanValue(favorite));
     }
     if (wcscmp(operation, L"card") == 0 || wcscmp(operation, L"syncLinkPreviews") == 0) {
         request.Insert(L"cardScale", JsonValue::CreateNumberValue(g_dockedLayout.screenScale * g_dockedLayout.panelScale));
@@ -2600,6 +2681,8 @@ void RequestHistory(bool preserveSearchSubmit, bool removalRefresh) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_queryStarted).count());
 #endif
     g_latestHistoryRequestId = g_latestQueryId;
+    g_nextPinned = false;
+    g_nextPinnedAt = 0;
     g_nextId = 0;
     g_nextTime = 0;
     g_hasMore = false;
@@ -2629,8 +2712,8 @@ void RequestMoreHistory(bool automatic = false) {
         return;
     }
     if (g_hasMore && !g_historyLoading && !HistoryRemovalRefreshPending() && HistoryRowsCurrent()) {
-        const auto cursor = std::pair{g_nextId, g_nextTime};
-        if (automatic && cursor == std::pair<std::uint64_t, std::uint64_t>{0, 0}) return;
+        const auto cursor = std::tuple{g_nextPinned, g_nextPinnedAt, g_nextTime, g_nextId};
+        if (automatic && cursor == std::tuple<bool, std::uint64_t, std::uint64_t, std::uint64_t>{false, 0, 0, 0}) return;
         if (automatic && (g_historyView.pageFailed || g_historyView.lastAutoCursor == cursor)) return;
         if (automatic) g_historyView.lastAutoCursor = cursor;
         else { g_historyView.pageFailed = false; g_historyView.lastAutoCursor.reset(); }
@@ -2833,6 +2916,12 @@ void RequestSelectedAction(const wchar_t *operation) {
         }
         return;
     }
+    if (wcscmp(operation, L"pin") == 0) {
+        if (selected < g_pinned.size()) {
+            SendRequest(operation, g_hashes[selected], !g_pinned[selected]);
+        }
+        return;
+    }
     SendRequest(operation, g_hashes[selected]);
 }
 
@@ -3022,6 +3111,7 @@ void SelectBuiltinCategory(std::uint32_t index, bool refresh = true) {
 
 void DeleteSelectedHistoryCard();
 void UndoHistoryRemoval();
+void TriggerPinChange(CardTarget const &target, bool nextPinned);
 
 bool HandleMainKey(vpaste::winui::MainKeyInput input,
                    winrt::Windows::Foundation::IInspectable const &source = nullptr) {
@@ -3105,6 +3195,12 @@ bool HandleMainKey(vpaste::winui::MainKeyInput input,
     case MainKeyAction::QuickItem: SubmitSearch(false, result.index, true); break;
     case MainKeyAction::QuickAll: SelectBuiltinCategory(0); break;
     case MainKeyAction::QuickFavorite: SelectBuiltinCategory(1); break;
+    case MainKeyAction::TogglePin:
+        if (g_queueSelectionMode || !HistoryRowsCurrent() || g_selectedHash.empty()) return false;
+        if (const auto *card = FindCard(g_selectedHash)) {
+            TriggerPinChange(CardTarget{g_selectedHash, card->recordId}, !card->pinned);
+        }
+        break;
     case MainKeyAction::ClearSearch: SetSearchText(L""); break;
     case MainKeyAction::CloseSearch:
         g_panel.search.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
@@ -3439,6 +3535,7 @@ void RemoveHistoryRow(std::uint32_t index) {
     g_updatingHistorySelection = true;
     g_hashes.erase(g_hashes.begin() + index);
     g_favorites.erase(g_favorites.begin() + index);
+    g_pinned.erase(g_pinned.begin() + index);
     g_panel.cardRequested.erase(g_panel.cardRequested.begin() + index);
     g_panel.rows.erase(g_panel.rows.begin() + index);
     g_panel.history.Items().RemoveAt(index);
@@ -3535,6 +3632,31 @@ void TriggerFavoriteChange(CardTarget const &target, bool nextFavorite) {
     g_pendingFavoriteBounce = {target.hash, nextFavorite};
 }
 
+// 统一处理卡片图钉与右键/快捷键置顶切换：即时更新视觉强调与微弹动效，并在置顶后保留该卡片选中跟随。
+void TriggerPinChange(CardTarget const &target, bool nextPinned) {
+    if (g_queueSelectionMode || !HistoryRowsCurrent()) return;
+    auto *card = FindCard(target);
+    if (!card) return;
+    if (!SendRequest(L"pin", target.hash, nextPinned)) {
+        ShowFeedback(Text(L"置顶状态更新失败，请重试", L"Could not update pin state. Try again."), true);
+        return;
+    }
+    card->pinned = nextPinned;
+    const auto index = static_cast<std::size_t>(card - g_panel.rows.data());
+    if (index < g_pinned.size()) g_pinned[index] = nextPinned;
+    StylePinGlyph(*card, vpaste::winui::HighContrastEnabled());
+    UpdatePinButtonVisibility(*card);
+    if (card->pinButton) {
+        vpaste::winui::NameIconButton(card->pinButton,
+            nextPinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin"));
+        if (const auto glyph = card->pinButton.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>()) {
+            vpaste::winui::AnimatePulseScale(glyph, 1.22f, 0.18, vpaste::winui::PinBounceResource);
+        }
+    }
+    g_pendingPinBounce = {target.hash, nextPinned};
+    g_pendingPinSelection = target.hash;
+}
+
 winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     HistoryRowVisual &row, std::wstring const &rowHash) {
     using namespace winrt::Microsoft::UI::Xaml;
@@ -3569,6 +3691,18 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
         return winrt::hstring{ShortcutLabel(g_behavior.plainShortcut)};
     };
     const auto menuExtras = AppendCardActions(flyout, shortcuts, rowHash, type, g_english, requestCardAction, plainShortcut());
+    const auto pinIntent = std::make_shared<bool>(row.pinned);
+    const auto pinLabel = [](bool pinned) {
+        return pinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin");
+    };
+    const auto pinArtwork = [](bool pinned) -> CardArtwork::DualLayerGlyph const & {
+        return pinned ? CardArtwork::PinOff : CardArtwork::Pin;
+    };
+    const auto pinItem = MakeCardShortcut(flyout, pinLabel(row.pinned), pinArtwork(row.pinned), L"P",
+        [target, pinIntent] {
+            TriggerPinChange(target, !*pinIntent);
+        });
+    shortcuts.Children().Append(pinItem);
     const auto favoriteIntent = std::make_shared<bool>(row.favorite);
     const auto favoriteLabel = [](bool favorite) {
         return favorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite");
@@ -3632,6 +3766,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     const auto keyboardMenu = std::make_shared<bool>(false);
     const auto hidden = std::make_shared<std::vector<MenuFlyoutItemBase>>();
     flyout.Opening([target, tagSlot, refreshTags, keyboardMenu, hidden, plainShortcut,
+                    pinLabel, pinArtwork, pinIntent, pin = winrt::make_weak(pinItem),
                     favoriteLabel, favoriteArtwork, favoriteIntent, favorite = winrt::make_weak(favoriteItem),
                     preview = winrt::make_weak(previewItem)](auto const &sender, auto const &) {
         *keyboardMenu = g_panel.menuInput->keyboardGesture;
@@ -3641,6 +3776,11 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
             if (card->pendingMenuActions)
                 UpdateCardActions(menu, card->menu, std::exchange(card->pendingMenuActions, nullptr),
                     target.hash, GuardedCardAction(target));
+            if (const auto button = pin.get(); button && *pinIntent != card->pinned) {
+                *pinIntent = card->pinned;
+                SetCardShortcutLabel(button, pinLabel(*pinIntent), L"P");
+                SetCardShortcutIcon(button, pinArtwork(*pinIntent));
+            }
             if (const auto button = favorite.get(); button && *favoriteIntent != card->favorite) {
                 *favoriteIntent = card->favorite;
                 SetCardShortcutLabel(button, favoriteLabel(*favoriteIntent));
@@ -3683,7 +3823,8 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
         if (!g_panel.root || (!create && !keyboard)) return;
         g_panel.root.DispatcherQueue().TryEnqueue([target, create] {
             const auto card = FindCard(target);
-            if (!card || !PanelVisible() || NativeEditorOpen() || g_deleteConfirmationOpen) return;
+            if (!card || !PanelVisible() || NativeEditorOpen() || g_deleteConfirmationOpen ||
+                (g_panel.reader && g_panel.reader->IsOcrActive())) return;
             if (create && !g_queueSelectionMode && HistoryRowsCurrent()) {
                 ShowRecordTagEditor(0, target.hash);
             } else if (!create && GetForegroundWindow() == g_panel.window) {
@@ -4234,6 +4375,14 @@ void ApplyResponse(const std::string &bytes) {
                 return;
             }
             g_panel.status.Text(response.GetNamedString(L"error"));
+            if (operation == L"pin") {
+                g_pendingPinBounce.reset();
+                g_pendingPinSelection.reset();
+                g_historyView.renderedItems.clear();
+                ShowFeedback(g_panel.status.Text(), true);
+                RequestHistory();
+                return;
+            }
             if (operation == L"copy" || operation == L"paste" || operation == L"favorite" ||
                 operation == L"delete" || operation == L"edit" ||
                 operation == L"copyPlain" || operation == L"pastePlain" || operation == L"quickPaste" || operation == L"openFolder" ||
@@ -4492,11 +4641,16 @@ void ApplyResponse(const std::string &bytes) {
             } else if (operation == L"favorite") {
                 g_panel.status.Text(Text(L"收藏状态已更新", L"Favorite updated"));
                 RequestHistory();
+            } else if (operation == L"pin") {
+                g_panel.status.Text(data.GetNamedBoolean(L"pinned", false)
+                    ? Text(L"已置顶", L"Pinned")
+                    : Text(L"已取消置顶", L"Unpinned"));
+                RequestHistory();
             } else {
                 g_panel.status.Text(data.GetNamedString(
                     L"message", Text(L"操作已完成", L"Action completed")));
             }
-            if (operation == L"copy" || operation == L"favorite" ||
+            if (operation == L"copy" || operation == L"favorite" || operation == L"pin" ||
                 operation == L"copyPlain" || operation == L"copyFolder" || operation == L"copyColor" ||
                 operation == L"openFolder") ShowFeedback(g_panel.status.Text());
             return;
@@ -4556,12 +4710,15 @@ void ApplyResponse(const std::string &bytes) {
         int previousSelectedIndex = -1;
         g_historyLoading = false;
         g_historyFailed = false;
+        g_nextPinned = data.GetNamedBoolean(L"nextPinned", false);
+        g_nextPinnedAt = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextPinnedAt", 0));
         g_nextId = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextId", 0));
         g_nextTime = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextTime", 0));
         g_hasMore = data.GetNamedBoolean(L"hasMore", false);
         // Reopening or a no-op refresh must not discard decoded images, native
         // controls and their realized containers only to reconstruct them.
         if (preserveRenderedHistory) {
+            g_pendingPinSelection.reset();
             const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
             for (std::uint32_t index = 0; index < items.Size(); ++index)
@@ -4607,6 +4764,7 @@ void ApplyResponse(const std::string &bytes) {
             g_hashes.clear();
             g_selectedHash.clear();
             g_favorites.clear();
+            g_pinned.clear();
             g_panel.rows.clear();
             g_panel.cardRequested.clear();
         }
@@ -4617,13 +4775,14 @@ void ApplyResponse(const std::string &bytes) {
             const auto type = item.GetNamedString(L"itemType", L"Text");
             const auto preview = item.GetNamedString(L"previewText", L"");
             const auto source = item.GetNamedString(L"appSource", L"");
+            const bool pinned = item.GetNamedBoolean(L"pinned", false);
             const bool favorite = item.GetNamedBoolean(L"favorite", false);
             const auto retained = std::find_if(retainedRows.begin(), retainedRows.end(),
                 [&](auto const &row) {
                     // Rich search ranges are embedded in its rendered runs.
                     // Rebuild only that card when terms change; pending details
                     // and ordinary/image cards can use the current terms in place.
-                    return row.frame && row.summary == itemSummary &&
+                    return row.frame && row.pinned == pinned && row.summary == itemSummary &&
                         !(highlightTermsChanged && row.richFrame.Child());
                 });
             if (retained != retainedRows.end()) {
@@ -4635,7 +4794,7 @@ void ApplyResponse(const std::string &bytes) {
                 retained->time.Text(FormatCardTime(static_cast<std::uint64_t>(item.GetNamedNumber(L"time", 0)),
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count())));
-                g_hashes.emplace_back(hash); g_favorites.push_back(favorite);
+                g_hashes.emplace_back(hash); g_favorites.push_back(favorite); g_pinned.push_back(pinned);
                 g_panel.cardRequested.push_back(retained->cardRequestId != 0);
                 g_panel.rows.push_back(std::move(*retained));
                 continue;
@@ -4704,6 +4863,16 @@ void ApplyResponse(const std::string &bytes) {
             headerContent.Children().Append(titleBlock);
             StackPanel cardActions;
             cardActions.Orientation(Orientation::Horizontal);
+            const auto pinIcon = vpaste::winui::Glyph(pinned ? L"\uE842" : L"\uE718");
+            Button pinButton = vpaste::winui::NamedIconButton(pinIcon,
+                pinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin"));
+            vpaste::winui::BindIconMotion(pinButton);
+            pinButton.Width(24);
+            pinButton.Height(24);
+            pinButton.Margin(Thickness{0, 0, 2, 0});
+            pinButton.Visibility(pinned ? Visibility::Visible : Visibility::Collapsed);
+            pinIcon.FontSize(12);
+            cardActions.Children().Append(pinButton);
             const auto favoriteIcon = vpaste::winui::Glyph(favorite ? L"\uE735" : L"\uE734");
             Button favoriteButton = vpaste::winui::NamedIconButton(favoriteIcon,
                 favorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite"));
@@ -4920,6 +5089,7 @@ void ApplyResponse(const std::string &bytes) {
                     UpdateCardPreviewMotion();
                     const bool contrast = vpaste::winui::HighContrastEnabled();
                     UpdateCardHoverVisual(*current, contrast, true);
+                    UpdatePinButtonVisibility(*current);
                     UpdateFavoriteButtonVisibility(*current);
                     vpaste::winui::ApplyElevation(current->surface, vpaste::winui::HoveredCardElevation,
                         contrast, g_panel.shadowReceiver);
@@ -4931,6 +5101,7 @@ void ApplyResponse(const std::string &bytes) {
                     UpdateCardPreviewMotion();
                     const bool contrast = vpaste::winui::HighContrastEnabled();
                     UpdateCardHoverVisual(*current, contrast, true);
+                    UpdatePinButtonVisibility(*current);
                     UpdateFavoriteButtonVisibility(*current);
                     vpaste::winui::ApplyElevation(current->surface, vpaste::winui::CardElevation,
                         contrast, g_panel.shadowReceiver);
@@ -4976,6 +5147,11 @@ void ApplyResponse(const std::string &bytes) {
                 if (g_panel.cardDrag) g_panel.cardDrag->Finish(sender.as<UIElement>(), args.DropResult());
             });
             surface.PointerPressed([](auto const &, auto const &) { g_suppressDragTap = false; });
+            pinButton.Click([target](auto const &, auto const &) {
+                if (const auto *current = FindCard(target)) {
+                    TriggerPinChange(target, !current->pinned);
+                }
+            });
             favoriteButton.Click([target](auto const &, auto const &) {
                 if (const auto *current = FindCard(target)) {
                     TriggerFavoriteChange(target, !current->favorite);
@@ -4999,6 +5175,8 @@ void ApplyResponse(const std::string &bytes) {
                 }
             });
             // Child actions must not bubble into the configured card paste gesture.
+            pinButton.Tapped([](auto const &, auto const &args) { args.Handled(true); });
+            pinButton.DoubleTapped([](auto const &, auto const &args) { args.Handled(true); });
             favoriteButton.Tapped([](auto const &, auto const &args) { args.Handled(true); });
             favoriteButton.DoubleTapped([](auto const &, auto const &args) { args.Handled(true); });
             surface.Tapped([rowHash](auto const &, auto const &args) {
@@ -5021,10 +5199,11 @@ void ApplyResponse(const std::string &bytes) {
 
             g_hashes.push_back(hash.c_str());
             g_favorites.push_back(favorite);
+            g_pinned.push_back(pinned);
             g_panel.cardRequested.push_back(false);
             g_panel.rows.push_back(HistoryRowVisual{
                 surface, header, type, mediaImage, typeText, previewText, source, tagsText,
-                dimensionsText, favoriteButton, mediaFrame, colorSwatch,
+                dimensionsText, pinButton, favoriteButton, mediaFrame, colorSwatch,
                 contentIcon, body, timeText, cardActions, sourceIcon, sourceFrame,
                 subtitleText, fileFormat, richFrame, richBadge, std::nullopt, std::move(tagIds), vpaste::winui::CardMenuExtras{}, shortcutHint});
             UpdateCardContent(g_panel.rows.back(), preview);
@@ -5032,6 +5211,7 @@ void ApplyResponse(const std::string &bytes) {
             visual.gifBadge = gifBadge;
             visual.richBadgeFrame = richBadgeFrame; visual.gifBadgeFrame = gifBadgeFrame;
             visual.frame = cardFrame; visual.summary = itemSummary;
+            visual.pinned = pinned;
             visual.favorite = favorite;
             visual.imageMatte = imageMatte;
             visual.filePresentation = filePresentation;
@@ -5086,7 +5266,9 @@ void ApplyResponse(const std::string &bytes) {
                     }
                 }
             } else if (!g_hashes.empty()) {
-                const auto found = std::find(g_hashes.begin(), g_hashes.end(), selectionToRestore);
+                const auto pendingPin = std::exchange(g_pendingPinSelection, std::nullopt);
+                const auto preferredHash = pendingPin ? *pendingPin : selectionToRestore;
+                const auto found = std::find(g_hashes.begin(), g_hashes.end(), preferredHash);
                 int selectedIndex = 0;
                 if (found != g_hashes.end()) {
                     selectedIndex = static_cast<int>(std::distance(g_hashes.begin(), found));
@@ -5102,6 +5284,15 @@ void ApplyResponse(const std::string &bytes) {
                 }
                 g_selectedHash = g_hashes[static_cast<std::size_t>(selectedIndex)];
                 g_panel.history.SelectedIndex(selectedIndex);
+                if (pendingPin && found != g_hashes.end() && g_panel.rows[selectedIndex].frame) {
+                    if (selectedIndex == 0) QueueHistoryOffset(0, id);
+                    else {
+                        HistoryViewportInput();
+                        g_panel.history.ScrollIntoView(g_panel.rows[selectedIndex].frame);
+                    }
+                }
+            } else {
+                g_pendingPinSelection.reset();
             }
         }
         if (editorTarget && SelectEditorOrigin(*editorTarget)) ScheduleEditorReturnFocus(*editorTarget, id);
@@ -5115,6 +5306,14 @@ void ApplyResponse(const std::string &bytes) {
             if (const auto *card = FindCard(pending->first); card && card->favorite == pending->second && card->favoriteButton) {
                 if (const auto glyph = card->favoriteButton.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>()) {
                     vpaste::winui::AnimatePulseScale(glyph, 1.22f, 0.18, vpaste::winui::FavoriteBounceResource);
+                }
+            }
+        }
+        if (g_pendingPinBounce) {
+            const auto pending = std::exchange(g_pendingPinBounce, std::nullopt);
+            if (const auto *card = FindCard(pending->first); card && card->pinned == pending->second && card->pinButton) {
+                if (const auto glyph = card->pinButton.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>()) {
+                    vpaste::winui::AnimatePulseScale(glyph, 1.22f, 0.18, vpaste::winui::PinBounceResource);
                 }
             }
         }
@@ -5686,6 +5885,49 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         }
     case kSetSizePreview:
         return SetSizePreviewWindow(wparam != 0, lparam != 0);
+    case kSetTransparency: {
+        g_configuredTransparencyPct = std::clamp(static_cast<int>(wparam), 0, 100);
+        if (!g_previewTransparencyPct.has_value()) {
+            RefreshPanelMaterialVisuals();
+        }
+        return S_OK;
+    }
+    case kSetTransparencyPreview: {
+        if (!lparam) return E_INVALIDARG;
+        const auto *args = reinterpret_cast<const TransparencyPreviewArgs *>(lparam);
+        if (args->active) {
+            if (!g_transparencyPreviewActive && g_latestQueryId == 0 && !g_historyLoading && g_hashes.empty() && g_request != nullptr) {
+                RequestHistory(true);
+            }
+            g_transparencyPreviewActive = true;
+            g_previewTransparencyPct = std::clamp(args->transparencyPct, 0, 100);
+            const bool contrast = vpaste::winui::HighContrastEnabled();
+            if (g_panel.acrylicBackdrop) {
+                g_panel.acrylicBackdrop->SetForceInputActive(!contrast && args->forceInputActive);
+            }
+            RefreshPanelMaterialVisuals();
+        } else {
+            g_transparencyPreviewActive = false;
+            g_previewTransparencyPct.reset();
+#ifdef _DEBUG
+            const bool keepForced = AcrylicTunerLockActive();
+#else
+            constexpr bool keepForced = false;
+#endif
+            if (g_panel.acrylicBackdrop) {
+                g_panel.acrylicBackdrop->SetForceInputActive(keepForced);
+            }
+            RefreshPanelMaterialVisuals();
+        }
+        return S_OK;
+    }
+    case kGetTransparencyCapabilities: {
+        if (!lparam) return E_INVALIDARG;
+        auto *caps = reinterpret_cast<TransparencyCapabilities *>(lparam);
+        caps->highContrast = vpaste::winui::HighContrastEnabled();
+        caps->transparencySupported = vpaste::winui::SystemTransparencyEffectsEnabled();
+        return S_OK;
+    }
     case kShowWindow:
         if (g_hiddenForCardDrag) return S_OK;
         SetVisible(true);
@@ -5712,6 +5954,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         }
     case kStopWindow:
         g_hiddenForCardDrag = false;
+        g_transparencyPreviewActive = false;
+        g_previewTransparencyPct.reset();
+        g_advancedEffectsChanged.revoke();
+        g_panelUiSettings = nullptr;
         if (g_panel.cardDrag) g_panel.cardDrag->Cancel();
         CancelDockReveal();
         HideLoadingIndicator();
@@ -5754,6 +6000,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return S_OK;
     case kFocusHistory: {
         if (g_hiddenForCardDrag) return S_OK;
+        // 识别图片文字窗口打开期间，忽略来自预览/光标跟随的异步归还焦点消息，避免抢回主面板焦点导致识别窗误关。
+        if (lparam == kPreviewFocusReturn && g_panel.reader && g_panel.reader->IsOcrActive()) return S_OK;
         if (PanelVisible() && !g_panel.onboarding && !g_panel.textEditor && !IsIconic(window) &&
             !g_panel.tagManagerViewActive && !g_deleteConfirmationOpen &&
             !NativeEditorOpen() && g_panel.history && g_panel.history.IsLoaded() &&
@@ -5820,7 +6068,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             if (g_panel.acrylicTuner) {
                 const bool dark = IsDarkTheme();
                 g_panel.acrylicTuner->SyncExternalTheme(dark);
-                ApplyPanelMaterial(dark, g_panel.acrylicTuner->ProfileFor(dark),
+                g_panel.acrylicTuner->SyncUnoverriddenThemeProfile(
+                    dark,
+                    vpaste::winui::MaterialProfileForTransparency(
+                        g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark));
+                ApplyPanelMaterial(dark, ActivePanelMaterialProfile(dark),
                     vpaste::winui::HighContrastEnabled(), true);
             }
 #endif
@@ -5959,6 +6211,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             }
             if (row.type) row.type.Text(ItemTypeLabel(row.visualType.empty() ? row.itemType : row.visualType));
             if (row.richBadge) row.richBadge.Text(Text(L"富文本", L"Rich"));
+            const bool pinned = index < g_pinned.size() && g_pinned[index];
+            if (row.pinButton) {
+                vpaste::winui::NameIconButton(row.pinButton,
+                    pinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin"));
+            }
             const bool favorite = index < g_favorites.size() && g_favorites[index];
             if (row.favoriteButton) {
                 vpaste::winui::NameIconButton(row.favoriteButton,
@@ -6029,10 +6286,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             g_layoutPending = true;
             (void)SendRequest(L"layout");
         }
-        if (wparam == SPI_SETHIGHCONTRAST && g_panel.root) ApplyRowTheme();
+        if (wparam == SPI_SETHIGHCONTRAST && g_panel.root) {
+            ApplyRowTheme();
+            (void)SendRequest(L"transparencyCapabilitiesChanged");
+        }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_THEMECHANGED:
-        if (g_panel.root) ApplyRowTheme();
+        if (g_panel.root) {
+            ApplyRowTheme();
+            (void)SendRequest(L"transparencyCapabilitiesChanged");
+        }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_EXITSIZEMOVE:
         RequestSelectedPreview(L"previewSelect");
@@ -6097,7 +6360,7 @@ void ToggleMaterialTunerWindow() {
                 (void)SendRequest(L"tunerSetTheme", {}, false, 0, {}, {}, 0, dark ? L"dark" : L"light");
             };
             cb.onLockChanged = [](bool locked) {
-                if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetForceInputActive(locked);
+                if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetForceInputActive(locked || g_transparencyPreviewActive);
                 (void)SendRequest(locked ? L"tunerLock" : L"tunerUnlock");
             };
             cb.onShowMainPanel = []() {
@@ -6106,6 +6369,10 @@ void ToggleMaterialTunerWindow() {
             cb.onVisibilityChanged = [](bool visible) {
                 if (g_panel.appActions) g_panel.appActions->SetMaterialTunerActive(visible);
             };
+            cb.fallbackProfile = [](bool dark) {
+                return vpaste::winui::MaterialProfileForTransparency(
+                    g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark);
+            };
 
             g_panel.acrylicTuner = std::make_unique<vpaste::winui::AcrylicTunerWindow>(
                 g_panel.window, IsDarkTheme(), std::move(cb));
@@ -6113,7 +6380,11 @@ void ToggleMaterialTunerWindow() {
 
         const bool dark = IsDarkTheme();
         g_panel.acrylicTuner->SyncExternalTheme(dark);
-        ApplyPanelMaterial(dark, g_panel.acrylicTuner->ActiveProfile(),
+        g_panel.acrylicTuner->SyncUnoverriddenThemeProfile(
+            dark,
+            vpaste::winui::MaterialProfileForTransparency(
+                g_previewTransparencyPct.value_or(g_configuredTransparencyPct), dark));
+        ApplyPanelMaterial(dark, ActivePanelMaterialProfile(dark),
             vpaste::winui::HighContrastEnabled(), true);
         g_panel.acrylicTuner->Show();
     } catch (winrt::hresult_error const &error) {
@@ -7144,6 +7415,21 @@ HRESULT CreatePanel() noexcept {
         phase = "apply panel appearance";
         ConfigureAcrylicBackdrop(true);
         ApplyRowTheme();
+        try {
+            g_panelUiSettings = winrt::Windows::UI::ViewManagement::UISettings();
+            g_advancedEffectsChanged = g_panelUiSettings.AdvancedEffectsEnabledChanged(
+                winrt::auto_revoke,
+                [](auto const &, auto const &) {
+                    if (g_dispatcher) {
+                        g_dispatcher.DispatcherQueue().TryEnqueue([] {
+                            if (g_panel.root) {
+                                ApplyRowTheme();
+                            }
+                            (void)SendRequest(L"transparencyCapabilitiesChanged");
+                        });
+                    }
+                });
+        } catch (...) {}
         UpdateHistoryState();
         ResizeIsland();
         g_panel.xamlSource.SiteBridge().Show();
@@ -7322,10 +7608,20 @@ void RunUiThread() noexcept {
         g_panel.windowCanvas = nullptr;
     }
     g_panel.acrylicBackdrop = nullptr;
+    g_advancedEffectsChanged.revoke();
+    g_panelUiSettings = nullptr;
+    g_transparencyPreviewActive = false;
+    g_previewTransparencyPct.reset();
+    g_configuredTransparencyPct = 50;
     g_panel.dockFramePresented = false;
     g_hashes.clear();
     g_favorites.clear();
     g_pendingFavoriteBounce.reset();
+    g_pinned.clear();
+    g_pendingPinBounce.reset();
+    g_pendingPinSelection.reset();
+    g_nextPinned = false;
+    g_nextPinnedAt = 0;
     g_queueSelectionAddRequest = 0;
     g_queueSelectionAdding = false;
     g_queueSubmittedHashes.clear();
@@ -7450,6 +7746,36 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_set_preview_layout(const P
 extern "C" __declspec(dllexport) int32_t vpaste_winui_size_preview(
     bool visible, bool restoreVisible) noexcept {
     return static_cast<int32_t>(SendPanelMessage(kSetSizePreview, visible, restoreVisible));
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_set_transparency(
+    std::uint32_t transparencyPct) noexcept {
+    const std::uint32_t clamped = std::min<std::uint32_t>(transparencyPct, 100U);
+    return static_cast<int32_t>(SendPanelMessage(kSetTransparency, static_cast<WPARAM>(clamped)));
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_transparency_preview(
+    bool active, std::uint32_t transparencyPct, bool forceInputActive) noexcept {
+    TransparencyPreviewArgs args{
+        active,
+        static_cast<int>(std::min<std::uint32_t>(transparencyPct, 100U)),
+        forceInputActive,
+    };
+    return static_cast<int32_t>(SendPanelMessage(
+        kSetTransparencyPreview, 0, reinterpret_cast<LPARAM>(&args)));
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_get_transparency_capabilities(
+    bool *highContrast, bool *transparencySupported) noexcept {
+    if (!highContrast || !transparencySupported) return E_INVALIDARG;
+    TransparencyCapabilities caps{false, false};
+    const auto hr = static_cast<int32_t>(SendPanelMessage(
+        kGetTransparencyCapabilities, 0, reinterpret_cast<LPARAM>(&caps)));
+    if (SUCCEEDED(hr)) {
+        *highContrast = caps.highContrast;
+        *transparencySupported = caps.transparencySupported;
+    }
+    return hr;
 }
 
 extern "C" __declspec(dllexport) std::uintptr_t vpaste_winui_window_handle() noexcept {
@@ -9060,6 +9386,10 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     const auto result = ResolveMainKey(behavior, input);
                     winrt::check_hresult(result.action == action && result.index == index ? S_OK : E_FAIL);
                 };
+                expect({.key='P'}, MainKeyAction::TogglePin);
+                expect({.key='P', .area=InputArea::Search}, MainKeyAction::None);
+                expect({.key='P', .composing=true}, MainKeyAction::None);
+                expect({.key='P', .repeated=true}, MainKeyAction::Ignore);
                 expect({.key=VK_MENU, .alt=true}, MainKeyAction::ShowHints);
                 expect({.key='1', .alt=true}, MainKeyAction::QuickItem, 0);
                 expect({.key='9', .alt=true, .area=InputArea::Search}, MainKeyAction::QuickItem, 8);
@@ -11706,6 +12036,7 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
             std::vector<const wchar_t *> primaryLabels{L"Copy and paste"};
             if (index == 0) primaryLabels.push_back(L"Paste as plain text");
             if (index == 2) primaryLabels.push_back(L"Copy containing folder");
+            primaryLabels.push_back(L"Pin");
             primaryLabels.push_back(L"Add favorite");
             primaryLabels.push_back(L"Delete record");
             const auto firstButton = findCommand(popup, primaryLabels.front());
@@ -12313,7 +12644,7 @@ winrt::Windows::Foundation::IAsyncAction CheckCardContextMenu(
     }
     std::fprintf(stderr, "WinUI queue card preview: visible commands=%td requests=%td focus tracked=%d\n",
         visibleCommands(), sent(before, L"previewToggle", L"menu-image"), g_queuePreviewFocus.has_value());
-    winrt::check_hresult(CardShortcutGrid(queuePopup).Children().Size() == 3 && visibleCommands() > 1 ? S_OK : E_FAIL);
+    winrt::check_hresult(CardShortcutGrid(queuePopup).Children().Size() == 4 && visibleCommands() > 1 ? S_OK : E_FAIL);
     stage = 27642;
     winrt::check_hresult(g_queuePreviewFocus && sent(before, L"previewToggle", L"menu-image") == 1 &&
         g_queueSelectedHashes == selectedBeforePreview ? S_OK : E_FAIL);
@@ -14195,6 +14526,7 @@ winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
     hoverCard->pointerOver = true;
     UpdateCardHoverVisual(*hoverCard, contrast, false);
     UpdateFavoriteButtonVisibility(*hoverCard);
+    UpdatePinButtonVisibility(*hoverCard);
     co_await NextNativeFrame();
     require(hoverCard->favoriteButton.Visibility() == Visibility::Visible &&
         (contrast || hoverCard->hoverBorder.Opacity() > 0.9));
@@ -14209,6 +14541,25 @@ winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
     // 复原以便截图中保留收藏+未收藏混合展示。
     hoverCard->favorite = false;
     StyleFavoriteGlyph(*hoverCard, contrast);
+
+    // 额外校验卡片置顶图钉悬停显隐、点击置顶切换、弹性微弹及菜单快捷键。
+    require(hoverCard->pinButton && hoverCard->pinButton.Visibility() == Visibility::Visible);
+    const auto beforePin = requests.size();
+    TriggerPinChange(CardTarget{L"b1-hover", hoverCard->recordId}, true);
+    require(requests.size() > beforePin && hoverCard->pinned &&
+        hoverCard->pinButton.Content().as<FontIcon>().Glyph() == L"\uE842");
+    if (vpaste::winui::NativeAnimationsEnabled()) {
+        require(hoverCard->pinButton.Content().as<FrameworkElement>().Resources()
+            .HasKey(winrt::box_value(vpaste::winui::PinBounceResource)));
+    }
+    hoverCard->pinned = false;
+    if (const auto pinIndex = static_cast<std::size_t>(hoverCard - g_panel.rows.data()); pinIndex < g_pinned.size()) {
+        g_pinned[pinIndex] = false;
+    }
+    StylePinGlyph(*hoverCard, contrast);
+    UpdatePinButtonVisibility(*hoverCard);
+    g_pendingPinSelection.reset();
+    g_pendingPinBounce.reset();
 
     // 3805: 校验 selectionBar 与 InfoBar 反馈条上浮渐入（保留 ThemeShadow Z 抬升且不损命中测试）。
     stage = 3805;
@@ -17284,6 +17635,243 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_test_material_tuner(
     std::wstring dirCopy = artifactDir ? std::wstring(artifactDir) : std::wstring{};
     if (!g_dispatcher.DispatcherQueue().TryEnqueue([dirCopy = std::move(dirCopy), completion] {
         RunMaterialTunerProbe(dirCopy, completion);
+    })) return E_FAIL;
+    if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    const auto [status, completedStage] = result.get();
+    *stage = completedStage;
+    return status;
+}
+
+bool ProfilesEqual(
+    vpaste::winui::PanelMaterialProfile const &a,
+    vpaste::winui::PanelMaterialProfile const &b) noexcept {
+    return a.mode == b.mode
+        && std::fabs(a.luminosityOpacity - b.luminosityOpacity) < 1e-9
+        && std::fabs(a.tintOpacity - b.tintOpacity) < 1e-9
+        && a.tintR == b.tintR && a.tintG == b.tintG && a.tintB == b.tintB
+        && a.headerGradientEnabled == b.headerGradientEnabled
+        && a.headerTopOpacityPct == b.headerTopOpacityPct
+        && a.headerBottomOpacityPct == b.headerBottomOpacityPct
+        && a.headerBottomDivider == b.headerBottomDivider
+        && a.headerTopHighlight == b.headerTopHighlight
+        && a.canvasOverlayEnabled == b.canvasOverlayEnabled
+        && a.canvasTopOpacityPct == b.canvasTopOpacityPct
+        && a.canvasBottomOpacityPct == b.canvasBottomOpacityPct
+        && a.cardOpacityPct == b.cardOpacityPct
+        && a.cardBorderStyle == b.cardBorderStyle;
+}
+
+winrt::fire_and_forget RunTransparencySliderProbe(
+    std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) noexcept {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    std::uint32_t stage = 5001;
+    try {
+        // 5001: 校验 MaterialProfileForTransparency 在浅/深色下的数学曲线、clamp 与 t=50==Default 不变量。
+        stage = 5001;
+        for (const bool dark : {false, true}) {
+            winrt::check_hresult(ProfilesEqual(
+                vpaste::winui::MaterialProfileForTransparency(50, dark),
+                vpaste::winui::DefaultPanelMaterialProfile(dark)) ? S_OK : E_FAIL);
+            winrt::check_hresult(ProfilesEqual(
+                vpaste::winui::MaterialProfileForTransparency(-25, dark),
+                vpaste::winui::MaterialProfileForTransparency(0, dark)) ? S_OK : E_FAIL);
+            winrt::check_hresult(ProfilesEqual(
+                vpaste::winui::MaterialProfileForTransparency(160, dark),
+                vpaste::winui::MaterialProfileForTransparency(100, dark)) ? S_OK : E_FAIL);
+        }
+        {
+            const auto light0 = vpaste::winui::MaterialProfileForTransparency(0, false);
+            const auto light5 = vpaste::winui::MaterialProfileForTransparency(5, false);
+            const auto light25 = vpaste::winui::MaterialProfileForTransparency(25, false);
+            const auto light100 = vpaste::winui::MaterialProfileForTransparency(100, false);
+            winrt::check_hresult(
+                light0.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(light0.luminosityOpacity - 1.00) < 1e-6 &&
+                std::fabs(light0.tintOpacity - 1.00) < 1e-6 &&
+                light0.tintR == 0xF4 && light0.tintG == 0xF6 && light0.tintB == 0xF4 &&
+                !light0.headerGradientEnabled && !light0.headerBottomDivider && !light0.headerTopHighlight &&
+                light0.headerTopOpacityPct == 0 && light0.headerBottomOpacityPct == 0 &&
+                !light0.canvasOverlayEnabled && light0.cardOpacityPct == 100 &&
+                light0.cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                light5.headerGradientEnabled && light5.headerBottomDivider && light5.headerTopHighlight &&
+                light5.headerTopOpacityPct == 97 && light5.headerBottomOpacityPct == 89 &&
+                light5.cardOpacityPct == 99
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                light25.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(light25.luminosityOpacity - 0.82) < 1e-6 &&
+                std::fabs(light25.tintOpacity - 0.35) < 1e-6 &&
+                light25.headerGradientEnabled && light25.headerTopOpacityPct == 85 &&
+                light25.headerBottomOpacityPct == 45 && light25.cardOpacityPct == 96
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                light100.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(light100.luminosityOpacity - 0.36) < 1e-6 &&
+                std::fabs(light100.tintOpacity - 0.06) < 1e-6 &&
+                light100.headerGradientEnabled && light100.headerTopOpacityPct == 55 &&
+                light100.headerBottomOpacityPct == 12 && light100.cardOpacityPct == 82
+                    ? S_OK : E_FAIL);
+
+            const auto dark0 = vpaste::winui::MaterialProfileForTransparency(0, true);
+            const auto dark25 = vpaste::winui::MaterialProfileForTransparency(25, true);
+            const auto dark100 = vpaste::winui::MaterialProfileForTransparency(100, true);
+            winrt::check_hresult(
+                dark0.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(dark0.luminosityOpacity - 1.00) < 1e-6 &&
+                std::fabs(dark0.tintOpacity - 1.00) < 1e-6 &&
+                dark0.tintR == 0x1C && dark0.tintG == 0x20 && dark0.tintB == 0x26 &&
+                !dark0.headerGradientEnabled && !dark0.canvasOverlayEnabled &&
+                dark0.cardOpacityPct == 100 &&
+                dark0.cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                dark25.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(dark25.luminosityOpacity - 0.98) < 1e-6 &&
+                std::fabs(dark25.tintOpacity - 0.575) < 1e-6 &&
+                dark25.cardOpacityPct == 100
+                    ? S_OK : E_FAIL);
+            winrt::check_hresult(
+                dark100.mode == vpaste::winui::AcrylicMaterialMode::Custom &&
+                std::fabs(dark100.luminosityOpacity - 0.64) < 1e-6 &&
+                std::fabs(dark100.tintOpacity - 0.22) < 1e-6 &&
+                dark100.tintR == 0x12 && dark100.tintG == 0x16 && dark100.tintB == 0x1D &&
+                !dark100.headerGradientEnabled && !dark100.canvasOverlayEnabled &&
+                dark100.cardOpacityPct == 90 &&
+                dark100.cardBorderStyle == vpaste::winui::CardBorderStyle::SystemDefault
+                    ? S_OK : E_FAIL);
+        }
+
+        // 5002: 注入演示卡片，验证配置应用、浅/深色主题联动、以及 SetForceInputActive 预览点亮与清理。
+        stage = 5002;
+        SetVisible(true, true, false);
+        co_await NextNativeFrame();
+        RequestHistory();
+        ApplyResponse("{\"op\":\"query\",\"id\":" + std::to_string(g_latestQueryId) +
+            R"(,"data":{"total":1,"hasMore":false,"items":[
+            {"id":201,"hash":"trans-1","itemType":"Text","preview":"Transparency slider XAML probe","source":"vPaste","time":1765245600000,"favorite":false,"tags":[],"isRichText":false}
+        ]}})");
+        SetVisible(false, false, false);
+        co_await NextNativeFrame();
+
+        winrt::check_hresult(vpaste_winui_set_transparency(25));
+        WindowProc(g_panel.window, kSetTheme, 1, 0);
+        co_await NextNativeFrame();
+        const bool contrast = vpaste::winui::HighContrastEnabled();
+        if (!contrast && !g_panel.rows.empty()) {
+            const auto grad = g_panel.header.Background().try_as<Media::LinearGradientBrush>();
+            winrt::check_hresult(grad && grad.GradientStops().Size() == 2 &&
+                grad.GradientStops().GetAt(0).Color().A == vpaste::winui::MaterialPercentToAlpha(85) &&
+                grad.GradientStops().GetAt(1).Color().A == vpaste::winui::MaterialPercentToAlpha(45) &&
+                g_panel.rows[0].surface.Background().as<Media::SolidColorBrush>().Color().A == vpaste::winui::MaterialPercentToAlpha(96)
+                    ? S_OK : E_FAIL);
+            if (g_panel.acrylicBackdrop) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.82f) < 1e-4f &&
+                    std::fabs(r->tintOpacity - 0.35f) < 1e-4f ? S_OK : E_FAIL);
+            }
+        }
+        WindowProc(g_panel.window, kSetTheme, 2, 0);
+        co_await NextNativeFrame();
+        if (!contrast && !g_panel.rows.empty()) {
+            winrt::check_hresult(g_panel.header.Background().as<Media::SolidColorBrush>().Color().A == 0 &&
+                g_panel.rows[0].surface.Background().as<Media::SolidColorBrush>().Color().A == 255
+                    ? S_OK : E_FAIL);
+            if (g_panel.acrylicBackdrop) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.98f) < 1e-4f &&
+                    std::fabs(r->tintOpacity - 0.575f) < 1e-4f ? S_OK : E_FAIL);
+            }
+        }
+
+        // 启动透明实时预览（非激活窗口），校验 SetForceInputActive(true) 点亮玻璃且更新生效；结束后恢复 false。
+        WindowProc(g_panel.window, kSetTheme, 1, 0);
+        co_await NextNativeFrame();
+        winrt::check_hresult(vpaste_winui_transparency_preview(true, 100, true));
+        winrt::check_hresult(vpaste_winui_size_preview(true, false));
+        co_await NextNativeFrame();
+        winrt::check_hresult(IsWindowVisible(g_panel.window) != FALSE ? S_OK : E_FAIL);
+        if (!contrast && g_panel.acrylicBackdrop) {
+            winrt::check_hresult(g_panel.acrylicBackdrop->TestForceInputActive() &&
+                g_panel.acrylicBackdrop->TestInputActive() ? S_OK : E_FAIL);
+            const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+            winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.36f) < 1e-4f ? S_OK : E_FAIL);
+        }
+        winrt::check_hresult(vpaste_winui_size_preview(false, false));
+        winrt::check_hresult(vpaste_winui_transparency_preview(false, 25, false));
+        co_await NextNativeFrame();
+        winrt::check_hresult(IsWindowVisible(g_panel.window) == FALSE ? S_OK : E_FAIL);
+        if (g_panel.acrylicBackdrop) {
+            winrt::check_hresult(!g_panel.acrylicBackdrop->TestForceInputActive() ? S_OK : E_FAIL);
+            if (!contrast) {
+                const auto r = g_panel.acrylicBackdrop->TestAppliedRecipe();
+                winrt::check_hresult(r && std::fabs(r->luminosityOpacity - 0.82f) < 1e-4f ? S_OK : E_FAIL);
+            }
+        }
+
+        // 5003: 验证 DEV 材质调参台手动覆盖优先与重置回落到设置页滑块配方。
+        stage = 5003;
+        winrt::check_hresult(vpaste_winui_set_transparency(80));
+        co_await NextNativeFrame();
+        ToggleMaterialTunerWindow();
+        co_await NextNativeFrame();
+        winrt::check_hresult(g_panel.acrylicTuner != nullptr && !g_panel.acrylicTuner->HasOverrideFor(false) ? S_OK : E_FAIL);
+        winrt::check_hresult(ProfilesEqual(
+            ActivePanelMaterialProfile(false),
+            vpaste::winui::MaterialProfileForTransparency(80, false)) ? S_OK : E_FAIL);
+        g_panel.acrylicTuner->ApplyPresetForTest(3);
+        co_await NextNativeFrame();
+        winrt::check_hresult(g_panel.acrylicTuner->HasOverrideFor(false) &&
+            ActivePanelMaterialProfile(false).cardBorderStyle == vpaste::winui::CardBorderStyle::SoftGlass
+                ? S_OK : E_FAIL);
+        g_panel.acrylicTuner->ApplyPresetForTest(0);
+        co_await NextNativeFrame();
+        winrt::check_hresult(!g_panel.acrylicTuner->HasOverrideFor(false) &&
+            ProfilesEqual(ActivePanelMaterialProfile(false), vpaste::winui::MaterialProfileForTransparency(80, false))
+                ? S_OK : E_FAIL);
+        g_panel.acrylicTuner->Hide();
+        co_await NextNativeFrame();
+
+        // 5004: 校验系统能力查询导出与高对比度强制 ResetToSystemDefault 回退。
+        stage = 5004;
+        bool hc = false;
+        bool ts = false;
+        winrt::check_hresult(vpaste_winui_get_transparency_capabilities(&hc, &ts));
+        winrt::check_hresult(hc == contrast ? S_OK : E_FAIL);
+        ApplyPanelMaterial(false, vpaste::winui::MaterialProfileForTransparency(100, false), true, true);
+        if (g_panel.acrylicBackdrop) {
+            winrt::check_hresult(!g_panel.acrylicBackdrop->TestAppliedRecipe().has_value() ? S_OK : E_FAIL);
+        }
+        winrt::check_hresult(g_panel.headerDivider.Visibility() == Visibility::Collapsed &&
+            g_panel.headerHighlight.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+        winrt::check_hresult(vpaste_winui_set_transparency(50));
+        ApplyRowTheme();
+        SetVisible(false, false, false);
+        co_await NextNativeFrame();
+        completion->set_value({S_OK, stage});
+    } catch (winrt::hresult_error const &err) {
+        std::fprintf(stderr, "WinUI transparency slider probe failed at stage %u: 0x%08X %s\n",
+            stage, static_cast<unsigned>(err.code()), winrt::to_string(err.message()).c_str());
+        completion->set_value({err.code(), stage});
+    } catch (...) {
+        completion->set_value({E_FAIL, stage});
+    }
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_test_transparency_slider(
+    std::uint32_t *stage) noexcept {
+    if (!stage || !g_dispatcher) return E_INVALIDARG;
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    auto completion = std::make_shared<std::promise<std::pair<HRESULT, std::uint32_t>>>();
+    auto result = completion->get_future();
+    if (!g_dispatcher.DispatcherQueue().TryEnqueue([completion] {
+        RunTransparencySliderProbe(completion);
     })) return E_FAIL;
     if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);

@@ -4779,12 +4779,10 @@ fn focus_watch_clipboard_available(
     winui_image_text_preview: bool,
     preview_foreground: bool,
     ocr_opening_or_handoff: bool,
-    other_vpaste_window_focused: bool,
 ) -> bool {
     main_surface_visible
         && !clipboard_hiding
         && !(winui_image_text_preview && (preview_foreground || ocr_opening_or_handoff))
-        && !other_vpaste_window_focused
 }
 
 fn focus_watch_state(app: &tauri::AppHandle) -> preview_focus::WatchState {
@@ -4800,8 +4798,7 @@ fn focus_watch_state(app: &tauri::AppHandle) -> preview_focus::WatchState {
             WINUI_IMAGE_TEXT_PREVIEW.load(Ordering::SeqCst),
             preview_foreground,
             ocr_opening_or_handoff,
-            other_vpaste_window_focused(app),
-        ),
+        ) && !other_vpaste_window_focused(app),
         clipboard_foreground,
         preview_follows: preview_window_visible(app) && !PREVIEW_HOVER.load(Ordering::SeqCst),
         preview_foreground,

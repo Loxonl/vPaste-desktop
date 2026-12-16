@@ -748,15 +748,15 @@ mod tests {
     fn focus_watch_does_not_pull_focus_back_to_panel_during_ocr_opening_handoff() {
         // OCR 冷启动打开交接期内，即使预览窗尚未稳定成为 foreground，也禁止 focus_watch 抢回主面板焦点。
         assert!(!crate::focus_watch_clipboard_available(
-            true, false, true, false, true, false
+            true, false, true, false, true
         ));
         // OCR 窗口已在前台时同样禁止 focus_watch 抢焦。
         assert!(!crate::focus_watch_clipboard_available(
-            true, false, true, true, false, false
+            true, false, true, true, false
         ));
         // 交接期结束后且 OCR 未在前台（例如固定 OCR 后从外部应用移回主面板），恢复正常光标跟随聚焦。
         assert!(crate::focus_watch_clipboard_available(
-            true, false, true, false, false, false
+            true, false, true, false, false
         ));
     }
 }

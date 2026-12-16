@@ -260,7 +260,7 @@ struct NativePasteQueueSnapshot: Decodable {
 private final class PasteQueuePanel: NSPanel {
   var confirming = false
   var undoRemoval: (() -> Bool)?
-  override var canBecomeKey: Bool { confirming || undoRemoval != nil }
+  override var canBecomeKey: Bool { confirming || undoRemoval != nil || firstResponder is PasteQueueHandle }
 
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     if isKeyWindow, event.window === self, !confirming, attachedSheet == nil,
@@ -560,9 +560,13 @@ private final class PasteQueueHeader: NSView {
 private final class PasteQueueHandle: PasteQueueButton {
   var onPress: ((NSEvent) -> Void)?
   var canDrag = false
+  override var acceptsFirstResponder: Bool { isEnabled && canDrag }
   override func mouseDown(with event: NSEvent) {
-    if isEnabled, canDrag, let onPress { onPress(event) }
-    else { super.mouseDown(with: event) }
+    if isEnabled, canDrag, let onPress {
+      window?.makeFirstResponder(self)
+      window?.makeKey()
+      onPress(event)
+    } else { super.mouseDown(with: event) }
   }
   var move: ((Int) -> Bool)?
   override func resetCursorRects() {
@@ -894,7 +898,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     } : nil
     if focusForUndo, canUndo, panel.isVisible, !panel.confirming {
       panel.makeKey()
-    } else if !canUndo, !panel.confirming, panel.isKeyWindow {
+    } else if !canUndo, !panel.confirming, panel.isKeyWindow, !(panel.firstResponder is PasteQueueHandle) {
       panel.resignKey()
     }
     if newSession { scroll.contentView.scroll(to: .zero) }

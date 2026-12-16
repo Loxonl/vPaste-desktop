@@ -578,9 +578,10 @@ final class PanelLegacyToolbar: NSView {
       underline.place(under: selected.frame, in: tabStrip, scale: scale, animated: animateTabSelection)
     }
   }
+  func showSearch() { setSearchOpen(true) }
   @objc func beginSearch() {
     guard !navigationLocked else { return }
-    setSearchOpen(true)
+    showSearch()
     if let window, let search, search.currentEditor() !== window.firstResponder {
       window.makeFirstResponder(search)
       (search as? PanelSearchField)?.layoutFieldEditor()

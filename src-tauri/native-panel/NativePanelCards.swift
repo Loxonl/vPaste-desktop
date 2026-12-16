@@ -186,6 +186,11 @@ final class PanelCardView: NSView, NSDraggingSource {
   private let content = PanelCardContent()
   private let title = NSTextField(labelWithString: "")
   private let age = NSTextField(labelWithString: "")
+  private var relativeAge = ""
+  func setQuickHint(_ index: Int?) {
+    if let index, index < 9 { age.stringValue = "⌥\(index + 1)" }
+    else { age.stringValue = relativeAge }
+  }
   private let icon = NSImageView()
   private let image = NSImageView()
   private let dimensions = NSTextField(labelWithString: "")
@@ -711,6 +716,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     if previous != card?.hash { updateSelectionOutline(animated: false) }
     guard let card else {
       title.stringValue = placeholder
+      relativeAge = ""
       age.stringValue = ""
       tint = .systemGray
       text.string = ""
@@ -738,8 +744,9 @@ final class PanelCardView: NSView, NSDraggingSource {
     favoriteMark.isHidden = !card.favorite
     let date = Date(
       timeIntervalSince1970: Double(card.time) / (card.time > 100_000_000_000 ? 1000 : 1))
-    age.stringValue = (chinese ? Self.chineseAge : Self.englishAge)
+    relativeAge = (chinese ? Self.chineseAge : Self.englishAge)
       .localizedString(for: date, relativeTo: Date())
+    age.stringValue = relativeAge
     let defaults: [String: UInt32] = [
       "Image": 0xff9800, "Text": 0x4caf50, "TextFile": 0x4caf50, "Link": 0x2f6fed, "File": 0x00bcd4,
       "Color": 0x2196f3,

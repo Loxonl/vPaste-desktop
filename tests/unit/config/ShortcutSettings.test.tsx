@@ -19,6 +19,7 @@ describe("Shortcut settings recorder", () => {
             invoke: vi.fn(), listen: vi.fn(), open: vi.fn(), save: vi.fn(), convertFileSrc: vi.fn(),
         } as unknown as SettingsBridge;
         render(<AppThemeProvider><ShortcutSettings bridge={bridge} config={DEFAULT_CONFIG} onSave={vi.fn()} t={key => key} /></AppThemeProvider>);
+        expect(screen.getByText(platform === "MacIntel" ? "⌘F" : "Ctrl + F")).toBeVisible();
         const label = screen.getByText("settings.shortcuts.switchCategory");
         const row = label.parentElement!.parentElement!;
         expect(row).toHaveTextContent(key);

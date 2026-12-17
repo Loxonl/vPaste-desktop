@@ -200,6 +200,46 @@ final class PanelCardView: NSView, NSDraggingSource {
   private var plainTextEnd = 0
   private let formatTag = NSTextField(labelWithString: "")
   private let pinMark = PanelPinBadge()
+  var togglePin: (() -> Void)?
+  private var pinHovered = false {
+    didSet { if pinHovered != oldValue { updatePinVisibility() } }
+  }
+  private func updatePinVisibility() {
+    pinMark.pin.isEnabled = !queueSelectionMode
+    if !queueSelectionMode, let hash = card?.hash, let label = pinMark.pin.toolTip {
+      setAccessibilityCustomActions([NSAccessibilityCustomAction(name: label) { [weak self] in
+        guard let self, self.card?.hash == hash, !self.queueSelectionMode,
+          let toggle = self.togglePin else { return false }
+        toggle()
+        return true
+      }])
+    } else { setAccessibilityCustomActions([]) }
+    let hidden = card == nil || (card?.isPinned != true && (!pinHovered || queueSelectionMode))
+    if pinMark.isHidden != hidden {
+      pinMark.isHidden = hidden
+      needsLayout = true
+      window?.invalidateCursorRects(for: self)
+    }
+  }
+  @objc private func clickPin() {
+    guard card != nil, !queueSelectionMode else { return }
+    togglePin?()
+  }
+  func showPin(_ pinned: Bool, animated: Bool) {
+    card?.pinned = pinned
+    pinMark.configure(pinned: pinned, chinese: chinese)
+    updatePinVisibility()
+    pinMark.layer?.removeAnimation(forKey: "pin")
+    if animated && !reduceMotion {
+      let bounce = CASpringAnimation(keyPath: "transform.scale")
+      bounce.fromValue = 0.84
+      bounce.toValue = 1
+      bounce.stiffness = 320
+      bounce.damping = 18
+      bounce.duration = bounce.settlingDuration
+      pinMark.layer?.add(bounce, forKey: "pin")
+    }
+  }
   private let favoriteMark = PanelFavoriteBadge()
   private let iconCrop = NSView()
   private let kindIcon = NSImageView()
@@ -246,6 +286,8 @@ final class PanelCardView: NSView, NSDraggingSource {
   var queueSelectionMode = false {
     didSet {
       if oldValue != queueSelectionMode {
+        pinHovered = false
+        updatePinVisibility()
         window?.invalidateCursorRects(for: self)
         queueHovered = queueSelectionMode && window?.isKeyWindow == true
           && visibleRect.contains(convert(window?.mouseLocationOutsideOfEventStream ?? .zero, from: nil))
@@ -366,10 +408,18 @@ final class PanelCardView: NSView, NSDraggingSource {
     textFade.colors = [NSColor.black.cgColor, NSColor.clear.cgColor]
     setAccessibilityElement(true)
     setAccessibilityRole(.button)
+    pinMark.pin.target = self
+    pinMark.pin.action = #selector(clickPin)
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
   override func hitTest(_ point: NSPoint) -> NSView? {
-    bounds.contains(convert(point, from: superview)) ? self : nil
+    let local = convert(point, from: superview)
+    guard bounds.contains(local) else { return nil }
+    if !queueSelectionMode, !pinMark.isHidden, NSApp.currentEvent?.type != .rightMouseDown,
+      pinMark.frame.contains(convert(local, to: content)) {
+      return pinMark.pin
+    }
+    return self
   }
   override func resetCursorRects() {
     super.resetCursorRects()
@@ -377,6 +427,9 @@ final class PanelCardView: NSView, NSDraggingSource {
     let cursor: NSCursor = queueSelectionMode ? .pointingHand
       : dragging && NSEvent.pressedMouseButtons & 1 != 0 ? .closedHand : .openHand
     addCursorRect(visibleRect, cursor: cursor)
+    if !pinMark.isHidden, !queueSelectionMode {
+      addCursorRect(convert(pinMark.frame, from: content).intersection(visibleRect), cursor: .pointingHand)
+    }
   }
   private func restoreDragCursor() {
     window?.invalidateCursorRects(for: self)
@@ -409,12 +462,14 @@ final class PanelCardView: NSView, NSDraggingSource {
     }
     self.reduceMotion = reduceMotion
     if reduceMotion {
+      pinMark.layer?.removeAnimation(forKey: "pin")
       selectionOutline.removeAnimation(forKey: "card-selection")
       stopHoverScroll()
     }
   }
 
   func clearQueueHover() {
+    pinHovered = false
     guard queueHovered else { return }
     queueHovered = false
     updateSelectionOutline()
@@ -491,7 +546,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     queueCheck.contentTintColor = PanelStyle.accent(self)
     updateQueueCheck()
     let hasIcon = card.map { !$0.sourceIcon.isEmpty || $0.remote } ?? false
-    let showPin = card?.isPinned == true
+    let showPin = !pinMark.isHidden
     let showFavorite = card?.favorite == true
     let available =
       bounds.width - 24 * scale - (hasIcon ? 48 * scale : 0)
@@ -740,7 +795,8 @@ final class PanelCardView: NSView, NSDraggingSource {
         : (visualType == "TextFile" ? "Text" : visualType))
     formatTag.stringValue = !card.rich.isEmpty ? "Rich" : card.isGif ? "GIF" : ""
     formatTag.isHidden = formatTag.stringValue.isEmpty
-    pinMark.isHidden = !card.isPinned
+    pinMark.configure(pinned: card.isPinned, chinese: chinese)
+    updatePinVisibility()
     favoriteMark.isHidden = !card.favorite
     let date = Date(
       timeIntervalSince1970: Double(card.time) / (card.time > 100_000_000_000 ? 1000 : 1))
@@ -1019,6 +1075,9 @@ final class PanelCardView: NSView, NSDraggingSource {
   func releaseContent() {
     resetFilterEntryAnimation()
     queueHovered = false
+    pinHovered = false
+    togglePin = nil
+    pinMark.layer?.removeAnimation(forKey: "pin")
     selected = false
     queueSelectionMode = false
     queueKeyboardFocused = false
@@ -1031,6 +1090,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     gif.stop()
     stopHoverScroll()
     card = nil
+    setAccessibilityCustomActions([])
     window?.invalidateCursorRects(for: self)
     image.image = nil
     icon.image = nil
@@ -1063,6 +1123,7 @@ final class PanelCardView: NSView, NSDraggingSource {
       }
       return
     }
+    pinHovered = true
     select?()
     hoverEntered?()
   }
@@ -1070,7 +1131,10 @@ final class PanelCardView: NSView, NSDraggingSource {
     if queueSelectionMode {
       queueHovered = true
       updateSelectionOutline()
-    } else { hoverEntered?() }
+    } else {
+      pinHovered = true
+      hoverEntered?()
+    }
     stopHoverScroll()
     guard !reduceMotion, let card, !textScroll.isHidden else { return }
     let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in

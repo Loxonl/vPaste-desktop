@@ -268,6 +268,59 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
       displaySymbol: "", fileFormat: "", isGif: isGif, rich: rich)
   }
 
+  func testCardPinHoverAndHitTarget() throws {
+    _ = NSApplication.shared
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
+    defer { view.releaseContent() }
+    var card = textCard("pin", "Fixture")
+    func configure() {
+      view.configure(card, placeholder: "", media: PanelMedia(), scale: 1, chinese: false,
+        query: "", selected: false)
+      view.layoutSubtreeIfNeeded()
+    }
+    configure()
+    let badge = try XCTUnwrap(view.subviews.first?.subviews.first { $0 is PanelPinBadge })
+    let mouse = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: .zero,
+      modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0,
+      clickCount: 0, pressure: 0))
+    XCTAssertTrue(badge.isHidden)
+    XCTAssertEqual(view.accessibilityCustomActions()?.first?.name, "Pin")
+    view.mouseEntered(with: mouse)
+    XCTAssertFalse(badge.isHidden)
+    let point = view.convert(NSPoint(x: badge.frame.midX, y: badge.frame.midY), to: nil)
+    let button = try XCTUnwrap(view.hitTest(point) as? NSButton)
+    XCTAssertEqual(button.accessibilityLabel(), "Pin")
+    view.singleClick = true
+    view.activate = { XCTFail("Pin must not paste") }
+    view.prepareDrag = { _ in XCTFail("Pin must not drag") }
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
+    view.togglePin = { [weak view] in view?.showPin(true, animated: true) }
+    button.performClick(nil)
+    XCTAssertEqual(button.accessibilityLabel(), "Unpin")
+    XCTAssertNotNil(badge.layer?.animation(forKey: "pin"))
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: true)
+    XCTAssertNil(badge.layer?.animation(forKey: "pin"))
+    view.showPin(false, animated: false)
+    XCTAssertEqual(button.accessibilityLabel(), "Pin")
+    view.mouseExited(with: mouse)
+    XCTAssertTrue(badge.isHidden)
+    XCTAssertTrue(view.hitTest(point) === view)
+    card.pinned = true
+    configure()
+    XCTAssertFalse(badge.isHidden)
+    XCTAssertEqual(button.accessibilityLabel(), "Unpin")
+    view.togglePin = { [weak view] in view?.showPin(false, animated: true) }
+    button.performClick(nil)
+    XCTAssertTrue(badge.isHidden)
+    XCTAssertNil(badge.layer?.animation(forKey: "pin"))
+    configure()
+    view.queueSelectionMode = true
+    XCTAssertTrue(view.accessibilityCustomActions()?.isEmpty == true)
+    XCTAssertTrue(view.hitTest(point) === view)
+    view.releaseContent()
+    XCTAssertTrue(badge.isHidden)
+  }
+
   func testCardDragUsesClosedHandOnlyAfterThresholdAndRestoresOnRelease() throws {
     _ = NSApplication.shared
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))

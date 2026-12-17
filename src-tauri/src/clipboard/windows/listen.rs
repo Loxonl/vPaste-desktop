@@ -102,7 +102,9 @@ pub(crate) fn wait_for_capture() -> Result<Option<String>, String> {
             .and_then(|completion| completion.result_for(sequence));
         if let Some(result) = completed {
             if matches!(&result, Ok(Some(_))) {
-                return retained_capture_result(result, &clipboard::db::db());
+                let conn = clipboard::db::try_db()
+                    .map_err(|err| format!("Failed to open history database: {err}"))?;
+                return retained_capture_result(result, &conn);
             }
             return result;
         }
@@ -1514,7 +1516,7 @@ fn file_url_to_path(src: &str) -> Option<PathBuf> {
         src[5..].to_string()
     };
 
-    path = percent_decode(&path);
+    path = clipboard::percent_decode(&path);
     if path.len() >= 3
         && path.as_bytes()[0] == b'/'
         && path.as_bytes()[2] == b':'
@@ -1523,24 +1525,6 @@ fn file_url_to_path(src: &str) -> Option<PathBuf> {
         path.remove(0);
     }
     Some(PathBuf::from(path.replace('/', "\\")))
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                output.push(hex);
-                index += 3;
-                continue;
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).to_string()
 }
 
 fn is_probable_file_clipboard_placeholder(text: &str) -> bool {
@@ -4027,5 +4011,18 @@ mod tests {
         let rtf = br#"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\*\generator Excel;}}"#;
 
         assert_eq!(rtf_plain_text(rtf), None);
+    }
+
+    #[test]
+    fn windows_file_url_percent_decode_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            file_url_to_path("file:///D:/资料/100%测试.png"),
+            Some(PathBuf::from(r"D:\资料\100%测试.png"))
+        );
+        assert_eq!(clipboard::percent_decode("%a中"), "%a中");
+        assert_eq!(clipboard::percent_decode("%1😀"), "%1😀");
+        assert_eq!(clipboard::percent_decode("末尾%"), "末尾%");
+        assert_eq!(clipboard::percent_decode("末尾%a"), "末尾%a");
+        assert_eq!(clipboard::percent_decode("hello%20%E4%B8%AD"), "hello 中");
     }
 }

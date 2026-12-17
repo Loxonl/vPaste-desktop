@@ -979,26 +979,9 @@ fn file_url_to_path_fallback(value: &str) -> Option<PathBuf> {
         .strip_prefix("file://localhost")
         .or_else(|| value.strip_prefix("file://"))
         .or_else(|| value.strip_prefix("file:"))?;
-    Some(PathBuf::from(percent_decode(without_scheme)))
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = &value[index + 1..index + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                output.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).to_string()
+    Some(PathBuf::from(crate::clipboard::percent_decode(
+        without_scheme,
+    )))
 }
 
 fn path_to_string(path: PathBuf) -> String {

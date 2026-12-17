@@ -356,14 +356,28 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (form && form->discard) {
             try { form->discard.Hide(); }
             catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
+            catch (...) {}
         }
-        FinishContentTransition();
-        StopMovement();
-        if (loadTimeout) loadTimeout.Stop();
-        if (copyFeedbackTimer) copyFeedbackTimer.Stop();
+        try { FinishContentTransition(); } catch (...) {}
+        try { StopMovement(); } catch (...) {}
+        if (loadTimeout) {
+            try { loadTimeout.Stop(); } catch (...) {}
+        }
+        if (copyFeedbackTimer) {
+            try { copyFeedbackTimer.Stop(); } catch (...) {}
+        }
         if (!editorWindow) publishedWindow.store(nullptr, std::memory_order_release);
-        if (source) { source.SystemBackdrop(nullptr); source.Content(nullptr); source.Close(); }
-        if (window) { SetWindowLongPtrW(window, GWLP_USERDATA, 0); DestroyWindow(window); }
+        if (source) {
+            try { source.SystemBackdrop(nullptr); } catch (...) {}
+            try { source.Content(nullptr); } catch (...) {}
+            try { source.Close(); } catch (...) {}
+            source = nullptr;
+        }
+        if (window) {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            DestroyWindow(window);
+            window = nullptr;
+        }
     }
 
     winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }

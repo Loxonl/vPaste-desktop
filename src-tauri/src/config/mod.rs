@@ -3,9 +3,11 @@ mod system_language;
 
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use crate::{runtime_mode, splicing_with_app_data_dir};
 
@@ -194,9 +196,51 @@ pub(crate) fn replace_test_cache(config: Option<Config>) -> Option<Config> {
     std::mem::replace(&mut *CACHE.write().unwrap(), config)
 }
 
-pub fn init() {
+/// Windows 杀软或同步工具扫描文件时常见的瞬时共享锁退避间隔。
+const CONFIG_IO_RETRY_DELAYS_MS: [u64; 4] = [15, 30, 60, 120];
+
+fn is_transient_config_lock_error(err: &io::Error, target_path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // 若目标路径本身是一个目录（例如异常占位或权限测试），属于确定失败而非瞬时共享锁。
+        if target_path.is_dir() {
+            return false;
+        }
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (err, target_path);
+        false
+    }
+}
+
+fn read_config_file_with_retry(config_path: &Path) -> io::Result<String> {
+    let mut attempt = 0;
+    loop {
+        let result = File::open(config_path).and_then(|mut file| {
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            Ok(content)
+        });
+        match result {
+            Ok(content) => return Ok(content),
+            Err(err)
+                if attempt < CONFIG_IO_RETRY_DELAYS_MS.len()
+                    && is_transient_config_lock_error(&err, config_path) =>
+            {
+                thread::sleep(Duration::from_millis(CONFIG_IO_RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub fn init() -> Config {
     let config = Config::for_runtime(runtime_mode::is_portable());
-    save(config);
+    save(config.clone());
+    config
 }
 
 pub fn get() -> Config {
@@ -207,23 +251,34 @@ pub fn get() -> Config {
         }
     }
 
-    let config_path = path();
-    if !Path::new(config_path.as_str()).exists() {
-        init();
-        // init calls save, which populates cache
-        return get();
+    let config_path_str = path();
+    let config_path = Path::new(config_path_str.as_str());
+    if !config_path.exists() {
+        return init();
     }
 
-    let mut config_content = "".to_string();
-    let _ = File::open(config_path)
-        .unwrap()
-        .read_to_string(&mut config_content);
-
-    let mut config: Config = serde_json::from_str(config_content.as_str()).unwrap_or_else(|_| {
-        let config = Config::for_runtime(runtime_mode::is_portable());
-        save(config.clone());
-        config
-    });
+    let mut config = match read_config_file_with_retry(config_path) {
+        Ok(config_content) => match serde_json::from_str::<Config>(config_content.as_str()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                log::error!(
+                    "Failed to parse config file {}: {err}; restoring default config",
+                    config_path_str
+                );
+                let default_config = Config::for_runtime(runtime_mode::is_portable());
+                save(default_config.clone());
+                default_config
+            }
+        },
+        Err(err) => {
+            // 读取失败（如文件被安全软件独占或目录占位）时绝不覆盖原配置文件，仅在内存中回退默认配置。
+            log::error!(
+                "Failed to read config file {}: {err}; falling back to default config in memory",
+                config_path_str
+            );
+            Config::for_runtime(runtime_mode::is_portable())
+        }
+    };
     if config.shortcut_keys.paste_into_plain_text.is_none() {
         config.shortcut_keys.paste_into_plain_text = Shortcutkey::default().paste_into_plain_text;
     }
@@ -257,7 +312,7 @@ fn path() -> String {
 }
 
 pub fn save(config: Config) {
-    let mut cache = CACHE.write().unwrap();
+    let mut cache = CACHE.write().unwrap_or_else(|err| err.into_inner());
     *cache = Some(config.clone());
     write_to_disk(&config);
 }
@@ -266,23 +321,24 @@ pub fn update<F>(mutate: F) -> Config
 where
     F: FnOnce(&mut Config),
 {
-    let initialized = CACHE.read().unwrap().is_some();
+    let initialized = CACHE
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .is_some();
     if !initialized {
         get();
     }
-    let mut cache = CACHE.write().unwrap();
-    let config = cache.as_mut().expect("config cache must be initialized");
+    let mut cache = CACHE.write().unwrap_or_else(|err| err.into_inner());
+    let config = cache.get_or_insert_with(|| Config::for_runtime(runtime_mode::is_portable()));
     mutate(config);
     write_to_disk(config);
     config.clone()
 }
 
 fn write_to_disk(config: &Config) {
-    let config_json = serde_json::to_string_pretty(config).unwrap();
-    File::create(path())
-        .unwrap()
-        .write_all(config_json.as_bytes())
-        .unwrap()
+    if let Err(err) = persist_atomic(config) {
+        log::error!("Failed to persist config atomically: {err}");
+    }
 }
 
 // A destructive retention policy must not become active if persistence fails.
@@ -304,15 +360,30 @@ where
 
 fn persist_atomic(next: &Config) -> Result<(), String> {
     let config_path = path();
-    let parent = Path::new(&config_path)
-        .parent()
-        .ok_or("Invalid configuration path")?;
+    let target_path = Path::new(&config_path);
+    let parent = target_path.parent().ok_or("Invalid configuration path")?;
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|err| err.to_string())?;
     let bytes = serde_json::to_vec_pretty(next).map_err(|err| err.to_string())?;
     file.write_all(&bytes).map_err(|err| err.to_string())?;
     file.as_file().sync_all().map_err(|err| err.to_string())?;
-    file.persist(&config_path).map_err(|err| err.to_string())?;
-    Ok(())
+    let mut attempt = 0;
+    loop {
+        match file.persist(target_path) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if attempt < CONFIG_IO_RETRY_DELAYS_MS.len()
+                    && is_transient_config_lock_error(&err.error, target_path) =>
+            {
+                file = err.file;
+                thread::sleep(Duration::from_millis(CONFIG_IO_RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -443,5 +514,72 @@ mod tests {
         assert_eq!(saved["winui_panel_transparency"], 75);
         let round_trip: Config = serde_json::from_value(saved).unwrap();
         assert_eq!(round_trip.winui_panel_transparency, Some(75));
+    }
+
+    #[test]
+    fn config_read_and_write_do_not_panic_when_config_path_is_unreadable_or_blocked() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(dir.path().to_string_lossy().into());
+
+        // 用同名目录占位 config.json，验证冷加载与 save/update 均不会 panic。
+        let config_path = dir.path().join("config.json");
+        std::fs::create_dir(&config_path).unwrap();
+        *super::CACHE.write().unwrap_or_else(|err| err.into_inner()) = None;
+
+        let loaded = super::get();
+        assert_eq!(loaded.storage_dir, "");
+
+        let mut custom = loaded.clone();
+        custom.hover_preview_enabled = true;
+        super::save(custom);
+        let updated = super::update(|cfg| cfg.image_ocr_enabled = !cfg.image_ocr_enabled);
+        assert!(updated.hover_preview_enabled);
+
+        std::fs::remove_dir(&config_path).unwrap();
+        super::save(Config::default());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persist_atomic_retries_transient_windows_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(dir.path().to_string_lossy().into());
+        *super::CACHE.write().unwrap_or_else(|err| err.into_inner()) = None;
+
+        super::save(Config::default());
+        let config_path = dir.path().join("config.json");
+
+        // 以 share_mode(0) 模拟杀软/同步软件短暂独占锁定 config.json，40ms 后释放。
+        let locked_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&config_path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(locked_handle);
+        });
+
+        let updated = super::try_update(|cfg| cfg.hover_preview_enabled = true).unwrap();
+        releaser.join().unwrap();
+        assert!(updated.hover_preview_enabled);
+
+        let disk: Config = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert!(disk.hover_preview_enabled);
+
+        super::save(Config::default());
     }
 }

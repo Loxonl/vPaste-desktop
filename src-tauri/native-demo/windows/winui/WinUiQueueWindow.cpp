@@ -87,10 +87,18 @@ QueueWindow::QueueWindow(HWND referenceWindow, QueueView &queueView, std::functi
 }
 
 QueueWindow::~QueueWindow() {
-    undoKey.revoke();
+    try { undoKey.revoke(); } catch (...) {}
     g_publishedQueueWindow.store(nullptr, std::memory_order_release);
-    if (source) { source.Content(nullptr); source.Close(); source = nullptr; }
-    if (window) { SetWindowLongPtrW(window, GWLP_USERDATA, 0); DestroyWindow(window); }
+    if (source) {
+        try { source.Content(nullptr); } catch (...) {}
+        try { source.Close(); } catch (...) {}
+        source = nullptr;
+    }
+    if (window) {
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        DestroyWindow(window);
+        window = nullptr;
+    }
 }
 
 std::uintptr_t QueueWindow::PublishedHandle() noexcept {

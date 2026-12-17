@@ -8122,6 +8122,54 @@ fn custom_tabs_path() -> PathBuf {
     PathBuf::from(history_storage_dir()).join(CUSTOM_TABS_FILE)
 }
 
+/// 校验历史存储目录可创建且可写入，防止将失效或只读路径写入配置。
+fn validate_writable_history_storage_dir(dir: &str) -> Result<(), String> {
+    let path = Path::new(dir);
+    runtime_mode::ensure_writable_directory(path)
+        .map_err(|err| format!("存储目录不可写（{}）：{err}", path.display()))?;
+    ensure_history_storage_dirs_at(dir)
+        .map_err(|err| format!("创建历史存储子目录失败（{}）：{err}", path.display()))?;
+    Ok(())
+}
+
+/// 启动期准备历史存储目录：若自定义存储路径不可访问，自动安全回退到默认应用数据目录，避免启动期 panic 秒退。
+fn prepare_startup_history_storage(default_dir: &str) -> Result<Option<String>, String> {
+    if let Err(primary_err) = ensure_history_storage_dirs() {
+        let configured = config::get().storage_dir.trim().to_string();
+        if !configured.is_empty() && configured != default_dir {
+            error!(
+                "Custom history storage directory `{}` is unavailable ({}); attempting fallback to default directory `{}`",
+                configured, primary_err, default_dir
+            );
+            ensure_history_storage_dirs_at(default_dir).map_err(|fallback_err| {
+                format!(
+                    "无法访问自定义存储目录（{configured}：{primary_err}），且默认存储目录（{default_dir}）也不可用：{fallback_err}"
+                )
+            })?;
+            if let Err(update_err) = config::try_update(|cfg| cfg.storage_dir.clear()) {
+                log::warn!(
+                    "Failed to persist fallback storage_dir reset to config.json ({update_err}); applying in-memory fallback for current session"
+                );
+                config::update(|cfg| cfg.storage_dir.clear());
+            }
+            return Ok(Some(format!(
+                "无法访问之前配置的存储目录：\n{configured}\n（原因：{primary_err}）\n\nvPaste 已安全回退到默认目录继续运行，原路径中的文件未被修改。"
+            )));
+        }
+        return Err(primary_err);
+    }
+    Ok(None)
+}
+
+/// 切换 storage_dir 后若新目录的数据库打开失败，将配置中的 storage_dir 回滚至旧值并重新初始化旧库。
+fn rollback_storage_dir_after_db_failure(previous_storage_dir: &str) -> Result<(), String> {
+    if let Err(err) = config::try_update(|cfg| cfg.storage_dir = previous_storage_dir.to_string()) {
+        log::warn!("Failed to persist storage_dir rollback ({err}); reverting in-memory config");
+        config::update(|cfg| cfg.storage_dir = previous_storage_dir.to_string());
+    }
+    clipboard::db::try_init().map_err(|err| err.to_string())
+}
+
 fn ensure_history_storage_dirs() -> Result<(), String> {
     ensure_history_storage_dirs_at(&history_storage_dir())
 }
@@ -10992,6 +11040,9 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     } else {
         config_struct.storage_dir.trim().to_string()
     };
+    if previous_history_dir != next_history_dir || !config_struct.storage_dir.trim().is_empty() {
+        validate_writable_history_storage_dir(&next_history_dir)?;
+    }
     clipboard::db::validate_existing_database(
         &PathBuf::from(&next_history_dir).join(HISTORY_ARCHIVE_DB),
     )
@@ -11109,6 +11160,16 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     };
     if let Err(err) = clipboard::db::try_init() {
         error!("Failed to initialize history after saving settings: {err}");
+        if previous_history_dir != next_history_dir {
+            if let Err(rollback_err) =
+                rollback_storage_dir_after_db_failure(&previous_config.storage_dir)
+            {
+                error!("Failed to rollback storage_dir after db::try_init error: {rollback_err}");
+            }
+            return Err(format!(
+                "无法打开目标目录的历史数据库，已自动恢复原存储路径：{err}"
+            ));
+        }
         app.dialog()
             .message(format!(
                 "Settings saved. Cannot open vPaste history:\n{err}"
@@ -16004,12 +16065,79 @@ fn winui_fallback_notification_copy(language: &str) -> (&'static str, &'static s
 const APP_LOG_MAX_FILE_SIZE: u128 = 2 * 1024 * 1024;
 /// 轮转保留的日志文件总数（含当前活跃文件），确保崩溃重启后仍可追溯上次会话日志。
 const APP_LOG_ROTATION_KEEP_FILES: usize = 5;
+/// Panic 同步落盘的崩溃日志文件名与大小上限，确保在 tauri_plugin_log 尚未加载或异常退出前也能留存现场。
+const CRASH_LOG_FILE: &str = "crash.log";
+const CRASH_LOG_PREV_FILE: &str = "crash.prev.log";
+const CRASH_LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// WinUI 轻量脱敏诊断日志文件名，与早期启动诊断共用同一 logs 目录约定。
 #[cfg(any(all(target_os = "windows", feature = "winui"), test))]
 pub(crate) const WINUI_DIAGNOSTICS_LOG_FILE: &str = "winui-diagnostics.log";
 
 fn app_log_rotation_strategy() -> RotationStrategy {
     RotationStrategy::KeepSome(APP_LOG_ROTATION_KEEP_FILES)
+}
+
+/// 从 panic payload 中安全提取文本消息（同时支持 `&str` 与 `String`）。
+fn extract_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}
+
+/// 同步向 `<app_data_dir>/logs/crash.log` 追加 panic 现场并带大小轮转，全程容错绝不二次 panic。
+fn append_panic_crash_log(app_data_dir: &Path, entry: &str) -> Option<PathBuf> {
+    let logs_dir = app_data_dir.join("logs");
+    if fs::create_dir_all(&logs_dir).is_err() {
+        return None;
+    }
+    let log_path = logs_dir.join(CRASH_LOG_FILE);
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= CRASH_LOG_MAX_BYTES {
+            let prev_path = logs_dir.join(CRASH_LOG_PREV_FILE);
+            let _ = fs::remove_file(&prev_path);
+            let _ = fs::rename(&log_path, &prev_path);
+        }
+    }
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()?;
+    file.write_all(entry.as_bytes()).ok()?;
+    let _ = file.flush();
+    Some(log_path)
+}
+
+/// 尽早以容错方式注册应用日志插件；日志目录被占用或只读时降级到标准错误而不中止启动。
+fn register_app_log_plugin(handle: &tauri::AppHandle, app_data_dir: &Path) {
+    let logs_dir = app_data_dir.join("logs");
+    if let Err(err) = fs::create_dir_all(&logs_dir) {
+        eprintln!(
+            "Failed to create logs directory {}: {err}",
+            logs_dir.display()
+        );
+    }
+    if let Err(err) = handle.plugin(
+        tauri_plugin_log::Builder::new()
+            .targets([
+                Target::new(TargetKind::Folder {
+                    path: logs_dir,
+                    file_name: None,
+                }),
+                Target::new(TargetKind::Stdout),
+            ])
+            .max_file_size(APP_LOG_MAX_FILE_SIZE)
+            .rotation_strategy(app_log_rotation_strategy())
+            .level(LevelFilter::Info)
+            .level_for("tantivy", LevelFilter::Error)
+            .build(),
+    ) {
+        eprintln!("Failed to load log plugin (continuing without file logger): {err}");
+    }
 }
 
 /// 解析 WinUI 诊断日志完整路径，自动跟随安装版与便携版的运行数据目录约定。
@@ -16092,12 +16220,117 @@ fn should_show_panel_on_startup(
 #[cfg(test)]
 mod winui_default_startup_tests {
     use super::{
-        app_log_rotation_strategy, should_show_panel_on_startup, winui_diagnostics_log_path,
-        winui_explicit_startup_error_message, winui_fallback_notification_copy,
-        write_early_startup_diagnostic, APP_LOG_MAX_FILE_SIZE, APP_LOG_ROTATION_KEEP_FILES,
+        app_log_rotation_strategy, append_panic_crash_log, extract_panic_payload,
+        prepare_startup_history_storage, rollback_storage_dir_after_db_failure,
+        should_show_panel_on_startup, validate_writable_history_storage_dir,
+        winui_diagnostics_log_path, winui_explicit_startup_error_message,
+        winui_fallback_notification_copy, write_early_startup_diagnostic, APP_LOG_MAX_FILE_SIZE,
+        APP_LOG_ROTATION_KEEP_FILES, CRASH_LOG_FILE, CRASH_LOG_MAX_BYTES, CRASH_LOG_PREV_FILE,
         WINUI_DIAGNOSTICS_LOG_FILE,
     };
     use tauri_plugin_log::RotationStrategy;
+
+    #[test]
+    fn panic_crash_log_appends_and_rotates_and_extracts_both_string_payloads() {
+        let str_payload: Box<dyn std::any::Any + Send> = Box::new("static panic");
+        let owned_payload: Box<dyn std::any::Any + Send> = Box::new(String::from("owned panic"));
+        assert_eq!(extract_panic_payload(&*str_payload), "static panic");
+        assert_eq!(extract_panic_payload(&*owned_payload), "owned panic");
+
+        let root = tempfile::tempdir().unwrap();
+        let path = append_panic_crash_log(root.path(), "entry-1\n").unwrap();
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(CRASH_LOG_FILE)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "entry-1\n");
+
+        // 超过上限后自动轮转至 crash.prev.log，不触发二次 panic。
+        let oversized = "x".repeat(CRASH_LOG_MAX_BYTES as usize);
+        std::fs::write(&path, oversized).unwrap();
+        let rotated = append_panic_crash_log(root.path(), "entry-after-rotate\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&rotated).unwrap(),
+            "entry-after-rotate\n"
+        );
+        assert!(root.path().join("logs").join(CRASH_LOG_PREV_FILE).exists());
+    }
+
+    #[test]
+    fn startup_history_storage_falls_back_and_save_config_validates_and_rolls_back() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let default_dir = dir.path().to_string_lossy().into_owned();
+        *crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(default_dir.clone());
+
+        // 构造一个同名普通文件作为无效自定义存储目录，验证校验拦截与启动自动回退。
+        let blocker_file = dir.path().join("blocked-storage-target");
+        std::fs::write(&blocker_file, b"not-a-directory").unwrap();
+        let blocked_str = blocker_file.to_string_lossy().into_owned();
+        assert!(validate_writable_history_storage_dir(&blocked_str).is_err());
+
+        let mut bad_cfg = crate::config::Config::default();
+        bad_cfg.storage_dir = blocked_str.clone();
+        crate::config::save(bad_cfg);
+
+        let fallback_notice = prepare_startup_history_storage(&default_dir).unwrap();
+        assert!(fallback_notice.is_some());
+        assert_eq!(crate::config::get().storage_dir, "");
+
+        // 模拟切换到一个目录内 vpaste.db 被目录占位导致 try_init 失败的场景，验证回滚恢复旧库。
+        let good_dir = dir.path().join("good-history");
+        validate_writable_history_storage_dir(&good_dir.to_string_lossy()).unwrap();
+        let mut good_cfg = crate::config::Config::default();
+        good_cfg.storage_dir = good_dir.to_string_lossy().into_owned();
+        crate::config::save(good_cfg);
+        crate::clipboard::db::try_init().unwrap();
+
+        let broken_db_dir = dir.path().join("broken-db-history");
+        validate_writable_history_storage_dir(&broken_db_dir.to_string_lossy()).unwrap();
+        std::fs::create_dir(broken_db_dir.join("vpaste.db")).unwrap();
+        crate::config::update(|cfg| cfg.storage_dir = broken_db_dir.to_string_lossy().into_owned());
+        assert!(crate::clipboard::db::try_init().is_err());
+
+        rollback_storage_dir_after_db_failure(&good_dir.to_string_lossy()).unwrap();
+        assert_eq!(
+            crate::config::get().storage_dir,
+            good_dir.to_string_lossy().as_ref()
+        );
+
+        crate::config::save(crate::config::Config::default());
+    }
+
+    #[test]
+    fn startup_registers_log_plugin_early_and_initializes_db_before_winui_tray_and_updater() {
+        let source = include_str!("main.rs");
+        let setup_start = source.find(".setup(move |app| {").unwrap();
+        let setup_body = &source[setup_start..];
+        assert!(
+            !source.contains(concat!(".expect(\"", "load log plugin error\")")),
+            "日志插件注册不得再使用 .expect() 触发启动闪退"
+        );
+        let log_pos = setup_body
+            .find("register_app_log_plugin(app.handle(), &app_local_data_dir)")
+            .unwrap();
+        let db_pos = setup_body.find("clipboard::db::try_init()").unwrap();
+        let winui_pos = setup_body
+            .find("main_panel_mode::initialize_winui_or_fallback")
+            .unwrap();
+        let updater_pos = setup_body
+            .find("app_updater::start_background_checks")
+            .unwrap();
+        let tray_pos = setup_body.find("install_vpaste_tray").unwrap();
+
+        assert!(log_pos < db_pos, "日志插件必须在 db::try_init 之前注册");
+        assert!(
+            db_pos < winui_pos && db_pos < updater_pos && db_pos < tray_pos,
+            "db::try_init 必须在 WinUI、自动更新和托盘启动之前完成"
+        );
+    }
 
     #[test]
     fn app_log_rotation_retains_history_and_winui_diagnostics_shares_logs_dir() {
@@ -16433,16 +16666,31 @@ fn main() {
     //     .filter_level(LevelFilter::Info) // 设置全局最小日志级别为 Info
     //     .init();
     std::panic::set_hook(Box::new(|panic_info| {
-        if let Some(location) = panic_info.location() {
-            if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-                error!("vpaste panic occurred {} {}", location.to_string(), s)
-            } else {
-                error!("vpaste panic occurred {}", location.to_string())
-            }
-        } else {
-            info!("panic occurred but can't get location information");
-        }
-        error!("{:?}", backtrace::Backtrace::new())
+        let timestamp = chrono::Utc::now().to_rfc3339();
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        let location = panic_info
+            .location()
+            .map(|loc| loc.to_string())
+            .unwrap_or_else(|| "<unknown location>".to_string());
+        let message = extract_panic_payload(panic_info.payload());
+        let bt = backtrace::Backtrace::new();
+        let entry = format!(
+            "[{timestamp}] vPaste panic on thread `{thread_name}` at {location}: {message}\n{bt:?}\n\n"
+        );
+        // 使用 try_lock 避免主线程持锁期间 panic 死锁；若数据目录尚未就绪则退回临时目录留痕。
+        let crash_root = GLOBAL_APP_DATA_DIR
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("vPaste"));
+        let _ = append_panic_crash_log(&crash_root, &entry);
+        eprintln!("{entry}");
+        error!("vpaste panic occurred on `{thread_name}` at {location}: {message}");
+        error!("{bt:?}");
     }));
 
     let mut context = application_context();
@@ -16742,10 +16990,20 @@ fn main() {
                 if let Some(root) = memory_profile::directory() {
                     root.to_path_buf()
                 } else {
-                    app.path().app_local_data_dir().unwrap()
+                    app.path().app_local_data_dir().map_err(|err| {
+                        let msg = format!("无法定位应用数据目录：{err}");
+                        eprintln!("{msg}");
+                        io::Error::new(io::ErrorKind::NotFound, msg)
+                    })?
                 }
                 #[cfg(not(debug_assertions))]
-                { app.path().app_local_data_dir().unwrap() }
+                {
+                    app.path().app_local_data_dir().map_err(|err| {
+                        let msg = format!("无法定位应用数据目录：{err}");
+                        eprintln!("{msg}");
+                        io::Error::new(io::ErrorKind::NotFound, msg)
+                    })?
+                }
             };
             let app_local_data_dir = if memory_profile_active() {
                 default_app_data_dir
@@ -16754,20 +17012,22 @@ fn main() {
                     .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?
             };
             if !app_local_data_dir.exists() {
-                match fs::create_dir_all(&app_local_data_dir) {
-                    Ok(_) => info!("目录已成功创建: {:?}", app_local_data_dir),
-                    Err(e) => panic!("创建目录时出错: {:?}", e),
+                if let Err(e) = fs::create_dir_all(&app_local_data_dir) {
+                    let message = format!(
+                        "无法创建应用数据目录 {}：{e}",
+                        app_local_data_dir.display()
+                    );
+                    eprintln!("{message}");
+                    if !local_acceptance_no_capture() && !memory_profile_active() {
+                        show_startup_error(&message);
+                    }
+                    return Err(Box::new(e));
                 }
             }
-            let app_data_dir = Option::from(
-                app_local_data_dir
-                    .as_os_str()
-                    .to_str()
-                    .expect("app_data_path to string failed")
-                    .to_string(),
-            );
-            info!("app_path: {:?}", &app_data_dir);
-            *GLOBAL_APP_DATA_DIR.lock().unwrap() = app_data_dir;
+            let app_data_dir_str = app_local_data_dir.to_string_lossy().into_owned();
+            *GLOBAL_APP_DATA_DIR
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some(app_data_dir_str.clone());
             #[cfg(debug_assertions)]
             if memory_profile_active() {
                 memory_profile::setup(app.handle()).map_err(|error| {
@@ -16782,6 +17042,47 @@ fn main() {
                 panel_animation::probe::start(app.handle().clone());
                 return Ok(());
             }
+            // 在数据目录就绪后第一时间容错注册日志插件，确保启动期全链路（DB/WinUI/托盘/索引）均可落盘日志。
+            register_app_log_plugin(app.handle(), &app_local_data_dir);
+            info!("app_path: {:?}", &app_data_dir_str);
+
+            let config = config::get();
+            #[cfg(not(target_os = "windows"))]
+            let config = {
+                let mut config = config;
+                if runtime_mode::is_portable() && config.startup {
+                    config.startup = false;
+                    config::save(config.clone());
+                }
+                config
+            };
+            let storage_fallback_notice = match prepare_startup_history_storage(&app_data_dir_str) {
+                Ok(notice) => notice,
+                Err(err) => {
+                    error!("Failed to prepare history storage directories at startup: {err}");
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(format!(
+                            "无法创建或访问 vPaste 历史存储目录：\n{err}\n\n请检查磁盘权限后重试，原数据未被修改。"
+                        ))
+                        .title("vPaste")
+                        .kind(MessageDialogKind::Error)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+            };
+            // 先确保历史数据库初始化成功，再启动 WinUI / 托盘 / 自动更新，避免失败弹窗期间回调触碰未初始化的 db()。
+            if let Err(err) = clipboard::db::try_init() {
+                error!("Failed to open history database: {err}");
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(format!("Cannot open vPaste history:\n{err}\nYour history files have been kept unchanged."))
+                    .title("vPaste")
+                    .kind(MessageDialogKind::Error)
+                    .show(move |_| handle.exit(1));
+                return Ok(());
+            }
+
             #[cfg(all(target_os = "windows", feature = "winui"))]
             let mut winui_fallback_reason: Option<String> = None;
             #[cfg(all(target_os = "windows", feature = "winui"))]
@@ -16825,16 +17126,6 @@ fn main() {
             if let Err(err) = refresh_stored_autostart_from_system(app.handle()) {
                 error!("Failed to refresh autostart status at startup: {}", err);
             }
-            let config = config::get();
-            #[cfg(not(target_os = "windows"))]
-            let config = {
-                let mut config = config;
-                if runtime_mode::is_portable() && config.startup {
-                    config.startup = false;
-                    config::save(config.clone());
-                }
-                config
-            };
             #[cfg(target_os = "windows")]
             if !main_panel_mode::WINDOWS_INTERNAL_RC
                 && runtime_mode::is_portable()
@@ -16852,19 +17143,6 @@ fn main() {
             }
             if let Err(err) = sync_tray_visibility(app.handle(), config.display_tray_icon) {
                 error!("Failed to sync tray visibility at startup: {}", err);
-            }
-            if let Err(err) = ensure_history_storage_dirs() {
-                panic!("创建历史存储目录时出错: {:?}", err);
-            }
-            if let Err(err) = clipboard::db::try_init() {
-                error!("Failed to open history database: {err}");
-                let handle = app.handle().clone();
-                app.dialog()
-                    .message(format!("Cannot open vPaste history:\n{err}\nYour history files have been kept unchanged."))
-                    .title("vPaste")
-                    .kind(MessageDialogKind::Error)
-                    .show(move |_| handle.exit(1));
-                return Ok(());
             }
             if !search::engine::is_ready() {
                 if let Err(err) = rebuild_current_search_index() {
@@ -16884,24 +17162,16 @@ fn main() {
             observe_queue_wake();
             get_app_data_dir();
             let handle = app.handle().clone();
-
-            handle
-                .plugin(
-                    tauri_plugin_log::Builder::new()
-                        .targets([
-                            Target::new(TargetKind::Folder {
-                                path: app_runtime_dir(&["logs"]).into(),
-                                file_name: None,
-                            }),
-                            Target::new(TargetKind::Stdout),
-                        ])
-                        .max_file_size(APP_LOG_MAX_FILE_SIZE)
-                        .rotation_strategy(app_log_rotation_strategy())
-                        .level(LevelFilter::Info)
-                        .level_for("tantivy", LevelFilter::Error)
-                        .build(),
-                )
-                .expect("load log plugin error");
+            if let Some(notice) = storage_fallback_notice {
+                log::warn!("Startup history storage fallback active: {notice}");
+                if !local_acceptance_no_capture() && !memory_profile_active() {
+                    app.dialog()
+                        .message(notice)
+                        .title("vPaste")
+                        .kind(MessageDialogKind::Warning)
+                        .show(|_| {});
+                }
+            }
             if !local_acceptance_no_capture() {
                 let [main, queue, plain] = shortcut_bindings(&config.shortcut_keys);
                 if let Err(err) = plain {

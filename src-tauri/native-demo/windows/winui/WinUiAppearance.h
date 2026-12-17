@@ -37,9 +37,12 @@ inline constexpr float CardElevation = 4;
 inline constexpr float HoveredCardElevation = 8;
 inline constexpr float HeaderElevation = 4;
 
-inline bool HighContrastEnabled() {
+inline bool HighContrastEnabled() noexcept {
     HIGHCONTRASTW settings{sizeof(HIGHCONTRASTW)};
-    winrt::check_bool(SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0));
+    // 锁屏、UAC 安全桌面切换或 RDP 断连瞬间 SystemParametersInfoW 可能返回 FALSE，安全降级为 false 避免触发未捕获异常。
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(settings), &settings, 0)) {
+        return false;
+    }
     return (settings.dwFlags & HCF_HIGHCONTRASTON) != 0;
 }
 

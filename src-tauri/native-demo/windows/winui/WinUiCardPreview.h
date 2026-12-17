@@ -121,7 +121,11 @@ public:
         self->viewport.ExtentChanged([weak](auto const &, auto const &) { if (auto s = weak.lock()) s->Refresh(); });
         return self;
     }
-    ~AutoScrollCardPreview() { if (phaseTimer_) phaseTimer_.Stop(); }
+    ~AutoScrollCardPreview() {
+        try {
+            if (phaseTimer_) phaseTimer_.Stop();
+        } catch (...) {}
+    }
     void Stop() {
         if (phaseTimer_) { phaseTimer_.Stop(); phaseTimer_ = nullptr; }
         request_ = -1;
@@ -196,7 +200,11 @@ public:
         self->first_.SizeChanged([weak](auto const &, auto const &) { if (auto s = weak.lock()) s->Refresh(); });
         return self;
     }
-    ~CardRecordTags() { Stop(); }
+    ~CardRecordTags() {
+        try {
+            Stop();
+        } catch (...) {}
+    }
     winrt::Microsoft::UI::Xaml::Controls::TextBlock FirstLabel() const {
         return first_.Children().Size() ? first_.Children().GetAt(0).as<winrt::Microsoft::UI::Xaml::Controls::Border>()
             .Child().as<winrt::Microsoft::UI::Xaml::Controls::TextBlock>() : winrt::Microsoft::UI::Xaml::Controls::TextBlock{};

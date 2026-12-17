@@ -169,7 +169,11 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
     std::optional<bool> compactLayout;
     std::array<bool, 5> switchValues{};
 
-    ~Impl() { if (welcomeTimer) welcomeTimer.Stop(); }
+    ~Impl() {
+        try {
+            if (welcomeTimer) welcomeTimer.Stop();
+        } catch (...) {}
+    }
 
     winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
     Seconds Duration(wchar_t const *name) const { return Seconds{CachedMotionTiming().DurationByName(name)}; }

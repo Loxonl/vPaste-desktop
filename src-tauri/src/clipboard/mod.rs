@@ -19,7 +19,10 @@ use crate::clipboard::db::db;
 use crate::clipboard::item::{convert_type, HistoryCursor, Item, ItemTag, ItemType, Page};
 use crate::preview_behavior::PreviewMode;
 pub(crate) use crate::preview_http::{is_previewable_domain_link, preview_http_client};
-use crate::preview_http::{PreviewHttpClient, PreviewHttpError, PreviewRequestBudget};
+use crate::preview_http::{
+    response_content_length, PreviewHttpClient, PreviewHttpError, PreviewRequestBudget,
+    MAX_PREVIEW_CONTENT_LENGTH_BYTES, MAX_PREVIEW_HTML_BYTES,
+};
 use crate::{app_runtime_dir, history_storage_dir, history_store, search::engine};
 
 pub(crate) mod native_removal;
@@ -139,7 +142,14 @@ const RICH_CARD_INLINE_IMAGES_MAX_BYTES: u64 = 4 * RICH_CARD_INLINE_IMAGE_MAX_BY
 const MAX_EDITOR_CONTENT_BYTES: usize = crate::clipboard_budget::RICH_CAPTURE_BYTES;
 
 pub fn try_get_by_hash(hash: &String) -> Option<Item> {
-    let stored: rusqlite::Result<StoredItem> = db().query_row(
+    let conn = match db::try_db() {
+        Ok(conn) => conn,
+        Err(err) => {
+            error!("打开历史数据库失败（try_get_by_hash）: {err}");
+            return None;
+        }
+    };
+    let stored: rusqlite::Result<StoredItem> = conn.query_row(
         "select * from clipboard where hash = ?1",
         [hash],
         read_stored_item,
@@ -147,16 +157,22 @@ pub fn try_get_by_hash(hash: &String) -> Option<Item> {
     stored.ok().map(materialize_item)
 }
 
-pub fn count_by_hash(hash: &String) -> i64 {
-    db().query_row(
+fn try_count_by_hash(hash: &str) -> rusqlite::Result<i64> {
+    db::try_db()?.query_row(
         "select count(*) from clipboard where hash = ?1",
         [hash],
-        |row| {
-            let count: i64 = row.get(0).unwrap();
-            Ok(count)
-        },
+        |row| row.get(0),
     )
-    .unwrap()
+}
+
+pub fn count_by_hash(hash: &String) -> i64 {
+    match try_count_by_hash(hash) {
+        Ok(count) => count,
+        Err(err) => {
+            error!("查询剪贴板哈希记录数失败: {err}");
+            0
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1366,7 +1382,7 @@ pub(crate) fn stored_item_search_content(stored: &StoredItem) -> String {
 
 pub(crate) fn rebuild_search_index() -> Result<(), String> {
     let stored_items = {
-        let conn = db();
+        let conn = db::try_db().map_err(|err| err.to_string())?;
         let mut statement = conn
             .prepare("select * from clipboard order by id")
             .map_err(|err| err.to_string())?;
@@ -2020,15 +2036,29 @@ pub(crate) fn file_url_to_path(src: &str) -> Option<PathBuf> {
     }
 }
 
-#[cfg(windows)]
-fn percent_decode(value: &str) -> String {
+#[cfg(any(windows, target_os = "macos", test))]
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 纯字节实现的百分号解码，避免在 `%` 后紧跟多字节 UTF-8 字符时因非法字符边界切片而 panic。
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                output.push(hex);
+            if let (Some(high), Some(low)) = (
+                decode_hex_nibble(bytes[index + 1]),
+                decode_hex_nibble(bytes[index + 2]),
+            ) {
+                output.push((high << 4) | low);
                 index += 3;
                 continue;
             }
@@ -2967,8 +2997,21 @@ fn insert_history_item(
     app_icon_path: &str,
 ) -> bool {
     let _cleanup = crate::auto_cleanup::pause();
-    if count_by_hash(&item.hash) > 0 {
-        let conn = db();
+    let existing_count = match try_count_by_hash(&item.hash) {
+        Ok(count) => count,
+        Err(err) => {
+            error!("写入历史前查询重复哈希失败，跳过本次写入: {err}");
+            return false;
+        }
+    };
+    if existing_count > 0 {
+        let conn = match db::try_db() {
+            Ok(conn) => conn,
+            Err(err) => {
+                error!("打开历史数据库失败（更新已有剪贴板记录）: {err}");
+                return false;
+            }
+        };
         let stored_source = source.to_string();
         let stored_content = item.content.clone();
         let stored_preview_content = item.preview_content.clone();
@@ -3028,12 +3071,17 @@ fn insert_history_item(
                         insert into clipboard(hash,content,preview_content,time,title_color,item_type,icon,source,app_source,app_icon_path,search_index,source_is_remote,source_bundle_id)
                                       values(:hash,:content,:preview_content,:time,:title_color,:item_type,:icon,:source,:app_source,:app_icon_path,:search_index,:source_is_remote,:source_bundle_id)
                             ";
-    let conn = db();
+    let conn = match db::try_db() {
+        Ok(conn) => conn,
+        Err(err) => {
+            error!("打开历史数据库失败（插入新剪贴板记录）: {err}");
+            return false;
+        }
+    };
     let stored_content = item.content.clone();
     let stored_preview_content = item.preview_content.clone();
     let stored_source = source.to_string();
-    let state = {
-        let mut statement = conn.prepare(insert_sql).unwrap();
+    let state = conn.prepare(insert_sql).and_then(|mut statement| {
         statement.execute(&[
             (":hash", &item.hash),
             (":content", &stored_content),
@@ -3052,7 +3100,7 @@ fn insert_history_item(
             ),
             (":source_bundle_id", &item.source_metadata.bundle_id),
         ])
-    };
+    });
     if let Err(err) = state {
         error!("failed to insert clipboard item: {err}");
         return false;
@@ -4211,6 +4259,21 @@ fn fetch_link_preview_with_client(
             content_type
         );
         return Ok(fallback);
+    }
+    if let Some(content_length) = response_content_length(&response) {
+        let max_allowed = if content_type.is_empty() {
+            MAX_PREVIEW_HTML_BYTES
+        } else {
+            MAX_PREVIEW_CONTENT_LENGTH_BYTES
+        };
+        if content_length > max_allowed {
+            let fallback = fallback_link_preview(client, &preview_url, "", false, budget)?;
+            info!(
+                "link preview fetch content-length {} exceeds {} bytes (content-type={:?}); using a local icon",
+                content_length, max_allowed, content_type
+            );
+            return Ok(fallback);
+        }
     }
     let final_url = response.url().clone();
     budget.remaining()?;
@@ -5493,6 +5556,57 @@ mod tests {
                 Some(PathBuf::from(r"C:\Temp\excel temp.png"))
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn percent_decode_handles_multibyte_utf8_after_percent_and_valid_escapes() {
+        assert_eq!(
+            file_url_to_path("file:///D:/资料/100%测试.png"),
+            Some(PathBuf::from(r"D:\资料\100%测试.png"))
+        );
+        assert_eq!(percent_decode("%a中"), "%a中");
+        assert_eq!(percent_decode("%1😀"), "%1😀");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("100%a"), "100%a");
+        assert_eq!(percent_decode("a%20b/%E4%B8%AD"), "a b/中");
+    }
+
+    #[test]
+    fn count_by_hash_and_insert_do_not_panic_when_database_is_unavailable() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(dir.path().to_string_lossy().into());
+        crate::config::save(crate::config::Config::default());
+
+        // 用同名目录占位 vpaste.db，模拟数据库不可打开/被锁定的异常场景。
+        std::fs::create_dir(dir.path().join("vpaste.db")).unwrap();
+
+        assert_eq!(count_by_hash(&"missing-hash".to_string()), 0);
+        let item = Item {
+            id: 0,
+            content: "hello".into(),
+            preview_content: "hello".into(),
+            text_content: "hello".into(),
+            rich_html: String::new(),
+            app_source: String::new(),
+            app_icon_path: String::new(),
+            source_metadata: SourceMetadata::default(),
+            hash: "hash-unwritable".into(),
+            title_color: String::new(),
+            item_type: ItemType::Text,
+            time: 1,
+            search_index: 0,
+            label: 0,
+            pinned: false,
+            pinned_at: 0,
+            tags: Vec::new(),
+        };
+        assert!(!insert_history_item(&item, "hello", "", "", ""));
     }
 
     #[cfg(not(windows))]

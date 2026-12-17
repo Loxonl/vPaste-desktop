@@ -434,6 +434,30 @@ void LogWinUiError(
     } catch (...) {}
 }
 
+// 高频 XAML 事件回调顶层异常隔离辅助：记录脱敏诊断日志并阻断异常传播到 RoFailFastWithErrorContext。
+template <typename Func>
+void RunSafeXamlCallback(const char *context, Func &&fn) noexcept {
+    try {
+        fn();
+    } catch (winrt::hresult_error const &error) {
+        LogWinUiError(context, error.code(), winrt::to_string(error.message()));
+    } catch (...) {
+        LogWinUiError(context, winrt::to_hresult());
+    }
+}
+
+// RunUiThread 清理段分步隔离辅助：任一资源释放抛异常时仅记日志，不触发 std::terminate 且不跳过后续清理。
+template <typename Func>
+void SafeCleanup(const char *step, Func &&fn) noexcept {
+    try {
+        fn();
+    } catch (winrt::hresult_error const &error) {
+        LogWinUiError(step, error.code(), winrt::to_string(error.message()));
+    } catch (...) {
+        LogWinUiError(step, winrt::to_hresult());
+    }
+}
+
 void LogPowerResumeFirstShow(vpaste::winui::PowerResumeContext const &context, bool freshShow) noexcept {
     try {
         char buffer[384]{};
@@ -462,8 +486,23 @@ std::condition_variable g_stateChanged;
 std::thread g_uiThread;
 HRESULT g_startResult = E_PENDING;
 bool g_startFinished = false;
+bool g_startTimedOut = false;
+bool g_shutdownRequested = false;
+bool g_uiThreadExited = false;
+std::atomic<bool> g_uiThreadDetached{false};
+constexpr DWORD kUiShutdownTimeoutMs = 3000;
 VisibilityChanged g_visibilityChanged = nullptr;
 PanelRequest g_request = nullptr;
+
+VisibilityChanged SnapshotVisibilityCallback() noexcept {
+    std::lock_guard lock(g_stateMutex);
+    return g_visibilityChanged;
+}
+
+PanelRequest SnapshotRequestCallback() noexcept {
+    std::lock_guard lock(g_stateMutex);
+    return g_request;
+}
 bool g_english = false;
 bool g_singleClickPaste = true;
 bool g_updatingLanguage = false;
@@ -606,7 +645,9 @@ void UpdateCategoryShortcutHints(bool visible);
 void PrepareTabTemplate(winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem const &tab) {
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
+    if (!tab) return;
     tab.ApplyTemplate();
+    if (Media::VisualTreeHelper::GetChildrenCount(tab) == 0) return;
     const auto root = Media::VisualTreeHelper::GetChild(tab, 0).try_as<Grid>();
     if (!root) return;
     // Transparent space is interactive too, including the native template's
@@ -616,18 +657,28 @@ void PrepareTabTemplate(winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem co
     root.VerticalAlignment(VerticalAlignment::Stretch);
     // The pinned native template uses two Auto rows. Centering its content
     // alone leaves the first row at the top of our shipping-height header.
-    root.RowDefinitions().GetAt(0).Height({1, GridUnitType::Star});
-    root.RowDefinitions().GetAt(1).Height({0, GridUnitType::Pixel});
-    root.ColumnDefinitions().GetAt(1).Width({1, GridUnitType::Star});
-    const auto label = root.FindName(L"PART_TextVisual").as<TextBlock>();
-    label.VerticalAlignment(VerticalAlignment::Center);
-    label.TextWrapping(TextWrapping::NoWrap);
-    label.TextTrimming(TextTrimming::CharacterEllipsis);
-    label.MaxWidth(vpaste::winui::TabMaxWidth - 20);
-    const auto icon = root.FindName(L"PART_IconVisual").as<ContentPresenter>();
-    icon.VerticalAlignment(VerticalAlignment::Center);
+    const auto rows = root.RowDefinitions();
+    if (rows.Size() >= 2) {
+        rows.GetAt(0).Height({1, GridUnitType::Star});
+        rows.GetAt(1).Height({0, GridUnitType::Pixel});
+    }
+    const auto columns = root.ColumnDefinitions();
+    if (columns.Size() >= 2) {
+        columns.GetAt(1).Width({1, GridUnitType::Star});
+    }
+    if (const auto label = root.FindName(L"PART_TextVisual").try_as<TextBlock>()) {
+        label.VerticalAlignment(VerticalAlignment::Center);
+        label.TextWrapping(TextWrapping::NoWrap);
+        label.TextTrimming(TextTrimming::CharacterEllipsis);
+        label.MaxWidth(vpaste::winui::TabMaxWidth - 20);
+    }
+    if (const auto icon = root.FindName(L"PART_IconVisual").try_as<ContentPresenter>()) {
+        icon.VerticalAlignment(VerticalAlignment::Center);
+    }
     // A single shared underline owns selection across both native bars.
-    root.FindName(L"PART_SelectionVisual").as<UIElement>().Visibility(Visibility::Collapsed);
+    if (const auto selectionVisual = root.FindName(L"PART_SelectionVisual").try_as<UIElement>()) {
+        selectionVisual.Visibility(Visibility::Collapsed);
+    }
     UpdateCategoryShortcutHints(g_altHints);
 }
 
@@ -685,7 +736,13 @@ void UpdateFilterLabels() {
             tab.Background(winrt::Microsoft::UI::Xaml::Media::SolidColorBrush{winrt::Windows::UI::Color{0, 0, 0, 0}});
             tab.HorizontalContentAlignment(HorizontalAlignment::Center);
             tab.VerticalContentAlignment(VerticalAlignment::Center);
-            tab.Loaded([](auto const &sender, auto const &) { PrepareTabTemplate(sender.as<SelectorBarItem>()); });
+            tab.Loaded([](auto const &sender, auto const &) {
+                RunSafeXamlCallback("filter_tab_loaded", [&] {
+                    if (const auto item = sender.try_as<SelectorBarItem>()) {
+                        PrepareTabTemplate(item);
+                    }
+                });
+            });
             g_panel.filter.Items().Append(tab);
         }
         const auto item = g_panel.filter.Items().GetAt(index);
@@ -867,10 +924,19 @@ void ScheduleHistoryFocus(WPARAM wparam) {
 
 winrt::Microsoft::UI::Xaml::ElementTheme EffectivePanelTheme(
     winrt::Microsoft::UI::Xaml::ElementTheme requested) noexcept {
-    const auto actual = g_panel.root
-        ? g_panel.root.ActualTheme()
-        : winrt::Microsoft::UI::Xaml::ElementTheme::Default;
-    return vpaste::winui::ResolveDarkTheme(requested, actual)
+    try {
+        const auto actual = g_panel.root
+            ? g_panel.root.ActualTheme()
+            : winrt::Microsoft::UI::Xaml::ElementTheme::Default;
+        return vpaste::winui::ResolveDarkTheme(requested, actual)
+            ? winrt::Microsoft::UI::Xaml::ElementTheme::Dark
+            : winrt::Microsoft::UI::Xaml::ElementTheme::Light;
+    } catch (winrt::hresult_error const &error) {
+        LogWinUiError("effective_panel_theme", error.code(), winrt::to_string(error.message()));
+    } catch (...) {
+        LogWinUiError("effective_panel_theme", winrt::to_hresult());
+    }
+    return requested == winrt::Microsoft::UI::Xaml::ElementTheme::Dark
         ? winrt::Microsoft::UI::Xaml::ElementTheme::Dark
         : winrt::Microsoft::UI::Xaml::ElementTheme::Light;
 }
@@ -1624,7 +1690,7 @@ void ApplyBehavior(std::string const &bytes) {
                 row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
                 const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) ||
                     row.cardRequestId != 0;
-                if (requested && index < g_hashes.size() && g_request != nullptr) {
+                if (requested && index < g_hashes.size() && SnapshotRequestCallback() != nullptr) {
                     // 强制覆盖可能仍在途的关闭态请求，避免旧回包丢弃缩略图。
                     RequestCardDetails(g_hashes[index], true, true);
                 }
@@ -1689,7 +1755,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
                           const std::vector<std::wstring> &hashes = {},
                           const std::wstring &name = {}, int navigationDirection = 0,
                           const std::wstring &argument = {}) {
-    if (g_request == nullptr) return 0;
+    const auto callback = SnapshotRequestCallback();
+    if (callback == nullptr) return 0;
     const std::wstring_view op{operation};
     if (g_panel.reader && (op == L"panelBlur" || op == L"dismiss" || op == L"previewToggle" ||
                            op == L"imageText") && g_panel.reader->HasOcrDraft()) {
@@ -1787,7 +1854,7 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
         g_textEditorOpenRequest = id;
         if (const auto card = FindCard(hash)) g_textEditorRequestedCard = CardTarget{hash, card->recordId};
     }
-    g_request(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+    callback(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
     // Escape lets Rust close a preview before deciding whether to hide the dock.
     // Cancelling hover first would make that preview appear already closed.
     if (wcscmp(operation, L"dismiss") == 0) CancelHoverPreview();
@@ -1795,7 +1862,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
 }
 
 std::uint64_t SendDocumentRequest(const wchar_t *operation, std::uint64_t generation, winrt::hstring const &document) {
-    if (!g_request) return 0;
+    const auto callback = SnapshotRequestCallback();
+    if (!callback) return 0;
     if (wcscmp(operation, L"nativeEditorSave") != 0 && wcscmp(operation, L"nativeOcrCopy") != 0)
         return SendRequest(operation, {}, false, 0, {}, {}, 0, std::to_wstring(generation));
     if (document.size() > vpaste::winui::TextDocumentBytes || winrt::to_string(document).size() > vpaste::winui::TextDocumentBytes)
@@ -1809,7 +1877,7 @@ std::uint64_t SendDocumentRequest(const wchar_t *operation, std::uint64_t genera
     request.Insert(L"documentText", JsonValue::CreateStringValue(document));
     const auto bytes = winrt::to_string(request.Stringify());
     if (bytes.size() > vpaste::winui::MaxDocumentBytes) return 0;
-    g_request(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+    callback(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
     return id;
 }
 
@@ -1903,7 +1971,7 @@ void RequestCardDetails(const std::wstring &hash, bool refresh, bool force) {
 }
 
 bool CanSyncLinkPreviews() {
-    return g_request && g_linkPreviewVisible && PanelVisible() && g_behavior.linkAutoPreview &&
+    return SnapshotRequestCallback() != nullptr && g_linkPreviewVisible && PanelVisible() && g_behavior.linkAutoPreview &&
         !g_historyLoading && !g_panel.dockRevealTimer && !g_panel.tagManagerViewActive && !g_panel.onboarding &&
         g_historyView.requestedQuery == g_historyView.visibleQuery && HistoryRowsMatchSearch();
 }
@@ -1998,10 +2066,18 @@ void AttachCardBitmap(HistoryRowVisual &row, const std::wstring &hash, std::uint
         row.pendingBitmap = bitmap;
         SetCardDetailState(row, CardDetailState::Loading);
         bitmap.ImageOpened([hash, requestId](auto const &sender, auto const &) {
-            CompleteCardBitmap(hash, requestId, sender.as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>(), true);
+            RunSafeXamlCallback("card_bitmap_opened", [&] {
+                if (const auto img = sender.try_as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>()) {
+                    CompleteCardBitmap(hash, requestId, img, true);
+                }
+            });
         });
         bitmap.ImageFailed([hash, requestId](auto const &sender, auto const &args) {
-            CompleteCardBitmap(hash, requestId, sender.as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>(), false, args.ErrorMessage());
+            RunSafeXamlCallback("card_bitmap_failed", [&] {
+                if (const auto img = sender.try_as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>()) {
+                    CompleteCardBitmap(hash, requestId, img, false, args.ErrorMessage());
+                }
+            });
         });
         // WinUI URI decoding is demand-driven. Attach the source
         // before waiting for its ImageOpened/ImageFailed event.
@@ -2013,6 +2089,13 @@ void AttachCardBitmap(HistoryRowVisual &row, const std::wstring &hash, std::uint
         row.image.Source(nullptr);
         row.image.Visibility(Visibility::Collapsed);
         SetCardDetailState(row, CardDetailState::Failed, error.message());
+    } catch (...) {
+        row.pendingBitmap = nullptr;
+        try {
+            row.image.Source(nullptr);
+            row.image.Visibility(Visibility::Collapsed);
+            SetCardDetailState(row, CardDetailState::Failed, L"");
+        } catch (...) {}
     }
 }
 
@@ -2068,7 +2151,8 @@ void RefreshTags() {
 
 std::uint64_t SendEditorRequest(const std::wstring &operation, winrt::Windows::Data::Json::JsonObject payload) {
     using namespace winrt::Windows::Data::Json;
-    if (!g_request) return 0;
+    const auto callback = SnapshotRequestCallback();
+    if (!callback) return 0;
     if (operation == L"recordTagAssign" && (!g_recordTagAssignmentTarget ||
         payload.GetNamedString(L"hash") != g_recordTagAssignmentTarget->hash || !FindCard(*g_recordTagAssignmentTarget))) {
         throw winrt::hresult_error(E_FAIL, Text(L"原剪贴项不再可用", L"The original clipboard item is no longer available."));
@@ -2079,7 +2163,7 @@ std::uint64_t SendEditorRequest(const std::wstring &operation, winrt::Windows::D
     const auto bytes = winrt::to_string(payload.Stringify());
     if (bytes.size() > 16 * 1024) throw winrt::hresult_invalid_argument(L"Request too large / 请求内容过大");
     if (operation == L"recordTagAssign") g_cardTagRequests.insert(id);
-    g_request(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+    callback(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
     return id;
 }
 
@@ -2322,8 +2406,14 @@ void StyleDynamicTab(winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem const
     tab.VerticalContentAlignment(winrt::Microsoft::UI::Xaml::VerticalAlignment::Center);
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(tab, name);
     tab.Loaded([](auto const &sender, auto const &) {
-        PrepareTabTemplate(sender.as<winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem>());
-        if (g_panel.customTabs && sender == g_panel.customTabs.SelectedItem()) BringSelectedTabIntoView(g_panel.customTabs);
+        RunSafeXamlCallback("dynamic_tab_loaded", [&] {
+            if (const auto item = sender.try_as<winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem>()) {
+                PrepareTabTemplate(item);
+                if (g_panel.customTabs && item == g_panel.customTabs.SelectedItem()) {
+                    BringSelectedTabIntoView(g_panel.customTabs);
+                }
+            }
+        });
     });
 }
 
@@ -5560,7 +5650,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         g_linkPreviewVisible = visible;
         ++g_visibleLinkPreviewSession;
     }
-    if (g_visibilityChanged != nullptr) g_visibilityChanged(visible);
+    if (const auto visibilityCb = SnapshotVisibilityCallback()) visibilityCb(visible);
     if (visible) ScheduleVisibleLinkPreviewSync();
 }
 
@@ -5605,8 +5695,8 @@ void HidePanelForCardDrag() noexcept {
     }
     g_linkPreviewVisible = false;
     ++g_visibleLinkPreviewSession;
-    if (g_visibilityChanged != nullptr) {
-        g_visibilityChanged(false);
+    if (const auto visibilityCb = SnapshotVisibilityCallback()) {
+        visibilityCb(false);
     }
 }
 
@@ -5677,8 +5767,23 @@ int32_t SetSizePreviewWindow(bool visible, bool restoreVisible) noexcept {
 
 void ShowQueueWithoutActivation() noexcept {
     if (!g_queueViewActive || !g_panel.queueWindow) return;
-    try { g_panel.queueWindow->Show(g_dockedLayout.panelScale); }
-    catch (...) { if (g_panel.queueView) g_panel.queueView->SetError(L"Could not show queue / 无法显示队列"); }
+    try {
+        g_panel.queueWindow->Show(g_dockedLayout.panelScale);
+    } catch (winrt::hresult_error const &error) {
+        LogWinUiError("show_queue_without_activation", error.code(), winrt::to_string(error.message()));
+        try {
+            if (g_panel.queueView) g_panel.queueView->SetError(L"Could not show queue / 无法显示队列");
+        } catch (...) {
+            LogWinUiError("show_queue_set_error", winrt::to_hresult());
+        }
+    } catch (...) {
+        LogWinUiError("show_queue_without_activation", winrt::to_hresult());
+        try {
+            if (g_panel.queueView) g_panel.queueView->SetError(L"Could not show queue / 无法显示队列");
+        } catch (...) {
+            LogWinUiError("show_queue_set_error", winrt::to_hresult());
+        }
+    }
 }
 
 void SetTagManagerActive(bool active) {
@@ -5740,22 +5845,35 @@ void ResizeIsland() noexcept {
     if (g_panel.window == nullptr || g_panel.xamlSource == nullptr) {
         return;
     }
-    RECT bounds{};
-    if (GetClientRect(g_panel.window, &bounds)) {
+    try {
+        RECT bounds{};
+        if (!GetClientRect(g_panel.window, &bounds)) {
+            return;
+        }
+        const LONG width = bounds.right - bounds.left;
+        const LONG height = bounds.bottom - bounds.top;
+        // 最小化或窗口销毁竞态下客户区可能为 0x0 或负值，提前跳过以避免 SiteBridge/XAML 抛异常。
+        if (width <= 0 || height <= 0) {
+            return;
+        }
         g_panel.xamlSource.SiteBridge().MoveAndResize(
-            winrt::Windows::Graphics::RectInt32{0, 0, bounds.right - bounds.left,
-                                                bounds.bottom - bounds.top});
+            winrt::Windows::Graphics::RectInt32{0, 0, width, height});
         if (g_panel.tagManagerViewActive) {
             // A content swap can retain the previous dock's layout slot even
             // though the HWND/island has resized. Size this root from the live
             // client bounds, in DIPs; the main Viewbox keeps its separate scale.
             const auto content = g_panel.xamlSource.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>();
-            const auto scale = GetDpiForWindow(g_panel.window) / 96.0;
+            const UINT rawDpi = GetDpiForWindow(g_panel.window);
+            const auto scale = (rawDpi > 0 ? rawDpi : 96U) / 96.0;
             if (content && scale > 0) {
-                content.Width((bounds.right - bounds.left) / scale);
-                content.Height((bounds.bottom - bounds.top) / scale);
+                content.Width(width / scale);
+                content.Height(height / scale);
             }
         }
+    } catch (winrt::hresult_error const &error) {
+        LogWinUiError("resize_island", error.code(), winrt::to_string(error.message()));
+    } catch (...) {
+        LogWinUiError("resize_island", winrt::to_hresult());
     }
 }
 
@@ -5896,7 +6014,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         if (!lparam) return E_INVALIDARG;
         const auto *args = reinterpret_cast<const TransparencyPreviewArgs *>(lparam);
         if (args->active) {
-            if (!g_transparencyPreviewActive && g_latestQueryId == 0 && !g_historyLoading && g_hashes.empty() && g_request != nullptr) {
+            if (!g_transparencyPreviewActive && g_latestQueryId == 0 && !g_historyLoading && g_hashes.empty() && SnapshotRequestCallback() != nullptr) {
                 RequestHistory(true);
             }
             g_transparencyPreviewActive = true;
@@ -6420,13 +6538,18 @@ HRESULT CreatePanel() noexcept {
             return HRESULT_FROM_WIN32(GetLastError());
         }
 
-        g_panel.window = CreateWindowExW(
+        HWND createdWindow = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kWindowClass,
             Text(L"vPaste — 剪贴板历史", L"vPaste — Clipboard history").c_str(), kDockedWindowStyle,
             0, 0, kWindowWidth, static_cast<int>(kPanelHeight), nullptr,
             nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (g_panel.window == nullptr) {
+        if (createdWindow == nullptr) {
             return HRESULT_FROM_WIN32(GetLastError());
+        }
+        {
+            // 统一受 g_stateMutex 保护，消除与 SendPanelMessage / vpaste_winui_shutdown 并发读写 g_panel.window 的数据竞争。
+            std::lock_guard lock(g_stateMutex);
+            g_panel.window = createdWindow;
         }
         phase = "initialize XAML";
         g_panel.dockMotion = std::make_unique<vpaste::winui::DockMotion>(g_panel.window, g_applyingLayout);
@@ -6844,17 +6967,35 @@ HRESULT CreatePanel() noexcept {
         // 按左到右视觉列序追加命令区，避免失焦回落优先击中右上角工具栏按钮。
         header.Children().Append(g_panel.commands);
         g_panel.tabIndicatorHost.SizeChanged([](auto const &, auto const &) {
-            Media::RectangleGeometry clip;
-            clip.Rect({0, 0, static_cast<float>(g_panel.tabIndicatorHost.ActualWidth()), static_cast<float>(kHeaderHeight)});
-            g_panel.tabIndicatorHost.Clip(clip); SyncTabIndicator();
+            RunSafeXamlCallback("tab_indicator_host_size_changed", [] {
+                if (!g_panel.tabIndicatorHost) return;
+                Media::RectangleGeometry clip;
+                clip.Rect({0, 0, static_cast<float>(g_panel.tabIndicatorHost.ActualWidth()), static_cast<float>(kHeaderHeight)});
+                g_panel.tabIndicatorHost.Clip(clip);
+                SyncTabIndicator();
+            });
         });
-        g_panel.tabIndicatorHost.LayoutUpdated([](auto const &, auto const &) { SyncTabIndicator(); });
+        g_panel.tabIndicatorHost.LayoutUpdated([](auto const &, auto const &) {
+            RunSafeXamlCallback("tab_indicator_host_layout_updated", [] {
+                SyncTabIndicator();
+            });
+        });
         g_panel.filterScroll.ViewChanged([](auto const &, auto const &) {
-            SyncTabIndicator();
-            UpdateFilterEdgeFades();
+            RunSafeXamlCallback("filter_scroll_view_changed", [] {
+                SyncTabIndicator();
+                UpdateFilterEdgeFades();
+            });
         });
-        g_panel.filterScroll.SizeChanged([](auto const &, auto const &) { UpdateFilterEdgeFades(); });
-        g_panel.filterStrip.SizeChanged([](auto const &, auto const &) { UpdateFilterEdgeFades(); });
+        g_panel.filterScroll.SizeChanged([](auto const &, auto const &) {
+            RunSafeXamlCallback("filter_scroll_size_changed", [] {
+                UpdateFilterEdgeFades();
+            });
+        });
+        g_panel.filterStrip.SizeChanged([](auto const &, auto const &) {
+            RunSafeXamlCallback("filter_strip_size_changed", [] {
+                UpdateFilterEdgeFades();
+            });
+        });
         g_panel.tagFilter = ComboBox();
         g_panel.tagFilter.Width(128);
         g_panel.tagFilter.MinHeight(32);
@@ -6927,7 +7068,9 @@ HRESULT CreatePanel() noexcept {
         // Focus events update only the outline. Reapplying control styles or
         // system-focus settings from them can recursively change focus.
         const auto updateFocus = [](auto const &, auto const &) {
-            for (std::size_t index = 0; index < g_panel.rows.size(); ++index) UpdateCardOutline(index);
+            RunSafeXamlCallback("history_focus_changed", [] {
+                for (std::size_t index = 0; index < g_panel.rows.size(); ++index) UpdateCardOutline(index);
+            });
         };
         g_panel.history.GotFocus(updateFocus);
         g_panel.history.LostFocus(updateFocus);
@@ -6944,124 +7087,133 @@ HRESULT CreatePanel() noexcept {
         ScrollViewer::SetVerticalScrollBarVisibility(g_panel.history, ScrollBarVisibility::Disabled);
         g_panel.history.VerticalContentAlignment(VerticalAlignment::Top);
         g_panel.history.ContainerContentChanging([](auto const &, auto const &args) {
-            if (args.InRecycleQueue()) return;
-            if (const auto container = args.ItemContainer())
-                ApplyCardPresenterChrome(container, vpaste::winui::HighContrastEnabled());
-            const auto itemIndex = args.ItemIndex();
-            const auto index = static_cast<std::size_t>(itemIndex);
-            if (index >= g_hashes.size()) return;
-            if (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) {
-                if (CanSyncLinkPreviews() && index < g_panel.rows.size() &&
-                    LinkRowNeedsVisiblePreviewSync(index, g_panel.rows[index])) ScheduleVisibleLinkPreviewSync();
-                return;
-            }
-            if (index >= g_panel.cardRequested.size()) return;
-            g_panel.cardRequested[index] = true;
-            RequestCardDetails(g_hashes[index]);
+            RunSafeXamlCallback("history_container_content_changing", [&] {
+                if (args.InRecycleQueue()) return;
+                if (const auto container = args.ItemContainer())
+                    ApplyCardPresenterChrome(container, vpaste::winui::HighContrastEnabled());
+                const auto itemIndex = args.ItemIndex();
+                if (itemIndex < 0) return;
+                const auto index = static_cast<std::size_t>(itemIndex);
+                if (index >= g_hashes.size()) return;
+                if (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) {
+                    if (CanSyncLinkPreviews() && index < g_panel.rows.size() &&
+                        LinkRowNeedsVisiblePreviewSync(index, g_panel.rows[index])) ScheduleVisibleLinkPreviewSync();
+                    return;
+                }
+                if (index >= g_panel.cardRequested.size()) return;
+                g_panel.cardRequested[index] = true;
+                RequestCardDetails(g_hashes[index]);
+            });
         });
         // Tunnel before ListViewItem consumes Space for its own selection.
         g_panel.history.PreviewKeyDown([](auto const &,
                                    winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const &args) {
-            if (IsCardAction(args.OriginalSource())) return;
-            if (!g_queueSelectionMode && args.Key() == winrt::Windows::System::VirtualKey::Down &&
-                (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
-                (GetKeyState(VK_SHIFT) & 0x8000) == 0 && !args.KeyStatus().WasKeyDown && OpenSelectedCardMenu()) {
-                args.Handled(true);
-                return;
-            }
-            if (g_queueSelectionMode && args.Key() == winrt::Windows::System::VirtualKey::Space &&
-                (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
-                (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
-                const auto index = HistoryIndexFromSource(args.OriginalSource());
-                if (!args.KeyStatus().WasKeyDown && index >= 0 && static_cast<std::size_t>(index) < g_hashes.size())
-                    ToggleQueueCardPreview(g_hashes[index]);
-                args.Handled(true);
-                return;
-            }
-            if (g_queueSelectionMode && args.Key() == winrt::Windows::System::VirtualKey::Escape &&
-                (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
-                (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
-                if (!args.KeyStatus().WasKeyDown) {
-                    if (g_queuePreviewFocus && !g_queuePreviewFocus->closed) (void)SendRequest(L"previewClose");
-                    else ToggleQueueSelectionMode();
+            RunSafeXamlCallback("history_preview_key_down", [&] {
+                if (IsCardAction(args.OriginalSource())) return;
+                if (!g_queueSelectionMode && args.Key() == winrt::Windows::System::VirtualKey::Down &&
+                    (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
+                    (GetKeyState(VK_SHIFT) & 0x8000) == 0 && !args.KeyStatus().WasKeyDown && OpenSelectedCardMenu()) {
+                    args.Handled(true);
+                    return;
                 }
-                args.Handled(true);
-                return;
-            }
-            if (args.Key() != winrt::Windows::System::VirtualKey::Space &&
-                args.Key() != winrt::Windows::System::VirtualKey::Escape) return;
-            if (HandlePreviewKey(args.Key(), args.KeyStatus().WasKeyDown,
-                                 (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                                 (GetKeyState(VK_SHIFT) & 0x8000) != 0,
-                                 (GetKeyState(VK_MENU) & 0x8000) != 0)) {
-                args.Handled(true);
-                return;
-            }
+                if (g_queueSelectionMode && args.Key() == winrt::Windows::System::VirtualKey::Space &&
+                    (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
+                    (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+                    const auto index = HistoryIndexFromSource(args.OriginalSource());
+                    if (!args.KeyStatus().WasKeyDown && index >= 0 && static_cast<std::size_t>(index) < g_hashes.size())
+                        ToggleQueueCardPreview(g_hashes[index]);
+                    args.Handled(true);
+                    return;
+                }
+                if (g_queueSelectionMode && args.Key() == winrt::Windows::System::VirtualKey::Escape &&
+                    (GetKeyState(VK_CONTROL) & 0x8000) == 0 && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
+                    (GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+                    if (!args.KeyStatus().WasKeyDown) {
+                        if (g_queuePreviewFocus && !g_queuePreviewFocus->closed) (void)SendRequest(L"previewClose");
+                        else ToggleQueueSelectionMode();
+                    }
+                    args.Handled(true);
+                    return;
+                }
+                if (args.Key() != winrt::Windows::System::VirtualKey::Space &&
+                    args.Key() != winrt::Windows::System::VirtualKey::Escape) return;
+                if (HandlePreviewKey(args.Key(), args.KeyStatus().WasKeyDown,
+                                     (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                                     (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                                     (GetKeyState(VK_MENU) & 0x8000) != 0)) {
+                    args.Handled(true);
+                    return;
+                }
+            });
         });
         g_panel.history.KeyDown([](auto const &,
                                    winrt::Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const &args) {
-            if (NativeEditorOpen() || g_deleteConfirmationOpen || (g_panel.cardDrag && g_panel.cardDrag->Active())) return;
-            if (IsCardAction(args.OriginalSource())) return;
-            if (HandlePreviewKey(args.Key(), args.KeyStatus().WasKeyDown,
-                                 (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                                 (GetKeyState(VK_SHIFT) & 0x8000) != 0,
-                                 (GetKeyState(VK_MENU) & 0x8000) != 0)) {
-                args.Handled(true);
-                return;
-            }
-            if (args.Key() == winrt::Windows::System::VirtualKey::F2 &&
-                       !args.KeyStatus().WasKeyDown &&
-                       (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
-                       (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
-                       (GetKeyState(VK_MENU) & 0x8000) == 0) {
-                EditSelectedItem();
-                args.Handled(true);
-            } else if (args.Key() == winrt::Windows::System::VirtualKey::C &&
-                       (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
-                       (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
-                       (GetKeyState(VK_MENU) & 0x8000) == 0) {
-                RequestSelectedAction(L"copy");
-                args.Handled(true);
-            }
+            RunSafeXamlCallback("history_key_down", [&] {
+                if (NativeEditorOpen() || g_deleteConfirmationOpen || (g_panel.cardDrag && g_panel.cardDrag->Active())) return;
+                if (IsCardAction(args.OriginalSource())) return;
+                if (HandlePreviewKey(args.Key(), args.KeyStatus().WasKeyDown,
+                                     (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                                     (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                                     (GetKeyState(VK_MENU) & 0x8000) != 0)) {
+                    args.Handled(true);
+                    return;
+                }
+                if (args.Key() == winrt::Windows::System::VirtualKey::F2 &&
+                           !args.KeyStatus().WasKeyDown &&
+                           (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                           (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+                           (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                    EditSelectedItem();
+                    args.Handled(true);
+                } else if (args.Key() == winrt::Windows::System::VirtualKey::C &&
+                           (GetKeyState(VK_CONTROL) & 0x8000) != 0 &&
+                           (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+                           (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                    RequestSelectedAction(L"copy");
+                    args.Handled(true);
+                }
+            });
         });
         g_panel.history.SelectionChanged([](auto const &, auto const &) {
-            if (g_updatingHistorySelection) return;
-            g_searchSubmitRequestId = 0;
-            if (g_queueSelectionMode) {
-                // The logical selection spans filters/pages; SelectedItems is
-                // only the currently rendered projection, not the whole set.
-                std::vector<std::wstring> visibleSelectedHashes;
-                const auto selectedItems = g_panel.history.SelectedItems();
-                for (std::uint32_t selectedIndex = 0; selectedIndex < selectedItems.Size(); ++selectedIndex) {
-                    std::uint32_t index = 0;
-                    if (g_panel.history.Items().IndexOf(selectedItems.GetAt(selectedIndex), index) && index < g_hashes.size())
-                        visibleSelectedHashes.push_back(g_hashes[index]);
+            RunSafeXamlCallback("history_selection_changed", [] {
+                if (g_updatingHistorySelection) return;
+                g_searchSubmitRequestId = 0;
+                if (g_queueSelectionMode) {
+                    // The logical selection spans filters/pages; SelectedItems is
+                    // only the currently rendered projection, not the whole set.
+                    std::vector<std::wstring> visibleSelectedHashes;
+                    const auto selectedItems = g_panel.history.SelectedItems();
+                    for (std::uint32_t selectedIndex = 0; selectedIndex < selectedItems.Size(); ++selectedIndex) {
+                        std::uint32_t index = 0;
+                        if (g_panel.history.Items().IndexOf(selectedItems.GetAt(selectedIndex), index) && index < g_hashes.size())
+                            visibleSelectedHashes.push_back(g_hashes[index]);
+                    }
+                    g_queueSelectedHashes.erase(std::remove_if(
+                        g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(),
+                        [&visibleSelectedHashes](const std::wstring &hash) {
+                            return std::find(g_hashes.begin(), g_hashes.end(), hash) != g_hashes.end() &&
+                                std::find(visibleSelectedHashes.begin(), visibleSelectedHashes.end(), hash) ==
+                                    visibleSelectedHashes.end();
+                        }), g_queueSelectedHashes.end());
+                    for (const auto &hash : visibleSelectedHashes) {
+                        if (std::find(g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(), hash) ==
+                            g_queueSelectedHashes.end()) g_queueSelectedHashes.push_back(hash);
+                    }
+                    if (g_panel.queueAdd) {
+                        g_panel.queueAdd.IsEnabled(!g_queueSelectedHashes.empty() && !g_queueSelectionAdding);
+                    }
+                    if (g_panel.status) {
+                        g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " +
+                            Text(L"条已选择", L"selected"));
+                    }
+                } else {
+                    UpdateSingleHistorySelection(g_panel.history.SelectedIndex());
                 }
-                g_queueSelectedHashes.erase(std::remove_if(
-                    g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(),
-                    [&visibleSelectedHashes](const std::wstring &hash) {
-                        return std::find(g_hashes.begin(), g_hashes.end(), hash) != g_hashes.end() &&
-                            std::find(visibleSelectedHashes.begin(), visibleSelectedHashes.end(), hash) ==
-                                visibleSelectedHashes.end();
-                    }), g_queueSelectedHashes.end());
-                for (const auto &hash : visibleSelectedHashes) {
-                    if (std::find(g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(), hash) ==
-                        g_queueSelectedHashes.end()) g_queueSelectedHashes.push_back(hash);
-                }
-                if (g_panel.queueAdd) {
-                    g_panel.queueAdd.IsEnabled(!g_queueSelectedHashes.empty() && !g_queueSelectionAdding);
-                }
-                if (g_panel.status) {
-                    g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " +
-                        Text(L"条已选择", L"selected"));
-                }
-            } else {
-                UpdateSingleHistorySelection(g_panel.history.SelectedIndex());
-            }
-            UpdateQueueSelectionControls();
-            // Selection owns outlines only, not the cards' content or theme.
-            for (std::size_t index = 0; index < g_panel.rows.size(); ++index) UpdateCardOutline(index);
-            UpdateCardPreviewMotion();
+                UpdateQueueSelectionControls();
+                // Selection owns outlines only, not the cards' content or theme.
+                for (std::size_t index = 0; index < g_panel.rows.size(); ++index) UpdateCardOutline(index);
+                UpdateCardPreviewMotion();
+            });
         });
         Grid::SetRow(g_panel.history, 1);
         root.Children().Append(g_panel.history);
@@ -7316,7 +7468,7 @@ HRESULT CreatePanel() noexcept {
                     g_historyRefreshAfterDrag = false;
                     if (g_panel.dockMotion && (g_panel.dockMotion->Visible() || IsWindowVisible(g_panel.window))) {
                         g_panel.dockMotion->SetVisible(false, false);
-                        if (g_visibilityChanged != nullptr) g_visibilityChanged(false);
+                        if (const auto visibilityCb = SnapshotVisibilityCallback()) visibilityCb(false);
                     }
                     return;
                 }
@@ -7440,20 +7592,40 @@ HRESULT CreatePanel() noexcept {
         std::fprintf(stderr, "WinUI startup failed during %s: 0x%08X %s\n",
             phase, static_cast<unsigned>(error.code()), messageText.c_str());
         LogWinUiError(phase, error.code(), messageText);
-        if (g_panel.window != nullptr) {
-            DestroyWindow(g_panel.window);
+        HWND windowToDestroy = nullptr;
+        {
+            std::lock_guard lock(g_stateMutex);
+            windowToDestroy = g_panel.window;
+        }
+        if (windowToDestroy != nullptr) {
+            DestroyWindow(windowToDestroy);
         }
         return error.code();
     } catch (...) {
         LogWinUiError(phase, E_FAIL);
-        if (g_panel.window != nullptr) {
-            DestroyWindow(g_panel.window);
+        HWND windowToDestroy = nullptr;
+        {
+            std::lock_guard lock(g_stateMutex);
+            windowToDestroy = g_panel.window;
+        }
+        if (windowToDestroy != nullptr) {
+            DestroyWindow(windowToDestroy);
         }
         return E_FAIL;
     }
 }
 
 void RunUiThread() noexcept {
+    // 无论正常退出还是启动失败提前返回，均在退出前更新 g_uiThreadExited 并通知等待方。
+    struct UiThreadExitSignal {
+        ~UiThreadExitSignal() noexcept {
+            std::lock_guard lock(g_stateMutex);
+            g_uiThreadExited = true;
+            g_startFinished = true;
+            g_stateChanged.notify_all();
+        }
+    } exitSignal;
+
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(apartment)) {
         std::lock_guard lock(g_stateMutex);
@@ -7477,73 +7649,107 @@ void RunUiThread() noexcept {
         result = E_FAIL;
     }
 
+    bool shouldRunEventLoop = false;
     {
         std::lock_guard lock(g_stateMutex);
         g_startResult = result;
         g_startFinished = true;
+        shouldRunEventLoop = SUCCEEDED(result) && !g_shutdownRequested;
         g_stateChanged.notify_all();
     }
-    if (SUCCEEDED(result)) {
+    if (shouldRunEventLoop) {
         // The Windows App SDK event loop also pretranslates WinUI input messages.
-        g_dispatcher.DispatcherQueue().RunEventLoop();
+        SafeCleanup("run_event_loop", [] {
+            g_dispatcher.DispatcherQueue().RunEventLoop();
+        });
+    } else if (SUCCEEDED(result)) {
+        // 启动超时后主线程已发起 shutdown，跳过消息循环直接销毁窗口并走标准清理段。
+        HWND windowToDestroy = nullptr;
+        {
+            std::lock_guard lock(g_stateMutex);
+            windowToDestroy = g_panel.window;
+        }
+        if (windowToDestroy != nullptr && IsWindow(windowToDestroy)) {
+            SafeCleanup("destroy_abandoned_window", [windowToDestroy] {
+                DestroyWindow(windowToDestroy);
+            });
+        }
     }
 
     // Release UI objects on their STA even when startup failed, before COM ends.
-    g_panel.dockMotion.reset();
-    g_panel.tabIndicator.reset();
+    // 每步清理独立隔离异常，确保半初始化失败后能完整卸载并让 Rust 主线程安全回退到 WebView。
+    SafeCleanup("cleanup_dock_motion", [] { g_panel.dockMotion.reset(); });
+    SafeCleanup("cleanup_tab_indicator", [] { g_panel.tabIndicator.reset(); });
     g_panel.indicatorSelection = {};
     g_hiddenForCardDrag = false;
     g_historyRefreshAfterDrag = false;
-    g_panel.cardDrag.reset();
-    g_panel.historyScrollChanged.revoke();
-    g_panel.historyManipulation.revoke();
-    if (g_historyVerifyToken) {
-        winrt::Microsoft::UI::Xaml::Media::CompositionTarget::Rendering(*g_historyVerifyToken);
-        g_historyVerifyToken.reset();
-    }
+    SafeCleanup("cleanup_card_drag", [] { g_panel.cardDrag.reset(); });
+    SafeCleanup("cleanup_history_scroll_events", [] {
+        g_panel.historyScrollChanged.revoke();
+        g_panel.historyManipulation.revoke();
+    });
+    SafeCleanup("cleanup_history_verify_rendering", [] {
+        if (g_historyVerifyToken) {
+            winrt::Microsoft::UI::Xaml::Media::CompositionTarget::Rendering(*g_historyVerifyToken);
+            g_historyVerifyToken.reset();
+        }
+    });
     g_panel.historyScroll = nullptr;
     g_historyView = {};
-    if (g_historyRemovalTimer) g_historyRemovalTimer.Stop();
-    g_historyRemovalTimer = nullptr;
+    SafeCleanup("cleanup_history_removal_timer", [] {
+        if (g_historyRemovalTimer) g_historyRemovalTimer.Stop();
+        g_historyRemovalTimer = nullptr;
+    });
     g_historyRemovalRequest = g_removalUndo = g_removalStateAfter = g_historyRemovalRefreshId = 0;
     g_historyRemovalQueue.clear();
     g_committedHistoryRemovals.clear();
-    g_panel.imageExport.reset();
-    g_panel.reader.reset();
-    g_panel.textEditor.reset();
+    SafeCleanup("cleanup_image_export", [] { g_panel.imageExport.reset(); });
+    SafeCleanup("cleanup_reader", [] { g_panel.reader.reset(); });
+    SafeCleanup("cleanup_text_editor", [] { g_panel.textEditor.reset(); });
     g_textEditorOpenRequest = 0;
     g_textEditorRequestedCard.reset();
     g_textEditorOrigin.reset();
     g_textEditorRefreshAfterSave = false;
     g_textEditorReturnAfterQuery.reset();
-    g_panel.onboarding.reset();
-    g_panel.filterEditor.reset();
-    g_panel.recordTagEditor.reset();
+    SafeCleanup("cleanup_onboarding", [] { g_panel.onboarding.reset(); });
+    SafeCleanup("cleanup_filter_editor", [] { g_panel.filterEditor.reset(); });
+    SafeCleanup("cleanup_record_tag_editor", [] { g_panel.recordTagEditor.reset(); });
     g_customFilters.clear();
     g_tutorialPreviewFilters.reset();
     g_selectedFilterId.clear();
-    if (g_searchTimer != nullptr) {
-        if (g_searchTimer.IsRunning()) {
-            g_searchTimer.Stop();
+    SafeCleanup("cleanup_search_timer", [] {
+        if (g_searchTimer != nullptr) {
+            if (g_searchTimer.IsRunning()) {
+                g_searchTimer.Stop();
+            }
+            g_searchTimer = nullptr;
         }
-        g_searchTimer = nullptr;
-    }
-    DismissFeedback();
-    g_panel.historyRemovalNotice = nullptr;
-    g_feedbackTimer = nullptr;
-    HideLoadingIndicator();
-    g_loadingTimer = nullptr;
-    g_panel.hoverPreview.reset();
+    });
+    SafeCleanup("cleanup_feedback", [] {
+        DismissFeedback();
+        g_panel.historyRemovalNotice = nullptr;
+        g_feedbackTimer = nullptr;
+    });
+    SafeCleanup("cleanup_loading_indicator", [] {
+        HideLoadingIndicator();
+        g_loadingTimer = nullptr;
+    });
+    SafeCleanup("cleanup_hover_preview", [] { g_panel.hoverPreview.reset(); });
     g_hoverPosition.reset();
     g_latestHoverRequestId = 0;
-    g_panel.appActions.reset();
-    if (g_panel.xamlSource != nullptr) {
-        // DestroyWindow has disconnected the island; do not set its properties.
-        g_panel.xamlSource.Close();
-        g_panel.xamlSource = nullptr;
-    }
-    g_panel.searchChanging.revoke();
-    g_panel.searchCompositionStarted.revoke(); g_panel.searchCompositionEnded.revoke();
+    SafeCleanup("cleanup_app_actions", [] { g_panel.appActions.reset(); });
+    SafeCleanup("cleanup_xaml_source", [] {
+        if (g_panel.xamlSource != nullptr) {
+            // DestroyWindow has disconnected the island; do not set its properties.
+            g_panel.xamlSource.Close();
+            g_panel.xamlSource = nullptr;
+        }
+    });
+    SafeCleanup("cleanup_search_events", [] {
+        g_panel.searchChanging.revoke();
+        g_panel.searchCompositionStarted.revoke();
+        g_panel.searchCompositionEnded.revoke();
+    });
     g_panel.search = nullptr;
     g_panel.searchField = nullptr;
     g_panel.searchLead = nullptr;
@@ -7589,27 +7795,32 @@ void RunUiThread() noexcept {
     g_panel.header = nullptr;
     g_panel.shadowReceiver = nullptr;
     g_panel.root = nullptr;
-    g_panel.menuInput.reset();
-    g_panel.trayWindow.reset();
-    g_panel.queueWindow.reset();
+    SafeCleanup("cleanup_menu_input", [] { g_panel.menuInput.reset(); });
+    SafeCleanup("cleanup_tray_window", [] { g_panel.trayWindow.reset(); });
+    SafeCleanup("cleanup_queue_window", [] { g_panel.queueWindow.reset(); });
     g_panel.headerDivider = nullptr;
     g_panel.headerHighlight = nullptr;
     g_panel.canvasOverlay = nullptr;
 #ifdef _DEBUG
-    g_panel.acrylicTuner.reset();
+    SafeCleanup("cleanup_acrylic_tuner", [] { g_panel.acrylicTuner.reset(); });
 #endif
-    g_panel.queueView.reset();
+    SafeCleanup("cleanup_queue_view", [] { g_panel.queueView.reset(); });
     g_queueViewActive = false;
-    g_panel.tagManager.reset();
+    SafeCleanup("cleanup_tag_manager", [] { g_panel.tagManager.reset(); });
     g_panel.tagManagerViewActive = false;
-    if (g_panel.windowCanvas) {
-        winrt::Microsoft::UI::Xaml::Application::Current().Resources().Remove(
-            winrt::box_value(vpaste::winui::WindowCanvasResource));
-        g_panel.windowCanvas = nullptr;
-    }
+    SafeCleanup("cleanup_window_canvas_resource", [] {
+        if (g_panel.windowCanvas) {
+            if (const auto app = winrt::Microsoft::UI::Xaml::Application::Current()) {
+                app.Resources().Remove(winrt::box_value(vpaste::winui::WindowCanvasResource));
+            }
+            g_panel.windowCanvas = nullptr;
+        }
+    });
     g_panel.acrylicBackdrop = nullptr;
-    g_advancedEffectsChanged.revoke();
-    g_panelUiSettings = nullptr;
+    SafeCleanup("cleanup_advanced_effects_event", [] {
+        g_advancedEffectsChanged.revoke();
+        g_panelUiSettings = nullptr;
+    });
     g_transparencyPreviewActive = false;
     g_previewTransparencyPct.reset();
     g_configuredTransparencyPct = 50;
@@ -7625,7 +7836,9 @@ void RunUiThread() noexcept {
     g_queueSelectionAddRequest = 0;
     g_queueSelectionAdding = false;
     g_queueSubmittedHashes.clear();
-    g_panel.rows.clear();
+    SafeCleanup("cleanup_history_rows", [] { g_panel.rows.clear(); });
+    // 在 XAML 宿主和 COM 卸载之前显式释放文件图标弱引用缓存，杜绝线程退出时 TLS 晚于 CoUninitialize 释放触发 AV。
+    SafeCleanup("cleanup_shared_file_icons", [] { vpaste::winui::ClearSharedFileIcons(); });
     g_linkPreviewVisible = false;
     g_visibleLinkPreviewSession = 1;
     g_linkPreviewView = 1;
@@ -7639,16 +7852,20 @@ void RunUiThread() noexcept {
     g_dynamicIds.clear(); g_tabOrder.clear(); g_tabOrderLoadRequest = 0; g_tabOrderSaveRequest = 0;
     g_selectedTagId = 0;
     g_selectedTagName.clear();
-    g_unhandledExceptionRevoker.revoke();
-    if (g_panel.xamlManager != nullptr) {
-        g_panel.xamlManager.Close();
-        g_panel.xamlManager = nullptr;
-    }
-    if (g_dispatcher != nullptr) {
-        g_dispatcher.ShutdownQueue();
-    }
-    xamlApplication = nullptr;
-    g_dispatcher = nullptr;
+    SafeCleanup("cleanup_unhandled_exception_revoker", [] { g_unhandledExceptionRevoker.revoke(); });
+    SafeCleanup("cleanup_xaml_manager", [] {
+        if (g_panel.xamlManager != nullptr) {
+            g_panel.xamlManager.Close();
+            g_panel.xamlManager = nullptr;
+        }
+    });
+    SafeCleanup("cleanup_dispatcher_shutdown", [] {
+        if (g_dispatcher != nullptr) {
+            g_dispatcher.ShutdownQueue();
+        }
+    });
+    SafeCleanup("cleanup_xaml_application", [&] { xamlApplication = nullptr; });
+    SafeCleanup("cleanup_dispatcher_release", [] { g_dispatcher = nullptr; });
     CoUninitialize();
 }
 
@@ -7684,8 +7901,15 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     VisibilityChanged visibilityChanged, PanelRequest request, bool english,
     bool singleClickPaste) noexcept {
     std::unique_lock lock(g_stateMutex);
+    if (g_uiThreadDetached.load(std::memory_order_acquire)) {
+        return E_FAIL;
+    }
     if (g_uiThread.joinable()) {
-        g_stateChanged.wait(lock, [] { return g_startFinished; });
+        if (!g_stateChanged.wait_for(lock, std::chrono::seconds(30),
+                                     [] { return g_startFinished; })) {
+            g_startTimedOut = true;
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
         return g_startResult;
     }
     g_visibilityChanged = visibilityChanged;
@@ -7693,6 +7917,9 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     g_english = english;
     g_singleClickPaste = singleClickPaste;
     g_startFinished = false;
+    g_startTimedOut = false;
+    g_shutdownRequested = false;
+    g_uiThreadExited = false;
     g_startResult = E_PENDING;
     try {
         g_uiThread = std::thread(RunUiThread);
@@ -7701,6 +7928,8 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     }
     if (!g_stateChanged.wait_for(lock, std::chrono::seconds(30),
                                  [] { return g_startFinished; })) {
+        g_startTimedOut = true;
+        LogWinUiDiagnostic("startup_timeout", "timeoutMs=30000");
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
     return g_startResult;
@@ -7915,13 +8144,77 @@ extern "C" __declspec(dllexport) void vpaste_winui_receive(
     }
 }
 
+extern "C" __declspec(dllexport) bool vpaste_winui_ui_thread_detached() noexcept {
+    return g_uiThreadDetached.load(std::memory_order_acquire);
+}
+
 extern "C" __declspec(dllexport) void vpaste_winui_shutdown() noexcept {
-    if (g_uiThread.joinable()) {
-        SendPanelMessage(kStopWindow);
-        g_uiThread.join();
+    HWND window = nullptr;
+    HANDLE threadHandle = nullptr;
+    bool timedOut = false;
+    bool joinable = false;
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_shutdownRequested = true;
+        g_visibilityChanged = nullptr;
+        g_request = nullptr;
+        joinable = g_uiThread.joinable();
+        if (joinable) {
+            window = g_panel.window;
+            timedOut = g_startTimedOut || !g_startFinished;
+            threadHandle = reinterpret_cast<HANDLE>(g_uiThread.native_handle());
+        }
     }
-    g_visibilityChanged = nullptr;
-    g_request = nullptr;
+
+    if (!joinable) {
+        return;
+    }
+
+    if (window != nullptr && IsWindow(window)) {
+        if (timedOut) {
+            // 启动已超时卡死时仅异步投递停止消息，严禁同步 SendMessageW 卡死主线程。
+            (void)PostMessageW(window, kStopWindow, 0, 0);
+        } else {
+            DWORD_PTR ignored = 0;
+            if (!SendMessageTimeoutW(window, kStopWindow, 0, 0,
+                                     SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                                     kUiShutdownTimeoutMs, &ignored)) {
+                (void)PostMessageW(window, kStopWindow, 0, 0);
+            }
+        }
+    }
+
+    const DWORD waitResult = threadHandle != nullptr
+        ? WaitForSingleObject(threadHandle, kUiShutdownTimeoutMs)
+        : WAIT_OBJECT_0;
+
+    std::unique_lock lock(g_stateMutex);
+    if (!g_uiThread.joinable()) {
+        return;
+    }
+    if (waitResult == WAIT_OBJECT_0 || g_uiThreadExited) {
+        // 正常退出路径：UI 线程已在超时内结束，走干净同步 join()。
+        std::thread toJoin = std::move(g_uiThread);
+        lock.unlock();
+        toJoin.join();
+    } else {
+        // UI 线程在限定超时内仍未退出：记录诊断日志并安全 detach，严禁无限 join 卡死主线程阻断 WebView 回退。
+        g_uiThreadDetached.store(true, std::memory_order_release);
+        std::thread toDetach = std::move(g_uiThread);
+        const bool wasTimedOut = g_startTimedOut;
+        lock.unlock();
+        char details[160]{};
+        std::snprintf(details, sizeof(details),
+                      "waitResult=%lu timeoutMs=%lu startTimedOut=%d hasWindow=%d",
+                      static_cast<unsigned long>(waitResult),
+                      static_cast<unsigned long>(kUiShutdownTimeoutMs),
+                      wasTimedOut ? 1 : 0,
+                      window != nullptr ? 1 : 0);
+        LogWinUiDiagnostic("shutdown_ui_thread_timeout", details);
+        std::fprintf(stderr, "WinUI UI thread did not exit within %lums (%s); detaching to unblock shutdown/fallback.\n",
+                     static_cast<unsigned long>(kUiShutdownTimeoutMs), details);
+        toDetach.detach();
+    }
 }
 
 #ifdef _DEBUG

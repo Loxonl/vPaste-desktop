@@ -41,7 +41,11 @@ struct HoverPreview::Impl : std::enable_shared_from_this<Impl> {
 HoverPreview::HoverPreview(Request request, std::function<bool()> allowed) : impl_(std::make_shared<Impl>()) {
     impl_->request = std::move(request); impl_->allowed = std::move(allowed); impl_->Initialize();
 }
-HoverPreview::~HoverPreview() { Cancel(); }
+HoverPreview::~HoverPreview() {
+    try {
+        Cancel();
+    } catch (...) {}
+}
 void HoverPreview::Enter(std::wstring const &hash, std::wstring const &type) {
     if (!impl_->allowed() || hash.empty() || (type != L"Text" && type != L"TextFile" && type != L"Image" && type != L"Link")) {
         Cancel(); return;

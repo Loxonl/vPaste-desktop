@@ -1,17 +1,26 @@
 use std::collections::HashMap;
 use std::error::Error as _;
+use std::io::Read as _;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use reqwest::blocking::{Client, ClientBuilder, Response};
 use reqwest::cookie::Jar;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, LOCATION, REFERER, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, LOCATION, REFERER, RETRY_AFTER,
+};
 use reqwest::{StatusCode, Url};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const DEFAULT_RATE_LIMIT_DELAY: Duration = Duration::from_secs(60);
 const RATE_LIMITED: &str = "link_preview_rate_limited";
+/// 链接预览 HTML 响应体流式读取上限（1 MiB），足够覆盖任意网页 `<head>`、`<title>`、OG 与图标元数据。
+pub(crate) const MAX_PREVIEW_HTML_BYTES: u64 = 1024 * 1024;
+/// 响应头 `Content-Length` 超过该阈值（4 MiB）直接拒绝读取，防止巨型下载文件或无类型响应引发 OOM。
+pub(crate) const MAX_PREVIEW_CONTENT_LENGTH_BYTES: u64 = 4 * 1024 * 1024;
+/// 预分配缓冲区软上限（64 KiB），避免根据恶意 Content-Length 一次性分配大块内存。
+const INITIAL_BODY_CAPACITY_CAP: usize = 64 * 1024;
 static RATE_LIMITS: LazyLock<Mutex<HashMap<String, HostCooldown>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -396,10 +405,62 @@ impl PreviewHttpClient {
     pub(crate) fn text(&self, response: Response) -> Result<String, String> {
         let url = response.url().clone();
         let via_proxy = self.proxy_for(&url).is_some();
-        response
-            .text()
-            .map_err(|error| request_error(&url, "body", via_proxy, error))
+        let content_length = response_content_length(&response);
+        if content_length.is_some_and(|len| len > MAX_PREVIEW_CONTENT_LENGTH_BYTES) {
+            log::info!(
+                "link preview failed: host={} stage=body route={} kind=link_preview_response_too_large content_length={:?}",
+                url.host_str().unwrap_or(""),
+                if via_proxy { "proxy" } else { "direct" },
+                content_length
+            );
+            return Err("link_preview_response_too_large".into());
+        }
+        read_bounded_utf8(response, MAX_PREVIEW_HTML_BYTES, content_length)
+            .map_err(|error| body_io_error(&url, via_proxy, error))
     }
+}
+
+pub(crate) fn response_content_length(response: &Response) -> Option<u64> {
+    response.content_length().or_else(|| {
+        response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+    })
+}
+
+fn read_bounded_utf8(
+    reader: impl std::io::Read,
+    max_bytes: u64,
+    content_length: Option<u64>,
+) -> Result<String, std::io::Error> {
+    let initial_capacity = content_length
+        .map(|len| len.min(max_bytes).min(INITIAL_BODY_CAPACITY_CAP as u64) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    let mut limited = reader.take(max_bytes);
+    limited.read_to_end(&mut bytes)?;
+    Ok(decode_bounded_utf8(&bytes))
+}
+
+fn decode_bounded_utf8(bytes: &[u8]) -> String {
+    // 若上限截断恰好切在多字节 UTF-8 字符中间，向前定位最后一个字符首字节（最多回退 3 个续字节），
+    // 若该尾段为不完整 UTF-8 序列则安全裁掉再 lossy 解码。
+    let mut valid_len = bytes.len();
+    if valid_len > 0 {
+        let mut start = valid_len - 1;
+        let min_start = valid_len.saturating_sub(4);
+        while start > min_start && (bytes[start] & 0xC0) == 0x80 {
+            start -= 1;
+        }
+        if let Err(err) = std::str::from_utf8(&bytes[start..valid_len]) {
+            if err.error_len().is_none() {
+                valid_len = start;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes[..valid_len]).into_owned()
 }
 
 fn next_destination(url: &Url, location: &str) -> Result<Url, String> {
@@ -452,8 +513,22 @@ fn request_error_detail(
     }
 }
 
-fn request_error(url: &Url, stage: &str, via_proxy: bool, error: reqwest::Error) -> String {
-    String::from(request_error_detail(url, stage, via_proxy, error))
+fn body_io_error(url: &Url, via_proxy: bool, error: std::io::Error) -> String {
+    let code = if error.kind() == std::io::ErrorKind::TimedOut {
+        "link_preview_timeout"
+    } else if via_proxy {
+        "link_preview_proxy_unavailable"
+    } else {
+        "link_preview_network"
+    };
+    log::info!(
+        "link preview failed: host={} stage=body route={} kind={} cause={}",
+        url.host_str().unwrap_or(""),
+        if via_proxy { "proxy" } else { "direct" },
+        code,
+        diagnostic_detail(&error.to_string())
+    );
+    code.to_string()
 }
 
 fn diagnostic_detail(detail: &str) -> String {
@@ -792,5 +867,129 @@ mod tests {
         assert!(
             !PreviewHttpError::Failed("link_preview_cancelled".into()).should_abort_icon_fallback()
         );
+    }
+
+    #[test]
+    fn preview_http_text_caps_oversized_response_and_preserves_head_metadata() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        const TEST_MAX_HTML_BYTES: usize = 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let head = concat!(
+            "<!doctype html><html><head>",
+            "<title>vPaste 超大页面标题</title>",
+            "<meta property=\"og:image\" content=\"https://example.com/og-cover.png\">",
+            "</head><body>"
+        );
+        let tail_filler = "a".repeat(2 * 1024 * 1024 + 256 * 1024);
+        let body = format!("{head}{tail_filler}</body></html>");
+        let total_len = body.len();
+        assert!(total_len > 2 * 1024 * 1024);
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                // 分块写入，若客户端按上限截断提前关闭连接，服务端写出错即安全结束。
+                for chunk in body.as_bytes().chunks(64 * 1024) {
+                    if stream.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let raw_client = Client::builder().no_proxy().build().unwrap();
+        let response = raw_client
+            .get(format!("http://{addr}/oversized-html"))
+            .send()
+            .unwrap();
+        let preview_client = client(Matcher::builder().build());
+        let html = preview_client
+            .text(response)
+            .expect("oversized HTML under 4 MiB Content-Length should be truncated safely");
+        let _ = server.join();
+
+        assert!(
+            html.len() <= TEST_MAX_HTML_BYTES,
+            "response body should be capped at 1 MiB, got {} bytes",
+            html.len()
+        );
+        let doc = scraper::Html::parse_document(&html);
+        let title_sel = scraper::Selector::parse("title").unwrap();
+        let og_sel = scraper::Selector::parse("meta[property='og:image']").unwrap();
+        let title = doc
+            .select(&title_sel)
+            .next()
+            .map(|el| el.text().collect::<String>())
+            .unwrap_or_default();
+        let og_image = doc
+            .select(&og_sel)
+            .next()
+            .and_then(|el| el.value().attr("content"))
+            .unwrap_or_default();
+        assert_eq!(title, "vPaste 超大页面标题");
+        assert_eq!(og_image, "https://example.com/og-cover.png");
+    }
+
+    #[test]
+    fn preview_http_text_rejects_excessive_content_length_without_reading_body() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let declared_size = MAX_PREVIEW_CONTENT_LENGTH_BYTES + 1024;
+
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {declared_size}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+            }
+        });
+
+        let raw_client = Client::builder().no_proxy().build().unwrap();
+        let response = raw_client
+            .get(format!("http://{addr}/huge-file"))
+            .send()
+            .unwrap();
+        let preview_client = client(Matcher::builder().build());
+        let err = preview_client
+            .text(response)
+            .expect_err("Content-Length > 4 MiB must be rejected before reading body");
+        let _ = server.join();
+        assert_eq!(err, "link_preview_response_too_large");
+    }
+
+    #[test]
+    fn decode_bounded_utf8_trims_incomplete_trailing_multibyte_sequence() {
+        let sample = "vPaste标题😀".as_bytes();
+        // 截在 3 字节中文字符“题”第 1/2 字节和 4 字节 Emoji 第 1/2/3 字节处，均不应产生替换字符。
+        assert_eq!(decode_bounded_utf8(&sample[..sample.len() - 6]), "vPaste标");
+        assert_eq!(decode_bounded_utf8(&sample[..sample.len() - 5]), "vPaste标");
+        assert_eq!(
+            decode_bounded_utf8(&sample[..sample.len() - 3]),
+            "vPaste标题"
+        );
+        assert_eq!(
+            decode_bounded_utf8(&sample[..sample.len() - 2]),
+            "vPaste标题"
+        );
+        assert_eq!(
+            decode_bounded_utf8(&sample[..sample.len() - 1]),
+            "vPaste标题"
+        );
+        assert_eq!(decode_bounded_utf8(sample), "vPaste标题😀");
     }
 }

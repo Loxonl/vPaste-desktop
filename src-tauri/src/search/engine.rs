@@ -28,6 +28,7 @@ const MAX_PHRASE_QUERY_CHARS: usize = 32;
 
 lazy_static! {
     static ref ENGINE_LOCK: Mutex<()> = Mutex::new(());
+    static ref REBUILD_LOCK: Mutex<()> = Mutex::new(());
     static ref RUNTIME: Mutex<Option<IndexRuntime>> = Mutex::new(None);
     static ref TEXT_OPTIONS: TextOptions = TextOptions::default().set_indexing_options(
         TextFieldIndexing::default()
@@ -55,6 +56,7 @@ lazy_static! {
 
 pub type SearchSortKey = (u64, u64, u64, u64);
 
+#[derive(Clone)]
 pub struct RebuildDocument {
     pub id: u64,
     pub time: u64,
@@ -131,13 +133,19 @@ fn index_dir() -> PathBuf {
 pub fn is_ready() -> bool {
     let path = index_dir();
     let history_path = PathBuf::from(crate::history_storage_dir()).join("vpaste.db");
-    let mut runtime = RUNTIME.lock().unwrap();
-    if runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.path != path || runtime.history_path != history_path)
-    {
-        runtime.take();
-    }
+    let stale_runtime = {
+        let mut runtime = RUNTIME.lock().unwrap_or_else(|err| err.into_inner());
+        if runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.path != path || runtime.history_path != history_path)
+        {
+            runtime.take()
+        } else {
+            None
+        }
+    };
+    // 在锁外释放旧 runtime，避免 worker.join() 阻塞全局 RUNTIME 锁。
+    drop(stale_runtime);
     path.join(INDEX_READY_MARKER).is_file()
 }
 
@@ -163,15 +171,24 @@ fn with_runtime<T>(
 ) -> Result<T, String> {
     let path = index_dir();
     let history_path = PathBuf::from(crate::history_storage_dir()).join("vpaste.db");
+    let stale_runtime = {
+        let mut runtime = RUNTIME
+            .lock()
+            .map_err(|_| "search runtime lock is poisoned".to_string())?;
+        if runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.path != path || runtime.history_path != history_path)
+        {
+            runtime.take()
+        } else {
+            None
+        }
+    };
+    drop(stale_runtime);
+
     let mut runtime = RUNTIME
         .lock()
         .map_err(|_| "search runtime lock is poisoned".to_string())?;
-    if runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.path != path || runtime.history_path != history_path)
-    {
-        runtime.take();
-    }
     if runtime.is_none() {
         let index = get_or_create_index(&path)?;
         let writer = index.writer(50_000_000).map_err(|err| err.to_string())?;
@@ -235,7 +252,7 @@ fn queue_update(
         runtime
             .sender
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| "search worker channel closed".to_string())?
             .send(IndexCommand::Update)
             .map_err(|err| err.to_string())?;
     }
@@ -344,27 +361,114 @@ pub fn rebuild(documents: Vec<(u64, u64, String, String)>) -> Result<(), String>
     rebuild_entries(entries)
 }
 
-pub fn rebuild_entries(documents: Vec<RebuildDocument>) -> Result<(), String> {
-    {
-        let path = index_dir();
-        let mut runtime = RUNTIME.lock().unwrap();
-        if runtime.as_ref().is_none_or(|runtime| runtime.path != path) {
-            runtime.take();
-            if path.exists() && get_or_create_index(&path).is_err() {
-                fs::remove_dir_all(&path).map_err(|err| err.to_string())?;
-            }
+fn clean_index_dir(path: &PathBuf) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    static STALE_SEQ: AtomicU64 = AtomicU64::new(1);
+    // 在 Windows NTFS 上直接 remove_dir_all 后立即重建同名目录易撞上 STATUS_DELETE_PENDING (os error 5)。
+    // 优先将旧目录移走至兄弟临时目录后再清理，确保新目录拥有全新目录项且不产生写入权限冲突。
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        let seq = STALE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stale = parent.join(format!(".{name}.stale.{}.{seq}", std::process::id()));
+        if fs::rename(path, &stale).is_ok() {
+            let _ = fs::remove_dir_all(&stale);
+            return Ok(());
         }
     }
-    with_runtime(|runtime| {
+    let mut last_err = None;
+    for attempt in 0..3 {
+        let mut step_err = None;
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    let res = if entry_path.is_dir() {
+                        fs::remove_dir_all(&entry_path)
+                    } else {
+                        fs::remove_file(&entry_path)
+                    };
+                    if let Err(err) = res {
+                        step_err = Some(err);
+                    }
+                }
+            }
+            Err(err) => step_err = Some(err),
+        }
+        if step_err.is_none() {
+            return Ok(());
+        }
+        last_err = step_err;
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    Err(last_err
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| "failed to clean search index directory".to_string()))
+}
+
+fn reset_runtime_and_clean_corrupted_dir(
+    path: &PathBuf,
+    history_path: &PathBuf,
+    force_clean: bool,
+) -> Result<(), String> {
+    let marker_missing = !path.join(INDEX_READY_MARKER).is_file();
+    let old_runtime = {
+        let mut runtime = RUNTIME.lock().unwrap_or_else(|err| err.into_inner());
+        let needs_reset = force_clean
+            || marker_missing
+            || runtime.as_ref().is_none_or(|r| {
+                r.path != *path || r.history_path != *history_path || r.sender.is_none()
+            });
+        if needs_reset {
+            runtime.take()
+        } else {
+            None
+        }
+    };
+    // 先在锁外彻底关闭旧 IndexRuntime（释放 mmap 与 writer 句柄），再清理损坏的索引目录。
+    drop(old_runtime);
+
+    if path.exists() && (force_clean || marker_missing || get_or_create_index(path).is_err()) {
+        clean_index_dir(path)?;
+    }
+    Ok(())
+}
+
+fn dispatch_rebuild_unlocked(documents: Vec<RebuildDocument>) -> Result<(), String> {
+    // 仅在投递 Rebuild 指令时短暂持有 RUNTIME 锁，立即释放后再等待 worker 回执，
+    // 避免重建期间用户复制触发 is_ready() 被锁阻塞导致 wait_for_capture() 超时。
+    let receiver = with_runtime(|runtime| {
         let (sender, receiver) = mpsc::channel();
         runtime
             .sender
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| "search worker channel closed".to_string())?
             .send(IndexCommand::Rebuild(documents, sender))
             .map_err(|err| err.to_string())?;
-        receiver.recv().map_err(|err| err.to_string())?
-    })
+        Ok(receiver)
+    })?;
+    receiver.recv().map_err(|err| err.to_string())?
+}
+
+pub fn rebuild_entries(documents: Vec<RebuildDocument>) -> Result<(), String> {
+    let _rebuild_guard = REBUILD_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let path = index_dir();
+    let history_path = PathBuf::from(crate::history_storage_dir()).join("vpaste.db");
+
+    reset_runtime_and_clean_corrupted_dir(&path, &history_path, false)?;
+
+    match dispatch_rebuild_unlocked(documents.clone()) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            error!(
+                "clipboard search index rebuild failed ({first_err}); resetting runtime and retrying clean rebuild"
+            );
+            reset_runtime_and_clean_corrupted_dir(&path, &history_path, true)?;
+            dispatch_rebuild_unlocked(documents)
+        }
+    }
 }
 
 fn add_document(
@@ -1465,6 +1569,107 @@ fn legacy_v2_search_index_rebuilds_to_v3_and_ranks_pinned_items_first() {
     assert_eq!(
         updated.hashes,
         vec!["unpinned-newest", "pinned-newer-pin", "pinned-older-pin"]
+    );
+    shutdown_runtime_for_tests();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+}
+
+#[test]
+fn rebuild_does_not_hold_runtime_lock_and_block_is_ready() {
+    let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+        Some(temp_dir.path().to_string_lossy().to_string());
+    rebuild(vec![(1, 1, "seed doc".to_string(), "seed".to_string())]).unwrap();
+
+    // 占住 ENGINE_LOCK 模拟 index_worker 正在耗时执行 Rebuild，使 rebuild_entries 停在 receiver.recv()。
+    let engine_lock = ENGINE_LOCK.lock().unwrap();
+    let rebuild_handle = thread::spawn(|| {
+        rebuild(vec![(
+            2,
+            2,
+            "rebuilt doc".to_string(),
+            "rebuilt".to_string(),
+        )])
+    });
+
+    // 给重建线程足够时间发送 IndexCommand::Rebuild 并进入等待状态。
+    thread::sleep(Duration::from_millis(80));
+
+    let (tx, rx) = mpsc::channel();
+    let probe = thread::spawn(move || {
+        let ready = is_ready();
+        let _ = tx.send(ready);
+    });
+
+    let is_ready_result = rx.recv_timeout(Duration::from_millis(300));
+    drop(engine_lock);
+    let _ = probe.join();
+    rebuild_handle
+        .join()
+        .expect("rebuild thread joined")
+        .expect("rebuild succeeded");
+
+    assert!(
+        is_ready_result.is_ok(),
+        "索引重建期间 is_ready() 不应被全局 RUNTIME 锁阻塞导致超时"
+    );
+    assert_eq!(
+        search_page("rebuilt doc", 0, 10).unwrap().hashes,
+        vec!["rebuilt"]
+    );
+    shutdown_runtime_for_tests();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+}
+
+#[test]
+fn rebuild_self_heals_when_ready_marker_lost_or_worker_channel_corrupted() {
+    let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+    let temp_dir = tempfile::tempdir().unwrap();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+        Some(temp_dir.path().to_string_lossy().to_string());
+
+    rebuild(vec![(
+        1,
+        1,
+        "before failure".to_string(),
+        "old".to_string(),
+    )])
+    .unwrap();
+    assert!(is_ready());
+
+    // 模拟运行期故障：ready marker 丢失且同路径 IndexRuntime 仍在内存中，但后台 worker channel 已退出/断开。
+    invalidate();
+    assert!(!is_ready());
+    {
+        let mut runtime = RUNTIME.lock().unwrap();
+        let active = runtime
+            .as_mut()
+            .expect("runtime still cached for same path");
+        active.sender.take();
+        if let Some(worker) = active.worker.take() {
+            let _ = worker.join();
+        }
+    }
+    // 破坏同目录 meta.json 模拟索引磁盘损坏。
+    fs::write(
+        index_dir().join("meta.json"),
+        b"{corrupted tantivy metadata",
+    )
+    .unwrap();
+
+    // 再次触发重建应自动释放旧 runtime、清理损坏目录并自愈成功。
+    rebuild(vec![(
+        2,
+        2,
+        "healed needle".to_string(),
+        "healed".to_string(),
+    )])
+    .expect("rebuild should self-heal corrupted runtime and index directory");
+    assert!(is_ready());
+    assert_eq!(
+        search_page("healed needle", 0, 10).unwrap().hashes,
+        vec!["healed"]
     );
     shutdown_runtime_for_tests();
     *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;

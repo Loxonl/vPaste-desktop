@@ -199,7 +199,14 @@ fn enqueue(
 }
 
 pub(crate) fn cached_text(hash: &str) -> String {
-    let result = clipboard::db::db().query_row(
+    let conn = match clipboard::db::try_db() {
+        Ok(conn) => conn,
+        Err(error) => {
+            log::warn!("Failed to open history database for OCR cached text: {error}");
+            return String::new();
+        }
+    };
+    let result = conn.query_row(
         "SELECT o.text FROM image_ocr o JOIN clipboard c ON c.id=o.clipboard_id AND c.hash=o.hash WHERE o.hash=?1 AND c.item_type='Image'",
         [hash], |row| row.get(0),
     ).optional();
@@ -220,7 +227,13 @@ pub(crate) fn completed_hashes<'a>(
     if list.is_empty() {
         return completed;
     }
-    let conn = clipboard::db::db();
+    let conn = match clipboard::db::try_db() {
+        Ok(conn) => conn,
+        Err(error) => {
+            log::warn!("Failed to open history database for OCR completed hashes: {error}");
+            return completed;
+        }
+    };
     for chunk in list.chunks(200) {
         let placeholders = std::iter::repeat("?")
             .take(chunk.len())
@@ -261,11 +274,18 @@ pub(crate) fn wake() {
 pub(crate) fn resume_requested_jobs() {
     // A previous process or storage switch may have interrupted these jobs.
     // Untouched historical images have no cache row and are never enqueued.
-    if let Err(error) = clipboard::db::db().execute(
-        "UPDATE image_ocr SET status='pending' WHERE status='running'",
-        [],
-    ) {
-        log::warn!("Failed to resume image OCR: {error}");
+    match clipboard::db::try_db() {
+        Ok(conn) => {
+            if let Err(error) = conn.execute(
+                "UPDATE image_ocr SET status='pending' WHERE status='running'",
+                [],
+            ) {
+                log::warn!("Failed to resume image OCR: {error}");
+            }
+        }
+        Err(error) => {
+            log::warn!("Failed to open history database to resume image OCR: {error}");
+        }
     }
     wake();
 }
@@ -276,7 +296,9 @@ pub(crate) fn captured(hash: &str) {
     }
     let result = {
         let _storage = storage_guard();
-        enqueue(&mut clipboard::db::db(), hash, false, false)
+        clipboard::db::try_db()
+            .map_err(|error| error.to_string())
+            .and_then(|mut conn| enqueue(&mut conn, hash, false, false))
     };
     if let Err(error) = result {
         log::warn!("Failed to queue image OCR: {error}");
@@ -288,7 +310,8 @@ pub(crate) fn captured(hash: &str) {
 pub(crate) async fn get_image_ocr(hash: String) -> Result<OcrRecord, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _storage = storage_guard();
-        record(&clipboard::db::db(), &hash)
+        let conn = clipboard::db::try_db().map_err(|error| error.to_string())?;
+        record(&conn, &hash)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -299,7 +322,8 @@ pub(crate) async fn recognize_image_text(hash: String, force: bool) -> Result<Oc
     tauri::async_runtime::spawn_blocking(move || {
         let result = {
             let _storage = storage_guard();
-            enqueue(&mut clipboard::db::db(), &hash, true, force)
+            let mut conn = clipboard::db::try_db().map_err(|error| error.to_string())?;
+            enqueue(&mut conn, &hash, true, force)
         };
         wake();
         result
@@ -349,7 +373,7 @@ fn take_job(connection: &mut Connection, automatic: bool) -> Result<Option<Job>,
 
 fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
     let _storage = storage_guard();
-    let mut connection = clipboard::db::db();
+    let mut connection = clipboard::db::try_db().map_err(|error| error.to_string())?;
     if connection.path() != Some(job.database.as_str()) {
         return Ok(false);
     }
@@ -368,11 +392,12 @@ fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
         Ok(_) => ("failed", None, Some(OcrError::ResourceLimit)),
         Err(error) => ("failed", None, Some(error)),
     };
+    let serialized_error = error.and_then(|err| serde_json::to_string(&err).ok());
     let changed = transaction.execute(
         "UPDATE image_ocr SET status=?1,text=COALESCE(?2,text),error=?3,engine_version=CASE WHEN ?2 IS NULL THEN engine_version ELSE ?8 END
          WHERE hash=?4 AND clipboard_id=?5 AND request_id=?6 AND status='running'
          AND EXISTS(SELECT 1 FROM clipboard WHERE hash=?4 AND id=?5 AND content=?7 AND item_type='Image')",
-        params![status,text,error.map(|error| serde_json::to_string(&error).unwrap()),job.hash,job.id,job.request_id,job.path,job.version],
+        params![status,text,serialized_error,job.hash,job.id,job.request_id,job.path,job.version],
     ).map_err(|error| error.to_string())?;
     if changed == 0 {
         return Ok(false);
@@ -534,7 +559,9 @@ pub(crate) fn start(app: AppHandle) {
             CANCEL_WARMUP.store(false, Ordering::Release);
             let next = {
                 let _storage = storage_guard();
-                take_job(&mut clipboard::db::db(), config::get().image_ocr_enabled)
+                clipboard::db::try_db()
+                    .map_err(|error| error.to_string())
+                    .and_then(|mut conn| take_job(&mut conn, config::get().image_ocr_enabled))
             };
             match next {
                 Ok(Some(job)) => {

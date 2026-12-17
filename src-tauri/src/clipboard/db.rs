@@ -22,6 +22,14 @@ fn current_db_path() -> String {
         .to_string()
 }
 
+/// 将连接池获取或创建失败映射为可传递的 SQLite 错误，避免直接 panic 中止进程。
+fn pool_error_to_sqlite(context: &str, err: r2d2::Error) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        Some(format!("{context}: {err}")),
+    )
+}
+
 fn setup_pool(db_path: &str) -> Result<Pool<SqliteConnectionManager>> {
     let connection = Connection::open(db_path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -36,28 +44,37 @@ fn setup_pool(db_path: &str) -> Result<Pool<SqliteConnectionManager>> {
 
     let manager = SqliteConnectionManager::file(db_path)
         .with_init(|connection| connection.busy_timeout(Duration::from_secs(5)));
-    let pool = Pool::new(manager).unwrap();
+    let pool = Pool::builder()
+        .max_size(16)
+        .build(manager)
+        .map_err(|err| pool_error_to_sqlite("build history database pool failed", err))?;
     Ok(pool)
 }
 
-fn try_db() -> Result<PooledConnection<SqliteConnectionManager>> {
+pub fn try_db() -> Result<PooledConnection<SqliteConnectionManager>> {
     let db_path = current_db_path();
     {
-        let pool = POOL.read().unwrap();
+        let pool = POOL.read().unwrap_or_else(|err| err.into_inner());
         if let Some((cached, pool)) = pool.as_ref() {
             if cached == &db_path {
-                return Ok(pool.get().unwrap());
+                return pool.get().map_err(|err| {
+                    pool_error_to_sqlite("acquire cached history database connection failed", err)
+                });
             }
         }
     }
-    let mut pool = POOL.write().unwrap();
+    let mut pool = POOL.write().unwrap_or_else(|err| err.into_inner());
     if let Some((cached, pool)) = pool.as_ref() {
         if cached == &db_path {
-            return Ok(pool.get().unwrap());
+            return pool.get().map_err(|err| {
+                pool_error_to_sqlite("acquire history database connection failed", err)
+            });
         }
     }
     let next_pool = setup_pool(&db_path)?;
-    let connection = next_pool.get().unwrap();
+    let connection = next_pool.get().map_err(|err| {
+        pool_error_to_sqlite("acquire fresh history database connection failed", err)
+    })?;
     *pool = Some((db_path, next_pool));
     Ok(connection)
 }
@@ -897,5 +914,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, "body");
+    }
+
+    #[test]
+    fn try_db_and_try_init_return_error_instead_of_panicking_when_db_unopenable() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(dir.path().to_string_lossy().into());
+        crate::config::save(crate::config::Config::default());
+
+        // 用目录占位 vpaste.db，验证 try_db / try_init 返回 Err 而不触发 panic。
+        std::fs::create_dir(dir.path().join("vpaste.db")).unwrap();
+        assert!(super::try_db().is_err());
+        assert!(super::try_init().is_err());
     }
 }

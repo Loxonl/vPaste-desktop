@@ -102,7 +102,9 @@ pub(crate) fn wait_for_capture() -> Result<Option<String>, String> {
             .and_then(|completion| completion.result_for(sequence));
         if let Some(result) = completed {
             if matches!(&result, Ok(Some(_))) {
-                return retained_capture_result(result, &clipboard::db::db());
+                let conn = clipboard::db::try_db()
+                    .map_err(|err| format!("Failed to open history database: {err}"))?;
+                return retained_capture_result(result, &conn);
             }
             return result;
         }
@@ -1514,7 +1516,7 @@ fn file_url_to_path(src: &str) -> Option<PathBuf> {
         src[5..].to_string()
     };
 
-    path = percent_decode(&path);
+    path = clipboard::percent_decode(&path);
     if path.len() >= 3
         && path.as_bytes()[0] == b'/'
         && path.as_bytes()[2] == b':'
@@ -1523,24 +1525,6 @@ fn file_url_to_path(src: &str) -> Option<PathBuf> {
         path.remove(0);
     }
     Some(PathBuf::from(path.replace('/', "\\")))
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(hex) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                output.push(hex);
-                index += 3;
-                continue;
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).to_string()
 }
 
 fn is_probable_file_clipboard_placeholder(text: &str) -> bool {
@@ -1732,12 +1716,357 @@ fn clean_app_source(name: &str) -> String {
 }
 
 #[cfg(target_os = "windows")]
+mod com_sta {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    /// Windows 后台线程调用 Shell COM 接口前的轻量 RAII STA 守卫。
+    /// 仅在返回 S_OK / S_FALSE 时于 Drop 配对调用 CoUninitialize；
+    /// 若线程已以其他公寓模式初始化（RPC_E_CHANGED_MODE），不配对卸载并安全继续。
+    pub(crate) struct ComStaGuard {
+        should_uninitialize: bool,
+        #[cfg(test)]
+        hresult: i32,
+    }
+
+    impl ComStaGuard {
+        pub(crate) fn acquire() -> Result<Self, i32> {
+            let hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
+            match hr {
+                S_OK | S_FALSE => Ok(Self {
+                    should_uninitialize: true,
+                    #[cfg(test)]
+                    hresult: hr,
+                }),
+                RPC_E_CHANGED_MODE => {
+                    log::debug!(
+                        "COM already initialized with a different apartment mode (0x{:08X}); skipping paired CoUninitialize",
+                        hr as u32
+                    );
+                    Ok(Self {
+                        should_uninitialize: false,
+                        #[cfg(test)]
+                        hresult: hr,
+                    })
+                }
+                other => {
+                    log::warn!(
+                        "CoInitializeEx(COINIT_APARTMENTTHREADED) failed with HRESULT 0x{:08X}",
+                        other as u32
+                    );
+                    Err(other)
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn should_uninitialize(&self) -> bool {
+            self.should_uninitialize
+        }
+
+        #[cfg(test)]
+        pub(crate) fn hresult(&self) -> i32 {
+            self.hresult
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.should_uninitialize {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn write_icon_cache_bytes_atomically(
+    target: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("icon.png");
+    let seq = TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match fs::rename(&temp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                // 多线程并发缓存同一路径时，若另一线程已原子完成落盘则直接复用目标文件。
+                if fs::metadata(target).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+                    let _ = fs::remove_file(&temp_path);
+                    return Ok(());
+                }
+                last_error = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&temp_path);
+    if fs::metadata(target).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return Ok(());
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("atomic icon cache rename failed")))
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn save_rgba_png_atomically(
+    image: &image::RgbaImage,
+    target: &Path,
+) -> std::io::Result<()> {
+    let mut encoded = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut encoded),
+            image::ImageFormat::Png,
+        )
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    write_icon_cache_bytes_atomically(target, &encoded)
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinIconInfo {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: *mut std::ffi::c_void,
+    hbm_color: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinBitmap {
+    bm_type: i32,
+    bm_width: i32,
+    bm_height: i32,
+    bm_width_bytes: i32,
+    bm_planes: u16,
+    bm_bits_pixel: u16,
+    bm_bits: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinBitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinRgbQuad {
+    rgb_blue: u8,
+    rgb_green: u8,
+    rgb_red: u8,
+    rgb_reserved: u8,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinBitmapInfo {
+    bmi_header: WinBitmapInfoHeader,
+    bmi_colors: [WinRgbQuad; 1],
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn save_hicon_to_png_with_fns(
+    icon: *mut std::ffi::c_void,
+    icon_path: &Path,
+    create_compatible_dc: unsafe extern "system" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void,
+    delete_dc: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    delete_object: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    get_object_w: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        i32,
+        *mut std::ffi::c_void,
+    ) -> i32,
+    get_dibits: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *mut std::ffi::c_void,
+        u32,
+        u32,
+        *mut std::ffi::c_void,
+        *mut WinBitmapInfo,
+        u32,
+    ) -> i32,
+    get_icon_info: unsafe extern "system" fn(*mut std::ffi::c_void, *mut WinIconInfo) -> i32,
+) -> Option<String> {
+    use image::{imageops, ImageBuffer, Rgba};
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+
+    let mut icon_info: WinIconInfo = zeroed();
+    let extraction_result = if get_icon_info(icon, &mut icon_info as *mut WinIconInfo) == 0
+        || icon_info.hbm_color.is_null()
+    {
+        None
+    } else {
+        let mut bitmap: WinBitmap = zeroed();
+        if get_object_w(
+            icon_info.hbm_color,
+            size_of::<WinBitmap>() as i32,
+            &mut bitmap as *mut WinBitmap as *mut c_void,
+        ) == 0
+        {
+            None
+        } else {
+            let width = bitmap.bm_width.max(1) as u32;
+            let height = bitmap.bm_height.max(1) as u32;
+            let mut bitmap_info = WinBitmapInfo {
+                bmi_header: WinBitmapInfoHeader {
+                    bi_size: size_of::<WinBitmapInfoHeader>() as u32,
+                    bi_width: width as i32,
+                    bi_height: -(height as i32),
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: width.saturating_mul(height).saturating_mul(4),
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [WinRgbQuad {
+                    rgb_blue: 0,
+                    rgb_green: 0,
+                    rgb_red: 0,
+                    rgb_reserved: 0,
+                }],
+            };
+            let mut bgra = vec![
+                0_u8;
+                (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(4)
+            ];
+            let hdc = create_compatible_dc(null_mut());
+            // 严格判空：CreateCompatibleDC 失败时严禁将空句柄传入 GetDIBits。
+            if hdc.is_null() {
+                None
+            } else {
+                let lines = get_dibits(
+                    hdc,
+                    icon_info.hbm_color,
+                    0,
+                    height,
+                    bgra.as_mut_ptr() as *mut c_void,
+                    &mut bitmap_info as *mut WinBitmapInfo,
+                    DIB_RGB_COLORS,
+                );
+                delete_dc(hdc);
+                if lines == 0 {
+                    None
+                } else {
+                    for pixel in bgra.chunks_exact_mut(4) {
+                        pixel.swap(0, 2);
+                    }
+                    ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
+                        .and_then(|image| {
+                            let mut bounds: Option<(u32, u32, u32, u32)> = None;
+                            for (x, y, pixel) in image.enumerate_pixels() {
+                                if pixel[3] > 8 {
+                                    bounds = Some(match bounds {
+                                        Some((min_x, min_y, max_x, max_y)) => {
+                                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
+                                        }
+                                        None => (x, y, x, y),
+                                    });
+                                }
+                            }
+
+                            let image_to_save = if let Some((min_x, min_y, max_x, max_y)) = bounds {
+                                imageops::crop_imm(
+                                    &image,
+                                    min_x,
+                                    min_y,
+                                    max_x - min_x + 1,
+                                    max_y - min_y + 1,
+                                )
+                                .to_image()
+                            } else {
+                                image
+                            };
+
+                            save_rgba_png_atomically(&image_to_save, icon_path).ok()
+                        })
+                        .map(|_| icon_path.to_string_lossy().to_string())
+                }
+            }
+        }
+    };
+
+    if !icon_info.hbm_color.is_null() {
+        delete_object(icon_info.hbm_color);
+    }
+    if !icon_info.hbm_mask.is_null() {
+        delete_object(icon_info.hbm_mask);
+    }
+    extraction_result
+}
+
+#[cfg(target_os = "windows")]
 pub(super) fn extract_process_icon_png_at(
     exe_path: &Path,
     cache_dir: &Path,
     generic: bool,
 ) -> Option<String> {
-    use image::{imageops, ImageBuffer, Rgba};
     use std::ffi::{c_void, OsStr};
     use std::fs;
     use std::mem::{size_of, zeroed};
@@ -1749,55 +2078,6 @@ pub(super) fn extract_process_icon_png_at(
     type Hbitmap = *mut c_void;
     type Hdc = *mut c_void;
     type Hresult = i32;
-
-    #[repr(C)]
-    struct IconInfo {
-        f_icon: i32,
-        x_hotspot: u32,
-        y_hotspot: u32,
-        hbm_mask: Hbitmap,
-        hbm_color: Hbitmap,
-    }
-
-    #[repr(C)]
-    struct Bitmap {
-        bm_type: i32,
-        bm_width: i32,
-        bm_height: i32,
-        bm_width_bytes: i32,
-        bm_planes: u16,
-        bm_bits_pixel: u16,
-        bm_bits: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels_per_meter: i32,
-        bi_y_pels_per_meter: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
-    }
-
-    #[repr(C)]
-    struct RgbQuad {
-        rgb_blue: u8,
-        rgb_green: u8,
-        rgb_red: u8,
-        rgb_reserved: u8,
-    }
-
-    #[repr(C)]
-    struct BitmapInfo {
-        bmi_header: BitmapInfoHeader,
-        bmi_colors: [RgbQuad; 1],
-    }
 
     #[repr(C)]
     struct Guid {
@@ -1841,8 +2121,6 @@ pub(super) fn extract_process_icon_png_at(
         ) -> Hresult,
     }
 
-    const BI_RGB: u32 = 0;
-    const DIB_RGB_COLORS: u32 = 0;
     const SHGFI_SYSICONINDEX: u32 = 0x000004000;
     const SHGFI_USEFILEATTRIBUTES: u32 = 0x000000010;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -1878,7 +2156,7 @@ pub(super) fn extract_process_icon_png_at(
     #[link(name = "user32")]
     extern "system" {
         fn DestroyIcon(icon: Hicon) -> i32;
-        fn GetIconInfo(icon: Hicon, icon_info: *mut IconInfo) -> i32;
+        fn GetIconInfo(icon: Hicon, icon_info: *mut WinIconInfo) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -1893,7 +2171,7 @@ pub(super) fn extract_process_icon_png_at(
             start: u32,
             lines: u32,
             bits: *mut c_void,
-            bitmap_info: *mut BitmapInfo,
+            bitmap_info: *mut WinBitmapInfo,
             usage: u32,
         ) -> i32;
     }
@@ -1903,7 +2181,7 @@ pub(super) fn extract_process_icon_png_at(
     if !generic && is_vpaste_exe(exe_path) {
         let icon_path = cache_dir.join("vpaste-source-icon-v5.png");
         if !icon_path.exists() {
-            fs::write(
+            write_icon_cache_bytes_atomically(
                 &icon_path,
                 include_bytes!("../../../icons/source/vpaste-app-icon-1024.png"),
             )
@@ -1929,177 +2207,62 @@ pub(super) fn extract_process_icon_png_at(
         .chain(std::iter::once(0))
         .collect::<Vec<_>>();
 
-    unsafe fn save_hicon_to_png(
-        icon: Hicon,
-        icon_path: &Path,
-        create_compatible_dc: unsafe extern "system" fn(Hdc) -> Hdc,
-        delete_dc: unsafe extern "system" fn(Hdc) -> i32,
-        delete_object: unsafe extern "system" fn(Handle) -> i32,
-        get_object_w: unsafe extern "system" fn(Handle, i32, *mut c_void) -> i32,
-        get_dibits: unsafe extern "system" fn(
-            Hdc,
-            Hbitmap,
-            u32,
-            u32,
-            *mut c_void,
-            *mut BitmapInfo,
-            u32,
-        ) -> i32,
-        get_icon_info: unsafe extern "system" fn(Hicon, *mut IconInfo) -> i32,
-    ) -> Option<String> {
-        let mut icon_info: IconInfo = zeroed();
-        let extraction_result = if get_icon_info(icon, &mut icon_info as *mut IconInfo) == 0
-            || icon_info.hbm_color.is_null()
-        {
-            None
-        } else {
-            let mut bitmap: Bitmap = zeroed();
-            if get_object_w(
-                icon_info.hbm_color as Handle,
-                size_of::<Bitmap>() as i32,
-                &mut bitmap as *mut Bitmap as *mut c_void,
-            ) == 0
-            {
+    // 调用 SHGetFileInfoW / SHGetImageList / IImageList::GetIcon 前初始化 COM STA 公寓。
+    let shell_icon = match com_sta::ComStaGuard::acquire() {
+        Ok(_com_guard) => unsafe {
+            let mut file_info: ShFileInfoW = zeroed();
+            let file_result = SHGetFileInfoW(
+                wide_path.as_ptr(),
+                if generic { FILE_ATTRIBUTE_NORMAL } else { 0 },
+                &mut file_info as *mut ShFileInfoW,
+                size_of::<ShFileInfoW>() as u32,
+                SHGFI_SYSICONINDEX | if generic { SHGFI_USEFILEATTRIBUTES } else { 0 },
+            );
+            if file_result == 0 {
                 None
             } else {
-                let width = bitmap.bm_width.max(1) as u32;
-                let height = bitmap.bm_height.max(1) as u32;
-                let mut bitmap_info = BitmapInfo {
-                    bmi_header: BitmapInfoHeader {
-                        bi_size: size_of::<BitmapInfoHeader>() as u32,
-                        bi_width: width as i32,
-                        bi_height: -(height as i32),
-                        bi_planes: 1,
-                        bi_bit_count: 32,
-                        bi_compression: BI_RGB,
-                        bi_size_image: width * height * 4,
-                        bi_x_pels_per_meter: 0,
-                        bi_y_pels_per_meter: 0,
-                        bi_clr_used: 0,
-                        bi_clr_important: 0,
-                    },
-                    bmi_colors: [RgbQuad {
-                        rgb_blue: 0,
-                        rgb_green: 0,
-                        rgb_red: 0,
-                        rgb_reserved: 0,
-                    }],
-                };
-                let mut bgra = vec![0_u8; (width * height * 4) as usize];
-                let hdc = create_compatible_dc(null_mut());
-                let lines = get_dibits(
-                    hdc,
-                    icon_info.hbm_color,
-                    0,
-                    height,
-                    bgra.as_mut_ptr() as *mut c_void,
-                    &mut bitmap_info as *mut BitmapInfo,
-                    DIB_RGB_COLORS,
-                );
-                if !hdc.is_null() {
-                    delete_dc(hdc);
-                }
-                if lines == 0 {
-                    None
-                } else {
-                    for pixel in bgra.chunks_exact_mut(4) {
-                        pixel.swap(0, 2);
+                let mut result = None;
+                for image_list_size in [SHIL_JUMBO, SHIL_EXTRALARGE] {
+                    let mut image_list_ptr: *mut c_void = null_mut();
+                    if SHGetImageList(
+                        image_list_size,
+                        &IID_IIMAGELIST as *const Guid,
+                        &mut image_list_ptr as *mut *mut c_void,
+                    ) < 0
+                        || image_list_ptr.is_null()
+                    {
+                        continue;
                     }
-                    ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, bgra)
-                        .and_then(|image| {
-                            let mut bounds: Option<(u32, u32, u32, u32)> = None;
-                            for (x, y, pixel) in image.enumerate_pixels() {
-                                if pixel[3] > 8 {
-                                    bounds = Some(match bounds {
-                                        Some((min_x, min_y, max_x, max_y)) => {
-                                            (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y))
-                                        }
-                                        None => (x, y, x, y),
-                                    });
-                                }
-                            }
-
-                            let image_to_save = if let Some((min_x, min_y, max_x, max_y)) = bounds {
-                                imageops::crop_imm(
-                                    &image,
-                                    min_x,
-                                    min_y,
-                                    max_x - min_x + 1,
-                                    max_y - min_y + 1,
-                                )
-                                .to_image()
-                            } else {
-                                image
-                            };
-
-                            image_to_save.save(icon_path).ok().map(|_| ())
-                        })
-                        .map(|_| icon_path.to_string_lossy().to_string())
-                }
-            }
-        };
-
-        if !icon_info.hbm_color.is_null() {
-            delete_object(icon_info.hbm_color as Handle);
-        }
-        if !icon_info.hbm_mask.is_null() {
-            delete_object(icon_info.hbm_mask as Handle);
-        }
-        extraction_result
-    }
-
-    let shell_icon = unsafe {
-        let mut file_info: ShFileInfoW = zeroed();
-        let file_result = SHGetFileInfoW(
-            wide_path.as_ptr(),
-            if generic { FILE_ATTRIBUTE_NORMAL } else { 0 },
-            &mut file_info as *mut ShFileInfoW,
-            size_of::<ShFileInfoW>() as u32,
-            SHGFI_SYSICONINDEX | if generic { SHGFI_USEFILEATTRIBUTES } else { 0 },
-        );
-        if file_result == 0 {
-            None
-        } else {
-            let mut result = None;
-            for image_list_size in [SHIL_JUMBO, SHIL_EXTRALARGE] {
-                let mut image_list_ptr: *mut c_void = null_mut();
-                if SHGetImageList(
-                    image_list_size,
-                    &IID_IIMAGELIST as *const Guid,
-                    &mut image_list_ptr as *mut *mut c_void,
-                ) < 0
-                    || image_list_ptr.is_null()
-                {
-                    continue;
-                }
-                let image_list = image_list_ptr as *mut IImageList;
-                let mut icon: Hicon = null_mut();
-                let get_icon_result = ((*(*image_list).vtbl).get_icon)(
-                    image_list,
-                    file_info.i_icon,
-                    ILD_TRANSPARENT,
-                    &mut icon as *mut Hicon,
-                );
-                ((*(*image_list).vtbl).release)(image_list);
-                if get_icon_result >= 0 && !icon.is_null() {
-                    result = save_hicon_to_png(
-                        icon,
-                        &icon_path,
-                        CreateCompatibleDC,
-                        DeleteDC,
-                        DeleteObject,
-                        GetObjectW,
-                        GetDIBits,
-                        GetIconInfo,
+                    let image_list = image_list_ptr as *mut IImageList;
+                    let mut icon: Hicon = null_mut();
+                    let get_icon_result = ((*(*image_list).vtbl).get_icon)(
+                        image_list,
+                        file_info.i_icon,
+                        ILD_TRANSPARENT,
+                        &mut icon as *mut Hicon,
                     );
-                    DestroyIcon(icon);
-                    if result.is_some() {
-                        break;
+                    ((*(*image_list).vtbl).release)(image_list);
+                    if get_icon_result >= 0 && !icon.is_null() {
+                        result = save_hicon_to_png_with_fns(
+                            icon,
+                            &icon_path,
+                            CreateCompatibleDC,
+                            DeleteDC,
+                            DeleteObject,
+                            GetObjectW,
+                            GetDIBits,
+                            GetIconInfo,
+                        );
+                        DestroyIcon(icon);
+                        if result.is_some() {
+                            break;
+                        }
                     }
                 }
+                result
             }
-            result
-        }
+        },
+        Err(_) => None,
     };
     if shell_icon.is_some() {
         return shell_icon;
@@ -2137,7 +2300,7 @@ pub(super) fn extract_process_icon_png_at(
     }
 
     let result = unsafe {
-        save_hicon_to_png(
+        save_hicon_to_png_with_fns(
             icon,
             &icon_path,
             CreateCompatibleDC,
@@ -4027,5 +4190,197 @@ mod tests {
         let rtf = br#"{\rtf1\ansi{\fonttbl{\f0 Arial;}}{\*\generator Excel;}}"#;
 
         assert_eq!(rtf_plain_text(rtf), None);
+    }
+
+    #[test]
+    fn windows_file_url_percent_decode_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            file_url_to_path("file:///D:/资料/100%测试.png"),
+            Some(PathBuf::from(r"D:\资料\100%测试.png"))
+        );
+        assert_eq!(clipboard::percent_decode("%a中"), "%a中");
+        assert_eq!(clipboard::percent_decode("%1😀"), "%1😀");
+        assert_eq!(clipboard::percent_decode("末尾%"), "末尾%");
+        assert_eq!(clipboard::percent_decode("末尾%a"), "末尾%a");
+        assert_eq!(clipboard::percent_decode("hello%20%E4%B8%AD"), "hello 中");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn com_sta_guard_is_reentrant_and_handles_mta_changed_mode_safely() {
+        // 1. 全新后台线程上首次初始化返回 S_OK，重入返回 S_FALSE，两者均配对释放且可再次初始化。
+        std::thread::spawn(|| {
+            {
+                let first = com_sta::ComStaGuard::acquire().expect("first STA init");
+                assert_eq!(first.hresult(), 0);
+                assert!(first.should_uninitialize());
+                {
+                    let second = com_sta::ComStaGuard::acquire().expect("reentrant STA init");
+                    assert_eq!(second.hresult(), 1);
+                    assert!(second.should_uninitialize());
+                }
+            }
+            // 配对释放完成后，再次获取应重新返回 S_OK。
+            let after_release =
+                com_sta::ComStaGuard::acquire().expect("re-init after balanced drop");
+            assert_eq!(after_release.hresult(), 0);
+            assert!(after_release.should_uninitialize());
+        })
+        .join()
+        .expect("STA reentrancy thread completed");
+
+        // 2. 若后台线程已以 MTA 模式初始化，ComStaGuard 遇到 RPC_E_CHANGED_MODE 时安全降级且不配对 CoUninitialize。
+        std::thread::spawn(|| {
+            const COINIT_MULTITHREADED: u32 = 0x0;
+            const RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+            #[link(name = "ole32")]
+            extern "system" {
+                fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+                fn CoUninitialize();
+            }
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+            assert!(
+                hr == 0 || hr == 1,
+                "unexpected MTA init hr: 0x{:08X}",
+                hr as u32
+            );
+            {
+                let guard =
+                    com_sta::ComStaGuard::acquire().expect("RPC_E_CHANGED_MODE degrades safely");
+                assert_eq!(guard.hresult(), RPC_E_CHANGED_MODE);
+                assert!(!guard.should_uninitialize());
+            }
+            // MTA 公寓仍由外层持有，未遭到守卫误释放。
+            let second_mta = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+            assert_eq!(second_mta, 1, "outer MTA apartment should still be active");
+            unsafe {
+                CoUninitialize();
+                CoUninitialize();
+            }
+        })
+        .join()
+        .expect("MTA changed-mode thread completed");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn save_hicon_to_png_skips_get_dibits_when_compatible_dc_is_null() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static GET_DIBITS_CALLED: AtomicBool = AtomicBool::new(false);
+        static DELETE_DC_CALLED: AtomicBool = AtomicBool::new(false);
+        GET_DIBITS_CALLED.store(false, Ordering::SeqCst);
+        DELETE_DC_CALLED.store(false, Ordering::SeqCst);
+
+        unsafe extern "system" fn mock_create_compatible_dc(_hdc: *mut c_void) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn mock_delete_dc(_hdc: *mut c_void) -> i32 {
+            DELETE_DC_CALLED.store(true, Ordering::SeqCst);
+            1
+        }
+        unsafe extern "system" fn mock_delete_object(_object: *mut c_void) -> i32 {
+            1
+        }
+        unsafe extern "system" fn mock_get_object_w(
+            _object: *mut c_void,
+            _count: i32,
+            object_data: *mut c_void,
+        ) -> i32 {
+            let bmp = &mut *(object_data as *mut WinBitmap);
+            bmp.bm_width = 16;
+            bmp.bm_height = 16;
+            std::mem::size_of::<WinBitmap>() as i32
+        }
+        unsafe extern "system" fn mock_get_dibits(
+            _hdc: *mut c_void,
+            _bitmap: *mut c_void,
+            _start: u32,
+            _lines: u32,
+            _bits: *mut c_void,
+            _bitmap_info: *mut WinBitmapInfo,
+            _usage: u32,
+        ) -> i32 {
+            GET_DIBITS_CALLED.store(true, Ordering::SeqCst);
+            16
+        }
+        unsafe extern "system" fn mock_get_icon_info(
+            _icon: *mut c_void,
+            icon_info: *mut WinIconInfo,
+        ) -> i32 {
+            (*icon_info).hbm_color = 1usize as *mut c_void;
+            (*icon_info).hbm_mask = 2usize as *mut c_void;
+            1
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("null-dc.png");
+        let saved = unsafe {
+            save_hicon_to_png_with_fns(
+                3usize as *mut c_void,
+                &target,
+                mock_create_compatible_dc,
+                mock_delete_dc,
+                mock_delete_object,
+                mock_get_object_w,
+                mock_get_dibits,
+                mock_get_icon_info,
+            )
+        };
+        assert!(saved.is_none());
+        assert!(
+            !GET_DIBITS_CALLED.load(Ordering::SeqCst),
+            "CreateCompatibleDC 返回空句柄时绝不应调用 GetDIBits"
+        );
+        assert!(!DELETE_DC_CALLED.load(Ordering::SeqCst));
+        assert!(!target.exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn icon_cache_atomic_write_preserves_valid_png_under_concurrency() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = Arc::new(dir.path().join("concurrent-icon-jumbo.png"));
+        let image = Arc::new(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([24, 128, 220, 255]),
+        ));
+        let workers = 12;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let target = Arc::clone(&target);
+            let image = Arc::clone(&image);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                save_rgba_png_atomically(&image, &target)
+            }));
+        }
+
+        for handle in handles {
+            handle
+                .join()
+                .expect("worker thread completed")
+                .expect("atomic icon write succeeded");
+        }
+
+        let decoded = image::open(target.as_ref())
+            .expect("concurrently written PNG must remain completely decodable")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (32, 32));
+        assert_eq!(*decoded.get_pixel(0, 0), image::Rgba([24, 128, 220, 255]));
+
+        let leftover_temps = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0, "原子写结束后不应残留任何临时文件");
     }
 }

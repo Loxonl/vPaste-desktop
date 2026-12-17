@@ -369,7 +369,11 @@ AppActions::AppActions(FrameworkElement owner, Request request, Report report,
     impl_->restoreFocus = std::move(restoreFocus);
     impl_->Initialize();
 }
-AppActions::~AppActions() { Deactivate(); }
+AppActions::~AppActions() {
+    try {
+        Deactivate();
+    } catch (...) {}
+}
 Border AppActions::DeveloperGroup() const { return impl_->developerGroup; }
 Button AppActions::ToolsButton() const { return impl_->tools; }
 Button AppActions::UpdateButton() const { return impl_->update; }

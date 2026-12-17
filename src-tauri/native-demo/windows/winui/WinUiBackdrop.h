@@ -29,28 +29,46 @@ struct ActiveAcrylicBackdrop : winrt::Microsoft::UI::Xaml::Media::SystemBackdrop
     explicit ActiveAcrylicBackdrop(bool active) : inputActive(active) {}
 
     void OnTargetConnected(Target const &target, Root const &root) {
-        Base::OnTargetConnected(target, root);
-        connectedTarget = target;
-        configuration = Configuration{};
-        ApplyTheme(target, root);
-        configuration.IsInputActive(EffectiveInputActive());
-        Controller acrylic;
-        winrt::check_hresult(acrylic.AddSystemBackdropTarget(target) ? S_OK : E_FAIL);
-        acrylic.SetSystemBackdropConfiguration(configuration);
-        controller = std::move(acrylic);
-        if (customRecipe) {
-            (void)ApplyRecipe(*customRecipe);
+        try {
+            Base::OnTargetConnected(target, root);
+            connectedTarget = target;
+            configuration = Configuration{};
+            ApplyTheme(target, root);
+            configuration.IsInputActive(EffectiveInputActive());
+            Controller acrylic;
+            if (!acrylic.AddSystemBackdropTarget(target)) {
+                OutputDebugStringW(L"vPaste: AddSystemBackdropTarget returned false; falling back to opaque canvas.\n");
+                CleanupControllerState();
+                return;
+            }
+            acrylic.SetSystemBackdropConfiguration(configuration);
+            controller = std::move(acrylic);
+            if (customRecipe) {
+                (void)ApplyRecipe(*customRecipe);
+            }
+        } catch (winrt::hresult_error const &error) {
+            OutputDebugStringW(L"vPaste: ActiveAcrylicBackdrop::OnTargetConnected failed; falling back to opaque canvas. ");
+            OutputDebugStringW(error.message().c_str());
+            CleanupControllerState();
+        } catch (...) {
+            OutputDebugStringW(L"vPaste: ActiveAcrylicBackdrop::OnTargetConnected failed with unknown exception; falling back to opaque canvas.\n");
+            CleanupControllerState();
         }
     }
     void OnTargetDisconnected(Target const &target) {
-        if (controller) controller.Close();
-        controller = nullptr;
-        configuration = nullptr;
-        connectedTarget = nullptr;
-        Base::OnTargetDisconnected(target);
+        CleanupControllerState();
+        try {
+            Base::OnTargetDisconnected(target);
+        } catch (winrt::hresult_error const &error) {
+            OutputDebugStringW(error.message().c_str());
+        } catch (...) {}
     }
     void OnDefaultSystemBackdropConfigurationChanged(Target const &target, Root const &root) {
-        if (configuration) ApplyTheme(target, root);
+        try {
+            if (configuration) ApplyTheme(target, root);
+        } catch (winrt::hresult_error const &error) {
+            OutputDebugStringW(error.message().c_str());
+        } catch (...) {}
     }
 
     void SetInputActive(bool active) noexcept {
@@ -130,6 +148,19 @@ private:
         return forceInputActive ? true : inputActive;
     }
 
+    void CleanupControllerState() noexcept {
+        if (controller) {
+            try {
+                controller.Close();
+            } catch (winrt::hresult_error const &error) {
+                OutputDebugStringW(error.message().c_str());
+            } catch (...) {}
+        }
+        controller = nullptr;
+        configuration = nullptr;
+        connectedTarget = nullptr;
+    }
+
     void SyncInputActive() noexcept {
         const bool effective = EffectiveInputActive();
         try {
@@ -138,7 +169,7 @@ private:
             }
         } catch (winrt::hresult_error const &error) {
             OutputDebugStringW(error.message().c_str());
-        }
+        } catch (...) {}
     }
 
     // 切回 Default/Thin 或高对比度时必须清理手动赋过的 Tint/Luminosity 属性；若 ResetProperties 失败则重建控制器。
@@ -149,10 +180,12 @@ private:
         } catch (winrt::hresult_error const &error) {
             OutputDebugStringW(L"vPaste: ResetProperties failed, rebuilding DesktopAcrylicController. ");
             OutputDebugStringW(error.message().c_str());
-        }
+        } catch (...) {}
         if (!connectedTarget || !configuration) return false;
         try {
-            if (controller) controller.Close();
+            if (controller) {
+                try { controller.Close(); } catch (...) {}
+            }
             controller = nullptr;
             Controller fresh;
             if (!fresh.AddSystemBackdropTarget(connectedTarget)) return false;
@@ -161,6 +194,8 @@ private:
             return true;
         } catch (winrt::hresult_error const &error) {
             OutputDebugStringW(error.message().c_str());
+            return false;
+        } catch (...) {
             return false;
         }
     }
@@ -182,21 +217,43 @@ private:
 };
 
 inline bool ConfigureIslandAcrylic(winrt::Microsoft::UI::Xaml::Hosting::DesktopWindowXamlSource const &source,
-    HWND window, bool enabled, winrt::com_ptr<ActiveAcrylicBackdrop> &backdrop) {
+    HWND window, bool enabled, winrt::com_ptr<ActiveAcrylicBackdrop> &backdrop) noexcept {
     using winrt::Microsoft::UI::Composition::SystemBackdrops::DesktopAcrylicController;
     using winrt::Microsoft::UI::Xaml::Media::SystemBackdrop;
-    if (!enabled) {
-        if (backdrop) source.SystemBackdrop(nullptr);
+    if (!source) {
         backdrop = nullptr;
-    } else if (!backdrop && DesktopAcrylicController::IsSupported()) {
+        return false;
+    }
+    if (!enabled) {
+        if (backdrop) {
+            try {
+                source.SystemBackdrop(nullptr);
+            } catch (winrt::hresult_error const &error) {
+                OutputDebugStringW(error.message().c_str());
+            } catch (...) {}
+        }
+        backdrop = nullptr;
+    } else if (!backdrop) {
         try {
-            auto material = winrt::make_self<ActiveAcrylicBackdrop>(GetForegroundWindow() == window);
-            source.SystemBackdrop(material.as<SystemBackdrop>());
-            backdrop = std::move(material);
+            // 将 IsSupported() 纳入 try 块，防止在旧版 Win10 / RDP / 设备丢失路径抛出未捕获异常。
+            if (DesktopAcrylicController::IsSupported()) {
+                auto material = winrt::make_self<ActiveAcrylicBackdrop>(GetForegroundWindow() == window);
+                source.SystemBackdrop(material.as<SystemBackdrop>());
+                backdrop = std::move(material);
+            }
         } catch (winrt::hresult_error const &error) {
-            if (source.SystemBackdrop()) source.SystemBackdrop(nullptr);
+            try {
+                if (source.SystemBackdrop()) source.SystemBackdrop(nullptr);
+            } catch (...) {}
+            backdrop = nullptr;
             OutputDebugStringW(L"vPaste: Acrylic initialization failed; using an opaque canvas. ");
             OutputDebugStringW(error.message().c_str());
+        } catch (...) {
+            try {
+                if (source.SystemBackdrop()) source.SystemBackdrop(nullptr);
+            } catch (...) {}
+            backdrop = nullptr;
+            OutputDebugStringW(L"vPaste: Acrylic initialization failed with unknown exception; using an opaque canvas.\n");
         }
     }
     return static_cast<bool>(backdrop);

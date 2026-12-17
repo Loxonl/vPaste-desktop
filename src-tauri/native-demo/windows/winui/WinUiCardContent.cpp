@@ -55,13 +55,24 @@ winrt::fire_and_forget LoadFileBitmap(BitmapImage source, winrt::hstring asset) 
         if (TraceCardMedia()) std::fprintf(stderr, "WinUI media probe: file bitmap=%dx%d\n", source.PixelWidth(), source.PixelHeight());
 #endif
     } catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
+      catch (...) {}
+}
+
+struct SharedFileIconEntry {
+    winrt::hstring asset;
+    winrt::weak_ref<BitmapImage> source;
+};
+
+std::vector<SharedFileIconEntry> &SharedFileIconCache() {
+    // 仅由 WinUI STA 线程访问，并由 RunUiThread 在 xamlManager.Close() / CoUninitialize() 之前调用 ClearSharedFileIcons() 显式清空。
+    static thread_local std::vector<SharedFileIconEntry> icons;
+    return icons;
 }
 
 BitmapImage SharedFileIcon(winrt::Windows::Data::Json::JsonObject const &icon) {
-    struct Entry { winrt::hstring asset; winrt::weak_ref<BitmapImage> source; };
     // Aliases share an immutable asset on the owning XAML thread without
     // keeping unloaded images alive. Theme variants have distinct asset IDs.
-    static thread_local std::vector<Entry> icons;
+    auto &icons = SharedFileIconCache();
     const auto asset = icon.GetNamedString(L"asset");
     std::erase_if(icons, [](auto const &entry) { return !entry.source.get(); });
     for (auto const &entry : icons) if (entry.asset == asset) {
@@ -88,7 +99,16 @@ winrt::fire_and_forget LoadTransparencyGrid(winrt::Microsoft::UI::Xaml::Media::I
         const auto status = co_await source.SetSourceAsync(stream);
         winrt::check_hresult(status == winrt::Microsoft::UI::Xaml::Media::Imaging::SvgImageSourceLoadStatus::Success ? S_OK : E_FAIL);
     } catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
+      catch (...) {}
 }
+}
+
+void ClearSharedFileIcons() noexcept {
+    try {
+        auto &icons = SharedFileIconCache();
+        icons.clear();
+        icons.shrink_to_fit();
+    } catch (...) {}
 }
 
 winrt::Microsoft::UI::Xaml::Controls::Grid FileTypePresentation(
@@ -105,10 +125,17 @@ winrt::Microsoft::UI::Xaml::Controls::Grid FileTypePresentation(
     image.Source(SharedFileIcon(icon));
     presentation.Children().Append(image);
     if (preview) presentation.ActualThemeChanged([file](auto const &sender, auto const &) {
-        const auto host = sender.as<Grid>();
-        const auto themed = file.GetNamedObject(host.ActualTheme() == ElementTheme::Dark ? L"dark" : L"light");
-        host.Tag(winrt::box_value(themed.GetNamedString(L"name")));
-        host.Children().GetAt(0).as<Image>().Source(SharedFileIcon(themed));
+        try {
+            const auto host = sender.try_as<Grid>();
+            if (!host || host.Children().Size() == 0) return;
+            const auto themed = file.GetNamedObject(host.ActualTheme() == ElementTheme::Dark ? L"dark" : L"light");
+            host.Tag(winrt::box_value(themed.GetNamedString(L"name")));
+            if (const auto img = host.Children().GetAt(0).try_as<Image>()) {
+                img.Source(SharedFileIcon(themed));
+            }
+        } catch (winrt::hresult_error const &error) {
+            OutputDebugStringW(error.message().c_str());
+        } catch (...) {}
     });
     const auto label = file.GetNamedString(L"label", L"");
     if (!label.empty()) {

@@ -7,7 +7,9 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
-use super::listen::extract_process_icon_png_at;
+use super::listen::{
+    extract_process_icon_png_at, save_rgba_png_atomically, write_icon_cache_bytes_atomically,
+};
 
 const NEUTRAL_ICON: &str = "neutral-source-v1.png";
 static GENERIC_REFERENCES: LazyLock<Mutex<HashMap<PathBuf, Option<Arc<image::RgbaImage>>>>> =
@@ -94,7 +96,8 @@ fn neutral_icon(cache: &Path) -> Option<String> {
             &mut pixmap.as_mut(),
         );
         fs::create_dir_all(cache).ok()?;
-        pixmap.save_png(&path).ok()?;
+        let encoded = pixmap.encode_png().ok()?;
+        write_icon_cache_bytes_atomically(&path, &encoded).ok()?;
     }
     Some(path.to_string_lossy().into_owned())
 }
@@ -130,7 +133,7 @@ fn product_icon(root: &Path, cache: &Path) -> Option<String> {
     if !output.is_file() {
         let image = bounded_icon(&logo)?;
         fs::create_dir_all(cache).ok()?;
-        image.save(&output).ok()?;
+        save_rgba_png_atomically(&image, &output).ok()?;
     }
     Some(output.to_string_lossy().into_owned())
 }

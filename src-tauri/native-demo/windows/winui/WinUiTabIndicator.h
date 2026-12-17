@@ -9,7 +9,11 @@ class TabIndicator {
 public:
     explicit TabIndicator(winrt::Microsoft::UI::Xaml::FrameworkElement const &element) : host(element) {}
     ~TabIndicator() {
-        if (host.IsLoaded()) winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(host, nullptr);
+        try {
+            if (host && host.IsLoaded()) {
+                winrt::Microsoft::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(host, nullptr);
+            }
+        } catch (...) {}
     }
     void Move(winrt::Windows::Foundation::Rect const &bounds, winrt::Windows::UI::Color color,
               bool selectionChanged, bool enabled = NativeAnimationsEnabled(), float scroll = 0) {

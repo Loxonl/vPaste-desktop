@@ -21,6 +21,8 @@ enum class FilePresentationVariant { Card, Preview };
 winrt::Microsoft::UI::Xaml::Controls::Grid FileTypePresentation(
     winrt::Windows::Data::Json::JsonObject const &file, bool dark,
     FilePresentationVariant variant = FilePresentationVariant::Card);
+// 在 XAML/COM 卸载前显式释放文件图标弱引用缓存，防止退出时 TLS 析构晚于 CoUninitialize 触发 AV。
+void ClearSharedFileIcons() noexcept;
 winrt::Windows::Foundation::Size NaturalImageBounds(double width, double height, double frameWidth, double frameHeight);
 std::wstring MediaCaption(winrt::Windows::Data::Json::JsonObject const &media,
     winrt::hstring const &dimensions, bool english, bool includeFormat);

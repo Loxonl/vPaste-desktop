@@ -95,7 +95,8 @@ describe("WinUI native drag contract", () => {
         expect(hideForDragEnd).toBeGreaterThan(hideForDragStart);
         const hideForDragBody = stripLineComments(panel.slice(hideForDragStart, hideForDragEnd));
         has(hideForDragBody, "g_panel.dockMotion->SetVisible(false, false)");
-        has(hideForDragBody, "g_visibilityChanged(false)");
+        has(hideForDragBody, "SnapshotVisibilityCallback()");
+        has(hideForDragBody, "visibilityCb(false)");
         expect(hideForDragBody).not.toContain("cardDrag->Cancel()");
         expect(hideForDragBody).not.toContain("xamlSource.Content(nullptr)");
 

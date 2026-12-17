@@ -1712,6 +1712,9 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     view.select = { [weak self] in
       if let index = liveIndex() { self?.select(index, scroll: false) }
     }
+    view.togglePin = { [weak self] in
+      if let index = liveIndex() { self?.togglePin(at: index) }
+    }
     let previewItem = entry.map { PanelPreviewItem(hash: $0.hash, itemType: $0.itemType) }
     view.hoverEntered = { [weak self] in
       guard let self, let index = liveIndex(), let previewItem, !self.pasteQueue.active,
@@ -2780,9 +2783,18 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
 
   private func applyPinChange(hash: String, pinned: Bool) {
+    guard !busyAction else { return }
+    let view = renderedViews.allObjects.first { $0.card?.hash == hash }
+    let previous = view?.card?.isPinned
+    view?.showPin(pinned, animated: true)
     menuRun("pin", ["hash": hash, "pinned": pinned],
       success: local(pinned ? "Pinned" : "Unpinned", pinned ? "已置顶" : "已取消置顶"),
-      completed: { [weak self] in self?.pendingPinHash = hash })
+      failed: { [weak view] in
+        if let previous, view?.card?.hash == hash { view?.showPin(previous, animated: false) }
+      }, completed: { [weak self] in
+        self?.cards[hash]?.pinned = pinned
+        self?.pendingPinHash = hash
+      })
   }
 
   private func menuRun(

@@ -336,6 +336,19 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     };
     std::optional<Form> form;
     DispatcherTimer loadTimeout{nullptr}, copyFeedbackTimer{nullptr};
+    Button::Click_revoker windowCloseClick{};
+    UIElement::PointerPressed_revoker captionPressed{};
+    UIElement::PointerMoved_revoker captionMovedRevoker{};
+    UIElement::PointerReleased_revoker captionReleased{};
+    UIElement::PointerCanceled_revoker captionCanceled{};
+    UIElement::PointerCaptureLost_revoker captionCaptureLost{};
+    Controls::Primitives::ButtonBase::Click_revoker pinClick{};
+    UIElement::PointerEntered_revoker rootPointerEntered{};
+    UIElement::PointerExited_revoker rootPointerExited{};
+    UIElement::PreviewKeyDown_revoker rootPreviewKeyDown{};
+    FrameworkElement::ActualThemeChanged_revoker rootActualThemeChanged{};
+    DispatcherTimer::Tick_revoker loadTimeoutTick{};
+    DispatcherTimer::Tick_revoker copyFeedbackTick{};
     std::uint64_t previewCopyRequest = 0;
     bool copyConfirmed = false;
     std::jthread movement;
@@ -352,19 +365,28 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     std::optional<bool> testAnimations;
 #endif
 
-    ~Impl() {
-        if (form && form->discard) {
-            try { form->discard.Hide(); }
-            catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
-            catch (...) {}
-        }
-        try { FinishContentTransition(); } catch (...) {}
-        try { StopMovement(); } catch (...) {}
+    void CleanupBuiltWindow() noexcept {
+        // 强异常安全清理：撤销事件与定时器、解绑并关闭 XAML Source、清空半初始化控件，再销毁并置空 HWND。
+        try { windowCloseClick.revoke(); } catch (...) {}
+        try { captionPressed.revoke(); } catch (...) {}
+        try { captionMovedRevoker.revoke(); } catch (...) {}
+        try { captionReleased.revoke(); } catch (...) {}
+        try { captionCanceled.revoke(); } catch (...) {}
+        try { captionCaptureLost.revoke(); } catch (...) {}
+        try { pinClick.revoke(); } catch (...) {}
+        try { rootPointerEntered.revoke(); } catch (...) {}
+        try { rootPointerExited.revoke(); } catch (...) {}
+        try { rootPreviewKeyDown.revoke(); } catch (...) {}
+        try { rootActualThemeChanged.revoke(); } catch (...) {}
+        try { loadTimeoutTick.revoke(); } catch (...) {}
+        try { copyFeedbackTick.revoke(); } catch (...) {}
         if (loadTimeout) {
             try { loadTimeout.Stop(); } catch (...) {}
+            loadTimeout = nullptr;
         }
         if (copyFeedbackTimer) {
             try { copyFeedbackTimer.Stop(); } catch (...) {}
+            copyFeedbackTimer = nullptr;
         }
         if (!editorWindow) publishedWindow.store(nullptr, std::memory_order_release);
         if (source) {
@@ -373,11 +395,33 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             try { source.Close(); } catch (...) {}
             source = nullptr;
         }
+        acrylicBackdrop = nullptr;
+        root = nullptr;
+        body = nullptr;
+        contentFocus = nullptr;
+        pin = nullptr;
+        windowClose = nullptr;
+        captionBar = nullptr;
+        formTitle = nullptr;
+        captionIcon = nullptr;
+        captionPointer.reset();
+        captionMoved = false;
+        systemCorners = false;
         if (window) {
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-            DestroyWindow(window);
-            window = nullptr;
+            DestroyWindow(std::exchange(window, nullptr));
         }
+    }
+
+    ~Impl() {
+        if (form && form->discard) {
+            try { form->discard.Hide(); }
+            catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
+            catch (...) {}
+        }
+        try { FinishContentTransition(); } catch (...) {}
+        try { StopMovement(); } catch (...) {}
+        CleanupBuiltWindow();
     }
 
     winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
@@ -521,114 +565,128 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             WS_POPUP | WS_THICKFRAME | WS_SYSMENU, 0, 0, 760, 560,
             nullptr, nullptr, GetModuleHandleW(nullptr), this);
         winrt::check_bool(window != nullptr);
-        source = Hosting::DesktopWindowXamlSource();
-        source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
-        root = Grid(); ApplyStyle(root, L"VPaste.ReaderCanvas");
-        RowDefinition heading; heading.Height(GridLength{40, GridUnitType::Pixel});
-        root.RowDefinitions().Append(heading); root.RowDefinitions().Append(RowDefinition{});
-        pin = Controls::Primitives::ToggleButton();
-        const auto pinGlyph = ReaderGlyph(L"\uE718");
-        pin.Content(pinGlyph);
-        pin.Width(CompactActionSize); pin.Height(CompactActionSize); pin.Padding(Thickness{0});
-        pin.CornerRadius(UniformRadius(6));
-        pin.HorizontalAlignment(HorizontalAlignment::Right); pin.VerticalAlignment(VerticalAlignment::Center);
-        const auto transparent = SolidColorBrush{winrt::Windows::UI::Colors::Transparent()};
-        pin.BorderBrush(transparent);
-        Automation::AutomationProperties::SetAutomationId(pin, L"reader-pin");
-        BindReaderPinMotion(pin, pinGlyph);
-        formTitle = ReaderText(L"", 16);
-        windowClose = AuxiliaryClose(Text(L"关闭", L"Close"));
-        windowClose.Content(ReaderGlyph(L"\uE8BB"));
-        BindIconMotion(windowClose);
-        StackPanel commands; commands.Orientation(Orientation::Horizontal);
-        commands.Spacing(4); commands.VerticalAlignment(VerticalAlignment::Center);
-        commands.Children().Append(pin); commands.Children().Append(windowClose);
-        const auto editIcon = std::wstring{CardArtwork::Edit.base} + CardArtwork::Edit.accent;
-        captionIcon = editorWindow ? HeaderIcon(editIcon.c_str()).as<IconElement>() : MakeImageTextIcon().as<IconElement>();
-        captionBar = AuxiliaryCaption(formTitle, commands, captionIcon);
-        captionBar.Background(transparent);
-        captionBar.Margin(Thickness{AuxiliaryInset, 0, editorWindow ? AuxiliaryInset : AuxiliaryGap, 0});
-        // The icon alone contributes spacing, so hiding it does not move the preview title.
-        captionBar.ColumnSpacing(0);
-        captionIcon.Margin(Thickness{0, 0, AuxiliaryGap, 0});
-        root.Children().Append(captionBar);
-        body = Grid();
-        contentFocus = ContentControl(); contentFocus.Content(body); contentFocus.IsTabStop(true);
-        contentFocus.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-        contentFocus.VerticalContentAlignment(VerticalAlignment::Stretch);
-        Grid::SetRow(contentFocus, 1); root.Children().Append(contentFocus);
-        const auto weak = weak_from_this();
-        windowClose.Click([weak](auto const &, auto const &) { if (auto self = weak.lock()) self->RequestClose(); });
-        captionBar.PointerPressed([weak](auto const &, Input::PointerRoutedEventArgs const &args) {
-            auto self = weak.lock();
-            if (!self || !self->form || self->form->discard || self->captionPointer ||
-                args.Pointer().PointerDeviceType() != winrt::Microsoft::UI::Input::PointerDeviceType::Mouse) return;
-            for (auto hit = args.OriginalSource().try_as<DependencyObject>(); hit && hit != self->captionBar;
-                hit = VisualTreeHelper::GetParent(hit)) {
-                if (hit.try_as<Primitives::ButtonBase>()) return;
-            }
-            auto press = args.GetCurrentPoint(self->root);
-            if (!press.Properties().IsLeftButtonPressed() || !self->captionBar.CapturePointer(args.Pointer())) return;
-            self->captionPointer = args.Pointer().PointerId();
-            self->captionGrab = press.Position();
-            self->captionMoved = false;
-            args.Handled(true);
-        });
-        captionBar.PointerMoved([weak](auto const &, Input::PointerRoutedEventArgs const &args) {
-            if (auto self = weak.lock(); self && self->captionPointer == args.Pointer().PointerId()) {
-                if (!args.GetCurrentPoint(self->root).Properties().IsLeftButtonPressed()) {
-                    self->EndCaptionDrag();
-                    return;
+        try {
+            source = Hosting::DesktopWindowXamlSource();
+            source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
+            root = Grid(); ApplyStyle(root, L"VPaste.ReaderCanvas");
+            RowDefinition heading; heading.Height(GridLength{40, GridUnitType::Pixel});
+            root.RowDefinitions().Append(heading); root.RowDefinitions().Append(RowDefinition{});
+            pin = Controls::Primitives::ToggleButton();
+            const auto pinGlyph = ReaderGlyph(L"\uE718");
+            pin.Content(pinGlyph);
+            pin.Width(CompactActionSize); pin.Height(CompactActionSize); pin.Padding(Thickness{0});
+            pin.CornerRadius(UniformRadius(6));
+            pin.HorizontalAlignment(HorizontalAlignment::Right); pin.VerticalAlignment(VerticalAlignment::Center);
+            const auto transparent = SolidColorBrush{winrt::Windows::UI::Colors::Transparent()};
+            pin.BorderBrush(transparent);
+            Automation::AutomationProperties::SetAutomationId(pin, L"reader-pin");
+            BindReaderPinMotion(pin, pinGlyph);
+            formTitle = ReaderText(L"", 16);
+            windowClose = AuxiliaryClose(Text(L"关闭", L"Close"));
+            windowClose.Content(ReaderGlyph(L"\uE8BB"));
+            BindIconMotion(windowClose);
+            StackPanel commands; commands.Orientation(Orientation::Horizontal);
+            commands.Spacing(4); commands.VerticalAlignment(VerticalAlignment::Center);
+            commands.Children().Append(pin); commands.Children().Append(windowClose);
+            const auto editIcon = std::wstring{CardArtwork::Edit.base} + CardArtwork::Edit.accent;
+            captionIcon = editorWindow ? HeaderIcon(editIcon.c_str()).as<IconElement>() : MakeImageTextIcon().as<IconElement>();
+            captionBar = AuxiliaryCaption(formTitle, commands, captionIcon);
+            captionBar.Background(transparent);
+            captionBar.Margin(Thickness{AuxiliaryInset, 0, editorWindow ? AuxiliaryInset : AuxiliaryGap, 0});
+            // The icon alone contributes spacing, so hiding it does not move the preview title.
+            captionBar.ColumnSpacing(0);
+            captionIcon.Margin(Thickness{0, 0, AuxiliaryGap, 0});
+            root.Children().Append(captionBar);
+            body = Grid();
+            contentFocus = ContentControl(); contentFocus.Content(body); contentFocus.IsTabStop(true);
+            contentFocus.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+            contentFocus.VerticalContentAlignment(VerticalAlignment::Stretch);
+            Grid::SetRow(contentFocus, 1); root.Children().Append(contentFocus);
+            const auto weak = weak_from_this();
+            windowCloseClick = windowClose.Click(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (auto self = weak.lock()) self->RequestClose();
+            });
+            captionPressed = captionBar.PointerPressed(winrt::auto_revoke, [weak](auto const &, Input::PointerRoutedEventArgs const &args) {
+                auto self = weak.lock();
+                if (!self || !self->form || self->form->discard || self->captionPointer ||
+                    args.Pointer().PointerDeviceType() != winrt::Microsoft::UI::Input::PointerDeviceType::Mouse) return;
+                for (auto hit = args.OriginalSource().try_as<DependencyObject>(); hit && hit != self->captionBar;
+                    hit = VisualTreeHelper::GetParent(hit)) {
+                    if (hit.try_as<Primitives::ButtonBase>()) return;
                 }
-                POINT cursor{};
-                if (GetCursorPos(&cursor)) self->MoveCaption(cursor);
+                auto press = args.GetCurrentPoint(self->root);
+                if (!press.Properties().IsLeftButtonPressed() || !self->captionBar.CapturePointer(args.Pointer())) return;
+                self->captionPointer = args.Pointer().PointerId();
+                self->captionGrab = press.Position();
+                self->captionMoved = false;
                 args.Handled(true);
-            }
-        });
-        const auto releaseCaption = [weak](auto const &, Input::PointerRoutedEventArgs const &args) {
-            if (auto self = weak.lock(); self && self->captionPointer == args.Pointer().PointerId())
-                self->EndCaptionDrag();
-        };
-        captionBar.PointerReleased(releaseCaption);
-        captionBar.PointerCanceled(releaseCaption);
-        captionBar.PointerCaptureLost(releaseCaption);
-        pin.Click([weak](auto const &, auto const &) {
-            if (auto self = weak.lock(); self && self->committed == self->latest) {
-                if (!self->editorWindow)
-                    self->Send(self->pin.IsChecked() && self->pin.IsChecked().Value() ? L"nativeReaderPin" : L"nativeReaderUnpin");
-                if (self->form)
-                    SetWindowPos(self->window, self->ZOrder(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                self->ApplyAppearance();
-            }
-        });
-        root.PointerEntered([weak](auto const &, auto const &) { if (auto self = weak.lock(); self && !self->editorWindow) self->Send(L"nativeReaderEnter"); });
-        root.PointerExited([weak](auto const &, auto const &) { if (auto self = weak.lock(); self && !self->editorWindow) self->Send(L"nativeReaderLeave"); });
-        root.PreviewKeyDown([weak](auto const &, auto const &args) {
-            if (auto self = weak.lock()) args.Handled(self->HandleKey(static_cast<unsigned>(args.Key()),
-                args.KeyStatus().WasKeyDown, (GetKeyState(VK_CONTROL) & 0x8000) != 0,
-                (GetKeyState(VK_SHIFT) & 0x8000) != 0,
-                ((GetKeyState(VK_MENU) | GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0,
-                static_cast<unsigned>(args.OriginalKey()) == VK_PROCESSKEY, args.OriginalSource()));
-        });
-        root.ActualThemeChanged([weak](auto const &, auto const &) {
-            if (auto self = weak.lock()) self->ApplyAppearance();
-        });
-        loadTimeout = DispatcherTimer(); loadTimeout.Interval(std::chrono::seconds(5));
-        loadTimeout.Tick([weak](auto const &, auto const &) {
-            if (auto self = weak.lock()) { self->loadTimeout.Stop(); self->ImageError(self->latest); }
-        });
-        copyFeedbackTimer = DispatcherTimer(); copyFeedbackTimer.Interval(CopyFeedbackDuration);
-        copyFeedbackTimer.Tick([weak](auto const &, auto const &) { if (const auto self = weak.lock()) self->ResetCopyFeedback(); });
-        source.Content(root);
-        const auto corners = DWMWCP_ROUND;
-        systemCorners = SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners)));
-        if (systemCorners) SetWindowPos(window, nullptr, 0, 0, 0, 0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        const MARGINS frame{1, 1, 1, 1}; (void)DwmExtendFrameIntoClientArea(window, &frame);
-        source.SiteBridge().Show(); ApplyAppearance(); Resize();
-        const BOOL disableTransitions = TRUE;
-        (void)DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &disableTransitions, sizeof(disableTransitions));
-        if (!editorWindow) publishedWindow.store(window, std::memory_order_release);
+            });
+            captionMovedRevoker = captionBar.PointerMoved(winrt::auto_revoke, [weak](auto const &, Input::PointerRoutedEventArgs const &args) {
+                if (auto self = weak.lock(); self && self->captionPointer == args.Pointer().PointerId()) {
+                    if (!args.GetCurrentPoint(self->root).Properties().IsLeftButtonPressed()) {
+                        self->EndCaptionDrag();
+                        return;
+                    }
+                    POINT cursor{};
+                    if (GetCursorPos(&cursor)) self->MoveCaption(cursor);
+                    args.Handled(true);
+                }
+            });
+            const auto releaseCaption = [weak](auto const &, Input::PointerRoutedEventArgs const &args) {
+                if (auto self = weak.lock(); self && self->captionPointer == args.Pointer().PointerId())
+                    self->EndCaptionDrag();
+            };
+            captionReleased = captionBar.PointerReleased(winrt::auto_revoke, releaseCaption);
+            captionCanceled = captionBar.PointerCanceled(winrt::auto_revoke, releaseCaption);
+            captionCaptureLost = captionBar.PointerCaptureLost(winrt::auto_revoke, releaseCaption);
+            pinClick = pin.Click(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (auto self = weak.lock(); self && self->committed == self->latest) {
+                    if (!self->editorWindow)
+                        self->Send(self->pin.IsChecked() && self->pin.IsChecked().Value() ? L"nativeReaderPin" : L"nativeReaderUnpin");
+                    if (self->form)
+                        SetWindowPos(self->window, self->ZOrder(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    self->ApplyAppearance();
+                }
+            });
+            rootPointerEntered = root.PointerEntered(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (auto self = weak.lock(); self && !self->editorWindow) self->Send(L"nativeReaderEnter");
+            });
+            rootPointerExited = root.PointerExited(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (auto self = weak.lock(); self && !self->editorWindow) self->Send(L"nativeReaderLeave");
+            });
+            rootPreviewKeyDown = root.PreviewKeyDown(winrt::auto_revoke, [weak](auto const &, auto const &args) {
+                if (auto self = weak.lock()) args.Handled(self->HandleKey(static_cast<unsigned>(args.Key()),
+                    args.KeyStatus().WasKeyDown, (GetKeyState(VK_CONTROL) & 0x8000) != 0,
+                    (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                    ((GetKeyState(VK_MENU) | GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0,
+                    static_cast<unsigned>(args.OriginalKey()) == VK_PROCESSKEY, args.OriginalSource()));
+            });
+            rootActualThemeChanged = root.ActualThemeChanged(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (auto self = weak.lock()) self->ApplyAppearance();
+            });
+            loadTimeout = DispatcherTimer(); loadTimeout.Interval(std::chrono::seconds(5));
+            loadTimeoutTick = loadTimeout.Tick(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (auto self = weak.lock()) { self->loadTimeout.Stop(); self->ImageError(self->latest); }
+            });
+            copyFeedbackTimer = DispatcherTimer(); copyFeedbackTimer.Interval(CopyFeedbackDuration);
+            copyFeedbackTick = copyFeedbackTimer.Tick(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (const auto self = weak.lock()) self->ResetCopyFeedback();
+            });
+            source.Content(root);
+            const auto corners = DWMWCP_ROUND;
+            systemCorners = SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners)));
+            if (systemCorners) SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            const MARGINS frame{1, 1, 1, 1}; (void)DwmExtendFrameIntoClientArea(window, &frame);
+            source.SiteBridge().Show(); ApplyAppearance(); Resize();
+            const BOOL disableTransitions = TRUE;
+            (void)DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &disableTransitions, sizeof(disableTransitions));
+            if (!editorWindow) publishedWindow.store(window, std::memory_order_release);
+        } catch (...) {
+            // 初始化中途抛异常时彻底销毁半初始化窗口与控件，杜绝二次打开预览必现空指针崩溃。
+            CleanupBuiltWindow();
+            throw;
+        }
     }
 
     void ApplyAppearance() {

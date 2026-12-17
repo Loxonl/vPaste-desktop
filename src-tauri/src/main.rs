@@ -8939,6 +8939,27 @@ fn rebuild_current_search_index() -> Result<(), String> {
     clipboard::rebuild_search_index()
 }
 
+/// 将启动阶段的 Tantivy 索引重建与待处理更新恢复放到后台线程异步执行，
+/// 防止大历史库升级 schema 时阻塞 Tauri setup 主线程及托盘/窗口初始化。
+fn spawn_startup_search_index_maintenance() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("vpaste-search-init".to_string())
+        .spawn(|| {
+            if !search::engine::is_ready() {
+                if let Err(err) = rebuild_current_search_index() {
+                    error!("Failed to initialize clipboard search index: {err}");
+                    return;
+                }
+            }
+            if let Err(err) = search::engine::resume_pending_updates() {
+                error!("Failed to resume clipboard search index updates: {err}");
+            }
+        })
+    {
+        error!("Failed to spawn startup search index maintenance thread: {err}");
+    }
+}
+
 const HISTORY_ARCHIVE_METADATA: &str = "vpaste-export.json";
 const HISTORY_ARCHIVE_DB: &str = "vpaste.db";
 const CUSTOM_TABS_FILE: &str = "custom_tabs.json";
@@ -17144,14 +17165,8 @@ fn main() {
             if let Err(err) = sync_tray_visibility(app.handle(), config.display_tray_icon) {
                 error!("Failed to sync tray visibility at startup: {}", err);
             }
-            if !search::engine::is_ready() {
-                if let Err(err) = rebuild_current_search_index() {
-                    error!("Failed to initialize clipboard search index: {err}");
-                }
-            }
-            if let Err(err) = search::engine::resume_pending_updates() {
-                error!("Failed to resume clipboard search index updates: {err}");
-            }
+            // 启动期索引重建/恢复移出 setup 主线程，避免大历史库升级索引时卡死窗口与托盘初始化。
+            spawn_startup_search_index_maintenance();
             if !main_panel_mode::native() && !main_panel_mode::winui() {
                 let _ = build_clipboard_window(app.handle())?;
             }

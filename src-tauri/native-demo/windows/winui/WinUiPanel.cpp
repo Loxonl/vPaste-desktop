@@ -486,8 +486,23 @@ std::condition_variable g_stateChanged;
 std::thread g_uiThread;
 HRESULT g_startResult = E_PENDING;
 bool g_startFinished = false;
+bool g_startTimedOut = false;
+bool g_shutdownRequested = false;
+bool g_uiThreadExited = false;
+std::atomic<bool> g_uiThreadDetached{false};
+constexpr DWORD kUiShutdownTimeoutMs = 3000;
 VisibilityChanged g_visibilityChanged = nullptr;
 PanelRequest g_request = nullptr;
+
+VisibilityChanged SnapshotVisibilityCallback() noexcept {
+    std::lock_guard lock(g_stateMutex);
+    return g_visibilityChanged;
+}
+
+PanelRequest SnapshotRequestCallback() noexcept {
+    std::lock_guard lock(g_stateMutex);
+    return g_request;
+}
 bool g_english = false;
 bool g_singleClickPaste = true;
 bool g_updatingLanguage = false;
@@ -1675,7 +1690,7 @@ void ApplyBehavior(std::string const &bytes) {
                 row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
                 const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) ||
                     row.cardRequestId != 0;
-                if (requested && index < g_hashes.size() && g_request != nullptr) {
+                if (requested && index < g_hashes.size() && SnapshotRequestCallback() != nullptr) {
                     // 强制覆盖可能仍在途的关闭态请求，避免旧回包丢弃缩略图。
                     RequestCardDetails(g_hashes[index], true, true);
                 }
@@ -1740,7 +1755,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
                           const std::vector<std::wstring> &hashes = {},
                           const std::wstring &name = {}, int navigationDirection = 0,
                           const std::wstring &argument = {}) {
-    if (g_request == nullptr) return 0;
+    const auto callback = SnapshotRequestCallback();
+    if (callback == nullptr) return 0;
     const std::wstring_view op{operation};
     if (g_panel.reader && (op == L"panelBlur" || op == L"dismiss" || op == L"previewToggle" ||
                            op == L"imageText") && g_panel.reader->HasOcrDraft()) {
@@ -1838,7 +1854,7 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
         g_textEditorOpenRequest = id;
         if (const auto card = FindCard(hash)) g_textEditorRequestedCard = CardTarget{hash, card->recordId};
     }
-    g_request(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+    callback(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
     // Escape lets Rust close a preview before deciding whether to hide the dock.
     // Cancelling hover first would make that preview appear already closed.
     if (wcscmp(operation, L"dismiss") == 0) CancelHoverPreview();
@@ -1846,7 +1862,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
 }
 
 std::uint64_t SendDocumentRequest(const wchar_t *operation, std::uint64_t generation, winrt::hstring const &document) {
-    if (!g_request) return 0;
+    const auto callback = SnapshotRequestCallback();
+    if (!callback) return 0;
     if (wcscmp(operation, L"nativeEditorSave") != 0 && wcscmp(operation, L"nativeOcrCopy") != 0)
         return SendRequest(operation, {}, false, 0, {}, {}, 0, std::to_wstring(generation));
     if (document.size() > vpaste::winui::TextDocumentBytes || winrt::to_string(document).size() > vpaste::winui::TextDocumentBytes)
@@ -1860,7 +1877,7 @@ std::uint64_t SendDocumentRequest(const wchar_t *operation, std::uint64_t genera
     request.Insert(L"documentText", JsonValue::CreateStringValue(document));
     const auto bytes = winrt::to_string(request.Stringify());
     if (bytes.size() > vpaste::winui::MaxDocumentBytes) return 0;
-    g_request(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+    callback(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
     return id;
 }
 
@@ -1954,7 +1971,7 @@ void RequestCardDetails(const std::wstring &hash, bool refresh, bool force) {
 }
 
 bool CanSyncLinkPreviews() {
-    return g_request && g_linkPreviewVisible && PanelVisible() && g_behavior.linkAutoPreview &&
+    return SnapshotRequestCallback() != nullptr && g_linkPreviewVisible && PanelVisible() && g_behavior.linkAutoPreview &&
         !g_historyLoading && !g_panel.dockRevealTimer && !g_panel.tagManagerViewActive && !g_panel.onboarding &&
         g_historyView.requestedQuery == g_historyView.visibleQuery && HistoryRowsMatchSearch();
 }
@@ -2134,7 +2151,8 @@ void RefreshTags() {
 
 std::uint64_t SendEditorRequest(const std::wstring &operation, winrt::Windows::Data::Json::JsonObject payload) {
     using namespace winrt::Windows::Data::Json;
-    if (!g_request) return 0;
+    const auto callback = SnapshotRequestCallback();
+    if (!callback) return 0;
     if (operation == L"recordTagAssign" && (!g_recordTagAssignmentTarget ||
         payload.GetNamedString(L"hash") != g_recordTagAssignmentTarget->hash || !FindCard(*g_recordTagAssignmentTarget))) {
         throw winrt::hresult_error(E_FAIL, Text(L"原剪贴项不再可用", L"The original clipboard item is no longer available."));
@@ -2145,7 +2163,7 @@ std::uint64_t SendEditorRequest(const std::wstring &operation, winrt::Windows::D
     const auto bytes = winrt::to_string(payload.Stringify());
     if (bytes.size() > 16 * 1024) throw winrt::hresult_invalid_argument(L"Request too large / 请求内容过大");
     if (operation == L"recordTagAssign") g_cardTagRequests.insert(id);
-    g_request(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+    callback(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
     return id;
 }
 
@@ -5632,7 +5650,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         g_linkPreviewVisible = visible;
         ++g_visibleLinkPreviewSession;
     }
-    if (g_visibilityChanged != nullptr) g_visibilityChanged(visible);
+    if (const auto visibilityCb = SnapshotVisibilityCallback()) visibilityCb(visible);
     if (visible) ScheduleVisibleLinkPreviewSync();
 }
 
@@ -5677,8 +5695,8 @@ void HidePanelForCardDrag() noexcept {
     }
     g_linkPreviewVisible = false;
     ++g_visibleLinkPreviewSession;
-    if (g_visibilityChanged != nullptr) {
-        g_visibilityChanged(false);
+    if (const auto visibilityCb = SnapshotVisibilityCallback()) {
+        visibilityCb(false);
     }
 }
 
@@ -5996,7 +6014,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         if (!lparam) return E_INVALIDARG;
         const auto *args = reinterpret_cast<const TransparencyPreviewArgs *>(lparam);
         if (args->active) {
-            if (!g_transparencyPreviewActive && g_latestQueryId == 0 && !g_historyLoading && g_hashes.empty() && g_request != nullptr) {
+            if (!g_transparencyPreviewActive && g_latestQueryId == 0 && !g_historyLoading && g_hashes.empty() && SnapshotRequestCallback() != nullptr) {
                 RequestHistory(true);
             }
             g_transparencyPreviewActive = true;
@@ -6520,13 +6538,18 @@ HRESULT CreatePanel() noexcept {
             return HRESULT_FROM_WIN32(GetLastError());
         }
 
-        g_panel.window = CreateWindowExW(
+        HWND createdWindow = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kWindowClass,
             Text(L"vPaste — 剪贴板历史", L"vPaste — Clipboard history").c_str(), kDockedWindowStyle,
             0, 0, kWindowWidth, static_cast<int>(kPanelHeight), nullptr,
             nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (g_panel.window == nullptr) {
+        if (createdWindow == nullptr) {
             return HRESULT_FROM_WIN32(GetLastError());
+        }
+        {
+            // 统一受 g_stateMutex 保护，消除与 SendPanelMessage / vpaste_winui_shutdown 并发读写 g_panel.window 的数据竞争。
+            std::lock_guard lock(g_stateMutex);
+            g_panel.window = createdWindow;
         }
         phase = "initialize XAML";
         g_panel.dockMotion = std::make_unique<vpaste::winui::DockMotion>(g_panel.window, g_applyingLayout);
@@ -7445,7 +7468,7 @@ HRESULT CreatePanel() noexcept {
                     g_historyRefreshAfterDrag = false;
                     if (g_panel.dockMotion && (g_panel.dockMotion->Visible() || IsWindowVisible(g_panel.window))) {
                         g_panel.dockMotion->SetVisible(false, false);
-                        if (g_visibilityChanged != nullptr) g_visibilityChanged(false);
+                        if (const auto visibilityCb = SnapshotVisibilityCallback()) visibilityCb(false);
                     }
                     return;
                 }
@@ -7569,20 +7592,40 @@ HRESULT CreatePanel() noexcept {
         std::fprintf(stderr, "WinUI startup failed during %s: 0x%08X %s\n",
             phase, static_cast<unsigned>(error.code()), messageText.c_str());
         LogWinUiError(phase, error.code(), messageText);
-        if (g_panel.window != nullptr) {
-            DestroyWindow(g_panel.window);
+        HWND windowToDestroy = nullptr;
+        {
+            std::lock_guard lock(g_stateMutex);
+            windowToDestroy = g_panel.window;
+        }
+        if (windowToDestroy != nullptr) {
+            DestroyWindow(windowToDestroy);
         }
         return error.code();
     } catch (...) {
         LogWinUiError(phase, E_FAIL);
-        if (g_panel.window != nullptr) {
-            DestroyWindow(g_panel.window);
+        HWND windowToDestroy = nullptr;
+        {
+            std::lock_guard lock(g_stateMutex);
+            windowToDestroy = g_panel.window;
+        }
+        if (windowToDestroy != nullptr) {
+            DestroyWindow(windowToDestroy);
         }
         return E_FAIL;
     }
 }
 
 void RunUiThread() noexcept {
+    // 无论正常退出还是启动失败提前返回，均在退出前更新 g_uiThreadExited 并通知等待方。
+    struct UiThreadExitSignal {
+        ~UiThreadExitSignal() noexcept {
+            std::lock_guard lock(g_stateMutex);
+            g_uiThreadExited = true;
+            g_startFinished = true;
+            g_stateChanged.notify_all();
+        }
+    } exitSignal;
+
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(apartment)) {
         std::lock_guard lock(g_stateMutex);
@@ -7606,17 +7649,31 @@ void RunUiThread() noexcept {
         result = E_FAIL;
     }
 
+    bool shouldRunEventLoop = false;
     {
         std::lock_guard lock(g_stateMutex);
         g_startResult = result;
         g_startFinished = true;
+        shouldRunEventLoop = SUCCEEDED(result) && !g_shutdownRequested;
         g_stateChanged.notify_all();
     }
-    if (SUCCEEDED(result)) {
+    if (shouldRunEventLoop) {
         // The Windows App SDK event loop also pretranslates WinUI input messages.
         SafeCleanup("run_event_loop", [] {
             g_dispatcher.DispatcherQueue().RunEventLoop();
         });
+    } else if (SUCCEEDED(result)) {
+        // 启动超时后主线程已发起 shutdown，跳过消息循环直接销毁窗口并走标准清理段。
+        HWND windowToDestroy = nullptr;
+        {
+            std::lock_guard lock(g_stateMutex);
+            windowToDestroy = g_panel.window;
+        }
+        if (windowToDestroy != nullptr && IsWindow(windowToDestroy)) {
+            SafeCleanup("destroy_abandoned_window", [windowToDestroy] {
+                DestroyWindow(windowToDestroy);
+            });
+        }
     }
 
     // Release UI objects on their STA even when startup failed, before COM ends.
@@ -7844,8 +7901,15 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     VisibilityChanged visibilityChanged, PanelRequest request, bool english,
     bool singleClickPaste) noexcept {
     std::unique_lock lock(g_stateMutex);
+    if (g_uiThreadDetached.load(std::memory_order_acquire)) {
+        return E_FAIL;
+    }
     if (g_uiThread.joinable()) {
-        g_stateChanged.wait(lock, [] { return g_startFinished; });
+        if (!g_stateChanged.wait_for(lock, std::chrono::seconds(30),
+                                     [] { return g_startFinished; })) {
+            g_startTimedOut = true;
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
         return g_startResult;
     }
     g_visibilityChanged = visibilityChanged;
@@ -7853,6 +7917,9 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     g_english = english;
     g_singleClickPaste = singleClickPaste;
     g_startFinished = false;
+    g_startTimedOut = false;
+    g_shutdownRequested = false;
+    g_uiThreadExited = false;
     g_startResult = E_PENDING;
     try {
         g_uiThread = std::thread(RunUiThread);
@@ -7861,6 +7928,8 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     }
     if (!g_stateChanged.wait_for(lock, std::chrono::seconds(30),
                                  [] { return g_startFinished; })) {
+        g_startTimedOut = true;
+        LogWinUiDiagnostic("startup_timeout", "timeoutMs=30000");
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
     return g_startResult;
@@ -8075,13 +8144,77 @@ extern "C" __declspec(dllexport) void vpaste_winui_receive(
     }
 }
 
+extern "C" __declspec(dllexport) bool vpaste_winui_ui_thread_detached() noexcept {
+    return g_uiThreadDetached.load(std::memory_order_acquire);
+}
+
 extern "C" __declspec(dllexport) void vpaste_winui_shutdown() noexcept {
-    if (g_uiThread.joinable()) {
-        SendPanelMessage(kStopWindow);
-        g_uiThread.join();
+    HWND window = nullptr;
+    HANDLE threadHandle = nullptr;
+    bool timedOut = false;
+    bool joinable = false;
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_shutdownRequested = true;
+        g_visibilityChanged = nullptr;
+        g_request = nullptr;
+        joinable = g_uiThread.joinable();
+        if (joinable) {
+            window = g_panel.window;
+            timedOut = g_startTimedOut || !g_startFinished;
+            threadHandle = reinterpret_cast<HANDLE>(g_uiThread.native_handle());
+        }
     }
-    g_visibilityChanged = nullptr;
-    g_request = nullptr;
+
+    if (!joinable) {
+        return;
+    }
+
+    if (window != nullptr && IsWindow(window)) {
+        if (timedOut) {
+            // 启动已超时卡死时仅异步投递停止消息，严禁同步 SendMessageW 卡死主线程。
+            (void)PostMessageW(window, kStopWindow, 0, 0);
+        } else {
+            DWORD_PTR ignored = 0;
+            if (!SendMessageTimeoutW(window, kStopWindow, 0, 0,
+                                     SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                                     kUiShutdownTimeoutMs, &ignored)) {
+                (void)PostMessageW(window, kStopWindow, 0, 0);
+            }
+        }
+    }
+
+    const DWORD waitResult = threadHandle != nullptr
+        ? WaitForSingleObject(threadHandle, kUiShutdownTimeoutMs)
+        : WAIT_OBJECT_0;
+
+    std::unique_lock lock(g_stateMutex);
+    if (!g_uiThread.joinable()) {
+        return;
+    }
+    if (waitResult == WAIT_OBJECT_0 || g_uiThreadExited) {
+        // 正常退出路径：UI 线程已在超时内结束，走干净同步 join()。
+        std::thread toJoin = std::move(g_uiThread);
+        lock.unlock();
+        toJoin.join();
+    } else {
+        // UI 线程在限定超时内仍未退出：记录诊断日志并安全 detach，严禁无限 join 卡死主线程阻断 WebView 回退。
+        g_uiThreadDetached.store(true, std::memory_order_release);
+        std::thread toDetach = std::move(g_uiThread);
+        const bool wasTimedOut = g_startTimedOut;
+        lock.unlock();
+        char details[160]{};
+        std::snprintf(details, sizeof(details),
+                      "waitResult=%lu timeoutMs=%lu startTimedOut=%d hasWindow=%d",
+                      static_cast<unsigned long>(waitResult),
+                      static_cast<unsigned long>(kUiShutdownTimeoutMs),
+                      wasTimedOut ? 1 : 0,
+                      window != nullptr ? 1 : 0);
+        LogWinUiDiagnostic("shutdown_ui_thread_timeout", details);
+        std::fprintf(stderr, "WinUI UI thread did not exit within %lums (%s); detaching to unblock shutdown/fallback.\n",
+                     static_cast<unsigned long>(kUiShutdownTimeoutMs), details);
+        toDetach.detach();
+    }
 }
 
 #ifdef _DEBUG

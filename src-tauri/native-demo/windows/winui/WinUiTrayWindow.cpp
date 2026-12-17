@@ -169,6 +169,10 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     TextBlock mainShortcutLabel{nullptr};
     Border dot{nullptr}, switchTrack{nullptr}, switchThumb{nullptr}, quitSeparator{nullptr};
     std::array<Button, Commands.size()> buttons{nullptr, nullptr, nullptr, nullptr, nullptr};
+    std::array<Button::Click_revoker, Commands.size()> buttonClicks{};
+    UIElement::PreviewKeyDown_revoker rootPreviewKeyDown{};
+    FrameworkElement::ActualThemeChanged_revoker rootActualThemeChanged{};
+    FrameworkElement::Loaded_revoker rootLoaded{};
     std::array<TextBlock, Commands.size()> rowLabels{nullptr, nullptr, nullptr, nullptr, nullptr};
     std::array<Grid, Commands.size()> rowIcons{nullptr, nullptr, nullptr, nullptr, nullptr};
     std::array<std::uint64_t, Commands.size()> pending{};
@@ -181,15 +185,40 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     ~Impl() { Destroy(); }
 
     void Destroy() noexcept {
+        // 强异常安全清理：撤销事件、解绑并关闭 XAML Source、清空半初始化控件，再销毁并置空 HWND。
+        for (auto &revoker : buttonClicks) {
+            try { revoker.revoke(); } catch (...) {}
+        }
+        try { rootPreviewKeyDown.revoke(); } catch (...) {}
+        try { rootActualThemeChanged.revoke(); } catch (...) {}
+        try { rootLoaded.revoke(); } catch (...) {}
         if (window) {
             KillTimer(window, OutsideClickTimer);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         }
         if (source) {
-            try { source.SystemBackdrop(nullptr); source.Content(nullptr); source.Close(); }
+            try { source.SystemBackdrop(nullptr); } catch (...) {}
+            try { source.Content(nullptr); } catch (...) {}
+            try { source.Close(); }
             catch (winrt::hresult_error const &error) { OutputDebugStringW(error.message().c_str()); }
+            catch (...) {}
             source = nullptr;
         }
+        acrylicBackdrop = nullptr;
+        root = nullptr;
+        viewport = nullptr;
+        list = nullptr;
+        statusLabel = nullptr;
+        statusSubtitle = nullptr;
+        mainShortcutLabel = nullptr;
+        dot = nullptr;
+        switchTrack = nullptr;
+        switchThumb = nullptr;
+        quitSeparator = nullptr;
+        buttons.fill(nullptr);
+        rowLabels.fill(nullptr);
+        rowIcons.fill(nullptr);
+        statusInitialized = false;
         if (window) DestroyWindow(std::exchange(window, nullptr));
     }
 
@@ -231,11 +260,15 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         } catch (winrt::hresult_error const &error) {
             std::fprintf(stderr, "WinUI tray message 0x%X failed: 0x%08X\n", message, static_cast<unsigned>(error.code()));
             self->Hide();
+        } catch (...) {
+            std::fprintf(stderr, "WinUI tray message 0x%X failed with unknown exception\n", message);
+            self->Hide();
         }
         return DefWindowProcW(handle, message, wparam, lparam);
     }
 
     void Build() {
+        if (window) return;
         WNDCLASSEXW type{sizeof(WNDCLASSEXW)};
         type.lpfnWndProc = WindowProc; type.hInstance = GetModuleHandleW(nullptr);
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW); type.lpszClassName = TrayClass;
@@ -244,68 +277,74 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
             WS_POPUP | WS_THICKFRAME | WS_SYSMENU, 0, 0, static_cast<int>(ContentWidth), static_cast<int>(ContentHeight(false)),
             nullptr, nullptr, GetModuleHandleW(nullptr), this);
         winrt::check_bool(window != nullptr);
-        source = Hosting::DesktopWindowXamlSource{};
-        source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
-        root = Grid();
-        ApplyStyle(root, L"VPaste.ReaderCanvas");
-        viewport = Viewbox();
-        viewport.Stretch(Stretch::Uniform);
-        root.Children().Append(viewport);
-        list = StackPanel();
-        list.Width(ContentWidth); list.Padding(UniformThickness(Inset)); list.Spacing(Spacing);
-        list.TabFocusNavigation(Input::KeyboardNavigationMode::Cycle);
-        AutomationProperties::SetAutomationId(root, L"VPasteTrayMenu");
-        viewport.Child(list);
-        const auto weak = weak_from_this();
-        for (std::size_t i = 0; i < buttons.size(); ++i) {
-            if (i == UpdateRow) {
-                // 在常规操作与底部系统操作（更新并重启 / 退出）之间插入柔和发丝分隔线（左右 12 DIP 缩进，1px）。
-                quitSeparator = Border();
-                quitSeparator.Height(1);
-                quitSeparator.Margin(Thickness{12, 3, 12, 3});
-                quitSeparator.HorizontalAlignment(HorizontalAlignment::Stretch);
-                quitSeparator.IsHitTestVisible(false);
-                AutomationProperties::SetAutomationId(quitSeparator, L"VPasteTray-separator");
-                AutomationProperties::SetAccessibilityView(quitSeparator, Automation::Peers::AccessibilityView::Raw);
-                list.Children().Append(quitSeparator);
+        try {
+            source = Hosting::DesktopWindowXamlSource{};
+            source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
+            root = Grid();
+            ApplyStyle(root, L"VPaste.ReaderCanvas");
+            viewport = Viewbox();
+            viewport.Stretch(Stretch::Uniform);
+            root.Children().Append(viewport);
+            list = StackPanel();
+            list.Width(ContentWidth); list.Padding(UniformThickness(Inset)); list.Spacing(Spacing);
+            list.TabFocusNavigation(Input::KeyboardNavigationMode::Cycle);
+            AutomationProperties::SetAutomationId(root, L"VPasteTrayMenu");
+            viewport.Child(list);
+            const auto weak = weak_from_this();
+            for (std::size_t i = 0; i < buttons.size(); ++i) {
+                if (i == UpdateRow) {
+                    // 在常规操作与底部系统操作（更新并重启 / 退出）之间插入柔和发丝分隔线（左右 12 DIP 缩进，1px）。
+                    quitSeparator = Border();
+                    quitSeparator.Height(1);
+                    quitSeparator.Margin(Thickness{12, 3, 12, 3});
+                    quitSeparator.HorizontalAlignment(HorizontalAlignment::Stretch);
+                    quitSeparator.IsHitTestVisible(false);
+                    AutomationProperties::SetAutomationId(quitSeparator, L"VPasteTray-separator");
+                    AutomationProperties::SetAccessibilityView(quitSeparator, Automation::Peers::AccessibilityView::Raw);
+                    list.Children().Append(quitSeparator);
+                }
+                Button button;
+                if (i != Status) ApplyStyle(button, L"SubtleButtonStyle");
+                else button.BorderThickness(UniformThickness(1));
+                button.Height(i == Status ? StatusHeight : RowHeight);
+                button.FontSize(MenuFontSize); button.FontWeight(FontWeights::Medium());
+                // The viewport accounts for the host's text scale, once.
+                button.IsTextScaleFactorEnabled(false);
+                button.CornerRadius(UniformRadius(8));
+                button.Padding(Thickness{10.0, 0, 10.0, 0});
+                button.HorizontalAlignment(HorizontalAlignment::Stretch);
+                button.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+                AutomationProperties::SetAutomationId(button, L"VPasteTray-" + winrt::hstring{Commands[i]});
+                buttonClicks[i] = button.Click(winrt::auto_revoke, [weak, i](auto const &, auto const &) {
+                    if (const auto self = weak.lock()) self->Invoke(i);
+                });
+                list.Children().Append(button);
+                buttons[i] = button;
             }
-            Button button;
-            if (i != Status) ApplyStyle(button, L"SubtleButtonStyle");
-            else button.BorderThickness(UniformThickness(1));
-            button.Height(i == Status ? StatusHeight : RowHeight);
-            button.FontSize(MenuFontSize); button.FontWeight(FontWeights::Medium());
-            // The viewport accounts for the host's text scale, once.
-            button.IsTextScaleFactorEnabled(false);
-            button.CornerRadius(UniformRadius(8));
-            button.Padding(Thickness{10.0, 0, 10.0, 0});
-            button.HorizontalAlignment(HorizontalAlignment::Stretch);
-            button.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-            AutomationProperties::SetAutomationId(button, L"VPasteTray-" + winrt::hstring{Commands[i]});
-            button.Click([weak, i](auto const &, auto const &) {
-                if (const auto self = weak.lock()) self->Invoke(i);
+            BuildStatus();
+            BuildActionRow(Main, CardArtwork::OpenMain, true);
+            BuildActionRow(Settings, CardArtwork::Settings, false);
+            BuildActionRow(UpdateRow, CardArtwork::Update, false);
+            BuildActionRow(Quit, CardArtwork::Quit, false);
+            rootPreviewKeyDown = root.PreviewKeyDown(winrt::auto_revoke, [weak](auto const &, auto const &args) {
+                if (const auto self = weak.lock()) args.Handled(self->HandleKey(static_cast<unsigned>(args.Key())));
             });
-            list.Children().Append(button);
-            buttons[i] = button;
+            rootActualThemeChanged = root.ActualThemeChanged(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (const auto self = weak.lock()) self->ApplyAppearance();
+            });
+            rootLoaded = root.Loaded(winrt::auto_revoke, [weak](auto const &, auto const &) {
+                if (const auto self = weak.lock()) self->FocusFirst();
+            });
+            source.Content(root); source.SiteBridge().Show();
+            const auto corners = DWMWCP_ROUND;
+            (void)DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+            const MARGINS shadow{1, 1, 1, 1};
+            (void)DwmExtendFrameIntoClientArea(window, &shadow);
+        } catch (...) {
+            // 初始化中途抛异常时彻底销毁半初始化窗口与控件，杜绝二次打开托盘必现空指针崩溃。
+            Destroy();
+            throw;
         }
-        BuildStatus();
-        BuildActionRow(Main, CardArtwork::OpenMain, true);
-        BuildActionRow(Settings, CardArtwork::Settings, false);
-        BuildActionRow(UpdateRow, CardArtwork::Update, false);
-        BuildActionRow(Quit, CardArtwork::Quit, false);
-        root.PreviewKeyDown([weak](auto const &, auto const &args) {
-            if (const auto self = weak.lock()) args.Handled(self->HandleKey(static_cast<unsigned>(args.Key())));
-        });
-        root.ActualThemeChanged([weak](auto const &, auto const &) {
-            if (const auto self = weak.lock()) self->ApplyAppearance();
-        });
-        root.Loaded([weak](auto const &, auto const &) {
-            if (const auto self = weak.lock()) self->FocusFirst();
-        });
-        source.Content(root); source.SiteBridge().Show();
-        const auto corners = DWMWCP_ROUND;
-        (void)DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
-        const MARGINS shadow{1, 1, 1, 1};
-        (void)DwmExtendFrameIntoClientArea(window, &shadow);
     }
 
     void BuildStatus() {

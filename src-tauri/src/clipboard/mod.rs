@@ -19,7 +19,10 @@ use crate::clipboard::db::db;
 use crate::clipboard::item::{convert_type, HistoryCursor, Item, ItemTag, ItemType, Page};
 use crate::preview_behavior::PreviewMode;
 pub(crate) use crate::preview_http::{is_previewable_domain_link, preview_http_client};
-use crate::preview_http::{PreviewHttpClient, PreviewHttpError, PreviewRequestBudget};
+use crate::preview_http::{
+    response_content_length, PreviewHttpClient, PreviewHttpError, PreviewRequestBudget,
+    MAX_PREVIEW_CONTENT_LENGTH_BYTES, MAX_PREVIEW_HTML_BYTES,
+};
 use crate::{app_runtime_dir, history_storage_dir, history_store, search::engine};
 
 pub(crate) mod native_removal;
@@ -1379,7 +1382,7 @@ pub(crate) fn stored_item_search_content(stored: &StoredItem) -> String {
 
 pub(crate) fn rebuild_search_index() -> Result<(), String> {
     let stored_items = {
-        let conn = db();
+        let conn = db::try_db().map_err(|err| err.to_string())?;
         let mut statement = conn
             .prepare("select * from clipboard order by id")
             .map_err(|err| err.to_string())?;
@@ -4256,6 +4259,21 @@ fn fetch_link_preview_with_client(
             content_type
         );
         return Ok(fallback);
+    }
+    if let Some(content_length) = response_content_length(&response) {
+        let max_allowed = if content_type.is_empty() {
+            MAX_PREVIEW_HTML_BYTES
+        } else {
+            MAX_PREVIEW_CONTENT_LENGTH_BYTES
+        };
+        if content_length > max_allowed {
+            let fallback = fallback_link_preview(client, &preview_url, "", false, budget)?;
+            info!(
+                "link preview fetch content-length {} exceeds {} bytes (content-type={:?}); using a local icon",
+                content_length, max_allowed, content_type
+            );
+            return Ok(fallback);
+        }
     }
     let final_url = response.url().clone();
     budget.remaining()?;

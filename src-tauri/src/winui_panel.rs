@@ -52,6 +52,7 @@ type PanelSetBehavior = unsafe extern "C" fn(*const u8, usize) -> i32;
 type PanelSetClickMode = unsafe extern "C" fn(bool) -> i32;
 type PanelSetQueueView = unsafe extern "C" fn(bool) -> i32;
 type PanelSetDiagnosticsLogPath = unsafe extern "C" fn(*const u16) -> i32;
+type PanelUiThreadDetached = unsafe extern "C" fn() -> bool;
 type PanelInitialize = unsafe extern "C" fn(extern "C" fn(bool), PanelRequest, bool, bool) -> i32;
 type BootstrapInitialize = unsafe extern "system" fn(u32, *const u16, u64, u32) -> i32;
 type BootstrapShutdown = unsafe extern "system" fn();
@@ -83,16 +84,24 @@ struct PanelApi {
     queue_handle: Option<PanelWindowHandle>,
     focus_history: PanelCall,
     set_diagnostics_log_path: Option<PanelSetDiagnosticsLogPath>,
+    ui_thread_detached: Option<PanelUiThreadDetached>,
     shutdown: PanelShutdown,
 }
 
 struct BootstrapApi {
     _module: LoadedModule,
     shutdown: BootstrapShutdown,
+    skip_shutdown: AtomicBool,
 }
 
 impl Drop for BootstrapApi {
     fn drop(&mut self) {
+        if self
+            .skip_shutdown
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         // SAFETY: the bootstrap is initialized and its module is still loaded.
         unsafe { (self.shutdown)() };
     }
@@ -106,6 +115,8 @@ struct NativeLibraries {
 
 static NATIVE_LIBRARIES: OnceLock<Result<NativeLibraries, String>> = OnceLock::new();
 static NATIVE_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+static INITIALIZE_TIMED_OUT: AtomicBool = AtomicBool::new(false);
+const HRESULT_ERROR_TIMEOUT: i32 = 0x8007_05B4_u32 as i32;
 static APP: OnceLock<AppHandle> = OnceLock::new();
 const WINUI_HISTORY_REMOVAL: &str = "winui-history-removal";
 static ACTION_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -247,6 +258,7 @@ fn load_bootstrap() -> Result<BootstrapApi, String> {
     Ok(BootstrapApi {
         _module: module,
         shutdown,
+        skip_shutdown: AtomicBool::new(false),
     })
 }
 
@@ -441,6 +453,17 @@ fn load_panel_api() -> Result<PanelApi, String> {
             std::mem::transmute::<*mut c_void, PanelSetDiagnosticsLogPath>(set_diagnostics_log_path)
         })
     };
+    // 可选导出：查询 UI 线程是否因超时卡死已被 detach，保持既有协议版本兼容。
+    let ui_thread_detached =
+        unsafe { GetProcAddress(module, b"vpaste_winui_ui_thread_detached\0".as_ptr().cast()) };
+    let ui_thread_detached = if ui_thread_detached.is_null() {
+        None
+    } else {
+        // SAFETY: 导出函数无参数、仅原子读取布尔标志。
+        Some(unsafe {
+            std::mem::transmute::<*mut c_void, PanelUiThreadDetached>(ui_thread_detached)
+        })
+    };
     Ok(PanelApi {
         initialize: unsafe { initialize_symbol(module)? },
         show: unsafe { symbol(module, b"vpaste_winui_show\0")? },
@@ -482,6 +505,7 @@ fn load_panel_api() -> Result<PanelApi, String> {
         queue_handle,
         focus_history: unsafe { symbol(module, b"vpaste_winui_focus_history\0")? },
         set_diagnostics_log_path,
+        ui_thread_detached,
         shutdown: unsafe { shutdown_symbol(module)? },
         _module: guard,
     })
@@ -707,14 +731,18 @@ fn initialize_native_with_diagnostics(
     // SAFETY: the native side stores these process-lifetime callbacks and calls
     // them from its UI thread with valid arguments. The callback never waits
     // for database work; it schedules that work on the shared Tokio runtime.
-    check_hresult("initialization", unsafe {
+    let hr = unsafe {
         (panel.initialize)(
             visibility_changed,
             panel_request,
             english,
             single_click_paste,
         )
-    })
+    };
+    if hr == HRESULT_ERROR_TIMEOUT {
+        INITIALIZE_TIMED_OUT.store(true, std::sync::atomic::Ordering::Release);
+    }
+    check_hresult("initialization", hr)
 }
 
 #[cfg(test)]
@@ -993,16 +1021,38 @@ pub(crate) fn hide_for_queue_paste() -> Result<(), String> {
     })
 }
 
+fn should_skip_bootstrap_shutdown(ui_thread_detached: bool, initialize_timed_out: bool) -> bool {
+    ui_thread_detached || initialize_timed_out
+}
+
 pub(crate) fn shutdown() {
     DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
     MODAL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
     if !NATIVE_SHUTDOWN_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
         if let Some(Ok(libraries)) = NATIVE_LIBRARIES.get() {
             // SAFETY: called during Tauri shutdown or failed init cleanup;
-            // the bridge stops and joins its dedicated UI thread before returning.
+            // the bridge stops and joins (or times out and detaches) its UI thread before returning.
             unsafe {
                 (libraries.panel.shutdown)();
-                (libraries.bootstrap.shutdown)();
+            }
+            let detached = libraries
+                .panel
+                .ui_thread_detached
+                .is_some_and(|check| unsafe { check() });
+            let timed_out = INITIALIZE_TIMED_OUT.load(std::sync::atomic::Ordering::Acquire);
+            if should_skip_bootstrap_shutdown(detached, timed_out) {
+                libraries
+                    .bootstrap
+                    .skip_shutdown
+                    .store(true, std::sync::atomic::Ordering::Release);
+                log::warn!(
+                    "WinUI UI thread timed out or detached (detached={detached}, timed_out={timed_out}); skipping MddBootstrapShutdown so WebView fallback can continue safely"
+                );
+            } else {
+                // SAFETY: UI 线程已干净同步退出，此时卸载 Windows App Runtime bootstrap 安全。
+                unsafe {
+                    (libraries.bootstrap.shutdown)();
+                }
             }
         }
     }
@@ -3182,5 +3232,14 @@ mod tests {
         assert_eq!(page["nextTime"], 1000);
         assert_eq!(page["nextId"], 50);
         assert_eq!(page["hasMore"], true);
+    }
+
+    #[test]
+    fn winui_bootstrap_shutdown_is_skipped_when_ui_thread_detached_or_timed_out() {
+        assert!(!super::should_skip_bootstrap_shutdown(false, false));
+        assert!(super::should_skip_bootstrap_shutdown(true, false));
+        assert!(super::should_skip_bootstrap_shutdown(false, true));
+        assert!(super::should_skip_bootstrap_shutdown(true, true));
+        assert_eq!(super::HRESULT_ERROR_TIMEOUT as u32, 0x8007_05B4);
     }
 }

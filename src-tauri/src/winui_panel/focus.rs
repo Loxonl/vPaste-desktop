@@ -134,4 +134,48 @@ mod tests {
             assert!(!should_hide(7, 7, state));
         }
     }
+
+    #[test]
+    fn inactive_outside_click_blur_hides_external_target_and_honors_ocr_grace_and_generation() {
+        // 模拟 UIPI 场景：面板可见但从未激活，点击外部管理员窗口后经由 panelBlur 进入仲裁应隐藏。
+        assert!(should_hide(
+            12,
+            12,
+            BlurState {
+                visible: true,
+                suppressed: false,
+                interacting: false,
+                internal_focus: false,
+                preview_protected: false,
+            }
+        ));
+        // 若正处于 #508 的 OCR 打开宽限期（suppressed）或本进程托盘/设置/编辑窗在前台（internal_focus），不得误隐藏。
+        assert!(!should_hide(
+            12,
+            12,
+            BlurState {
+                visible: true,
+                suppressed: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!should_hide(
+            12,
+            12,
+            BlurState {
+                visible: true,
+                internal_focus: true,
+                ..Default::default()
+            }
+        ));
+        // 若在 35ms 延迟期间已重新呼出或隐藏（generation 递增），旧的 panelBlur 必须作废。
+        assert!(!should_hide(
+            12,
+            13,
+            BlurState {
+                visible: true,
+                ..Default::default()
+            }
+        ));
+    }
 }

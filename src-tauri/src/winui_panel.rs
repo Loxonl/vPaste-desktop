@@ -118,6 +118,7 @@ static NATIVE_SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
 static INITIALIZE_TIMED_OUT: AtomicBool = AtomicBool::new(false);
 const HRESULT_ERROR_TIMEOUT: i32 = 0x8007_05B4_u32 as i32;
 static APP: OnceLock<AppHandle> = OnceLock::new();
+static MAIN_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const WINUI_HISTORY_REMOVAL: &str = "winui-history-removal";
 static ACTION_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -549,6 +550,7 @@ fn check_hresult(operation: &str, result: i32) -> Result<(), String> {
 /// 先完成原生运行时与面板初始化，再注册 Tauri 事件监听器；若中途失败则立即清理，
 /// 确保默认回退到 WebView 后不会残留半初始化句柄或无效事件监听。
 pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
+    MAIN_THREAD_ID.store(current_thread_id(), std::sync::atomic::Ordering::Release);
     let language = crate::config::get().multilingual;
     let english = language.to_ascii_lowercase().starts_with("en");
     let single_click_paste =
@@ -766,9 +768,55 @@ extern "C" fn visibility_changed(visible: bool) {
     }
 }
 
+fn current_thread_id() -> u32 {
+    // SAFETY: 只读查询当前线程 Win32 ID，无副作用。
+    unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+fn allow_self_set_foreground() {
+    // SAFETY: 仅向当前进程 PID 授予前台激活许可，不改变当前前台窗口。
+    unsafe {
+        let _ =
+            windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(std::process::id());
+    }
+}
+
+fn should_dispatch_synchronously_on_main_thread(
+    recorded_main_thread_id: u32,
+    current_thread_id: u32,
+) -> bool {
+    recorded_main_thread_id != 0 && recorded_main_thread_id == current_thread_id
+}
+
+fn dispatch_on_main_or_defer<E>(
+    recorded_main_thread_id: u32,
+    caller_thread_id: u32,
+    action: impl FnOnce() + Send + 'static,
+    defer: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), E>,
+) -> Result<(), E> {
+    if should_dispatch_synchronously_on_main_thread(recorded_main_thread_id, caller_thread_id) {
+        action();
+        Ok(())
+    } else {
+        defer(Box::new(action))
+    }
+}
+
+fn run_on_tauri_main_thread(
+    app: AppHandle,
+    action: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    let recorded = MAIN_THREAD_ID.load(std::sync::atomic::Ordering::Acquire);
+    dispatch_on_main_or_defer(recorded, current_thread_id(), action, |deferred| {
+        app.run_on_main_thread(deferred)
+            .map_err(|error| error.to_string())
+    })
+}
+
 pub(crate) fn show(app: AppHandle) -> Result<(), String> {
-    app.run_on_main_thread(|| {
+    run_on_tauri_main_thread(app, || {
         if !crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) {
+            allow_self_set_foreground();
             crate::windows_paste_focus::capture_foreground();
             crate::record_foreground_app_before_clipboard();
         }
@@ -776,16 +824,14 @@ pub(crate) fn show(app: AppHandle) -> Result<(), String> {
             log::error!("Failed to show WinUI main panel: {error}");
         }
     })
-    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn toggle(app: AppHandle) -> Result<(), String> {
-    app.run_on_main_thread(|| {
+    run_on_tauri_main_thread(app, || {
         if let Err(error) = toggle_on_ui_thread() {
             log::error!("Failed to toggle WinUI main panel: {error}");
         }
     })
-    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn hide() -> Result<(), String> {
@@ -1026,6 +1072,7 @@ fn should_skip_bootstrap_shutdown(ui_thread_detached: bool, initialize_timed_out
 }
 
 pub(crate) fn shutdown() {
+    MAIN_THREAD_ID.store(0, std::sync::atomic::Ordering::Release);
     DRAG_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
     MODAL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
     if !NATIVE_SHUTDOWN_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -1124,12 +1171,16 @@ fn toggle_on_ui_thread() -> Result<(), String> {
     ) {
         return Ok(());
     }
+    let showing = !crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
+    if showing {
+        allow_self_set_foreground();
+    }
     let panel = api()?;
     apply_behavior()?;
     apply_theme()?;
     apply_transparency()?;
     // SAFETY: the DLL marshals this call to its dedicated UI thread.
-    if !crate::CLIPBOARD_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) {
+    if showing {
         crate::windows_paste_focus::capture_foreground();
         crate::record_foreground_app_before_clipboard();
         PENDING_CAPTURE_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3241,5 +3292,81 @@ mod tests {
         assert!(super::should_skip_bootstrap_shutdown(false, true));
         assert!(super::should_skip_bootstrap_shutdown(true, true));
         assert_eq!(super::HRESULT_ERROR_TIMEOUT as u32, 0x8007_05B4);
+    }
+
+    #[test]
+    fn winui_main_thread_hotkey_dispatches_synchronously_without_requeueing() {
+        assert!(!super::should_dispatch_synchronously_on_main_thread(0, 42));
+        assert!(!super::should_dispatch_synchronously_on_main_thread(42, 99));
+        assert!(super::should_dispatch_synchronously_on_main_thread(42, 42));
+
+        let sync_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sync_flag = sync_ran.clone();
+        let mut deferred_called = false;
+        super::dispatch_on_main_or_defer::<()>(
+            42,
+            42,
+            move || {
+                sync_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            |_task| {
+                deferred_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(sync_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!deferred_called);
+
+        let async_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let async_flag = async_ran.clone();
+        let mut deferred_box: Option<Box<dyn FnOnce() + Send>> = None;
+        super::dispatch_on_main_or_defer::<()>(
+            42,
+            99,
+            move || {
+                async_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            |task| {
+                deferred_box = Some(task);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!async_ran.load(std::sync::atomic::Ordering::SeqCst));
+        deferred_box.expect("worker thread call must defer")();
+        assert!(async_ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[ignore = "requires the Windows App SDK runtime and an interactive desktop"]
+    fn native_focus_activation_and_outside_click_probe() {
+        let result = (|| -> Result<(), String> {
+            super::initialize_native(false, true)?;
+            let panel = super::api()?;
+            let test = unsafe {
+                super::GetProcAddress(
+                    panel._module.as_ptr(),
+                    b"vpaste_winui_test_focus_activation\0".as_ptr().cast(),
+                )
+            };
+            if test.is_null() {
+                return Err("WinUI focus activation probe export is missing".to_string());
+            }
+            let test: unsafe extern "C" fn(*mut u32) -> i32 = unsafe { std::mem::transmute(test) };
+            let mut stage = 0;
+            let status = unsafe { test(&mut stage) };
+            eprintln!(
+                "WinUI focus activation probe: stage={stage}, HRESULT=0x{:08X}",
+                status as u32
+            );
+            super::check_hresult(&format!("focus activation probe stage {stage}"), status)
+        })();
+        super::shutdown();
+        assert!(
+            result.is_ok(),
+            "native focus activation probe failed: {result:?}"
+        );
     }
 }

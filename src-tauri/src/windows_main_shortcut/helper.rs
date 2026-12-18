@@ -47,6 +47,29 @@ impl Default for InputState {
     }
 }
 
+/// 仅追踪可参与键盘和弦的真实键盘虚拟键，排除鼠标键、通用修饰键、
+/// 锁定/IME 状态键、浏览器/音量/多媒体/应用启动键、VK_SLEEP 以及未分配/注入辅助键。
+fn tracks_chord_key(key: usize) -> bool {
+    matches!(
+        key,
+        0x08..=0x09
+            | 0x0C..=0x0D
+            | 0x13
+            | 0x1B
+            | 0x20..=0x2F
+            | 0x30..=0x39
+            | 0x41..=0x5A
+            | LEFT_WIN
+            | RIGHT_WIN
+            | 0x5D
+            | 0x60..=0x87
+            | 0xA0..=0xA5
+            | 0xBA..=0xC0
+            | 0xDB..=0xDF
+            | 0xE2
+    )
+}
+
 impl InputState {
     fn activation_failed(&mut self, release: u8) {
         self.swallowed_v = false;
@@ -57,8 +80,19 @@ impl InputState {
         u8::from(self.pressed[LEFT_WIN]) | (u8::from(self.pressed[RIGHT_WIN]) << 1)
     }
 
+    #[cfg(test)]
     fn update(&mut self, key: usize, down: bool, mode: Mode) -> Decision {
-        if key >= self.pressed.len() {
+        self.update_with_key_check(key, down, mode, |_| true)
+    }
+
+    fn update_with_key_check(
+        &mut self,
+        key: usize,
+        down: bool,
+        mode: Mode,
+        mut is_still_down: impl FnMut(usize) -> bool,
+    ) -> Decision {
+        if key >= self.pressed.len() || !tracks_chord_key(key) {
             return Decision::Pass;
         }
         let was_down = self.pressed[key];
@@ -77,6 +111,18 @@ impl InputState {
                 self.swallowed_v = false;
             }
             return Decision::Consume;
+        }
+        // 在 UAC/管理员窗口或锁屏界面松开普通按键时，中权限低级钩子可能丢失 WM_KEYUP；
+        // 按下 Win+V 前实时核对其他残留按下槽位，已松开则自愈清除，仍按住则保留并放行和弦。
+        if key == V && down && !was_down && mode != Mode::Off && self.win_mask() != 0 {
+            for (held_key, held) in self.pressed.iter_mut().enumerate() {
+                if *held
+                    && !matches!(held_key, LEFT_WIN | RIGHT_WIN | V)
+                    && !is_still_down(held_key)
+                {
+                    *held = false;
+                }
+            }
         }
         let exact_win_v = self.win_mask() != 0
             && self
@@ -173,7 +219,9 @@ unsafe extern "system" fn keyboard_callback(code: i32, message: WPARAM, data: LP
         .expect("helper state initialized")
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .update(key as usize, down, mode);
+        .update_with_key_check(key as usize, down, mode, |held_key| {
+            (unsafe { GetAsyncKeyState(held_key as i32) }) < 0
+        });
     // No log formatting, Tauri calls or pipe writes run on this callback thread.
     match decision {
         Decision::Activate { mode, release } => {
@@ -206,10 +254,8 @@ unsafe extern "system" fn keyboard_callback(code: i32, message: WPARAM, data: LP
 
 fn initial_state(mut is_down: impl FnMut(usize) -> bool) -> InputState {
     let mut state = InputState::default();
-    // Mouse buttons have virtual-key codes too, but this keyboard hook never
-    // receives their release events (e.g. the click that opens the recorder).
-    for key in 0x08..256 {
-        if !matches!(key, 0x10..=0x12) {
+    for key in 0..256 {
+        if tracks_chord_key(key) {
             state.pressed[key] = is_down(key);
         }
     }
@@ -407,5 +453,89 @@ mod tests {
         state.activation_failed(1);
         assert_eq!(state.update(V, false, Mode::Toggle), Decision::Pass);
         assert_eq!(state.update(LEFT_WIN, false, Mode::Toggle), Decision::Pass);
+    }
+
+    #[test]
+    fn media_lock_and_ime_ghost_keys_do_not_block_win_v() {
+        // 复现根因：Windows 会话中 VK_MEDIA_NEXT_TRACK (0xB0) / VK_MEDIA_PLAY_PAUSE (0xB3)
+        // 等多媒体键在 GetAsyncKeyState 中卡在按下位时，不得阻塞 Record 或 Toggle 下的 Win+V。
+        for mode in [Mode::Record(1), Mode::Toggle] {
+            let mut state = initial_state(|key| matches!(key, 0xB0 | 0xB3));
+            assert_eq!(state.update(LEFT_WIN, true, mode), Decision::Pass);
+            assert_eq!(
+                state.update(V, true, mode),
+                Decision::Activate { mode, release: 1 }
+            );
+        }
+
+        // 覆盖 0xA6..=0xB7（浏览器/音量/多媒体/启动键）、锁定键、IME 控制键、VK_SLEEP 与未分配/辅助键。
+        let ignored_keys: Vec<usize> = (0xA6..=0xB7)
+            .chain([
+                0x14, 0x15, 0x19, 0x1F, 0x5F, 0x90, 0x91, 0xE5, 0xE8, 0xF6, 0xFF,
+            ])
+            .collect();
+        for &ignored in &ignored_keys {
+            let mut state = initial_state(|key| key == ignored);
+            state.update(LEFT_WIN, true, Mode::Record(2));
+            assert_eq!(
+                state.update(V, true, Mode::Record(2)),
+                Decision::Activate {
+                    mode: Mode::Record(2),
+                    release: 1
+                },
+                "initial_state ghost key 0x{ignored:02X} should not block Win+V"
+            );
+
+            let mut runtime_state = InputState::default();
+            assert_eq!(
+                runtime_state.update(ignored, true, Mode::Toggle),
+                Decision::Pass
+            );
+            runtime_state.update(LEFT_WIN, true, Mode::Toggle);
+            assert_eq!(
+                runtime_state.update(V, true, Mode::Toggle),
+                Decision::Activate {
+                    mode: Mode::Toggle,
+                    release: 1
+                },
+                "runtime non-chord key 0x{ignored:02X} should not block Win+V"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_pressed_key_without_keyup_recovers_while_real_chord_passes() {
+        // 模拟 LCTRL 按下但丢失 WM_KEYUP：若系统实时报告已松开，则自愈并激活 Win+V。
+        let mut stale_state = InputState::default();
+        assert_eq!(stale_state.update(0xA2, true, Mode::Toggle), Decision::Pass);
+        assert_eq!(
+            stale_state.update(LEFT_WIN, true, Mode::Toggle),
+            Decision::Pass
+        );
+        let mut checked = Vec::new();
+        assert_eq!(
+            stale_state.update_with_key_check(V, true, Mode::Toggle, |key| {
+                checked.push(key);
+                false
+            }),
+            Decision::Activate {
+                mode: Mode::Toggle,
+                release: 1
+            }
+        );
+        assert_eq!(checked, vec![0xA2]);
+        assert!(!stale_state.pressed[0xA2]);
+
+        // 若系统实时报告 LCTRL / LSHIFT 仍处于按下态（真实 Ctrl+Win+V / Shift+Win+V），则保留并放行。
+        for modifier in [0xA0, 0xA2] {
+            let mut chord_state = InputState::default();
+            chord_state.update(modifier, true, Mode::Toggle);
+            chord_state.update(LEFT_WIN, true, Mode::Toggle);
+            assert_eq!(
+                chord_state.update_with_key_check(V, true, Mode::Toggle, |key| key == modifier),
+                Decision::Pass
+            );
+            assert!(chord_state.pressed[modifier]);
+        }
     }
 }

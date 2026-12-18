@@ -18,3 +18,9 @@ Generated bundle assets keep these roles separate:
 - The build script rasterizes `vpaste-tray.svg` as a centered `1.1×` alpha mask. Windows and Linux color that mask with the vPaste accent.
 - On macOS, the same mask is installed as a native template image, so macOS automatically renders it black or white for the current menu bar appearance.
 - Do not add separate tray PNG sources or duplicate frontend app-icon PNGs.
+
+## macOS application icon
+
+From the repository root on macOS, run `swift scripts/macos-app-icon.swift` after changing the primary artwork or regenerating the generic Tauri icons. Commit the resulting `src-tauri/icons/icon.icns`. The script draws the brand artwork inside a centered 824 × 824 continuous rounded rectangle on a 1024 × 1024 transparent canvas, scaling the inset to whole pixels for each 1× and 2× rendition. This keeps the padding in the bundle for systems that display the icon directly.
+
+Run `swift scripts/macos-app-icon.swift --check` to validate the checked-in icon or pass the built app’s `Contents/Resources/icon.icns` path after `--check` to inspect the packaged renditions.

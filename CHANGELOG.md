@@ -2,6 +2,28 @@
 
 All notable public changes to vPaste Desktop will be documented in this file.
 
+## 2.1.0 - 2026-12-18
+
+### Added
+
+- **Pinned cards (`#504`, `#513`)**: pin or unpin a single history card from its menu or with `P` outside text entry on Windows, macOS and the WebView fallback; pinned cards lead history and filtered search, survive repeat copies and are exempt from retention limits, and macOS history cards show a native pin button on hover.
+- **Windows high-accuracy image OCR (`#502`, `#508`)**: added an optional, on-demand local PP-OCRv5 engine next to the default system OCR on Windows, with a model manager for download, resume, retry and deletion, and a **Recognize again** action in the image text view.
+- **WinUI 3 panel transparency (`#500`)**: added a Panel transparency slider under Settings → General → Personalization for the Windows WinUI 3 main panel, with a live preview while adjusting.
+
+### Changed
+
+- **In-app release notes order (`#497`)**: the upgrade window and Settings → About → Release notes now keep the section and bullet order written on GitHub.
+- **macOS app icon (`#515`)**: the macOS app icon now has standard margins and continuous rounded corners so it matches system icons in the Dock and Finder.
+- **macOS panel keyboard access (`#509`, `#511`)**: added ⌘F for search, Option-A/F for All/Favorites, F2 to edit a card, temporary ⌥1–9 hints with quick input, and keyboard reordering in the paste queue.
+
+### Fixed
+
+- **macOS image OCR (`#505`, `#507`)**: raised the Vision OCR time limit and warmed it up after startup so first-time recognition no longer times out repeatedly.
+- **macOS paste delivery (`#506`, `#507`)**: fixed auto-paste into sandboxed apps such as WeChat from the native panel and stopped a stale paste from firing after a new copy or a reopened panel.
+- **Global shortcuts (`#509`, `#511`)**: fixed shortcut changes that could drop existing shortcuts on conflict or failure, kept editor undo/redo and Return paste working in the macOS panel, and stopped modified Backspace/Delete from removing cards.
+- **Windows stability (`#512`)**: WinUI 3 and shared Rust startup, resize, teardown, database, OCR and settings paths now fail safely or fall back to WebView instead of crashing.
+- **Windows OCR window (`#508`)**: the WinUI image text window now opens on the first click, and results cached by a different engine are recognized again automatically.
+
 ## 2.0.1 - 2026-12-10
 
 > Note: Because `2.0.0` did not automatically show the in-app release notes dialog when upgrading from `v1.7.0` and earlier profiles, `2.0.1` fixes that upgrade detection and also carries forward the `2.0.0` major release highlights below so users upgrading directly from `v1.x` can see all `v2.0` changes in one place.

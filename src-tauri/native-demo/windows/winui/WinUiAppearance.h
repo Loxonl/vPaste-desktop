@@ -3,6 +3,7 @@
 #include <windows.h>
 #undef GetCurrentTime
 #include <string>
+#include <utility>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -935,19 +936,95 @@ inline winrt::Microsoft::UI::Xaml::Media::Brush WindowCanvasBackground() {
     return brush.as<winrt::Microsoft::UI::Xaml::Media::Brush>();
 }
 
-// 后台唤起面板/托盘弹窗/编辑器时，借助前台窗口输入队列附加突破 Windows 前台激活锁定。
+// 专属 dwExtraInfo 标记（ASCII "VPFG"），用于区分前景破锁合成输入与用户物理输入/自有钩子。
+inline constexpr ULONG_PTR ForegroundUnlockInputExtraInfo = 0x56504647ULL;
+
+// 纯逻辑判定：仅当物理左/右 Alt 均未按住时允许注入配对 VK_LMENU down+up 打破 Foreground Lock，
+// 避免在用户按住 Alt+V / Alt+1..9 期间发 KEYUP 打断快捷键提示，或向欧式键盘注入 AltGr。
+inline WORD SelectForegroundUnlockVirtualKey(bool leftAltDown, bool rightAltDown) noexcept {
+    if (!leftAltDown && !rightAltDown) return VK_LMENU;
+    return 0;
+}
+
+inline bool AnyPrimaryMouseButtonDown() noexcept {
+    return ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+}
+
+struct InactiveOutsideClickGuard {
+    bool visible = false;
+    bool foreground = false;
+    bool tagManagerViewActive = false;
+    bool hiddenForCardDrag = false;
+    bool sizePreviewActive = false;
+    bool deleteConfirmationOpen = false;
+    bool nativeEditorOpen = false;
+};
+
+struct InactiveOutsideClickDetector {
+    bool mouseWasDown = false;
+
+    void Reset(bool currentlyDown) noexcept { mouseWasDown = currentlyDown; }
+
+    bool Observe(bool pressed, POINT cursor, RECT const &bounds,
+                 InactiveOutsideClickGuard const &guard) noexcept {
+        const bool wasDown = std::exchange(mouseWasDown, pressed);
+        if (!pressed || wasDown) return false;
+        if (!guard.visible || guard.foreground || guard.tagManagerViewActive ||
+            guard.hiddenForCardDrag || guard.sizePreviewActive ||
+            guard.deleteConfirmationOpen || guard.nativeEditorOpen) {
+            return false;
+        }
+        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return false;
+        return PtInRect(&bounds, cursor) == FALSE;
+    }
+};
+
+// 后台唤起面板/托盘弹窗/编辑器时的三层渐进前台激活：
+// Layer 1：直接前台快路径（持有合法 WM_HOTKEY 前台权时零 AttachThreadInput、零 SendInput）；
+// Layer 2：附加外部前台输入队列 + BringWindowToTop + SetActiveWindow + SetForegroundWindow；
+// Layer 3：仅当前两层均失败时，触发单次配对 VK_LMENU 破锁回退（规避物理 Alt 冲突）。
 inline bool ActivateWindowFromBackground(HWND window) noexcept {
     if (!window || !IsWindow(window)) return false;
+    if (GetForegroundWindow() == window) return true;
+
+    // Layer 1: 持有合法前台权快路径
+    BringWindowToTop(window);
+    if (SetForegroundWindow(window) != FALSE || GetForegroundWindow() == window) {
+        return true;
+    }
+
+    // Layer 2: 输入队列附加 + 补齐 SetActiveWindow
     const auto foreground = GetForegroundWindow();
-    if (foreground == window) return true;
     const auto foregroundThread = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
     const auto currentThread = GetCurrentThreadId();
-    const bool attached = foregroundThread && foregroundThread != currentThread &&
-        AttachThreadInput(currentThread, foregroundThread, TRUE) != FALSE;
+    if (foregroundThread != 0 && foregroundThread != currentThread) {
+        const bool attached = AttachThreadInput(currentThread, foregroundThread, TRUE) != FALSE;
+        BringWindowToTop(window);
+        SetActiveWindow(window);
+        const bool focused = SetForegroundWindow(window) != FALSE || GetForegroundWindow() == window;
+        if (attached) AttachThreadInput(currentThread, foregroundThread, FALSE);
+        if (focused || GetForegroundWindow() == window) return true;
+    }
+
+    // Layer 3: Foreground Lock 破锁回退（单次，绝不循环）
+    const bool leftAltDown = (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
+    const bool rightAltDown = (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+    if (const WORD unlockVk = SelectForegroundUnlockVirtualKey(leftAltDown, rightAltDown); unlockVk != 0) {
+        INPUT inputs[2]{};
+        inputs[0].type = INPUT_KEYBOARD;
+        inputs[0].ki.wVk = unlockVk;
+        inputs[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+        inputs[0].ki.dwExtraInfo = ForegroundUnlockInputExtraInfo;
+        inputs[1].type = INPUT_KEYBOARD;
+        inputs[1].ki.wVk = unlockVk;
+        inputs[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+        inputs[1].ki.dwExtraInfo = ForegroundUnlockInputExtraInfo;
+        (void)SendInput(2, inputs, sizeof(INPUT));
+    }
     BringWindowToTop(window);
-    const bool focused = SetForegroundWindow(window) != FALSE || GetForegroundWindow() == window;
-    if (attached) AttachThreadInput(currentThread, foregroundThread, FALSE);
-    return focused;
+    SetActiveWindow(window);
+    (void)SetForegroundWindow(window);
+    return GetForegroundWindow() == window;
 }
 
 // RequestedTheme 赋值后同一 UI 帧内 ActualTheme 尚未刷新，显式浅色/深色主题应立即使用请求值。

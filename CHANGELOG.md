@@ -23,6 +23,8 @@ All notable public changes to vPaste Desktop will be documented in this file.
 - **Global shortcuts (`#509`, `#511`)**: fixed shortcut changes that could drop existing shortcuts on conflict or failure, kept editor undo/redo and Return paste working in the macOS panel, and stopped modified Backspace/Delete from removing cards.
 - **Windows stability (`#512`)**: WinUI 3 and shared Rust startup, resize, teardown, database, OCR and settings paths now fail safely or fall back to WebView instead of crashing.
 - **Windows OCR window (`#508`)**: the WinUI image text window now opens on the first click, and results cached by a different engine are recognized again automatically.
+- **WinUI 3 hotkey focus & click-outside dismissal (`#517`)**: preserved synchronous hotkey foreground permission and upgraded WinUI 3 background activation with an inactive outside-click fallback so summoning the main panel reliably receives keyboard focus and closes on the first outside click without affecting auto-paste back to the previous app.
+- **Windows `Win+V` shortcut reliability**: restricted the `Win+V` helper's tracked chord keys to real keyboard keys and added stale pressed-key recovery against live key state so stuck multimedia/IME keys or missed key-up events no longer block `Win+V` recording or toggling.
 
 ## 2.0.1 - 2026-12-10
 

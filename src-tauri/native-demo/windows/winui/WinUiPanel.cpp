@@ -189,6 +189,9 @@ constexpr UINT kSyncVisibleLinkPreviews = WM_APP + 22;
 constexpr UINT kSetTransparency = WM_APP + 23;
 constexpr UINT kSetTransparencyPreview = WM_APP + 24;
 constexpr UINT kGetTransparencyCapabilities = WM_APP + 25;
+// 高位定时器 ID，避免与自增的 g_panel.dockRevealGeneration（1, 2, 3...）发生碰撞。
+constexpr UINT_PTR kInactiveOutsideClickTimer = 0x56500101ULL;
+constexpr UINT kInactiveOutsideClickIntervalMs = 40;
 
 struct TransparencyPreviewArgs {
     bool active;
@@ -546,6 +549,8 @@ winrt::Windows::UI::ViewManagement::UISettings::AdvancedEffectsEnabledChanged_re
 bool g_historyRefreshAfterDrag = false;
 bool g_hiddenForCardDrag = false;
 bool g_suppressDragTap = false;
+bool g_inactiveOutsideClickTimerActive = false;
+vpaste::winui::InactiveOutsideClickDetector g_inactiveOutsideClickDetector;
 #ifdef _DEBUG
 std::optional<POINT> g_testDragCursorOverride;
 #endif
@@ -5486,6 +5491,69 @@ void RemoveTutorial() {
     }
 }
 
+void StopInactiveOutsideClickMonitor() noexcept {
+    if (g_inactiveOutsideClickTimerActive && g_panel.window && IsWindow(g_panel.window)) {
+        KillTimer(g_panel.window, kInactiveOutsideClickTimer);
+    }
+    g_inactiveOutsideClickTimerActive = false;
+    g_inactiveOutsideClickDetector.Reset(false);
+}
+
+void StartInactiveOutsideClickMonitor() noexcept {
+    if (!g_panel.window || !IsWindow(g_panel.window) ||
+        g_panel.tagManagerViewActive || g_sizePreviewActive || g_hiddenForCardDrag) {
+        StopInactiveOutsideClickMonitor();
+        return;
+    }
+    g_inactiveOutsideClickDetector.Reset(vpaste::winui::AnyPrimaryMouseButtonDown());
+    if (!g_inactiveOutsideClickTimerActive) {
+        g_inactiveOutsideClickTimerActive =
+            SetTimer(g_panel.window, kInactiveOutsideClickTimer, kInactiveOutsideClickIntervalMs, nullptr) != 0;
+    }
+}
+
+bool HandleInactiveOutsideClickObservation(
+    bool pressed,
+    POINT cursor,
+    bool useForegroundOverride = false,
+    bool foregroundOverride = false) noexcept {
+    if (!g_panel.window || !IsWindow(g_panel.window)) {
+        StopInactiveOutsideClickMonitor();
+        return false;
+    }
+    const bool foreground = useForegroundOverride ? foregroundOverride : (GetForegroundWindow() == g_panel.window);
+    if (foreground || !PanelVisible() || g_hiddenForCardDrag) {
+        StopInactiveOutsideClickMonitor();
+        return false;
+    }
+    if (g_panel.tagManagerViewActive || g_sizePreviewActive) {
+        return false;
+    }
+    RECT bounds{};
+    if (!GetWindowRect(g_panel.window, &bounds)) return false;
+    const vpaste::winui::InactiveOutsideClickGuard guard{
+        .visible = PanelVisible(),
+        .foreground = foreground,
+        .tagManagerViewActive = g_panel.tagManagerViewActive,
+        .hiddenForCardDrag = g_hiddenForCardDrag,
+        .sizePreviewActive = g_sizePreviewActive,
+        .deleteConfirmationOpen = g_deleteConfirmationOpen,
+        .nativeEditorOpen = NativeEditorOpen(),
+    };
+    if (!g_inactiveOutsideClickDetector.Observe(pressed, cursor, bounds, guard)) return false;
+#ifdef _DEBUG
+    if (AcrylicTunerLockActive()) return false;
+#endif
+    (void)SendRequest(L"panelBlur");
+    return true;
+}
+
+void HandleInactiveOutsideClickPoll() noexcept {
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    (void)HandleInactiveOutsideClickObservation(vpaste::winui::AnyPrimaryMouseButtonDown(), cursor);
+}
+
 void ApplyDockVisibility(bool visible, bool entering, bool animate) {
     try { g_panel.dockMotion->SetVisible(visible, animate && !g_panel.tagManagerViewActive); }
     catch (winrt::hresult_error const &error) {
@@ -5495,19 +5563,28 @@ void ApplyDockVisibility(bool visible, bool entering, bool animate) {
     }
     if (visible) {
         const bool activated = vpaste::winui::ActivateWindowFromBackground(g_panel.window);
-        if (!activated && g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(false);
+        const bool isForeground = activated && GetForegroundWindow() == g_panel.window;
+        if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(isForeground);
+        if (isForeground) {
+            StopInactiveOutsideClickMonitor();
+        } else if (!g_panel.tagManagerViewActive && !g_sizePreviewActive) {
+            StartInactiveOutsideClickMonitor();
+        }
         if (g_panel.onboarding) g_panel.onboarding->Shown();
         if (entering && !g_panel.tagManagerViewActive)
             ShowAltHints((GetAsyncKeyState(VK_MENU) & 0x8000) != 0 &&
                 ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) == 0);
         if (entering && !g_panel.onboarding) ScheduleHistoryFocus();
         UpdateCardPreviewMotion();
+    } else {
+        StopInactiveOutsideClickMonitor();
     }
 }
 
 void CancelDockReveal() {
     g_panel.dockRendered.revoke();
     if (const auto timer = std::exchange(g_panel.dockRevealTimer, 0)) KillTimer(g_panel.window, timer);
+    StopInactiveOutsideClickMonitor();
     g_panel.refreshHistoryOnReveal = false;
     g_panel.refreshTagsOnReveal = false;
 }
@@ -5581,6 +5658,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
             if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(false);
         }
         if (!visible) {
+            StopInactiveOutsideClickMonitor();
             UpdateCardPreviewMotion(false);
         }
         if (g_panel.root) g_panel.root.IsHitTestVisible(visible);
@@ -5664,6 +5742,7 @@ void HidePanelForCardDrag() noexcept {
     g_hiddenForCardDrag = true;
     if (g_panel.cardDrag) g_panel.cardDrag->StopBoundaryPolling();
     try {
+        StopInactiveOutsideClickMonitor();
         if (g_panel.dockRevealTimer) CancelDockReveal();
         UpdateCardPreviewMotion(false);
         if (g_panel.root) g_panel.root.IsHitTestVisible(false);
@@ -5728,6 +5807,7 @@ int32_t SetSizePreviewWindow(bool visible, bool restoreVisible) noexcept {
         // Apply the accepted show before the size preview takes HWND ownership.
         FinishDockReveal(g_panel.dockRevealGeneration, false);
         if (visible) {
+            StopInactiveOutsideClickMonitor();
             if (!g_sizePreviewActive) {
                 g_sizePreviewRestoreHitTestVisible = g_panel.root.IsHitTestVisible();
                 // The non-interactive preview takes position ownership from
@@ -5953,6 +6033,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         }
         return 0;
     case WM_TIMER:
+        if (wparam == kInactiveOutsideClickTimer) {
+            HandleInactiveOutsideClickPoll();
+            return 0;
+        }
         if (g_panel.dockRevealTimer && wparam == g_panel.dockRevealTimer) {
             FinishDockReveal(wparam, false);
             return 0;
@@ -6077,6 +6161,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         g_advancedEffectsChanged.revoke();
         g_panelUiSettings = nullptr;
         if (g_panel.cardDrag) g_panel.cardDrag->Cancel();
+        StopInactiveOutsideClickMonitor();
         CancelDockReveal();
         HideLoadingIndicator();
         if (g_panel.dockMotion) g_panel.dockMotion->Suspend();
@@ -6133,8 +6218,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 const auto focused = winrt::Microsoft::UI::Xaml::Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot());
                 if (IsSearchFocus(focused)) return S_OK;
             }
-            if (GetForegroundWindow() != window) (void)vpaste::winui::ActivateWindowFromBackground(window);
-            SetFocus(island);
+            if (GetForegroundWindow() != window) {
+                const bool activated = vpaste::winui::ActivateWindowFromBackground(window);
+                if (activated && GetForegroundWindow() == window) {
+                    if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(true);
+                    StopInactiveOutsideClickMonitor();
+                }
+            } else {
+                StopInactiveOutsideClickMonitor();
+            }
+            if (island) SetFocus(island);
             auto selected = g_panel.history.SelectedIndex();
             if (lparam == kPreviewFocusReturn && g_queueSelectionMode && g_queuePreviewFocus && g_queuePreviewFocus->ready) {
                 if (const auto card = FindCard(g_queuePreviewFocus->target))
@@ -6243,7 +6336,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_ACTIVATE:
         if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->OnWindowActivation(wparam);
-        if (LOWORD(wparam) == WA_INACTIVE) {
+        if (LOWORD(wparam) != WA_INACTIVE) {
+            StopInactiveOutsideClickMonitor();
+        } else {
 #ifdef _DEBUG
             const HWND tunerHwnd = g_panel.acrylicTuner ? g_panel.acrylicTuner->Handle() : nullptr;
             const bool focusToTuner = tunerHwnd != nullptr &&
@@ -6423,6 +6518,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         SetVisible(false);
         return 0;
     case WM_DESTROY:
+        StopInactiveOutsideClickMonitor();
         CancelDockReveal();
         {
             std::lock_guard lock(g_stateMutex);
@@ -18165,6 +18261,181 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_test_transparency_slider(
     auto result = completion->get_future();
     if (!g_dispatcher.DispatcherQueue().TryEnqueue([completion] {
         RunTransparencySliderProbe(completion);
+    })) return E_FAIL;
+    if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    const auto [status, completedStage] = result.get();
+    *stage = completedStage;
+    return status;
+}
+
+winrt::fire_and_forget RunFocusActivationProbe(
+    std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) noexcept {
+    using namespace winrt::Windows::Data::Json;
+    std::uint32_t stage = 6001;
+    std::vector<std::string> requests;
+    PanelRequest savedRequest = nullptr;
+    {
+        std::lock_guard lock(g_stateMutex);
+        savedRequest = g_request;
+    }
+    static std::vector<std::string> *focusProbeRequests = nullptr;
+    focusProbeRequests = &requests;
+    {
+        std::lock_guard lock(g_stateMutex);
+        g_request = [](const std::uint8_t *bytes, std::size_t length) {
+            if (focusProbeRequests && bytes && length) {
+                focusProbeRequests->emplace_back(reinterpret_cast<const char *>(bytes), length);
+            }
+        };
+    }
+    struct RestoreRequest {
+        PanelRequest original;
+        ~RestoreRequest() {
+            std::lock_guard lock(g_stateMutex);
+            g_request = original;
+            focusProbeRequests = nullptr;
+        }
+    } restoreRequest{savedRequest};
+
+    auto countPanelBlur = [&requests]() -> std::size_t {
+        std::size_t count = 0;
+        for (const auto &raw : requests) {
+            const auto parsed = JsonObject::Parse(winrt::to_hstring(raw));
+            if (parsed.GetNamedString(L"op", L"") == L"panelBlur") ++count;
+        }
+        return count;
+    };
+
+    try {
+        // 6001: 纯逻辑校验物理 Alt 冲突保护与未激活态外部点击上升沿检测状态机。
+        stage = 6001;
+        winrt::check_hresult(vpaste::winui::SelectForegroundUnlockVirtualKey(false, false) == VK_LMENU ? S_OK : E_FAIL);
+        winrt::check_hresult(vpaste::winui::SelectForegroundUnlockVirtualKey(true, false) == 0 ? S_OK : E_FAIL);
+        winrt::check_hresult(vpaste::winui::SelectForegroundUnlockVirtualKey(false, true) == 0 ? S_OK : E_FAIL);
+        winrt::check_hresult(vpaste::winui::SelectForegroundUnlockVirtualKey(true, true) == 0 ? S_OK : E_FAIL);
+        {
+            vpaste::winui::InactiveOutsideClickDetector detector;
+            const RECT bounds{100, 600, 1080, 902};
+            const POINT inside{300, 700};
+            const POINT outside{300, 200};
+            const vpaste::winui::InactiveOutsideClickGuard baseGuard{.visible = true, .foreground = false};
+
+            // 呼出瞬间鼠标已按下不得误触发。
+            detector.Reset(true);
+            winrt::check_hresult(!detector.Observe(true, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            // 抬起后在面板内按下不得触发。
+            winrt::check_hresult(!detector.Observe(false, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(!detector.Observe(true, inside, bounds, baseGuard) ? S_OK : E_FAIL);
+            // 抬起后在面板外按下（上升沿）应触发，持续按住不重复触发。
+            winrt::check_hresult(!detector.Observe(false, inside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(detector.Observe(true, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(!detector.Observe(true, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            // 所有保护标志开启时均不得触发。
+            for (const auto blocked : {
+                vpaste::winui::InactiveOutsideClickGuard{.visible = false, .foreground = false},
+                vpaste::winui::InactiveOutsideClickGuard{.visible = true, .foreground = true},
+                vpaste::winui::InactiveOutsideClickGuard{.visible = true, .tagManagerViewActive = true},
+                vpaste::winui::InactiveOutsideClickGuard{.visible = true, .hiddenForCardDrag = true},
+                vpaste::winui::InactiveOutsideClickGuard{.visible = true, .sizePreviewActive = true},
+                vpaste::winui::InactiveOutsideClickGuard{.visible = true, .deleteConfirmationOpen = true},
+                vpaste::winui::InactiveOutsideClickGuard{.visible = true, .nativeEditorOpen = true},
+            }) {
+                detector.Reset(false);
+                winrt::check_hresult(!detector.Observe(true, outside, bounds, blocked) ? S_OK : E_FAIL);
+            }
+        }
+
+        // 6002: 真实 WinUI 主窗口未激活兜底定时器的启动、面板内/管理视图/拖拽屏蔽、面板外上升沿 panelBlur、
+        //       WM_ACTIVATE(WA_ACTIVE) 立即停表，以及正常激活后 WM_ACTIVATE(WA_INACTIVE) 发 panelBlur。
+        stage = 6002;
+        SetVisible(true, true, false);
+        const auto revealDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        while ((!PanelVisible() || g_panel.dockRevealTimer) &&
+               std::chrono::steady_clock::now() < revealDeadline) {
+            co_await NextNativeFrame();
+        }
+        winrt::check_hresult(PanelVisible() ? S_OK : E_FAIL);
+
+        RECT bounds{};
+        winrt::check_bool(GetWindowRect(g_panel.window, &bounds));
+        const POINT insidePt{(bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2};
+        const POINT outsidePt{bounds.left - 24, bounds.top - 24};
+
+        StartInactiveOutsideClickMonitor();
+        winrt::check_hresult(g_inactiveOutsideClickTimerActive ? S_OK : E_FAIL);
+        g_inactiveOutsideClickDetector.Reset(false);
+        requests.clear();
+
+        // 面板内点击不误发 panelBlur。
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, insidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation(false, insidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(countPanelBlur() == 0 ? S_OK : E_FAIL);
+
+        // 管理视图激活期间不误发 panelBlur。
+        g_panel.tagManagerViewActive = true;
+        g_inactiveOutsideClickDetector.Reset(false);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(countPanelBlur() == 0 ? S_OK : E_FAIL);
+        g_panel.tagManagerViewActive = false;
+
+        // 面板外上升沿发出 panelBlur（且按住期间不重复发）。
+        g_inactiveOutsideClickDetector.Reset(false);
+        winrt::check_hresult(HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(countPanelBlur() == 1 ? S_OK : E_FAIL);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(countPanelBlur() == 1 ? S_OK : E_FAIL);
+
+        // 收到 WM_ACTIVATE(WA_ACTIVE) 后立即停表。
+        WindowProc(g_panel.window, WM_ACTIVATE, WA_ACTIVE, 0);
+        winrt::check_hresult(!g_inactiveOutsideClickTimerActive ? S_OK : E_FAIL);
+
+        // 正常激活态收到 WM_ACTIVATE(WA_INACTIVE) 发出 panelBlur。
+        requests.clear();
+        WindowProc(g_panel.window, WM_ACTIVATE, WA_INACTIVE, 0);
+        winrt::check_hresult(countPanelBlur() == 1 ? S_OK : E_FAIL);
+
+        // 6003: 验证拖拽隐藏、CancelDockReveal 与 SetVisible(false) 均彻底清理未激活兜底定时器。
+        stage = 6003;
+        StartInactiveOutsideClickMonitor();
+        winrt::check_hresult(g_inactiveOutsideClickTimerActive ? S_OK : E_FAIL);
+        CancelDockReveal();
+        winrt::check_hresult(!g_inactiveOutsideClickTimerActive ? S_OK : E_FAIL);
+
+        StartInactiveOutsideClickMonitor();
+        winrt::check_hresult(g_inactiveOutsideClickTimerActive ? S_OK : E_FAIL);
+        g_hiddenForCardDrag = true;
+        requests.clear();
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(!g_inactiveOutsideClickTimerActive && countPanelBlur() == 0 ? S_OK : E_FAIL);
+        g_hiddenForCardDrag = false;
+
+        StartInactiveOutsideClickMonitor();
+        winrt::check_hresult(g_inactiveOutsideClickTimerActive ? S_OK : E_FAIL);
+        SetVisible(false, false, false);
+        co_await NextNativeFrame();
+        winrt::check_hresult(!g_inactiveOutsideClickTimerActive && !PanelVisible() ? S_OK : E_FAIL);
+
+        completion->set_value({S_OK, stage});
+    } catch (winrt::hresult_error const &err) {
+        std::fprintf(stderr, "WinUI focus activation probe failed at stage %u: 0x%08X %s\n",
+            stage, static_cast<unsigned>(err.code()), winrt::to_string(err.message()).c_str());
+        completion->set_value({err.code(), stage});
+    } catch (...) {
+        completion->set_value({E_FAIL, stage});
+    }
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_test_focus_activation(
+    std::uint32_t *stage) noexcept {
+    if (!stage || !g_dispatcher) return E_INVALIDARG;
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    auto completion = std::make_shared<std::promise<std::pair<HRESULT, std::uint32_t>>>();
+    auto result = completion->get_future();
+    if (!g_dispatcher.DispatcherQueue().TryEnqueue([completion] {
+        RunFocusActivationProbe(completion);
     })) return E_FAIL;
     if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);

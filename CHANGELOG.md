@@ -7,7 +7,7 @@ All notable public changes to vPaste Desktop will be documented in this file.
 ### Added
 
 - **Pinned cards (`#504`, `#513`)**: pin or unpin a single history card from its menu or with `P` outside text entry on Windows, macOS and the WebView fallback; pinned cards lead history and filtered search, survive repeat copies and are exempt from retention limits, and macOS history cards show a native pin button on hover.
-- **Windows high-accuracy image OCR (`#502`, `#508`)**: added an optional, on-demand local PP-OCRv5 engine next to the default system OCR on Windows, with a model manager for download, resume, retry and deletion, and a **Recognize again** action in the image text view.
+- **Windows high-accuracy image OCR (`#502`, `#508`)**: added an optional, on-demand local PP-OCRv5 engine next to the default system OCR in Windows General Settings with on-demand download, progress, cancel/retry, and a **Recognize again** action in the image text view.
 - **WinUI 3 panel transparency (`#500`)**: added a Panel transparency slider under Settings → General → Personalization for the Windows WinUI 3 main panel, with a live preview while adjusting.
 
 ### Changed

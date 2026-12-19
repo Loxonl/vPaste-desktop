@@ -946,8 +946,21 @@ inline WORD SelectForegroundUnlockVirtualKey(bool leftAltDown, bool rightAltDown
     return 0;
 }
 
-inline bool AnyPrimaryMouseButtonDown() noexcept {
-    return ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+struct InactivePanelInput {
+    bool down = false;
+    bool pressedSinceLastPoll = false;
+    HWND foreground = nullptr;
+    bool external = false;
+};
+
+inline InactivePanelInput SampleInactivePanelInput() noexcept {
+    const int buttons = GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON);
+    const HWND foreground = GetForegroundWindow();
+    DWORD process = 0;
+    if (foreground) GetWindowThreadProcessId(foreground, &process);
+    // The low bit is best effort: another application can consume it first.
+    return {(buttons & 0x8000) != 0, (buttons & 1) != 0, foreground,
+        process != 0 && process != GetCurrentProcessId()};
 }
 
 struct InactiveOutsideClickGuard {
@@ -962,18 +975,27 @@ struct InactiveOutsideClickGuard {
 
 struct InactiveOutsideClickDetector {
     bool mouseWasDown = false;
+    HWND lastForeground = nullptr;
 
-    void Reset(bool currentlyDown) noexcept { mouseWasDown = currentlyDown; }
+    void Reset(bool currentlyDown, HWND foreground = nullptr) noexcept {
+        mouseWasDown = currentlyDown;
+        lastForeground = foreground;
+    }
 
-    bool Observe(bool pressed, POINT cursor, RECT const &bounds,
+    bool Observe(InactivePanelInput input, POINT cursor, RECT const &bounds,
                  InactiveOutsideClickGuard const &guard) noexcept {
-        const bool wasDown = std::exchange(mouseWasDown, pressed);
-        if (!pressed || wasDown) return false;
+        const bool wasDown = std::exchange(mouseWasDown, input.down);
+        // Ignore transient null HWNDs. Consume changes even under a guard.
+        const bool switched = input.external && input.foreground && lastForeground &&
+            input.foreground != lastForeground;
+        if (input.foreground) lastForeground = input.foreground;
         if (!guard.visible || guard.foreground || guard.tagManagerViewActive ||
             guard.hiddenForCardDrag || guard.sizePreviewActive ||
             guard.deleteConfirmationOpen || guard.nativeEditorOpen) {
             return false;
         }
+        if (switched) return true;
+        if (wasDown || (!input.down && !input.pressedSinceLastPoll)) return false;
         if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return false;
         return PtInRect(&bounds, cursor) == FALSE;
     }

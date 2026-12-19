@@ -449,14 +449,87 @@ pub(super) fn open() -> bool {
         || crate::PREVIEW_PINNED.load(Ordering::SeqCst)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewCloseAction {
+    ClearStateOnly,
+    CloseWindowOnly,
+    CloseAndFocusPanel,
+}
+
+fn decide_preview_close_action(
+    explicit: bool,
+    had_preview: bool,
+    preview_foreground: bool,
+) -> PreviewCloseAction {
+    if explicit || (had_preview && preview_foreground) {
+        PreviewCloseAction::CloseAndFocusPanel
+    } else if had_preview {
+        PreviewCloseAction::CloseWindowOnly
+    } else {
+        PreviewCloseAction::ClearStateOnly
+    }
+}
+
+// Passive cleanup must not post an unconditional foreground request. Hand off
+// directly while the preview still owns focus, before hiding its HWND.
+fn return_preview_focus(expected: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    let Some(panel) = window() else { return };
+    // SAFETY: check the current foreground again after looking up the panel.
+    if unsafe { GetForegroundWindow() } != expected || !super::focus::process_foreground() {
+        return;
+    }
+    crate::begin_preview_focus_handoff();
+    // SAFETY: window() checked the visible, process-owned panel HWND.
+    let _ = unsafe { SetForegroundWindow(panel) };
+}
+
+pub(super) fn dismiss(app: &tauri::AppHandle) {
+    close_preview(app, false);
+}
+
 pub(super) fn close(app: &tauri::AppHandle) {
+    close_preview(app, true);
+}
+
+fn close_preview(app: &tauri::AppHandle, explicit: bool) {
+    use tauri::Manager;
+    let had_preview = open() || reader_visible();
+    // closed() posts nativeReaderHide, so hand off a focused reader on its STA.
+    if !explicit && had_preview {
+        // SAFETY: read-only snapshot, rechecked before handing off focus.
+        let expected = unsafe { GetForegroundWindow() };
+        if reader_foreground() {
+            return_preview_focus(expected);
+        }
+    }
     let ticket = closed();
     crate::cancel_preview_content();
+    // Tauri may be waiting on this callback. Check only the registry here and
+    // defer any WebView visibility query to the main thread.
+    if !explicit && !had_preview && app.get_webview_window("clipboardPreview").is_none() {
+        return;
+    }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if REQUESTS.version_current(ticket) && !crate::PREVIEW_REQUESTS.active() {
-            let _ = crate::close_preview_and_focus(handle);
+        if !REQUESTS.version_current(ticket) || crate::PREVIEW_REQUESTS.active() {
+            return;
         }
+        let visible = !explicit && crate::preview_window_visible(&handle);
+        // SAFETY: read-only snapshot, rechecked before handing off focus.
+        let expected = unsafe { GetForegroundWindow() };
+        let foreground = visible
+            && crate::app_window_is_foreground(&handle, "clipboardPreview", "preview dismiss");
+        match decide_preview_close_action(explicit, had_preview || visible, foreground) {
+            PreviewCloseAction::ClearStateOnly => return,
+            PreviewCloseAction::CloseAndFocusPanel if explicit => {
+                let _ = crate::close_preview_and_focus(handle);
+                return;
+            }
+            PreviewCloseAction::CloseAndFocusPanel => return_preview_focus(expected),
+            PreviewCloseAction::CloseWindowOnly => {}
+        }
+        let _ = crate::close_preview_window(&handle);
     });
 }
 
@@ -937,5 +1010,43 @@ mod tests {
         assert!(!super::physical_rect_contains(bounds, 99, 200));
         assert!(!super::physical_rect_contains(bounds, 460, 200));
         assert!(!super::physical_rect_contains(bounds, 100, 648));
+    }
+
+    #[test]
+    fn preview_dismiss_without_open_preview_does_not_steal_focus_back_to_panel() {
+        // 空列表/筛选变空发送被动 previewDismiss 且当前无任何打开的预览窗时，
+        // 仅清理状态，绝不得排入 close_preview_and_focus / focus() 抢回焦点。
+        assert_eq!(
+            decide_preview_close_action(false, false, false),
+            PreviewCloseAction::ClearStateOnly
+        );
+        assert_eq!(
+            decide_preview_close_action(false, false, true),
+            PreviewCloseAction::ClearStateOnly
+        );
+        // 用户主动关闭（previewClose / previewToggle / dismiss）仍始终关闭并还焦给主面板。
+        assert_eq!(
+            decide_preview_close_action(true, false, false),
+            PreviewCloseAction::CloseAndFocusPanel
+        );
+        assert_eq!(
+            decide_preview_close_action(true, true, false),
+            PreviewCloseAction::CloseAndFocusPanel
+        );
+        // 被动 previewDismiss 时若确实有打开的预览窗且焦点就在本进程预览窗内，则关闭并还焦给主面板。
+        assert_eq!(
+            decide_preview_close_action(false, true, true),
+            PreviewCloseAction::CloseAndFocusPanel
+        );
+    }
+
+    #[test]
+    fn preview_dismiss_with_external_foreground_closes_preview_without_reclaiming_panel_focus() {
+        // 当外部应用已经处于前台时，被动 previewDismiss 仅关闭残留的悬停/打开预览窗，
+        // 绝不得调用 close_preview_and_focus 把焦点从外部应用抢回主面板。
+        assert_eq!(
+            decide_preview_close_action(false, true, false),
+            PreviewCloseAction::CloseWindowOnly
+        );
     }
 }

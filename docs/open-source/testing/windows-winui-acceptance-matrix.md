@@ -14,6 +14,16 @@ unavailable, and `--main-ui=webview` remains available as a per-launch override.
 The historical audit batches below retain their original scope and local
 evidence; the Release memory comparison is recorded separately below.
 
+## 2026-12-19 Empty history and focus loss (#517)
+
+| Evidence | Coverage and limits |
+| --- | --- |
+| **S** | The WebView and WinUI routes recheck external blur after 35 ms. A query with no selection still sends `previewDismiss`. Passive cancellation no longer posts a forced focus return. Space, Escape and cursor-follow retain their explicit handoff. The inactive dock samples at 16 ms and watches external foreground changes. The mouse history bit is best effort. |
+| **U** | Preview cleanup, explicit close, external foreground and internal-window arbitration passed locally. |
+| **X** | The isolated Debug probe passed stages 6001–6005. It applies a zero-row query, models an active HWND for XAML focus, checks `panelBlur`, then checks a different window keeps keyboard focus. Synthetic foreground changes and short clicks exercise the detector and its guards. The search variant passed through 313, including the stage 266 empty-result request. |
+| **A** | No live app run. The probes use a recording bridge and synthetic records. |
+| **M** | Pending on Windows 11 at 175% DPI. Summon empty and populated history with Alt+V and Win+V, click outside immediately and after three seconds, switch apps with Alt+Tab, and delete the last card. Repeat from an elevated window. Verify Space, Enter paste-back, cursor-follow, onboarding, OCR, tray and editor protection. The isolated desktop did not grant foreground for the posted Space subtest. |
+
 ## 2026-12-18 Windows shortcut focus (#517) and Win+V ghost-key follow-up
 
 | Evidence | Coverage and limits |

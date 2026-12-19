@@ -27,7 +27,7 @@ fn should_hide(expected: u64, current: u64, state: BlurState) -> bool {
         && !state.preview_protected
 }
 
-fn process_foreground() -> bool {
+pub(super) fn process_foreground() -> bool {
     // SAFETY: read-only queries of the current foreground HWND; a closed or
     // missing window returns zero and cannot match the current process.
     unsafe {
@@ -177,5 +177,19 @@ mod tests {
                 ..Default::default()
             }
         ));
+    }
+
+    #[test]
+    fn inactive_foreground_switch_blur_hides_external_target_while_preserving_internal_windows() {
+        // A second switch during the delayed recheck can put an internal
+        // window back in front. Use the final target even for the same show.
+        for (internal_focus, expected) in [(false, true), (true, false), (false, true)] {
+            let state = BlurState {
+                visible: true,
+                internal_focus,
+                ..Default::default()
+            };
+            assert_eq!(should_hide(21, 21, state), expected);
+        }
     }
 }

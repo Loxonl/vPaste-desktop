@@ -191,7 +191,7 @@ constexpr UINT kSetTransparencyPreview = WM_APP + 24;
 constexpr UINT kGetTransparencyCapabilities = WM_APP + 25;
 // 高位定时器 ID，避免与自增的 g_panel.dockRevealGeneration（1, 2, 3...）发生碰撞。
 constexpr UINT_PTR kInactiveOutsideClickTimer = 0x56500101ULL;
-constexpr UINT kInactiveOutsideClickIntervalMs = 40;
+constexpr UINT kInactiveOutsideClickIntervalMs = 16;
 
 struct TransparencyPreviewArgs {
     bool active;
@@ -553,6 +553,13 @@ bool g_inactiveOutsideClickTimerActive = false;
 vpaste::winui::InactiveOutsideClickDetector g_inactiveOutsideClickDetector;
 #ifdef _DEBUG
 std::optional<POINT> g_testDragCursorOverride;
+// Private test desktops have no foreground HWND. Scope the simulated
+// active state to tests of foreground keyboard navigation.
+struct ActiveHistoryForTest {
+    static inline bool active = false;
+    const bool previous = std::exchange(active, true);
+    ~ActiveHistoryForTest() { active = previous; }
+};
 #endif
 PanelLayout g_dockedLayout{0, 0, kWindowWidth, static_cast<int>(kPanelHeight), 1, 1};
 std::uint32_t g_themeMode = 0;
@@ -915,6 +922,13 @@ winrt::Microsoft::UI::Xaml::Media::Brush TypeBrush(const winrt::hstring &type) {
     if (type == L"Link") return Brush(47, 111, 237);
     if (type == L"Color") return Brush(33, 150, 243);
     return Brush(76, 175, 80);
+}
+
+bool HistoryWindowForeground() noexcept {
+#ifdef _DEBUG
+    if (ActiveHistoryForTest::active) return true;
+#endif
+    return GetForegroundWindow() == g_panel.window;
 }
 
 bool IsDarkTheme() {
@@ -3650,7 +3664,7 @@ void RemoveHistoryRow(std::uint32_t index) {
     UpdateCardPreviewMotion();
     UpdateHistoryCount();
     UpdateHistoryState();
-    if (hadHistoryFocus && (selectionRemoved || !HistoryHasFocus())) {
+    if (hadHistoryFocus && HistoryWindowForeground() && (selectionRemoved || !HistoryHasFocus())) {
         g_panel.history.Focus(FocusState::Programmatic);
         if (!g_hashes.empty()) ScheduleHistoryFocus();
     }
@@ -5412,7 +5426,7 @@ void ApplyResponse(const std::string &bytes) {
                 }
             }
         }
-        if (hadHistoryFocus && PanelVisible() && g_panel.history && g_panel.history.IsLoaded()) {
+        if (hadHistoryFocus && HistoryWindowForeground() && PanelVisible() && g_panel.history && g_panel.history.IsLoaded()) {
             // 旧卡片容器刚被 RemoveAt 从树中移除时，WinUI 会把焦点回落到顶栏首控件；
             // 立即将焦点锚定回历史列表并在下一帧精确定位新选中卡片。
             if (g_panel.historyScroll) g_panel.historyScroll.BringIntoViewOnFocusChange(false);
@@ -5505,7 +5519,8 @@ void StartInactiveOutsideClickMonitor() noexcept {
         StopInactiveOutsideClickMonitor();
         return;
     }
-    g_inactiveOutsideClickDetector.Reset(vpaste::winui::AnyPrimaryMouseButtonDown());
+    const auto input = vpaste::winui::SampleInactivePanelInput();
+    g_inactiveOutsideClickDetector.Reset(input.down, input.foreground);
     if (!g_inactiveOutsideClickTimerActive) {
         g_inactiveOutsideClickTimerActive =
             SetTimer(g_panel.window, kInactiveOutsideClickTimer, kInactiveOutsideClickIntervalMs, nullptr) != 0;
@@ -5513,20 +5528,14 @@ void StartInactiveOutsideClickMonitor() noexcept {
 }
 
 bool HandleInactiveOutsideClickObservation(
-    bool pressed,
-    POINT cursor,
-    bool useForegroundOverride = false,
-    bool foregroundOverride = false) noexcept {
+    vpaste::winui::InactivePanelInput input, POINT cursor) noexcept {
     if (!g_panel.window || !IsWindow(g_panel.window)) {
         StopInactiveOutsideClickMonitor();
         return false;
     }
-    const bool foreground = useForegroundOverride ? foregroundOverride : (GetForegroundWindow() == g_panel.window);
+    const bool foreground = input.foreground == g_panel.window;
     if (foreground || !PanelVisible() || g_hiddenForCardDrag) {
         StopInactiveOutsideClickMonitor();
-        return false;
-    }
-    if (g_panel.tagManagerViewActive || g_sizePreviewActive) {
         return false;
     }
     RECT bounds{};
@@ -5540,7 +5549,7 @@ bool HandleInactiveOutsideClickObservation(
         .deleteConfirmationOpen = g_deleteConfirmationOpen,
         .nativeEditorOpen = NativeEditorOpen(),
     };
-    if (!g_inactiveOutsideClickDetector.Observe(pressed, cursor, bounds, guard)) return false;
+    if (!g_inactiveOutsideClickDetector.Observe(input, cursor, bounds, guard)) return false;
 #ifdef _DEBUG
     if (AcrylicTunerLockActive()) return false;
 #endif
@@ -5549,9 +5558,11 @@ bool HandleInactiveOutsideClickObservation(
 }
 
 void HandleInactiveOutsideClickPoll() noexcept {
+    if (!g_inactiveOutsideClickTimerActive) return;
+    auto input = vpaste::winui::SampleInactivePanelInput();
     POINT cursor{};
-    if (!GetCursorPos(&cursor)) return;
-    (void)HandleInactiveOutsideClickObservation(vpaste::winui::AnyPrimaryMouseButtonDown(), cursor);
+    if (!GetCursorPos(&cursor)) input.down = input.pressedSinceLastPoll = false;
+    (void)HandleInactiveOutsideClickObservation(input, cursor);
 }
 
 void ApplyDockVisibility(bool visible, bool entering, bool animate) {
@@ -5678,6 +5689,9 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         if (!visible && g_panel.filterEditor) g_panel.filterEditor->Hide();
         if (!visible && g_panel.recordTagEditor) g_panel.recordTagEditor->Hide();
         if (!visible) {
+            if (g_panel.addTag) {
+                if (const auto menu = g_panel.addTag.Flyout()) menu.Hide();
+            }
             for (auto const &row : g_panel.rows)
                 if (const auto menu = row.contextMenu) menu.Hide();
             if (g_panel.customTabs) {
@@ -6218,15 +6232,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 const auto focused = winrt::Microsoft::UI::Xaml::Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot());
                 if (IsSearchFocus(focused)) return S_OK;
             }
-            if (GetForegroundWindow() != window) {
+            // A queued focus request must not reclaim focus after the user has
+            // switched to another application.
+            if (!HistoryWindowForeground()) {
+                if (lparam != kPreviewFocusReturn) return S_OK;
                 const bool activated = vpaste::winui::ActivateWindowFromBackground(window);
-                if (activated && GetForegroundWindow() == window) {
-                    if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(true);
-                    StopInactiveOutsideClickMonitor();
-                }
-            } else {
-                StopInactiveOutsideClickMonitor();
+                if (!activated || !HistoryWindowForeground()) return S_OK;
+                if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(true);
             }
+            StopInactiveOutsideClickMonitor();
             if (island) SetFocus(island);
             auto selected = g_panel.history.SelectedIndex();
             if (lparam == kPreviewFocusReturn && g_queueSelectionMode && g_queuePreviewFocus && g_queuePreviewFocus->ready) {
@@ -6239,8 +6253,17 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 : winrt::Microsoft::UI::Xaml::Controls::Control{nullptr};
             const auto state = wparam ? winrt::Microsoft::UI::Xaml::FocusState::Keyboard : winrt::Microsoft::UI::Xaml::FocusState::Programmatic;
             if (g_panel.historyScroll) g_panel.historyScroll.BringIntoViewOnFocusChange(wparam != 0);
-            if (container && container.IsLoaded()) container.Focus(state);
-            else g_panel.history.Focus(state);
+            if (container && container.IsLoaded()) {
+                container.Focus(state);
+            } else {
+                using namespace winrt::Microsoft::UI::Xaml;
+                const bool focused = g_panel.history.Focus(state);
+                if (g_panel.rows.empty() && (!focused || !Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot())) &&
+                    HistoryWindowForeground()) {
+                    g_panel.xamlSource.NavigateFocus(Hosting::XamlSourceFocusNavigationRequest{
+                        Hosting::XamlSourceFocusNavigationReason::Programmatic});
+                }
+            }
             // Let XAML schedule layout. Forcing it here after a preview focus
             // handoff throws E_INVALIDARG while containers are being arranged.
             // Keep focus-driven scrolling disabled after programmatic focus:
@@ -8537,7 +8560,8 @@ winrt::Windows::Foundation::IAsyncAction CheckNameEmojiPalette(
     winrt::check_hresult(option.ActualWidth() <= 28.5 && option.ActualHeight() <= 28.5 ? S_OK : E_FAIL);
     const auto invokeOption = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(option)
         .GetPattern(Automation::Peers::PatternInterface::Invoke).as<Automation::Provider::IInvokeProvider>();
-    invokeOption.Invoke(); co_await NextNativeFrame();
+    invokeOption.Invoke();
+    for (int frame = 0; frame < 30 && input.Text() != L"📌 Work"; ++frame) co_await NextNativeFrame();
     winrt::check_hresult(input.Text() == L"📌 Work" && requests.size() == requestCount ? S_OK : E_FAIL);
     input.Text(L"Work"); co_await NextNativeFrame();
     winrt::check_hresult(Automation::AutomationProperties::GetName(trigger) == L"选择名称表情" &&
@@ -8809,10 +8833,14 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 g_panel.queueAdd.IsEnabled() ? S_OK : E_FAIL);
             currentStage = 13;
             ApplyResponse(R"({"id":312,"op":"query","data":{"items":[{"hash":"test-b"}]}})");
+            // Model replies to in-flight deletes after entering queue selection.
+            g_historyRemovalRequest = 313;
             ApplyResponse(R"({"id":313,"op":"delete","error":"Synthetic delete failure"})");
             winrt::check_hresult(g_queueSelectedHashes == std::vector<std::wstring>{L"test-b"} &&
                 g_panel.history.SelectedItems().Size() == 1 ? S_OK : E_FAIL);
-            ApplyResponse(R"({"id":314,"op":"delete","data":{"hash":"test-b","deleted":true}})");
+            g_historyRemovalRequest = 314;
+            RemoveHistoryRow(0);
+            ApplyResponse(R"({"id":314,"op":"delete","data":{"removedHash":"test-b"}})");
             winrt::check_hresult(g_queueSelectedHashes.empty() &&
                 g_panel.history.SelectedItems().Size() == 0 && !g_panel.queueAdd.IsEnabled()
                 ? S_OK : E_FAIL);
@@ -8821,7 +8849,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
             g_panel.history.SelectedItems().Append(g_panel.history.Items().GetAt(0));
             g_panel.history.SelectedItems().Append(g_panel.history.Items().GetAt(1));
             ApplyResponse(R"({"id":316,"op":"query","data":{"items":[{"hash":"test-a"}]}})");
-            ApplyResponse(R"({"id":317,"op":"delete","data":{"hash":"test-b","deleted":true}})");
+            g_historyRemovalRequest = 317;
+            ApplyResponse(R"({"id":317,"op":"delete","data":{"removedHash":"test-b"}})");
+            ResetHistoryRemovalUndo();
             winrt::check_hresult(g_queueSelectedHashes == std::vector<std::wstring>{L"test-a"} &&
                 g_panel.history.SelectedItems().Size() == 1 && g_panel.queueAdd.IsEnabled()
                 ? S_OK : E_FAIL);
@@ -8949,12 +8979,13 @@ winrt::fire_and_forget RunNativePresentationRegression(
             winrt::check_hresult(g_selectedHash == selectedBeforeMaterialChange && g_panel.history.Items().Size() == 1 ? S_OK : E_FAIL);
             WindowProc(g_panel.window, kSetTheme, 0, 0);
             currentStage = 19;
-            winrt::check_hresult(g_panel.commands.Children().Size() == 6 &&
+            winrt::check_hresult(g_panel.commands.Children().Size() == 7 && g_panel.commands.Children().GetAt(2) == g_panel.undoDelete &&
                 g_panel.commands.Orientation() == winrt::Microsoft::UI::Xaml::Controls::Orientation::Horizontal &&
                 g_panel.commands.Spacing() == 8 ? S_OK : E_FAIL);
             const bool originalEnglish = g_english;
             for (const bool english : {false, true}) {
                 WindowProc(g_panel.window, kSetLanguage, english, 0);
+                RequestHistory(); // Selecting the already active first tab need not issue a query.
                 for (std::uint32_t filter = 0; filter < 7; ++filter) {
                     g_panel.filter.SelectedItem(g_panel.filter.Items().GetAt(filter));
                     winrt::check_hresult(FilterIndex() == static_cast<int>(filter) &&
@@ -8975,9 +9006,12 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 }
                 for (const auto &action : {g_panel.queueOpen, g_panel.settings,
                          g_panel.appActions->ToolsButton(), g_panel.appActions->UpdateButton()}) {
-                    winrt::check_hresult(!winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetName(action).empty() &&
-                        action.Content().try_as<winrt::Microsoft::UI::Xaml::Controls::PathIcon>() ? S_OK : E_FAIL);
+                    winrt::check_hresult(!winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetName(action).empty() ? S_OK : E_FAIL);
                 }
+                using namespace winrt::Microsoft::UI::Xaml::Controls;
+                winrt::check_hresult(ReadAnimatedIcon(g_panel.settings) && g_panel.queueOpen.Content().try_as<FontIcon>() &&
+                    g_panel.appActions->UpdateButton().Content().as<Grid>().Children().GetAt(0).try_as<PathIcon>() &&
+                    g_panel.appActions->ToolsButton().Content().try_as<PathIcon>() ? S_OK : E_FAIL);
                 currentStage = 20;
                 for (const auto theme : {1, 2}) {
                     WindowProc(g_panel.window, kSetTheme, theme, 0);
@@ -9302,7 +9336,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
             fixtureCard(R"({"op":"card","data":{"hash":"rich-test","isRichText":true,"displayText":"plain fallback","rich":{"darkCanvas":true,"blocks":[{"runs":[{"text":"A😀"},{"text":"强调","bold":true,"italic":true,"underline":true,"foreground":{"r":255,"g":255,"b":255},"backgroundColor":{"r":50,"g":100,"b":150}},{"text":"code","mono":true},{"image":"C:\\cache\\missing #1.png"}],"rows":[]},{"runs":[],"rows":[[[{"text":"列一"}],[{"text":"列二"}]],[[{"text":"值一"}],[{"text":"值二"}]]]}]}}})");
             const auto &richCard = g_panel.rows[0];
             winrt::check_hresult(richCard.richFrame.Child() ? S_OK : E_FAIL);
-            const auto richViewport = richCard.richFrame.Child().as<ScrollViewer>();
+            const auto richViewport = richCard.richFrame.Child().as<ScrollView>();
             const auto richStack = richViewport.Content().as<StackPanel>();
             const auto richText = richStack.Children().GetAt(0).as<RichTextBlock>();
             const auto paragraph = richText.Blocks().GetAt(0).as<Documents::Paragraph>();
@@ -9617,6 +9651,11 @@ winrt::fire_and_forget RunNativePresentationRegression(
                         .as<Automation::Provider::IInvokeProvider>().Invoke();
                 };
                 const auto find = FindCardMenuCommand;
+                // SendCardAction rejects targets outside the current history view.
+                RequestHistory();
+                auto actionRows = JsonObject::Parse(LR"({"op":"query","data":{"items":[{"hash":"plain-fixture","itemType":"Text"},{"hash":"color-fixture","itemType":"Color"}]}})");
+                actionRows.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+                ApplyResponse(winrt::to_string(actionRows.Stringify()));
                 for (auto const *type : {L"Text", L"TextFile", L"Link"}) {
                     MenuFlyout menu;
                     Grid shortcuts;
@@ -9994,6 +10033,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
             }
             currentStage = 58;
             {
+                ActiveHistoryForTest activeHistory;
                 using namespace vpaste::winui;
                 using namespace winrt::Windows::Data::Json;
                 const auto oldBehavior = g_behavior;
@@ -10015,6 +10055,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     g_panel.historyScroll.ChangeView(winrt::box_value(offset).as<winrt::Windows::Foundation::IReference<double>>(), nullptr, nullptr, true);
                 };
                 g_panel.search.Text(L""); g_searchTimer.Stop(); SelectBuiltinCategory(0, false);
+                // Retire the earlier tag fixtures before the viewport-only requests.
+                g_tagIds.clear(); g_tagNames.clear(); RebuildTagFilter();
+                ApplyFilters(JsonArray{});
                 RequestHistory(); resultRows(L"viewport-", 36, false);
                 co_await AwaitHistoryOffset(0); BindHistoryScroll(); SyncHistoryViewport();
                 winrt::check_hresult(g_panel.historyScroll && g_panel.historyScroll.ScrollableWidth() > 1000 &&
@@ -10398,7 +10441,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 cardResult(L"content-text", FindCard(L"content-text")->cardRequestId,
                     JsonObject::Parse(LR"({"displayText":"hello rich fallback","isRichText":true,"rich":{"blocks":[{"runs":[{"text":"hello rich","bold":true}],"rows":[]}]}})"));
                 currentStage = 752;
-                const auto highlightedRich = FindCard(L"content-text")->richFrame.Child().as<ScrollViewer>()
+                const auto highlightedRich = FindCard(L"content-text")->richFrame.Child().as<ScrollView>()
                     .Content().as<StackPanel>().Children().GetAt(0).as<RichTextBlock>();
                 winrt::check_hresult(highlightedRich.TextHighlighters().Size() == 1 &&
                     highlightedRich.TextHighlighters().GetAt(0).Ranges().GetAt(0).StartIndex == 6 &&
@@ -10728,7 +10771,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 !HandlePreviewKey(VirtualKey::Space, false, false, false, false) ? S_OK : E_FAIL);
             SetVisible(false);
             SetVisible(true, false);
-            for (int frame = 0; frame < 30 && g_panel.appActions->ModalOpen(); ++frame) co_await NextNativeFrame();
+            const auto modalDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (g_panel.appActions->ModalOpen() && std::chrono::steady_clock::now() < modalDeadline)
+                co_await NextNativeFrame();
             winrt::check_hresult(!g_panel.appActions->ModalOpen() ? S_OK : E_FAIL);
             currentStage = 106;
             const auto statusWidth = g_panel.root.Width();
@@ -10922,7 +10967,8 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     !g_panel.addTag.Flyout().ShouldConstrainToRootBounds() &&
                     g_panel.addTag.Flyout().as<MenuFlyout>().Items().Size() == 2 &&
                     g_panel.header.ColumnDefinitions().Size() == 3 ? S_OK : E_FAIL);
-                winrt::check_hresult(g_panel.root.Children().GetAt(0).as<Grid>().BorderThickness().Bottom == 1 ? S_OK : E_FAIL);
+                winrt::check_hresult(g_panel.header.BorderThickness().Bottom == 0 &&
+                    g_panel.headerDivider.Height() == 1 && g_panel.headerDivider.VerticalAlignment() == VerticalAlignment::Bottom ? S_OK : E_FAIL);
                 co_await NextNativeFrame();
                 for (const FrameworkElement &button : {FrameworkElement{g_panel.searchButton}, FrameworkElement{g_panel.addTag},
                          FrameworkElement{g_panel.queueOpen}, FrameworkElement{g_panel.settings}})
@@ -11684,7 +11730,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     const auto menu = origin == g_panel.rows.front().surface
                         ? Controls::Primitives::FlyoutBase{EnsureCardContextMenu(g_panel.rows.front(), g_hashes.front())}
                         : Controls::Primitives::FlyoutBase{DynamicTabMenu(origin.as<SelectorBarItem>())};
-                    menu.ShowAt(origin); co_await NextNativeFrame();
+                    menu.ShowAt(origin);
+                    for (int frame = 0; frame < 30 && !menu.IsOpen(); ++frame) co_await NextNativeFrame();
+                    co_await NextNativeFrame();
                     winrt::check_hresult(menu.IsOpen() ? S_OK : E_FAIL);
                     ApplyResponse(R"({"op":"historyReset","data":{}})");
                     co_await NextNativeFrame();
@@ -11797,7 +11845,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     const auto menu = kind == 3 ? g_panel.addTag.Flyout()
                         : kind == 0 ? Controls::Primitives::FlyoutBase{EnsureCardContextMenu(g_panel.rows.front(), g_hashes.front())}
                         : Controls::Primitives::FlyoutBase{DynamicTabMenu(origin.as<SelectorBarItem>())};
-                    menu.ShowAt(origin); co_await NextNativeFrame();
+                    menu.ShowAt(origin);
+                    for (int frame = 0; frame < 30 && !menu.IsOpen(); ++frame) co_await NextNativeFrame();
+                    co_await NextNativeFrame();
                     winrt::check_hresult(menu.IsOpen() ? S_OK : E_FAIL);
                     const bool retired = g_searchSubmitRequestId == 0;
                     co_await CloseNativeFlyout(menu);
@@ -11820,7 +11870,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     const auto menu = origin == g_panel.addTag ? g_panel.addTag.Flyout()
                         : origin == card ? Controls::Primitives::FlyoutBase{EnsureCardContextMenu(g_panel.rows.front(), g_hashes.front())}
                         : Controls::Primitives::FlyoutBase{DynamicTabMenu(origin.as<SelectorBarItem>())};
-                    menu.ShowAt(origin); co_await NextNativeFrame();
+                    menu.ShowAt(origin);
+                    for (int frame = 0; frame < 30 && !menu.IsOpen(); ++frame) co_await NextNativeFrame();
+                    co_await NextNativeFrame();
                     winrt::check_hresult(menu.IsOpen() ? S_OK : E_FAIL);
                     SetVisible(false, true, false); SetVisible(true, false, false);
                     co_await NextNativeFrame();
@@ -11843,7 +11895,8 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 const auto dialog = g_panel.deletionDialog;
                 co_await AwaitNativeLoaded(dialog);
                 SetVisible(false, true, false); SetVisible(true, false, false);
-                for (int frame = 0; frame < 30 && g_deleteConfirmationOpen; ++frame) co_await NextNativeFrame();
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (g_deleteConfirmationOpen && std::chrono::steady_clock::now() < deadline) co_await NextNativeFrame();
                 hiddenDeleteSafe = !g_deleteConfirmationOpen && !g_panel.deletionDialog;
                 std::fprintf(stderr, "WinUI hidden panel confirmation: closed=%d\n", hiddenDeleteSafe);
                 dialog.Hide();
@@ -15550,7 +15603,7 @@ winrt::fire_and_forget RunNativeShellRegression(
             MenuFlyout image;
             const auto recognize = vpaste::winui::MakeImageTextAction(image, L"ocr-fixture", true, SendCardAction);
             image.Items().Append(recognize);
-            const auto icon = recognize.Icon().try_as<PathIcon>();
+            const auto icon = CardCommandIconLayer(recognize, L"CardIconBase");
             winrt::check_hresult(icon && icon.Data() && recognize.Text() == L"Recognize text in image" ? S_OK : E_FAIL);
             image.ShowAt(g_panel.searchButton);
             co_await NextNativeFrame();
@@ -16394,7 +16447,9 @@ winrt::fire_and_forget RunNativeShellRegression(
         winrt::check_hresult(FindCard(L"format-rich")->richBadgeFrame.Visibility() == Visibility::Visible &&
             FindCard(L"format-rich")->richFrame.Visibility() == Visibility::Collapsed &&
             FindCard(L"format-gif")->gifBadgeFrame.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
-        winrt::check_hresult(FindCard(L"format-rich")->actions.Children().Size() == 1 &&
+        const auto rich = FindCard(L"format-rich");
+        winrt::check_hresult(rich->actions.Children().Size() == 2 &&
+            rich->actions.Children().GetAt(0) == rich->pinButton && rich->actions.Children().GetAt(1) == rich->favoriteButton &&
             !FindCard(L"format-rich")->contextMenu &&
             EnsureCardContextMenu(*FindCard(L"format-rich"), L"format-rich") ? S_OK : E_FAIL);
         if (artifactFolder) co_await CaptureNativeView(g_panel.root, artifactFolder, L"format-badges.png");
@@ -17340,6 +17395,7 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
 
             // 2016: 点击分类筛选导致旧聚焦卡片被 ApplyResponse 移除后，焦点不得回落到“Windows 使用引导”等顶栏按钮。
             stage = 2016;
+            ActiveHistoryForTest activeHistory;
             if (g_panel.appActions) {
                 ApplyResponse(R"({"id":0,"op":"appState","data":{"developerMode":true,"update":{"revision":0,"status":"disabled","portable":false,"availableVersion":null}}})");
             }
@@ -18324,14 +18380,14 @@ winrt::fire_and_forget RunFocusActivationProbe(
 
             // 呼出瞬间鼠标已按下不得误触发。
             detector.Reset(true);
-            winrt::check_hresult(!detector.Observe(true, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(!detector.Observe({true}, outside, bounds, baseGuard) ? S_OK : E_FAIL);
             // 抬起后在面板内按下不得触发。
-            winrt::check_hresult(!detector.Observe(false, outside, bounds, baseGuard) ? S_OK : E_FAIL);
-            winrt::check_hresult(!detector.Observe(true, inside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(!detector.Observe({false}, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(!detector.Observe({true}, inside, bounds, baseGuard) ? S_OK : E_FAIL);
             // 抬起后在面板外按下（上升沿）应触发，持续按住不重复触发。
-            winrt::check_hresult(!detector.Observe(false, inside, bounds, baseGuard) ? S_OK : E_FAIL);
-            winrt::check_hresult(detector.Observe(true, outside, bounds, baseGuard) ? S_OK : E_FAIL);
-            winrt::check_hresult(!detector.Observe(true, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(!detector.Observe({false}, inside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(detector.Observe({true}, outside, bounds, baseGuard) ? S_OK : E_FAIL);
+            winrt::check_hresult(!detector.Observe({true}, outside, bounds, baseGuard) ? S_OK : E_FAIL);
             // 所有保护标志开启时均不得触发。
             for (const auto blocked : {
                 vpaste::winui::InactiveOutsideClickGuard{.visible = false, .foreground = false},
@@ -18343,7 +18399,11 @@ winrt::fire_and_forget RunFocusActivationProbe(
                 vpaste::winui::InactiveOutsideClickGuard{.visible = true, .nativeEditorOpen = true},
             }) {
                 detector.Reset(false);
-                winrt::check_hresult(!detector.Observe(true, outside, bounds, blocked) ? S_OK : E_FAIL);
+                winrt::check_hresult(!detector.Observe({true}, outside, bounds, blocked) ? S_OK : E_FAIL);
+                detector.Reset(false, g_panel.window);
+                const vpaste::winui::InactivePanelInput change{false, true, GetDesktopWindow(), true};
+                winrt::check_hresult(!detector.Observe(change, outside, bounds, blocked) ? S_OK : E_FAIL);
+                winrt::check_hresult(!detector.Observe({false, false, change.foreground, true}, outside, bounds, baseGuard) ? S_OK : E_FAIL);
             }
         }
 
@@ -18351,12 +18411,12 @@ winrt::fire_and_forget RunFocusActivationProbe(
         //       WM_ACTIVATE(WA_ACTIVE) 立即停表，以及正常激活后 WM_ACTIVATE(WA_INACTIVE) 发 panelBlur。
         stage = 6002;
         SetVisible(true, true, false);
-        const auto revealDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        const auto revealDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while ((!PanelVisible() || g_panel.dockRevealTimer) &&
                std::chrono::steady_clock::now() < revealDeadline) {
             co_await NextNativeFrame();
         }
-        winrt::check_hresult(PanelVisible() ? S_OK : E_FAIL);
+        winrt::check_hresult(PanelVisible() && !g_panel.dockRevealTimer ? S_OK : E_FAIL);
 
         RECT bounds{};
         winrt::check_bool(GetWindowRect(g_panel.window, &bounds));
@@ -18369,22 +18429,22 @@ winrt::fire_and_forget RunFocusActivationProbe(
         requests.clear();
 
         // 面板内点击不误发 panelBlur。
-        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, insidePt, true, false) ? S_OK : E_FAIL);
-        winrt::check_hresult(!HandleInactiveOutsideClickObservation(false, insidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation({true}, insidePt) ? S_OK : E_FAIL);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation({false}, insidePt) ? S_OK : E_FAIL);
         winrt::check_hresult(countPanelBlur() == 0 ? S_OK : E_FAIL);
 
         // 管理视图激活期间不误发 panelBlur。
         g_panel.tagManagerViewActive = true;
         g_inactiveOutsideClickDetector.Reset(false);
-        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation({true}, outsidePt) ? S_OK : E_FAIL);
         winrt::check_hresult(countPanelBlur() == 0 ? S_OK : E_FAIL);
         g_panel.tagManagerViewActive = false;
 
         // 面板外上升沿发出 panelBlur（且按住期间不重复发）。
         g_inactiveOutsideClickDetector.Reset(false);
-        winrt::check_hresult(HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(HandleInactiveOutsideClickObservation({true}, outsidePt) ? S_OK : E_FAIL);
         winrt::check_hresult(countPanelBlur() == 1 ? S_OK : E_FAIL);
-        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation({true}, outsidePt) ? S_OK : E_FAIL);
         winrt::check_hresult(countPanelBlur() == 1 ? S_OK : E_FAIL);
 
         // 收到 WM_ACTIVATE(WA_ACTIVE) 后立即停表。
@@ -18407,7 +18467,7 @@ winrt::fire_and_forget RunFocusActivationProbe(
         winrt::check_hresult(g_inactiveOutsideClickTimerActive ? S_OK : E_FAIL);
         g_hiddenForCardDrag = true;
         requests.clear();
-        winrt::check_hresult(!HandleInactiveOutsideClickObservation(true, outsidePt, true, false) ? S_OK : E_FAIL);
+        winrt::check_hresult(!HandleInactiveOutsideClickObservation({true}, outsidePt) ? S_OK : E_FAIL);
         winrt::check_hresult(!g_inactiveOutsideClickTimerActive && countPanelBlur() == 0 ? S_OK : E_FAIL);
         g_hiddenForCardDrag = false;
 
@@ -18416,6 +18476,62 @@ winrt::fire_and_forget RunFocusActivationProbe(
         SetVisible(false, false, false);
         co_await NextNativeFrame();
         winrt::check_hresult(!g_inactiveOutsideClickTimerActive && !PanelVisible() ? S_OK : E_FAIL);
+
+        // An empty query still cancels a pending preview. A queued list-focus
+        // request must not reactivate the panel after the user has switched away.
+        stage = 6004;
+        SetVisible(true, true, false);
+        co_await NextNativeFrame();
+        winrt::check_hresult(PanelVisible() ? S_OK : E_FAIL);
+        RequestHistory();
+        auto empty = JsonObject::Parse(LR"({"op":"query","data":{"items":[],"hasMore":false}})");
+        empty.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+        requests.clear();
+        ApplyResponse(winrt::to_string(empty.Stringify()));
+        winrt::check_hresult(g_panel.rows.empty() && g_panel.history.SelectedIndex() < 0 &&
+            g_panel.emptyState.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible &&
+            !requests.empty() && JsonObject::Parse(winrt::to_hstring(requests.back())).GetNamedString(L"op") == L"previewDismiss"
+            ? S_OK : E_FAIL);
+        {
+            ActiveHistoryForTest activeHistory;
+            WindowProc(g_panel.window, kFocusHistory, 0, 0);
+        }
+        winrt::check_hresult(winrt::Microsoft::UI::Xaml::Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot())
+            ? S_OK : E_FAIL);
+        requests.clear();
+        WindowProc(g_panel.window, WM_ACTIVATE, WA_INACTIVE, 0);
+        winrt::check_hresult(countPanelBlur() == 1 ? S_OK : E_FAIL);
+
+        const auto other = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Focus probe", WS_POPUP,
+            0, 0, 16, 16, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        winrt::check_pointer(other);
+        ShowWindow(other, SW_SHOW);
+        SetForegroundWindow(other);
+        SetFocus(other);
+        StartInactiveOutsideClickMonitor();
+        const auto previousForeground = GetForegroundWindow();
+        const bool switched = previousForeground != g_panel.window && GetFocus() == other;
+        WindowProc(g_panel.window, kFocusHistory, 0, 0);
+        const bool stayedOutside = GetForegroundWindow() == previousForeground && GetFocus() == other && g_inactiveOutsideClickTimerActive;
+        DestroyWindow(other);
+        winrt::check_hresult(switched && stayedOutside ? S_OK : E_FAIL);
+
+        // Simulate Alt+Tab without pointer movement, then a complete click between polls.
+        stage = 6005;
+        requests.clear();
+        const auto desktop = GetDesktopWindow();
+        g_inactiveOutsideClickDetector.Reset(false, desktop);
+        const auto observe = HandleInactiveOutsideClickObservation;
+        const auto internal = winrt::Microsoft::UI::GetWindowFromWindowId(g_panel.xamlSource.SiteBridge().WindowId());
+        const vpaste::winui::InactivePanelInput external{false, false, desktop, true};
+        winrt::check_hresult(!observe(external, insidePt) && !observe({}, insidePt) && !observe(external, insidePt) ? S_OK : E_FAIL);
+        winrt::check_hresult(!observe({false, false, internal, false}, insidePt) ? S_OK : E_FAIL);
+        winrt::check_hresult(!observe({}, insidePt) ? S_OK : E_FAIL);
+        winrt::check_hresult(observe(external, insidePt) && !observe(external, insidePt) && countPanelBlur() == 1 ? S_OK : E_FAIL);
+        const vpaste::winui::InactivePanelInput pulse{false, true, desktop, true};
+        winrt::check_hresult(!observe(pulse, insidePt) && observe(pulse, outsidePt) &&
+            !observe(external, outsidePt) && countPanelBlur() == 2 ? S_OK : E_FAIL);
+        SetVisible(false, false, false);
 
         completion->set_value({S_OK, stage});
     } catch (winrt::hresult_error const &err) {

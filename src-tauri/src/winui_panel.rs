@@ -1412,12 +1412,14 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
     } else {
         crate::PreviewMode::Selection
     };
-    if op == "previewDismiss" && crate::preview_protected_from_replacement() {
+    if op == "previewDismiss" {
+        if !crate::preview_protected_from_replacement() {
+            preview::dismiss(&app);
+            send_response(id, &op, Ok(serde_json::Value::Null));
+        }
         return;
     }
-    if matches!(op.as_str(), "previewClose" | "previewDismiss")
-        || (op == "previewToggle" && preview::open())
-    {
+    if op == "previewClose" || (op == "previewToggle" && preview::open()) {
         preview::close(&app);
         send_response(id, &op, Ok(serde_json::Value::Null));
         return;

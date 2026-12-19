@@ -8,6 +8,7 @@
 #include <utility>
 #ifdef _DEBUG
 #include <algorithm>
+#include <chrono>
 #include <vector>
 #endif
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
@@ -600,10 +601,19 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
     winrt::check_hresult(actions.UpdateButton().IsEnabled() ? S_OK : E_FAIL);
     stage = 102;
     Invoke(actions.UpdateButton()); co_await NextNativeFrame();
-    const auto confirm = DialogButton(actions.TestDialog(), L"PrimaryButton");
-    winrt::check_hresult(confirm ? S_OK : E_FAIL);
+    auto confirm = DialogButton(actions.TestDialog(), L"PrimaryButton");
+    for (int frame = 0; frame < 30 && (!confirm || !confirm.IsLoaded()); ++frame) {
+        co_await NextNativeFrame();
+        confirm = DialogButton(actions.TestDialog(), L"PrimaryButton");
+    }
+    winrt::check_hresult(confirm && confirm.IsLoaded() ? S_OK : E_FAIL);
     Invoke(confirm);
-    for (int frame = 0; frame < 30 && actions.ModalOpen(); ++frame) co_await NextNativeFrame();
+    // Private desktops may render 30 frames before the close animation ends.
+    const auto waitForClose = [&]() -> winrt::Windows::Foundation::IAsyncAction {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (actions.ModalOpen() && std::chrono::steady_clock::now() < deadline) co_await NextNativeFrame();
+    };
+    co_await waitForClose();
     winrt::check_hresult(count(L"updateInstall") == 1 && requests.back().GetNamedString(L"argument") == L"1.7.2" &&
         !actions.UpdateButton().IsEnabled() && count(L"modalBegin") == count(L"modalEnd") ? S_OK : E_FAIL);
     const auto installId = static_cast<std::uint64_t>(requests.back().GetNamedNumber(L"id"));
@@ -622,7 +632,7 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
     stage = 104;
     update(6, L"ready"); Invoke(actions.UpdateButton()); co_await NextNativeFrame();
     update(7, L"downloading");
-    for (int frame = 0; frame < 30 && actions.ModalOpen(); ++frame) co_await NextNativeFrame();
+    co_await waitForClose();
     winrt::check_hresult(!actions.ModalOpen() && count(L"updateInstall") == 1 && count(L"modalBegin") == count(L"modalEnd") ? S_OK : E_FAIL);
     runtime(false);
     winrt::check_hresult(actions.ToolsButton().Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);

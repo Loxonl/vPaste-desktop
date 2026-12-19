@@ -15603,7 +15603,7 @@ winrt::fire_and_forget RunNativeShellRegression(
             MenuFlyout image;
             const auto recognize = vpaste::winui::MakeImageTextAction(image, L"ocr-fixture", true, SendCardAction);
             image.Items().Append(recognize);
-            const auto icon = recognize.Icon().try_as<PathIcon>();
+            const auto icon = CardCommandIconLayer(recognize, L"CardIconBase");
             winrt::check_hresult(icon && icon.Data() && recognize.Text() == L"Recognize text in image" ? S_OK : E_FAIL);
             image.ShowAt(g_panel.searchButton);
             co_await NextNativeFrame();

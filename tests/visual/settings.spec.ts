@@ -135,6 +135,44 @@ test.describe("settings preview", () => {
         await expect(page).toHaveScreenshot("settings-shortcuts-aligned.png");
     });
 
+    test("Windows caption excludes the entire settings close button", async ({ page }) => {
+        await page.addInitScript(() => {
+            Object.defineProperty(navigator, "userAgentData", { value: { platform: "Windows" } });
+        });
+        await page.setViewportSize({ width: 720, height: 700 });
+        await page.goto("/__settings-preview?theme=light&lang=zh-CN&platform=windows");
+        const close = page.getByRole("button", { name: "Close", exact: true });
+        await expect(close).toBeVisible();
+
+        // Chromium's DOM hit test alone cannot detect WebView2 caption interception.
+        const root = page.getByTestId("settings-root");
+        await expect(root.locator('[class*="contentTitleBar"]')).toHaveCSS("-webkit-app-region", "drag");
+        const exclusion = await root.evaluate(element => {
+            const style = getComputedStyle(element, "::after");
+            const bounds = element.getBoundingClientRect();
+            return {
+                region: style.getPropertyValue("-webkit-app-region"),
+                position: style.position,
+                top: bounds.top + parseFloat(style.top),
+                right: bounds.right - parseFloat(style.right),
+                width: parseFloat(style.width),
+                height: parseFloat(style.height),
+            };
+        });
+        const button = (await close.boundingBox())!;
+        expect(exclusion).toMatchObject({
+            region: "no-drag", position: "absolute", top: button.y, right: button.x + button.width,
+            width: button.width + 1, height: button.height + 1,
+        });
+
+        await page.keyboard.press("Tab");
+        await expect(close).toBeFocused();
+        await expect(close).toHaveCSS("outline-style", "solid");
+        await expect(close).toHaveCSS("outline-color", "rgb(30, 146, 238)");
+        await close.hover();
+        await expect(close).toHaveCSS("background-color", "rgb(217, 47, 37)");
+    });
+
     test("Windows settings use one inset rounded surface and CSS shadow", async ({ page }) => {
         await page.setViewportSize({ width: 720, height: 700 });
         await page.goto("/__settings-preview?theme=light&lang=zh-CN&platform=windows");

@@ -49,6 +49,20 @@
   app-region: drag;
 }
 
+/* WebView2 processes the title bar after the close button regardless of z-index.
+   Subtract the button last, allowing for rounding at fractional display scales. */
+.nativeWindowsSurface::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: calc(var(--ui-windows-close-width) + 1px);
+  height: calc(var(--ui-control-height) + 1px);
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
 .windowControls {
   position: absolute;
   top: 10px;
@@ -134,7 +148,7 @@
 .windowsWindowClose {
   display: inline-grid;
   place-items: center;
-  width: 46px;
+  width: var(--ui-windows-close-width);
   height: var(--ui-control-height);
   padding: 0;
   border: 0;

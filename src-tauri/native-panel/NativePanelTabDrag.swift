@@ -100,8 +100,10 @@ final class PanelTabDragSurface: NSView, NSDraggingSource, NSGestureRecognizerDe
   // The glass mask affects drawing only. Input still ends at the scroll viewport.
   override var visibleRect: NSRect {
     let visible = super.visibleRect
+    guard !visible.isNull else { return .zero }
     guard let scroll = enclosingScrollView else { return visible }
-    return visible.intersection(scroll.documentVisibleRect)
+    let rect = visible.intersection(scroll.documentVisibleRect)
+    return rect.isNull ? .zero : rect
   }
 
   override func hitTest(_ point: NSPoint) -> NSView? {

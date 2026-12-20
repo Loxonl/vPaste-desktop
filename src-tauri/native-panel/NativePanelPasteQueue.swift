@@ -570,7 +570,11 @@ private final class PasteQueueHandle: PasteQueueButton {
   }
   var move: ((Int) -> Bool)?
   override func resetCursorRects() {
-    if isEnabled, canDrag { addCursorRect(bounds.intersection(visibleRect), cursor: .openHand) }
+    super.resetCursorRects()
+    let rect = bounds.intersection(visibleRect)
+    if isEnabled, canDrag, !rect.isNull, !rect.isEmpty {
+      addCursorRect(rect, cursor: .openHand)
+    }
   }
   override func keyDown(with event: NSEvent) {
     if event.keyCode == 126, move?(-1) == true { return }

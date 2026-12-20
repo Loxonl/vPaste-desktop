@@ -424,11 +424,16 @@ final class PanelCardView: NSView, NSDraggingSource {
   override func resetCursorRects() {
     super.resetCursorRects()
     guard card != nil else { return }
+    let cardRect = bounds.intersection(visibleRect)
+    guard !cardRect.isNull, !cardRect.isEmpty else { return }
     let cursor: NSCursor = queueSelectionMode ? .pointingHand
       : dragging && NSEvent.pressedMouseButtons & 1 != 0 ? .closedHand : .openHand
-    addCursorRect(visibleRect, cursor: cursor)
+    addCursorRect(cardRect, cursor: cursor)
     if !pinMark.isHidden, !queueSelectionMode {
-      addCursorRect(convert(pinMark.frame, from: content).intersection(visibleRect), cursor: .pointingHand)
+      let pinRect = convert(pinMark.frame, from: content).intersection(cardRect)
+      if !pinRect.isNull, !pinRect.isEmpty {
+        addCursorRect(pinRect, cursor: .pointingHand)
+      }
     }
   }
   private func restoreDragCursor() {

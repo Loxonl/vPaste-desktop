@@ -720,4 +720,56 @@ final class NativePasteQueueWindowTests: XCTestCase {
       XCTAssertEqual(surface.frame, NSRect(x: 10, y: 10, width: 340, height: 428))
     }
   }
+
+  func testPasteQueueHandleResetCursorRectsHandlesScrolledOffscreenRow() throws {
+    _ = NSApplication.shared
+    let queue = NativePasteQueueWindow { _ in }
+    defer { queue.hide() }
+    let items = (0..<12).map { index in
+      ["hash": "h\(index)", "kind": "Text", "title": "Item \(index)"]
+    }
+    let data = try JSONSerialization.data(withJSONObject: [
+      "active": true, "busy": false, "capacity": 100, "epoch": 4, "revision": 3,
+      "language": "English", "theme": "light", "items": items,
+    ])
+    let snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: data)
+    queue.apply(snapshot)
+    queue.order(x: 100, y: 100, width: 360, height: 448)
+    queue.window.contentView?.layoutSubtreeIfNeeded()
+    let cell = try XCTUnwrap(queue.table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+    let handle = try XCTUnwrap(cell.subviews.first as? NSButton)
+    cell.layoutSubtreeIfNeeded()
+    XCTAssertTrue(handle.isEnabled)
+
+    // 1. 句柄可见时正常注册 openHand 光标区域。
+    XCTAssertFalse(handle.visibleRect.isNull)
+    XCTAssertFalse(handle.visibleRect.isEmpty)
+    queue.window.invalidateCursorRects(for: handle)
+    handle.resetCursorRects()
+
+    // 2. 将真实的 PasteQueueHandle 放入滚动容器并完全滚出可见区域（bounds 与 visibleRect 相交为 CGRect.null 或空），
+    //    触发 resetCursorRects 不应抛异常崩溃。
+    let clipWindow = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 120, height: 100),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let clipScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 120, height: 100))
+    let document = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 400))
+    handle.removeFromSuperview()
+    handle.translatesAutoresizingMaskIntoConstraints = true
+    handle.frame = NSRect(x: 0, y: 0, width: 34, height: 67)
+    document.addSubview(handle)
+    clipScroll.documentView = document
+    clipWindow.contentView = clipScroll
+    clipWindow.orderBack(nil)
+    defer { clipWindow.orderOut(nil); clipWindow.contentView = nil }
+    clipScroll.layoutSubtreeIfNeeded()
+    clipScroll.contentView.setBoundsOrigin(NSPoint(x: 0, y: 200))
+    clipScroll.reflectScrolledClipView(clipScroll.contentView)
+    XCTAssertNotNil(handle.window)
+    let offscreenRect = handle.bounds.intersection(handle.visibleRect)
+    XCTAssertTrue(offscreenRect.isNull || offscreenRect.isEmpty,
+      "Expected offscreen handle rect to be null or empty, got \(offscreenRect)")
+    clipWindow.invalidateCursorRects(for: handle)
+    handle.resetCursorRects()
+  }
 }

@@ -173,4 +173,21 @@ final class NativePanelTabDragTests: XCTestCase {
     XCTAssertNil(surface.onDragChanged)
     XCTAssertEqual(moves, 0)
   }
+
+  func testVisibleRectReturnsZeroInsteadOfNullWhenDisjointFromScrollViewport() {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 120, height: 48),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 48))
+    let scroll = NSScrollView(frame: NSRect(x: 500, y: 0, width: 120, height: 48))
+    let surface = PanelTabDragSurface(frame: NSRect(x: 0, y: 0, width: 400, height: 48))
+    scroll.documentView = surface
+    container.addSubview(scroll)
+    window.contentView = container
+    defer { surface.releaseContent(); window.contentView = nil }
+    scroll.contentView.scroll(to: NSPoint(x: 100, y: 0))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    XCTAssertFalse(surface.visibleRect.isNull)
+    XCTAssertEqual(surface.visibleRect, .zero)
+  }
 }

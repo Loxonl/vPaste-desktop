@@ -2,6 +2,13 @@
 
 All notable public changes to vPaste Desktop will be documented in this file.
 
+## 2.1.1 - 2026-12-20
+
+### Fixed
+
+- **macOS native panel scrolling crash (`#524`)**: guarded `PanelCardView` and `PasteQueueHandle` cursor rects and toolbar/tab-drag `visibleRect` intersections against `CGRect.null` so fast horizontal scrolling of clipboard history cards no longer crashes the macOS app with `NSInternalInconsistencyException` (`SIGABRT`).
+- **WinUI 3 empty-history dismissal (`#521`)**: separated passive cleanup from explicit preview focus return, prevented queued focus work from reactivating the dock, and detected external foreground switches while inactive so clicking outside reliably dismisses the WinUI 3 panel even when clipboard history is empty.
+
 ## 2.1.0 - 2026-12-18
 
 ### Added

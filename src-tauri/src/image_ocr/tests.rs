@@ -38,6 +38,10 @@ fn job(hash: &str) -> Job {
 #[test]
 fn new_and_old_configurations_enable_automatic_recognition_by_default() {
     assert!(config::Config::default().image_ocr_enabled);
+    assert_eq!(
+        config::Config::default().image_ocr_engine,
+        config::ImageOcrEngine::System
+    );
     let mut saved = serde_json::to_value(config::Config::default()).unwrap();
     saved.as_object_mut().unwrap().remove("image_ocr_enabled");
     assert!(
@@ -428,11 +432,17 @@ fn macos_ocr_resumes_pending_legacy_jobs_with_the_new_engine_version() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn engine_switch_preserves_search_and_only_updates_requested_images() {
     let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
     let _root = seed();
+    if !models::supported() {
+        config::update(|c| c.image_ocr_engine = config::ImageOcrEngine::LocalPpocrV5);
+        assert_eq!(version(), ENGINE_VERSION);
+        config::save(config::Config::default());
+        return;
+    }
     image("old");
     image("untouched");
     image("new");
@@ -515,7 +525,7 @@ fn engine_switch_preserves_search_and_only_updates_requested_images() {
     assert!(!record(&clipboard::db::db(), "new").unwrap().stale_engine);
     assert!(take_job(&mut clipboard::db::db(), true).unwrap().is_none());
 
-    // 切回系统引擎后，手动识别先前由 PP-OCRv5 识别的图片同样自动以系统引擎（version = 0）重识别。
+    // 切回系统引擎后，手动识别先前由 PP-OCRv5 识别的图片同样自动以系统引擎（ENGINE_VERSION）重识别。
     config::update(|c| c.image_ocr_engine = config::ImageOcrEngine::System);
     let mut connection = clipboard::db::db();
     assert!(take_job(&mut connection, true).unwrap().is_none());
@@ -524,13 +534,21 @@ fn engine_switch_preserves_search_and_only_updates_requested_images() {
     assert!(back_to_system.text.is_empty());
     let system_job = take_job(&mut connection, false).unwrap().unwrap();
     assert_eq!(system_job.hash, "old");
-    assert_eq!(system_job.version, 0);
+    assert_eq!(system_job.version, ENGINE_VERSION);
     drop(connection);
     finish(&system_job, Ok("system re-recognized".into())).unwrap();
     let system_updated = record(&clipboard::db::db(), "old").unwrap();
     assert_eq!(system_updated.status, "complete");
     assert_eq!(system_updated.text, "system re-recognized");
     assert!(!system_updated.stale_engine);
+    // A switch while the old worker is running must not publish its late result.
+    let mut connection = clipboard::db::db();
+    enqueue(&mut connection, "old", true, true).unwrap();
+    let late = take_job(&mut connection, false).unwrap().unwrap();
+    config::update(|c| c.image_ocr_engine = config::ImageOcrEngine::LocalPpocrV5);
+    assert!(!finish(&late, Ok("late result".into())).unwrap());
+    let replacement = take_job(&mut connection, false).unwrap().unwrap();
+    assert_eq!(replacement.version, 100);
     config::save(config::Config::default());
 }
 

@@ -1,12 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, LinearProgress, MenuItem, Select } from "@mui/material";
 import { SettingsRow } from "../../ui/settings/SettingsPrimitives";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import type { ConfigData, SettingsSectionProps } from "../settingsTypes";
+import { isMacPlatform } from "../../shortcutDisplay";
 import styles from "./OcrSettings.module.css";
 
 type Progress = {
-    stage: "missing" | "downloading" | "verifying" | "extracting" | "ready" | "error" | "cancelled";
+    stage: "unsupported" | "missing" | "downloading" | "verifying" | "extracting" | "ready" | "error" | "cancelled";
     downloadedBytes: number;
     totalBytes: number;
     error?: string;
@@ -17,7 +18,16 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
     const [failure, setFailure] = useState("");
     const [confirmDownload, setConfirmDownload] = useState(false);
     const [saving, setSaving] = useState(false);
+    const [confirmed, setConfirmed] = useState(false);
 
+    const currentConfig = useRef<ConfigData | null>(config);
+    useEffect(() => {
+        currentConfig.current = config;
+        return () => { currentConfig.current = null; };
+    }, [config]);
+
+    const mac = isMacPlatform();
+    const unsupported = state?.stage === "unsupported";
     const local = config.image_ocr_engine === "local_ppocr_v5";
     const ready = state?.stage === "ready";
     const busy = Boolean(state && ["downloading", "verifying", "extracting"].includes(state.stage));
@@ -65,6 +75,7 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
 
     const startDownload = () => {
         setConfirmDownload(false);
+        setConfirmed(true);
         void run(async () => {
             await bridge.invoke("download_ocr_model");
             setState(current => ({
@@ -72,7 +83,10 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
                 downloadedBytes: current?.totalBytes ?? 0,
                 totalBytes: current?.totalBytes ?? 0,
             }));
-            await onSave({ ...config, image_ocr_engine: "local_ppocr_v5" });
+            // Rust already saved the engine. Never replay an outdated settings snapshot.
+            if (currentConfig.current === config) {
+                await onSave({ ...config, image_ocr_engine: "local_ppocr_v5" });
+            }
         });
     };
 
@@ -110,14 +124,14 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
                     <div className={styles.control}>
                         <Select
                             size="small"
-                            value={config.image_ocr_engine}
-                            disabled={saving || busy}
+                            value={unsupported ? "system" : config.image_ocr_engine}
+                            disabled={saving || busy || (mac && !state)}
                             SelectDisplayProps={{ "aria-labelledby": "ocr-engine" }}
                             sx={{ minWidth: 160 }}
                             onChange={event => handleEngineChange(event.target.value as ConfigData["image_ocr_engine"])}
                         >
-                            <MenuItem value="system">{t("ocr.system")}</MenuItem>
-                            <MenuItem value="local_ppocr_v5">{t("ocr.local")}</MenuItem>
+                            <MenuItem value="system">{mac ? "Apple Vision" : t("ocr.system")}</MenuItem>
+                            <MenuItem value="local_ppocr_v5" disabled={unsupported}>{unsupported ? t("ocr.macUnavailable") : mac ? "PP-OCRv5 Mobile" : t("ocr.local")}</MenuItem>
                         </Select>
                         {busy && state && (
                             <div className={styles.progress}>
@@ -127,7 +141,7 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
                                     value={percent}
                                 />
                                 <div className={styles.progressRow}>
-                                    <span className={styles.status} role="status">{progressLabel}</span>
+                                    <span className={styles.status} role="status" aria-label={t("ocr.download")}>{progressLabel}</span>
                                     <Button size="small" onClick={cancelDownload}>{t("common.cancel")}</Button>
                                 </div>
                             </div>
@@ -135,7 +149,7 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
                         {issue && (
                             <div className={styles.errorRow}>
                                 <span role="alert" className={styles.error}>{issue}</span>
-                                <Button size="small" disabled={saving} onClick={startDownload}>{t("common.retry")}</Button>
+                                <Button size="small" disabled={saving} onClick={confirmed ? startDownload : () => setConfirmDownload(true)}>{t("common.retry")}</Button>
                             </div>
                         )}
                     </div>
@@ -144,7 +158,7 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
             <ConfirmDialog
                 open={confirmDownload}
                 title={t("ocr.downloadConfirmTitle")}
-                description={t("ocr.downloadConfirmDesc")}
+                description={t(mac ? "ocr.macDownloadConfirmDesc" : "ocr.downloadConfirmDesc")}
                 cancelLabel={t("common.cancel")}
                 confirmLabel={t("ocr.download")}
                 destructive={false}

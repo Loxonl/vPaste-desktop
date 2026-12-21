@@ -10,13 +10,20 @@ pub(super) struct Engine {
     alphabet: Vec<String>,
 }
 
+pub(super) fn initialize(root: &Path) -> Result<&'static ort::environment::Environment, OcrError> {
+    if !root.is_absolute() || !models::verified(root) {
+        return Err(OcrError::ModelUnavailable);
+    }
+    let path = root.join(models::DLL);
+    ort::init_from(path.to_str().ok_or(OcrError::ModelUnavailable)?)
+        .commit()
+        .and_then(|_| ort::environment::get_environment())
+        .map_err(|_| OcrError::ModelUnavailable)
+}
+
 impl Engine {
     pub(super) fn new(root: &Path) -> Result<Self, OcrError> {
-        if !root.is_absolute() || !models::verified(root) {
-            return Err(OcrError::ModelUnavailable);
-        }
         let load = || -> ort::Result<Self> {
-            ort::init_from(root.join(models::DLL).to_string_lossy()).commit()?;
             let session = |file: &str| {
                 Session::builder()?
                     .with_intra_threads(3)?

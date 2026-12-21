@@ -134,6 +134,29 @@ shares focus/selection with the still-visible native panel. Favorite/delete
 changes affect the shared history and notify the existing main reader. Delete
 requires confirmation in the native UI.
 
+## Optional image OCR (#518)
+
+- **S** The AppKit image menu closes the panel and calls `show_image_text_window`.
+  Both main panels use the same React image text view. Opening requests recognition
+  with `force=false`. Recognize again uses `force=true` and remains disabled for
+  unsaved edits. Apple Vision stays the default and the fallback before macOS 13.3.
+- **U** Run `cargo test --locked --manifest-path src-tauri/Cargo.toml image_ocr::`
+  for cache migration, switches during recognition, search, worker cleanup and
+  integrity checks. The settings tests cover confirmation, progress, cancellation,
+  retry and unsupported systems.
+- **Worker** Run `cargo test --locked --manifest-path src-tauri/Cargo.toml live_ocr_download -- --ignored`
+  to verify both download paths. macOS uses the Windows model files from Hugging
+  Face and ModelScope. The [notarized universal2 runtime](https://github.com/Loxonl/vPaste-desktop/releases/tag/ocr-onnxruntime-macos-1.22.1)
+  is available through GitHub Releases and its asset API. Both URLs use the same
+  GitHub infrastructure. The archive includes the MIT license and third-party notices.
+  Set `VPASTE_OCR_TEST_ROOT` to the absolute installed `ocr-models/ppocr-v5-mobile`
+  directory and run `cargo test --locked --manifest-path src-tauri/Cargo.toml --test ocr_worker -- --ignored`
+  for repeated recognition and clean exit on EOF and 45 seconds of inactivity.
+  The arm64 and Rosetta x86_64 workers recognized the fixture with hardened runtime
+  enabled and rejected a same-length modification to the library.
+- **X** No XAML changes. **A/M** Check the complete app on both panel paths,
+  including close and reopen after a switch, rapid retries and physical Intel hardware.
+
 ## Native appearance matching the main interface
 
 The page keeps Clear Liquid Glass and existing card alpha. A theme-aware tint

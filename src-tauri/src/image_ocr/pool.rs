@@ -2,7 +2,6 @@
 use super::{models, worker, OcrError};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    os::windows::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
@@ -38,10 +37,15 @@ impl Drop for Worker {
 }
 impl Worker {
     fn new(root: &Path) -> std::io::Result<Self> {
-        let mut child = Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command
             .args([worker::WORKER_ARG, "--persistent"])
             .arg(root)
-            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -118,7 +122,7 @@ pub(super) fn run(app: &tauri::AppHandle, path: &str) -> Reply {
         *pool = Some(Worker::new(&root).map_err(|_| OcrError::Failed)?);
     }
     let result = pool.as_mut().unwrap().request(path);
-    if result.is_err() {
+    if result.is_err() || !crate::config::get().image_ocr_enabled {
         pool.take();
     }
     result
@@ -140,6 +144,7 @@ pub(super) fn idle_timeout() -> Option<Duration> {
 }
 
 pub(super) fn serve(root: &Path) {
+    let mut environment = None;
     let mut engine = None;
     let (send, incoming) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -154,6 +159,9 @@ pub(super) fn serve(root: &Path) {
             break;
         };
         let result = (|| -> Reply {
+            if environment.is_none() {
+                environment = Some(super::ppocr::initialize(root)?);
+            }
             if engine.is_none() {
                 engine = Some(super::ppocr::Engine::new(root)?);
             }
@@ -175,5 +183,12 @@ pub(super) fn serve(root: &Path) {
         }
     }
     drop(engine);
+    #[cfg(target_os = "macos")]
+    if let Some(env) = environment {
+        use ort::AsPointer;
+        // ort rc.10 keeps its environment in a static. Release it before macOS destroys
+        // ONNX Runtime's mutexes. No session or other ORT caller survives this point.
+        unsafe { (ort::api().ReleaseEnv)(env.ptr().cast_mut()) };
+    }
     std::process::exit(0);
 }

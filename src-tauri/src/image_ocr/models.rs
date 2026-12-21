@@ -1,5 +1,5 @@
 //! PP-OCRv5 Mobile (PaddleOCR / RapidAI, Apache-2.0), including the recognition dictionary.
-//! Microsoft ONNX Runtime CPU 1.22.1 (MIT). Only the pinned DLL is installed.
+//! Microsoft ONNX Runtime CPU 1.22.1 (MIT). macOS uses the signed universal2 build.
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,6 +13,9 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub(super) const DET: &str = "ch_PP-OCRv5_mobile_det.onnx";
 pub(super) const REC: &str = "ch_PP-OCRv5_rec_mobile_infer.onnx";
+#[cfg(target_os = "macos")]
+pub(super) const DLL: &str = "libonnxruntime.1.22.1.dylib";
+#[cfg(windows)]
 pub(super) const DLL: &str = "onnxruntime.dll";
 const MARKER: &str = "installed.json";
 const RELEASE: &str = r#"{"model":"ppocr-v5-mobile","runtime":"1.22.1","version":100}"#;
@@ -25,13 +28,30 @@ struct Asset {
 }
 const DET_HASH: &str = "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae";
 const REC_HASH: &str = "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5";
+#[cfg(windows)]
 const GH_DLL: &str = "7788f3f38e9a339003f7d7e1bf47f928287cf409bb5273273149e1282fbf503f";
+#[cfg(windows)]
 const PY_DLL: &str = "b7d046825412fe3d6c582145f527a197817b2ed717a3a3f21c6e81896f5fce48";
+#[cfg(windows)]
 const GH_DLL_BYTES: u64 = 12_416_032;
+#[cfg(windows)]
 const PY_DLL_BYTES: u64 = 14_854_696;
 // The official ZIP includes 69 MB of unrelated files. Fetch just its raw DEFLATE
 // member lib/onnxruntime.dll, at local-header offset 126478 + 30 + 46.
+#[cfg(windows)]
 const OFFSET: u64 = 126554;
+#[cfg(target_os = "macos")]
+const MAC_DLL_BYTES: u64 = 56_767_520;
+#[cfg(target_os = "macos")]
+const MAC_DLL_HASH: &str = "990e0e1627ca08a2b93e7a75f2243500a6a08b481c68e707d3feb415cfdfbf61";
+#[cfg(target_os = "macos")]
+const MAC_RUNTIME: Asset = Asset {
+    name: "runtime.zip",
+    bytes: 15_732_095,
+    sha: "3832ce89b83ac41a46567ea4db1f76c1a92c8e0f059e07671b2a624fd983d406",
+    source: "GitHub",
+    url: "https://github.com/Loxonl/vPaste-desktop/releases/download/ocr-onnxruntime-macos-1.22.1/onnxruntime-1.22.1-macos-universal2.zip",
+};
 const FILES: [[Asset; 2]; 3] = [
     [
         Asset {
@@ -65,6 +85,16 @@ const FILES: [[Asset; 2]; 3] = [
             url: concat!("https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/","ch_PP-OCRv5_rec_mobile.onnx"),
         },
     ],
+    #[cfg(target_os = "macos")]
+    [
+        MAC_RUNTIME,
+        Asset {
+            source: "GitHub API",
+            url: "https://api.github.com/repos/Loxonl/vPaste-desktop/releases/assets/915757833",
+            ..MAC_RUNTIME
+        },
+    ],
+    #[cfg(windows)]
     [
         Asset {
             name: "runtime.deflate",
@@ -109,11 +139,43 @@ fn err(e: impl std::fmt::Display) -> String {
 fn size(path: &Path) -> u64 {
     path.metadata().map(|m| m.len()).unwrap_or(0)
 }
+pub(super) fn supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use cocoa::{
+            base::{id, nil},
+            foundation::{NSOperatingSystemVersion, NSProcessInfo},
+        };
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| unsafe {
+            id::processInfo(nil)
+                .isOperatingSystemAtLeastVersion(NSOperatingSystemVersion::new(13, 3, 0))
+        })
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+}
+
+fn runtime_hash(bytes: u64) -> Option<&'static str> {
+    match bytes {
+        #[cfg(windows)]
+        GH_DLL_BYTES => Some(GH_DLL),
+        #[cfg(windows)]
+        PY_DLL_BYTES => Some(PY_DLL),
+        #[cfg(target_os = "macos")]
+        MAC_DLL_BYTES => Some(MAC_DLL_HASH),
+        _ => None,
+    }
+}
+
 pub(super) fn installed(dir: &Path) -> bool {
-    fs::read_to_string(dir.join(MARKER)).as_deref().ok() == Some(RELEASE)
+    supported()
+        && fs::read_to_string(dir.join(MARKER)).as_deref().ok() == Some(RELEASE)
         && size(&dir.join(DET)) == FILES[0][0].bytes
         && size(&dir.join(REC)) == FILES[1][0].bytes
-        && matches!(size(&dir.join(DLL)), GH_DLL_BYTES | PY_DLL_BYTES)
+        && runtime_hash(size(&dir.join(DLL))).is_some()
 }
 fn valid(path: &Path, hash: &str) -> bool {
     fs::read(path).is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == hash)
@@ -122,14 +184,7 @@ pub(super) fn verified(dir: &Path) -> bool {
     installed(dir)
         && valid(&dir.join(DET), DET_HASH)
         && valid(&dir.join(REC), REC_HASH)
-        && valid(
-            &dir.join(DLL),
-            if size(&dir.join(DLL)) == GH_DLL_BYTES {
-                GH_DLL
-            } else {
-                PY_DLL
-            },
-        )
+        && runtime_hash(size(&dir.join(DLL))).is_some_and(|hash| valid(&dir.join(DLL), hash))
 }
 fn disk(dir: &Path) -> u64 {
     fs::read_dir(dir)
@@ -146,7 +201,13 @@ pub(crate) async fn ocr_model_status(app: AppHandle) -> Result<Progress, String>
     }
     let dir = root(&app)?;
     Ok(Progress {
-        stage: if verified(&dir) { "ready" } else { "missing" },
+        stage: if !supported() {
+            "unsupported"
+        } else if verified(&dir) {
+            "ready"
+        } else {
+            "missing"
+        },
         disk_bytes: disk(&dir),
         ..Progress::default()
     })
@@ -187,6 +248,9 @@ pub(crate) async fn delete_ocr_model(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) async fn download_ocr_model(app: AppHandle) -> Result<(), String> {
+    if !supported() {
+        return Err("Unsupported macOS version".into());
+    }
     let dir = root(&app)?;
     let (send, mut cancel) = tokio::sync::oneshot::channel();
     let mut state = Progress {
@@ -272,6 +336,9 @@ async fn install(
                 .map(|base| format!("{}/{}", base.trim_end_matches('/'), asset.name))
                 .unwrap_or_else(|| asset.url.into());
             let direct = mirror == 1 && custom.is_none();
+            #[cfg(target_os = "macos")]
+            let offset = 0;
+            #[cfg(windows)]
             let offset = if asset.source == "GitHub" && custom.is_none() {
                 OFFSET
             } else {
@@ -295,7 +362,7 @@ async fn install(
                 if index == 2 {
                     state.stage = "extracting";
                     emit(state);
-                    extract(&path, dir, mirror == 1)?;
+                    extract(&path, dir, asset.name)?;
                     fs::remove_file(&path).map_err(err)?;
                 } else {
                     fs::rename(&path, dir.join(asset.name)).map_err(err)?;
@@ -320,8 +387,8 @@ async fn install(
     let temp = dir.join("installed.json.part");
     fs::write(&temp, RELEASE).map_err(err)?;
     fs::rename(temp, marker).map_err(err)?;
-    for name in ["runtime.deflate.part", "runtime.whl.part"] {
-        let _ = fs::remove_file(dir.join(name));
+    for asset in &FILES[2] {
+        let _ = fs::remove_file(dir.join(format!("{}.part", asset.name)));
     }
     Ok(())
 }
@@ -336,7 +403,7 @@ async fn transfer(
     emit: &impl Fn(&Progress),
 ) -> Result<(), String> {
     let mut builder = reqwest::Client::builder()
-        .user_agent("vPaste/2.0 (Windows x64; OCR model downloader)")
+        .user_agent("vPaste/2.0 (OCR model downloader)")
         .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(20));
@@ -352,6 +419,9 @@ async fn transfer(
         start = 0;
     }
     let mut request = client.get(url).header("Accept-Encoding", "identity");
+    if asset.source == "GitHub API" {
+        request = request.header("Accept", "application/octet-stream");
+    }
     if start + offset > 0 || direct {
         request = request.header(
             "Range",
@@ -408,43 +478,42 @@ async fn transfer(
     Ok(())
 }
 
-fn extract(path: &Path, dir: &Path, wheel: bool) -> Result<(), String> {
-    use std::io::Read;
+fn extract(path: &Path, dir: &Path, name: &str) -> Result<(), String> {
+    fn save(
+        reader: impl std::io::Read,
+        dir: &Path,
+        expected: u64,
+        hash: &str,
+    ) -> Result<(), String> {
+        let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+        let copied = std::io::copy(&mut reader.take(expected + 1), &mut temp).map_err(err)?;
+        if copied != expected || !valid(temp.path(), hash) {
+            return Err("Invalid extracted runtime size or SHA-256".into());
+        }
+        temp.persist(dir.join(DLL)).map_err(err)?;
+        Ok(())
+    }
 
     let source = fs::File::open(path).map_err(err)?;
-    let temp = dir.join("onnxruntime.dll.part");
-    let mut out = fs::File::create(&temp).map_err(err)?;
-    let (expected_bytes, hash) = if wheel {
-        (PY_DLL_BYTES, PY_DLL)
-    } else {
-        (GH_DLL_BYTES, GH_DLL)
-    };
-    let copied = if wheel {
-        let mut zip = zip::ZipArchive::new(source).map_err(err)?;
-        let entry = zip
-            .by_name("onnxruntime/capi/onnxruntime.dll")
-            .map_err(err)?;
-        if entry.size() != expected_bytes {
-            drop(out);
-            let _ = fs::remove_file(&temp);
-            return Err("Invalid DLL entry size".into());
-        }
-        let copied = std::io::copy(&mut entry.take(expected_bytes + 1), &mut out).map_err(err)?;
-        copied
-    } else {
-        let decoder = flate2::read::DeflateDecoder::new(source);
-        std::io::copy(&mut decoder.take(expected_bytes + 1), &mut out).map_err(err)?
-    };
-    drop(out);
-    if copied != expected_bytes {
-        let _ = fs::remove_file(&temp);
-        return Err("Unexpected extracted DLL size".into());
+    #[cfg(windows)]
+    if name == "runtime.deflate" {
+        return save(
+            flate2::read::DeflateDecoder::new(source),
+            dir,
+            GH_DLL_BYTES,
+            GH_DLL,
+        );
     }
-    if !valid(&temp, hash) {
-        let _ = fs::remove_file(&temp);
-        return Err("DLL SHA-256 mismatch".into());
+    #[cfg(windows)]
+    let (member, bytes, hash) = ("onnxruntime/capi/onnxruntime.dll", PY_DLL_BYTES, PY_DLL);
+    #[cfg(target_os = "macos")]
+    let (member, bytes, hash) = (DLL, MAC_DLL_BYTES, MAC_DLL_HASH);
+    let mut zip = zip::ZipArchive::new(source).map_err(err)?;
+    let entry = zip.by_name(member).map_err(err)?;
+    if entry.size() != bytes {
+        return Err(format!("Invalid runtime entry size in {name}"));
     }
-    fs::rename(temp, dir.join(DLL)).map_err(err)
+    save(entry, dir, bytes, hash)
 }
 
 #[cfg(test)]
@@ -490,6 +559,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancellation_keeps_only_received_bytes_for_resume() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("runtime.zip.part");
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let asset = Asset {
+            bytes: 6,
+            ..FILES[2][0]
+        };
+        let mut state = Progress::default();
+        let interrupted = async {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
+                .await
+                .unwrap();
+            while size(&file) != 3 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = transfer(&file, &url, &asset, 0, true, &mut state, &|_| {}) => panic!("unexpected completion: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), interrupted) => result.unwrap(),
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"abc");
+        assert!(!installed(tmp.path()));
+    }
+
     #[test]
     fn marker_alone_or_wrong_hash_cannot_enable_worker() {
         let tmp = tempfile::tempdir().unwrap();
@@ -499,16 +604,19 @@ mod tests {
         for (name, len) in [
             (DET, FILES[0][0].bytes),
             (REC, FILES[1][0].bytes),
-            (DLL, 12416032),
+            #[cfg(windows)]
+            (DLL, GH_DLL_BYTES),
+            #[cfg(target_os = "macos")]
+            (DLL, MAC_DLL_BYTES),
         ] {
             fs::File::create(dir.join(name))
                 .unwrap()
                 .set_len(len)
                 .unwrap();
         }
-        assert!(installed(dir));
+        assert_eq!(installed(dir), supported());
         assert!(matches!(
-            super::super::ppocr::Engine::new(dir),
+            super::super::ppocr::initialize(dir),
             Err(super::super::OcrError::ModelUnavailable)
         ));
     }

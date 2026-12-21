@@ -1,0 +1,156 @@
+name: Sign and publish macOS OCR runtime
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+concurrency: ocr-onnxruntime-macos-1.22.1
+
+env:
+  TAG: ocr-onnxruntime-macos-1.22.1
+  ARCHIVE: onnxruntime-1.22.1-macos-universal2.zip
+  LIB: libonnxruntime.1.22.1.dylib
+
+jobs:
+  sign:
+    if: github.repository == 'Loxonl/vPaste-desktop' && github.ref == 'refs/heads/main' && github.ref_protected && github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    environment: release
+    timeout-minutes: 45
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      # No checkout, third-party build scripts or pip installation on the signing runner.
+      - name: Verify Microsoft wheel and extract only pinned files
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 3 --proto '=https' -o runtime.whl \
+            https://files.pythonhosted.org/packages/82/ff/4a1a6747e039ef29a8d4ee4510060e9a805982b6da906a3da2306b7a3be6/onnxruntime-1.22.1-cp311-cp311-macosx_13_0_universal2.whl
+          test "$(stat -f %z runtime.whl)" = 34324148
+          echo 'f4581bccb786da68725d8eac7c63a8f31a89116b8761ff8b4989dc58b61d49a0  runtime.whl' | shasum -a 256 -c -
+          unzip -j runtime.whl "onnxruntime/capi/$LIB" onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt
+          test "$(stat -f %z "$LIB")" = 56487112
+          shasum -a 256 -c - <<HASHES
+          114a54d0c08cc94c68dba8a30dbc16627e543f978c345e016f67e46f8b727c51  $LIB
+          2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c  LICENSE
+          e9e90971a8e75a9a8ac0c6412e29c1202d079998389915aa485f46c816c3b4cc  ThirdPartyNotices.txt
+          HASHES
+          test "$(lipo -archs "$LIB")" = "x86_64 arm64"
+
+      - name: Sign only the verified library
+        shell: bash
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cert="$RUNNER_TEMP/runtime.p12"
+          keychain="$RUNNER_TEMP/runtime.keychain-db"
+          trap 'rm -f "$cert"; security delete-keychain "$keychain"' EXIT
+          printf '%s' "$CERT" | base64 --decode > "$cert"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security import "$cert" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: .*\(J52N7BM6SJ\)"/ {print $2}')
+          [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]
+          codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$LIB"
+          codesign --verify --strict --all-architectures "$LIB"
+          zip -X "$ARCHIVE" LICENSE ThirdPartyNotices.txt "$LIB"
+
+      - name: Require Apple notarization
+        shell: bash
+        env:
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY }}
+          PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$PRIVATE_KEY" > "$key"
+          xcrun notarytool submit "$ARCHIVE" --key "$key" --key-id "$KEY_ID" --issuer "$ISSUER" \
+            --wait --timeout 30m --output-format json > result.json
+          jq -e '.status == "Accepted"' result.json
+
+      - name: Verify the signed archive and online ticket
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q "$ARCHIVE" -d checked
+          for file in LICENSE ThirdPartyNotices.txt "$LIB"; do cmp "$file" "checked/$file"; done
+          for attempt in {1..10}; do
+            if codesign --verify --all-architectures --strict --check-notarization "checked/$LIB"; then
+              shasum -a 256 "$LIB" "$ARCHIVE"
+              echo "sha=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: notarized-runtime
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: notarized-runtime
+      - name: Publish a new runtime prerelease without triggering app release workflows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.sign.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]]
+          echo "$SHA  $ARCHIVE" | sha256sum -c -
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/branches/main" --jq .commit.sha)" = "$GITHUB_SHA"
+          gh api "$repo/git/matching-refs/tags/$TAG" | jq -e 'length == 0'
+          gh api --paginate "$repo/releases?per_page=100" | jq -se --arg tag "$TAG" 'all(.[][]; .tag_name != $tag)'
+          cat > notes.md <<NOTES
+          ## English
+
+          ### ✨ New features
+
+          - **Local OCR**: vPaste can download the signed and notarized Microsoft ONNX Runtime 1.22.1 for Apple Silicon and Intel Macs running macOS 13.3 or later.
+
+          ### ⚠️ Notes
+
+          - **Runtime only**: The archive includes the MIT license and third-party notices. Keep using the regular vPaste installer for app updates.
+
+          ## 中文
+
+          ### ✨ 新功能
+
+          - **本地 OCR**：vPaste 可按需下载已签名并通过公证的 Microsoft ONNX Runtime 1.22.1，适用于运行 macOS 13.3 及以上系统的 Apple Silicon 和 Intel Mac。
+
+          ### ⚠️ 注意事项
+
+          - **运行时组件**：归档内含 MIT 许可和第三方声明，更新应用请使用常规 vPaste 安装包。
+
+          <!-- vpaste-downloads:start -->
+          | Platform / 平台 | Download / 下载 |
+          | --- | --- |
+          | macOS 13.3+ · Apple Silicon / Intel | [$ARCHIVE](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ARCHIVE) |
+          <!-- vpaste-downloads:end -->
+          NOTES
+          gh api markdown -f text="$(cat notes.md)" | grep -F "$TAG/$ARCHIVE"
+          gh release create "$TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "$TAG" --notes-file notes.md

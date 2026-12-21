@@ -748,6 +748,57 @@ final class NativePanelHistoryTests: XCTestCase {
     XCTAssertEqual(controller.collectionView(list, numberOfItemsInSection: 0), 1)
   }
 
+  func testPinnedCardResetCursorRectsHandlesClippedPinMarkAndOffscreenCard() throws {
+    _ = NSApplication.shared
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 240, height: 230),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 240, height: 230))
+    let document = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 230))
+    let cardView = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
+    document.addSubview(cardView)
+    scroll.documentView = document
+    window.contentView = scroll
+    window.orderBack(nil)
+    defer { cardView.releaseContent(); window.orderOut(nil); window.contentView = nil }
+
+    let data = try JSONSerialization.data(withJSONObject: [
+      "hash": "pinned-card", "itemType": "Text", "text": "hello", "source": "", "sourceIcon": "",
+      "remote": false, "time": 1, "color": "", "favorite": false, "pinned": true, "pinnedAt": 1,
+      "tags": [], "assetPath": "", "animationPath": "", "dimensions": "", "mediaWidth": 0,
+      "mediaHeight": 0, "displayTitle": "", "displaySubtitle": "", "displaySymbol": "",
+      "fileFormat": "", "isGif": false, "rich": [], "exportImage": false,
+    ])
+    let card = try JSONDecoder().decode(PanelCard.self, from: data)
+    cardView.configure(
+      card, placeholder: "", media: PanelMedia(), scale: 1, chinese: false, query: "",
+      selected: false)
+    scroll.layoutSubtreeIfNeeded()
+
+    // 1. 卡片完整可见时，resetCursorRects 正常注册卡片与置顶按钮的光标区域。
+    let visibleCardRect = cardView.bounds.intersection(cardView.visibleRect)
+    XCTAssertFalse(visibleCardRect.isNull)
+    XCTAssertEqual(visibleCardRect.width, 220, accuracy: 0.5)
+    window.invalidateCursorRects(for: cardView)
+    cardView.resetCursorRects()
+
+    // 2. pinMark 被横向裁切出 visibleRect（intersection 返回 CGRect.null）时，不应抛异常崩溃。
+    window.setContentSize(NSSize(width: 160, height: 230))
+    scroll.frame = NSRect(x: 0, y: 0, width: 160, height: 230)
+    scroll.layoutSubtreeIfNeeded()
+    XCTAssertEqual(cardView.bounds.intersection(cardView.visibleRect).width, 160, accuracy: 0.5)
+    window.invalidateCursorRects(for: cardView)
+    cardView.resetCursorRects()
+
+    // 3. 卡片完全滚出 visibleRect（bounds 与 visibleRect 相交为 CGRect.null 或空）时，不应抛异常。
+    scroll.contentView.setBoundsOrigin(NSPoint(x: 400, y: 0))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    let offscreenRect = cardView.bounds.intersection(cardView.visibleRect)
+    XCTAssertTrue(offscreenRect.isNull || offscreenRect.isEmpty)
+    window.invalidateCursorRects(for: cardView)
+    cardView.resetCursorRects()
+  }
+
   private func ref(_ hash: String) -> PanelRef {
     PanelRef(hash: hash, itemType: "Text", time: 1, label: 0, appSource: "", titleColor: "")
   }

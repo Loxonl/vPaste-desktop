@@ -9,7 +9,7 @@ class PanelPointerButton: NSButton {
   override func resetCursorRects() {
     super.resetCursorRects()
     let rect = bounds.intersection(visibleRect)
-    if isEnabled, !rect.isEmpty { addCursorRect(rect, cursor: .pointingHand) }
+    if isEnabled, !rect.isNull, !rect.isEmpty { addCursorRect(rect, cursor: .pointingHand) }
   }
 }
 

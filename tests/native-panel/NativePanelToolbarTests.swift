@@ -151,6 +151,9 @@ final class NativePanelToolbarTests: XCTestCase {
     button.clippedRect = NSRect(x: 100, y: 0, width: 80, height: 28)
     button.resetCursorRects()
     XCTAssertTrue(button.registered.isEmpty)
+    button.clippedRect = .null
+    button.resetCursorRects()
+    XCTAssertTrue(button.registered.isEmpty)
     button.clippedRect = NSRect(x: 50, y: 0, width: 80, height: 28)
     button.registered.removeAll()
     button.resetCursorRects()
@@ -572,6 +575,8 @@ final class NativePanelToolbarTests: XCTestCase {
     XCTAssertGreaterThan(viewport.minX, tabRect.minX)
     XCTAssertLessThan(viewport.minX, tabRect.maxX)
     XCTAssertEqual(surface.visibleRect, viewport, "Drag targets and edge scrolling must use the logical viewport")
+    XCTAssertFalse(control.buttons[0].visibleRect.isNull)
+    XCTAssertEqual(control.buttons[0].visibleRect, .zero)
     XCTAssertTrue(control.buttons[0].visibleRect.isEmpty)
     XCTAssertEqual(clippedButton.visibleRect,
       clippedButton.bounds.intersection(clippedButton.convert(viewport, from: surface)))

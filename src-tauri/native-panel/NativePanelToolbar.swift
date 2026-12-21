@@ -864,8 +864,10 @@ final class PanelFilterButton: PanelPointerButton {
   override var canBecomeKeyView: Bool { false }
   override var visibleRect: NSRect {
     let visible = bounds.intersection(super.visibleRect)
+    guard !visible.isNull else { return .zero }
     guard let scroll = enclosingScrollView, let document = scroll.documentView else { return visible }
-    return visible.intersection(convert(scroll.documentVisibleRect, from: document))
+    let rect = visible.intersection(convert(scroll.documentVisibleRect, from: document))
+    return rect.isNull ? .zero : rect
   }
   override func rightMouseDown(with event: NSEvent) {
     if isEnabled { onContextMenu?(NSEvent.mouseLocation) }

@@ -92,7 +92,6 @@ fn build_swift_macos() {
         "native-panel/NativePanelController.swift",
     ];
     let mut sources = vec!["native-panel/MacOSTrayMenu.swift"];
-    sources.push("src/image_ocr/CoreML.swift");
     generate_onboarding_art();
     sources.extend_from_slice(PANEL_SOURCES);
     println!("cargo:rerun-if-changed=native-panel/NativePanelBridge.h");

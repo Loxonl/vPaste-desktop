@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button, LinearProgress, MenuItem, Select } from "@mui/material";
 import { SettingsRow } from "../../ui/settings/SettingsPrimitives";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -19,6 +19,12 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
     const [confirmDownload, setConfirmDownload] = useState(false);
     const [saving, setSaving] = useState(false);
     const [confirmed, setConfirmed] = useState(false);
+
+    const currentConfig = useRef<ConfigData | null>(config);
+    useEffect(() => {
+        currentConfig.current = config;
+        return () => { currentConfig.current = null; };
+    }, [config]);
 
     const mac = isMacPlatform();
     const unsupported = state?.stage === "unsupported";
@@ -77,7 +83,10 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
                 downloadedBytes: current?.totalBytes ?? 0,
                 totalBytes: current?.totalBytes ?? 0,
             }));
-            await onSave({ ...config, image_ocr_engine: "local_ppocr_v5" });
+            // Rust already saved the engine. Never replay an outdated settings snapshot.
+            if (currentConfig.current === config) {
+                await onSave({ ...config, image_ocr_engine: "local_ppocr_v5" });
+            }
         });
     };
 

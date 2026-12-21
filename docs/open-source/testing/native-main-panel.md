@@ -139,18 +139,21 @@ requires confirmation in the native UI.
 - **S** The AppKit image menu closes the panel and calls `show_image_text_window`.
   Both main panels use the same React image text view. Opening requests recognition
   with `force=false`. Recognize again uses `force=true` and remains disabled for
-  unsaved edits. Apple Vision stays the default and the fallback before macOS 15.
+  unsaved edits. Apple Vision stays the default and the fallback before macOS 13.3.
 - **U** Run `cargo test --locked --manifest-path src-tauri/Cargo.toml image_ocr::`
   for cache migration, switches during recognition, search, worker cleanup and
   integrity checks. The settings tests cover confirmation, progress, cancellation,
   retry and unsupported systems.
 - **Worker** Run `cargo test --locked --manifest-path src-tauri/Cargo.toml live_ocr_download -- --ignored`
-  on macOS 15+ for the network and bilingual inference test. The two pinned
-  [PP-OCRv5 Mobile Core ML packages](https://github.com/gsdali/coreml-paddleocr/tree/2a574c0a2397b9e7b3e7427083f91096d22c0f43)
-  and [PaddleOCR dictionary](https://github.com/PaddlePaddle/PaddleOCR/blob/5cf92330404ea5860077b488557bdce2268e980e/ppocr/utils/dict/ppocrv5_dict.txt)
-  are Apache-2.0 data. GitHub and jsDelivr delivered the same 10,918,258 bytes.
-  The arm64 and Rosetta x86_64 workers recognized the fixture using Core ML CPU.
-  The arm64 worker exited after 45 seconds idle.
+  to verify both download paths. macOS uses the Windows model files from Hugging
+  Face and ModelScope. The [notarized universal2 runtime](https://github.com/Loxonl/vPaste-desktop/releases/tag/ocr-onnxruntime-macos-1.22.1)
+  is available through GitHub Releases and its asset API. Both URLs use the same
+  GitHub infrastructure. The archive includes the MIT license and third-party notices.
+  Set `VPASTE_OCR_TEST_ROOT` to the absolute installed `ocr-models/ppocr-v5-mobile`
+  directory and run `cargo test --locked --manifest-path src-tauri/Cargo.toml --test ocr_worker -- --ignored`
+  for repeated recognition and clean exit on EOF and 45 seconds of inactivity.
+  The arm64 and Rosetta x86_64 workers recognized the fixture with hardened runtime
+  enabled and rejected a same-length modification to the library.
 - **X** No XAML changes. **A/M** Check the complete app on both panel paths,
   including close and reopen after a switch, rapid retries and physical Intel hardware.
 

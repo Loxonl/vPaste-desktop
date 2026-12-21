@@ -144,6 +144,7 @@ pub(super) fn idle_timeout() -> Option<Duration> {
 }
 
 pub(super) fn serve(root: &Path) {
+    let mut environment = None;
     let mut engine = None;
     let (send, incoming) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -158,6 +159,9 @@ pub(super) fn serve(root: &Path) {
             break;
         };
         let result = (|| -> Reply {
+            if environment.is_none() {
+                environment = Some(super::ppocr::initialize(root)?);
+            }
             if engine.is_none() {
                 engine = Some(super::ppocr::Engine::new(root)?);
             }
@@ -179,5 +183,12 @@ pub(super) fn serve(root: &Path) {
         }
     }
     drop(engine);
+    #[cfg(target_os = "macos")]
+    if let Some(env) = environment {
+        use ort::AsPointer;
+        // ort rc.10 keeps its environment in a static. Release it before macOS destroys
+        // ONNX Runtime's mutexes. No session or other ORT caller survives this point.
+        unsafe { (ort::api().ReleaseEnv)(env.ptr().cast_mut()) };
+    }
     std::process::exit(0);
 }

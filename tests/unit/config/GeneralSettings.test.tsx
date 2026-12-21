@@ -174,6 +174,29 @@ describe("General settings accessibility", () => {
         expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
     });
 
+    it("does not restore a stale OCR setting when a download finishes after OCR is disabled", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        let finish!: () => void;
+        const invoke = vi.fn(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "missing" };
+            if (command === "download_ocr_model") return new Promise<void>(resolve => { finish = resolve; });
+            return bridge.invoke(command);
+        });
+        const onSave = vi.fn(async () => null);
+        const api = { ...bridge, invoke } as SettingsBridge;
+        const view = (enabled: boolean) => <AppThemeProvider><MotionTestProvider><GeneralSettings
+            bridge={api} config={{ ...DEFAULT_CONFIG, image_ocr_enabled: enabled }}
+            languages={[]} t={key => key} onSave={onSave}
+        /></MotionTestProvider></AppThemeProvider>;
+        const { rerender } = render(view(true));
+        await userEvent.click(await screen.findByRole("combobox", { name: "ocr.engine" }));
+        await userEvent.click(screen.getByRole("option", { name: "PP-OCRv5 Mobile" }));
+        await userEvent.click(await screen.findByRole("button", { name: "ocr.download" }));
+        rerender(view(false));
+        await act(async () => finish());
+        expect(onSave).not.toHaveBeenCalled();
+    });
+
     it("keeps Vision on unsupported macOS versions even with a saved local preference", async () => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
         const invoke = vi.fn(async (command: string) => command === "ocr_model_status"

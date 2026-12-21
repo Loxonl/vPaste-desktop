@@ -1,5 +1,5 @@
 //! PP-OCRv5 Mobile (PaddleOCR / RapidAI, Apache-2.0), including the recognition dictionary.
-//! Microsoft ONNX Runtime CPU 1.22.1 (MIT). Only the pinned DLL is installed.
+//! Windows uses Microsoft ONNX Runtime CPU 1.22.1 (MIT). Only the pinned DLL is installed.
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,11 +11,16 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
+#[cfg(windows)]
 pub(super) const DET: &str = "ch_PP-OCRv5_mobile_det.onnx";
+#[cfg(windows)]
 pub(super) const REC: &str = "ch_PP-OCRv5_rec_mobile_infer.onnx";
+#[cfg(windows)]
 pub(super) const DLL: &str = "onnxruntime.dll";
 const MARKER: &str = "installed.json";
+#[cfg(windows)]
 const RELEASE: &str = r#"{"model":"ppocr-v5-mobile","runtime":"1.22.1","version":100}"#;
+#[derive(Clone, Copy)]
 struct Asset {
     name: &'static str,
     bytes: u64,
@@ -23,15 +28,23 @@ struct Asset {
     source: &'static str,
     url: &'static str,
 }
+#[cfg(windows)]
 const DET_HASH: &str = "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae";
+#[cfg(windows)]
 const REC_HASH: &str = "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5";
+#[cfg(windows)]
 const GH_DLL: &str = "7788f3f38e9a339003f7d7e1bf47f928287cf409bb5273273149e1282fbf503f";
+#[cfg(windows)]
 const PY_DLL: &str = "b7d046825412fe3d6c582145f527a197817b2ed717a3a3f21c6e81896f5fce48";
+#[cfg(windows)]
 const GH_DLL_BYTES: u64 = 12_416_032;
+#[cfg(windows)]
 const PY_DLL_BYTES: u64 = 14_854_696;
 // The official ZIP includes 69 MB of unrelated files. Fetch just its raw DEFLATE
 // member lib/onnxruntime.dll, at local-header offset 126478 + 30 + 46.
+#[cfg(windows)]
 const OFFSET: u64 = 126554;
+#[cfg(windows)]
 const FILES: [[Asset; 2]; 3] = [
     [
         Asset {
@@ -83,6 +96,28 @@ const FILES: [[Asset; 2]; 3] = [
     ],
 ];
 
+#[cfg(target_os = "macos")]
+#[path = "coreml_assets.rs"]
+mod coreml_assets;
+#[cfg(target_os = "macos")]
+pub(super) use coreml_assets::{DET, DICT, REC};
+#[cfg(target_os = "macos")]
+use coreml_assets::{FILES, RELEASE};
+
+pub(super) fn supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn vpaste_coreml_supported() -> bool;
+        }
+        unsafe { vpaste_coreml_supported() }
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+}
+
 #[derive(Default, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Progress {
@@ -109,6 +144,7 @@ fn err(e: impl std::fmt::Display) -> String {
 fn size(path: &Path) -> u64 {
     path.metadata().map(|m| m.len()).unwrap_or(0)
 }
+#[cfg(windows)]
 pub(super) fn installed(dir: &Path) -> bool {
     fs::read_to_string(dir.join(MARKER)).as_deref().ok() == Some(RELEASE)
         && size(&dir.join(DET)) == FILES[0][0].bytes
@@ -118,6 +154,7 @@ pub(super) fn installed(dir: &Path) -> bool {
 fn valid(path: &Path, hash: &str) -> bool {
     fs::read(path).is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == hash)
 }
+#[cfg(windows)]
 pub(super) fn verified(dir: &Path) -> bool {
     installed(dir)
         && valid(&dir.join(DET), DET_HASH)
@@ -131,7 +168,27 @@ pub(super) fn verified(dir: &Path) -> bool {
             },
         )
 }
+#[cfg(target_os = "macos")]
+pub(super) fn installed(dir: &Path) -> bool {
+    supported()
+        && fs::read_to_string(dir.join(MARKER)).as_deref().ok() == Some(RELEASE)
+        && FILES
+            .iter()
+            .all(|[a, _]| size(&dir.join(a.name)) == a.bytes)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn verified(dir: &Path) -> bool {
+    installed(dir) && FILES.iter().all(|[a, _]| valid(&dir.join(a.name), a.sha))
+}
+
 fn disk(dir: &Path) -> u64 {
+    #[cfg(target_os = "macos")]
+    return FILES
+        .iter()
+        .map(|[a, _]| size(&dir.join(a.name)) + size(&dir.join(format!("{}.part", a.name))))
+        .sum();
+    #[cfg(windows)]
     fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -146,7 +203,13 @@ pub(crate) async fn ocr_model_status(app: AppHandle) -> Result<Progress, String>
     }
     let dir = root(&app)?;
     Ok(Progress {
-        stage: if verified(&dir) { "ready" } else { "missing" },
+        stage: if !supported() {
+            "unsupported"
+        } else if verified(&dir) {
+            "ready"
+        } else {
+            "missing"
+        },
         disk_bytes: disk(&dir),
         ..Progress::default()
     })
@@ -187,6 +250,9 @@ pub(crate) async fn delete_ocr_model(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) async fn download_ocr_model(app: AppHandle) -> Result<(), String> {
+    if !supported() {
+        return Err("Unsupported macOS version".into());
+    }
     let dir = root(&app)?;
     let (send, mut cancel) = tokio::sync::oneshot::channel();
     let mut state = Progress {
@@ -272,6 +338,9 @@ async fn install(
                 .map(|base| format!("{}/{}", base.trim_end_matches('/'), asset.name))
                 .unwrap_or_else(|| asset.url.into());
             let direct = mirror == 1 && custom.is_none();
+            #[cfg(target_os = "macos")]
+            let offset = 0;
+            #[cfg(windows)]
             let offset = if asset.source == "GitHub" && custom.is_none() {
                 OFFSET
             } else {
@@ -279,12 +348,14 @@ async fn install(
             };
             let path = dir.join(format!("{}.part", asset.name));
             let result = async {
-                if index < 2
+                if (!cfg!(windows) || index < 2)
                     && size(&dir.join(asset.name)) == asset.bytes
                     && valid(&dir.join(asset.name), asset.sha)
                 {
                     return Ok(());
                 }
+                #[cfg(target_os = "macos")]
+                fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
                 transfer(&path, &url, asset, offset, direct, state, &emit).await?;
                 state.stage = "verifying";
                 emit(state);
@@ -292,14 +363,15 @@ async fn install(
                     fs::remove_file(&path).map_err(err)?;
                     return Err("SHA-256 mismatch".to_string());
                 }
+                #[cfg(windows)]
                 if index == 2 {
                     state.stage = "extracting";
                     emit(state);
                     extract(&path, dir, mirror == 1)?;
                     fs::remove_file(&path).map_err(err)?;
-                } else {
-                    fs::rename(&path, dir.join(asset.name)).map_err(err)?;
+                    return Ok(());
                 }
+                fs::rename(&path, dir.join(asset.name)).map_err(err)?;
                 Ok(())
             }
             .await;
@@ -320,6 +392,7 @@ async fn install(
     let temp = dir.join("installed.json.part");
     fs::write(&temp, RELEASE).map_err(err)?;
     fs::rename(temp, marker).map_err(err)?;
+    #[cfg(windows)]
     for name in ["runtime.deflate.part", "runtime.whl.part"] {
         let _ = fs::remove_file(dir.join(name));
     }
@@ -336,7 +409,7 @@ async fn transfer(
     emit: &impl Fn(&Progress),
 ) -> Result<(), String> {
     let mut builder = reqwest::Client::builder()
-        .user_agent("vPaste/2.0 (Windows x64; OCR model downloader)")
+        .user_agent("vPaste/2.0 (OCR model downloader)")
         .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(20));
@@ -408,6 +481,7 @@ async fn transfer(
     Ok(())
 }
 
+#[cfg(windows)]
 fn extract(path: &Path, dir: &Path, wheel: bool) -> Result<(), String> {
     use std::io::Read;
 
@@ -496,6 +570,7 @@ mod tests {
         let dir = tmp.path();
         fs::write(dir.join(MARKER), RELEASE).unwrap();
         assert!(!installed(dir));
+        #[cfg(windows)]
         for (name, len) in [
             (DET, FILES[0][0].bytes),
             (REC, FILES[1][0].bytes),
@@ -506,7 +581,16 @@ mod tests {
                 .set_len(len)
                 .unwrap();
         }
-        assert!(installed(dir));
+        #[cfg(target_os = "macos")]
+        for [asset, _] in FILES {
+            let path = dir.join(asset.name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::File::create(path)
+                .unwrap()
+                .set_len(asset.bytes)
+                .unwrap();
+        }
+        assert_eq!(installed(dir), supported());
         assert!(matches!(
             super::super::ppocr::Engine::new(dir),
             Err(super::super::OcrError::ModelUnavailable)
@@ -514,7 +598,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Downloads the pinned public models and Microsoft runtime"]
+    #[ignore = "Downloads the pinned public models and platform assets"]
     async fn live_ocr_download() {
         for mirror in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
@@ -528,6 +612,21 @@ mod tests {
             .await
             .unwrap();
             assert!(verified(tmp.path()));
+            #[cfg(target_os = "macos")]
+            {
+                let image = super::super::worker::prepare_image(Path::new(
+                    "src/image_ocr/fixtures/chinese-and-english.png",
+                ))
+                .unwrap();
+                let mut engine = super::super::ppocr::Engine::new(tmp.path()).unwrap();
+                let text = engine.recognize(&image).unwrap();
+                assert!(text.contains("图片") && text.contains("2048"), "{text}");
+                let dict = tmp.path().join(DICT);
+                let mut bytes = fs::read(&dict).unwrap();
+                bytes[0] ^= 1;
+                fs::write(dict, bytes).unwrap();
+                assert!(!verified(tmp.path()));
+            }
             println!(
                 "mirror={mirror} download={} installed={}",
                 state.downloaded_bytes,

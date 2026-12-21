@@ -13,26 +13,27 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{clipboard, config, search::engine};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) mod models;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod pool;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod ppocr;
 #[cfg(test)]
 mod tests;
 pub(crate) mod worker;
 
 fn version() -> i64 {
-    #[cfg(windows)]
-    if config::get().image_ocr_engine == config::ImageOcrEngine::LocalPpocrV5 {
+    #[cfg(any(windows, target_os = "macos"))]
+    if config::get().image_ocr_engine == config::ImageOcrEngine::LocalPpocrV5 && models::supported()
+    {
         return 100;
     }
     ENGINE_VERSION
 }
 
 pub(crate) fn settings_changed() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if version() != 100 || !config::get().image_ocr_enabled {
         pool::stop();
     }
@@ -124,8 +125,9 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
          ON o.hash = c.hash AND o.clipboard_id = c.id WHERE c.hash = ?1 AND c.item_type = 'Image'",
             [hash],
             |row| {
-                let stale = row.get::<_, i64>(3)? != version();
-                if cfg!(target_os = "macos") && stale {
+                let stored_version = row.get::<_, i64>(3)?;
+                let stale = stored_version != version();
+                if cfg!(target_os = "macos") && stored_version == 0 {
                     return Ok(OcrRecord {
                         stale_engine: false,
                         status: "unrecognized".into(),
@@ -184,8 +186,8 @@ fn enqueue(
             "INSERT INTO image_ocr(hash,clipboard_id,status,manual,requested_at,request_id,engine_version)
              VALUES(?1,?2,'pending',?3,?4,?5,?6) ON CONFLICT(hash) DO UPDATE SET
              clipboard_id=excluded.clipboard_id,status='pending',error=NULL,
-             text=CASE WHEN ?7 AND image_ocr.engine_version<>excluded.engine_version THEN '' ELSE image_ocr.text END,
-             engine_version=CASE WHEN ?7 OR image_ocr.text='' THEN excluded.engine_version ELSE image_ocr.engine_version END,manual=excluded.manual,requested_at=excluded.requested_at,request_id=excluded.request_id",
+             text=CASE WHEN ?7 AND image_ocr.engine_version=0 THEN '' ELSE image_ocr.text END,
+             engine_version=CASE WHEN (?7 AND image_ocr.engine_version=0) OR image_ocr.text='' THEN excluded.engine_version ELSE image_ocr.engine_version END,manual=excluded.manual,requested_at=excluded.requested_at,request_id=excluded.request_id",
             params![hash,id,manual,chrono::Utc::now().timestamp_millis(),rand::random::<i64>(),version(),cfg!(target_os="macos")],
         ).map_err(|error| error.to_string())?;
     } else if manual && current.status == "pending" {
@@ -361,7 +363,7 @@ fn take_job(connection: &mut Connection, automatic: bool) -> Result<Option<Job>,
         transaction
             .execute(
                 "UPDATE image_ocr SET status='running',
-                 text=CASE WHEN ?4 AND engine_version<>?3 THEN '' ELSE text END,engine_version=CASE WHEN ?4 OR text='' THEN ?3 ELSE engine_version END
+                 text=CASE WHEN ?4 AND engine_version=0 THEN '' ELSE text END,engine_version=CASE WHEN (?4 AND engine_version=0) OR text='' THEN ?3 ELSE engine_version END
                  WHERE hash=?1 AND request_id=?2",
                 params![job.hash, job.request_id, job.version, cfg!(target_os = "macos")],
             )
@@ -380,6 +382,14 @@ fn finish(job: &Job, result: Result<String, OcrError>) -> Result<bool, String> {
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    if job.version != version() {
+        transaction.execute(
+            "UPDATE image_ocr SET status='pending' WHERE hash=?1 AND clipboard_id=?2 AND request_id=?3 AND status='running'",
+            params![job.hash, job.id, job.request_id],
+        ).map_err(|error| error.to_string())?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        return Ok(false);
+    }
     let (status, text, error) = match result {
         Ok(text) if text.len() <= worker::MAX_TEXT_BYTES => {
             let text = text.trim().to_string();
@@ -566,16 +576,16 @@ pub(crate) fn start(app: AppHandle) {
             match next {
                 Ok(Some(job)) => {
                     let started = Instant::now();
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     let result = if job.version == 100 {
                         pool::run(&app, &job.path)
                     } else {
                         run_serialized_worker(|| worker::run(&job.path, &STOPPED))
                     };
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     let result = run_serialized_worker(|| worker::run(&job.path, &STOPPED));
                     #[cfg(target_os = "macos")]
-                    if result.is_ok() {
+                    if job.version == ENGINE_VERSION && result.is_ok() {
                         warmup.mark_warmed_up();
                     }
                     log::info!(
@@ -611,7 +621,7 @@ pub(crate) fn start(app: AppHandle) {
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if let Some(timeout) = pool::idle_timeout() {
                         let _ = receiver.recv_timeout(timeout);
                         continue;
@@ -637,7 +647,7 @@ pub(crate) fn start(app: AppHandle) {
 
 pub(crate) fn stop() {
     STOPPED.store(true, Ordering::Release);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pool::stop();
     wake();
     if let Some(thread) = THREAD.lock().unwrap().take() {

@@ -1,15 +1,18 @@
 //! PP-OCRv5 Mobile CPU inference. Only constructed in the persistent subprocess.
 use super::{models, OcrError};
 use image::RgbaImage;
+#[cfg(windows)]
 use ort::{session::Session, value::Tensor};
 use std::path::Path;
 
+#[cfg(windows)]
 pub(super) struct Engine {
     det: Session,
     rec: Session,
     alphabet: Vec<String>,
 }
 
+#[cfg(windows)]
 impl Engine {
     pub(super) fn new(root: &Path) -> Result<Self, OcrError> {
         if !root.is_absolute() || !models::verified(root) {
@@ -65,18 +68,7 @@ impl Engine {
         if prob.len() != w * h {
             return Err(ort::Error::new("Unexpected detection output shape"));
         }
-        let mut lines = regions(prob, w, h);
-        lines.sort_by(|a, b| a.center.1.total_cmp(&b.center.1));
-        let mut start = 0;
-        while start < lines.len() {
-            let line = lines[start];
-            let mut end = start + 1;
-            while end < lines.len() && lines[end].center.1 - line.center.1 < line.height * 0.5 {
-                end += 1;
-            }
-            lines[start..end].sort_by(|a, b| a.center.0.total_cmp(&b.center.0));
-            start = end;
-        }
+        let lines = sorted_regions(prob, w, h);
         let mut text = Vec::new();
         for batch in lines.chunks(4) {
             let stride = batch.iter().map(|r| r.columns()).max().unwrap().max(320);
@@ -111,6 +103,28 @@ impl Engine {
         }
         Ok(text.join("\n"))
     }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "coreml.rs"]
+mod coreml;
+#[cfg(target_os = "macos")]
+pub(super) use coreml::Engine;
+
+fn sorted_regions(prob: &[f32], w: usize, h: usize) -> Vec<Region> {
+    let mut lines = regions(prob, w, h);
+    lines.sort_by(|a, b| a.center.1.total_cmp(&b.center.1));
+    let mut start = 0;
+    while start < lines.len() {
+        let line = lines[start];
+        let mut end = start + 1;
+        while end < lines.len() && lines[end].center.1 - line.center.1 < line.height * 0.5 {
+            end += 1;
+        }
+        lines[start..end].sort_by(|a, b| a.center.0.total_cmp(&b.center.0));
+        start = end;
+    }
+    lines
 }
 
 fn decode(scores: &[f32], alphabet: &[String]) -> Option<String> {
@@ -149,7 +163,7 @@ impl Region {
     }
     // Inverse affine mapping combines deskew, crop and resizing to 48 px.
     fn sample(&self, image: &RgbaImage, sx: f32, sy: f32, stride: usize, buffer: &mut [f32]) {
-        let columns = self.columns();
+        let columns = self.columns().min(stride);
         let (a, b) = self.axis;
         for y in 0..48 {
             let v = ((y as f32 + 0.5) / 48. - 0.5) * self.height;
@@ -161,7 +175,8 @@ impl Region {
                     ((self.center.1 + b * u + a * v) * sy).clamp(0., (image.height() - 1) as f32);
                 let p = image::imageops::interpolate_bilinear(image, px, py).unwrap();
                 for c in 0..3 {
-                    buffer[(48 * c + y) * stride + x] = p[2 - c] as f32 / 127.5 - 1.;
+                    let channel = if cfg!(windows) { 2 - c } else { c };
+                    buffer[(48 * c + y) * stride + x] = p[channel] as f32 / 127.5 - 1.;
                 }
             }
         }

@@ -134,6 +134,26 @@ shares focus/selection with the still-visible native panel. Favorite/delete
 changes affect the shared history and notify the existing main reader. Delete
 requires confirmation in the native UI.
 
+## Optional image OCR (#518)
+
+- **S** The AppKit image menu closes the panel and calls `show_image_text_window`.
+  Both main panels use the same React image text view. Opening requests recognition
+  with `force=false`. Recognize again uses `force=true` and remains disabled for
+  unsaved edits. Apple Vision stays the default and the fallback before macOS 15.
+- **U** Run `cargo test --locked --manifest-path src-tauri/Cargo.toml image_ocr::`
+  for cache migration, switches during recognition, search, worker cleanup and
+  integrity checks. The settings tests cover confirmation, progress, cancellation,
+  retry and unsupported systems.
+- **Worker** Run `cargo test --locked --manifest-path src-tauri/Cargo.toml live_ocr_download -- --ignored`
+  on macOS 15+ for the network and bilingual inference test. The two pinned
+  [PP-OCRv5 Mobile Core ML packages](https://github.com/gsdali/coreml-paddleocr/tree/2a574c0a2397b9e7b3e7427083f91096d22c0f43)
+  and [PaddleOCR dictionary](https://github.com/PaddlePaddle/PaddleOCR/blob/5cf92330404ea5860077b488557bdce2268e980e/ppocr/utils/dict/ppocrv5_dict.txt)
+  are Apache-2.0 data. GitHub and jsDelivr delivered the same 10,918,258 bytes.
+  The arm64 and Rosetta x86_64 workers recognized the fixture using Core ML CPU.
+  The arm64 worker exited after 45 seconds idle.
+- **X** No XAML changes. **A/M** Check the complete app on both panel paths,
+  including close and reopen after a switch, rapid retries and physical Intel hardware.
+
 ## Native appearance matching the main interface
 
 The page keeps Clear Liquid Glass and existing card alpha. A theme-aware tint

@@ -164,6 +164,8 @@ const enUS: LanguagePack = {
         "ocr.local": "High accuracy local model",
         "ocr.download": "Download and enable",
         "ocr.downloadConfirmTitle": "Download offline OCR model",
+        "ocr.macDownloadConfirmDesc": "Download the PP-OCRv5 Mobile models and dictionary (~11 MB). Core ML processes images entirely on this Mac.",
+        "ocr.macUnavailable": "PP-OCRv5 Mobile (requires macOS 15 or later)",
         "ocr.downloadConfirmDesc": "Using the high-accuracy local model for the first time requires downloading the offline model (~28 MB). Recognition runs locally on this device.",
         "ocr.downloading": "Downloading {percent}%",
         "ocr.verifying": "Verifying",

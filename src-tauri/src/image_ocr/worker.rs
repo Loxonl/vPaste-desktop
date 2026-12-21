@@ -91,7 +91,7 @@ pub(crate) fn run_if_requested() -> bool {
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
         return false;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if args.peek().map(|s| s.as_os_str()) == Some(std::ffi::OsStr::new("--persistent")) {
         args.next();
         if let Some(root) = args.next() {

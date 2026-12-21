@@ -17290,13 +17290,13 @@ fn main() {
             copy,
             copy_history_item,
             copy_history_record,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             image_ocr::models::ocr_model_status,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             image_ocr::models::download_ocr_model,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             image_ocr::models::cancel_ocr_model,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             image_ocr::models::delete_ocr_model,
             image_ocr::get_image_ocr,
             image_ocr::recognize_image_text,

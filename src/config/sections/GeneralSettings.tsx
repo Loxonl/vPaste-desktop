@@ -275,7 +275,7 @@ export default function GeneralSettings({
                             />
                         )}
                     />
-                    {isWindowsPlatform() && config.image_ocr_enabled && (
+                    {(isWindowsPlatform() || isMacPlatform()) && config.image_ocr_enabled && (
                         <OcrSettings bridge={bridge} config={config} onSave={onSave} t={t} />
                     )}
                     <SettingsRow

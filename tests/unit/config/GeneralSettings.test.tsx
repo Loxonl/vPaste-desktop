@@ -63,8 +63,10 @@ describe("General settings accessibility", () => {
         await userEvent.click(control);
         expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_enabled: false });
     });
-    it("renders a single OCR engine row on Windows, prompts to download when missing, auto-enables after download, and omits disk/delete UI", async () => {
-        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+    it.each(["Win32", "MacIntel"])("renders a single OCR engine row on %s, prompts to download when missing, auto-enables after download, and omits disk/delete UI", async platform => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
+        const mac = platform === "MacIntel";
+        const option = mac ? "PP-OCRv5 Mobile" : "ocr.local";
         let notify: (event: unknown) => void = () => undefined;
         let finishDownload!: () => void;
         let failDownload!: (reason?: unknown) => void;
@@ -107,11 +109,11 @@ describe("General settings accessibility", () => {
 
         // 两个选项始终可选；未就绪时选择高精度模型弹出确认框，点取消保持系统默认。
         await user.click(select);
-        const localOption = screen.getByRole("option", { name: "ocr.local" });
+        const localOption = screen.getByRole("option", { name: option });
         expect(localOption).not.toHaveAttribute("aria-disabled", "true");
         await user.click(localOption);
         expect(await screen.findByText("ocr.downloadConfirmTitle")).toBeVisible();
-        expect(screen.getByText("ocr.downloadConfirmDesc")).toBeVisible();
+        expect(screen.getByText(mac ? "ocr.macDownloadConfirmDesc" : "ocr.downloadConfirmDesc")).toBeVisible();
         await user.click(screen.getByRole("button", { name: "common.cancel" }));
         await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
         expect(invoke).not.toHaveBeenCalledWith("download_ocr_model");
@@ -119,7 +121,7 @@ describe("General settings accessibility", () => {
 
         // 再次选择并确认「下载并启用」，展示简洁进度条且不含镜像名/文件计数/磁盘占用；取消后回退原引擎。
         await user.click(select);
-        await user.click(screen.getByRole("option", { name: "ocr.local" }));
+        await user.click(screen.getByRole("option", { name: option }));
         await user.click(await screen.findByRole("button", { name: "ocr.download" }));
         await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
         expect(invoke).toHaveBeenCalledWith("download_ocr_model");
@@ -136,7 +138,7 @@ describe("General settings accessibility", () => {
             },
         }));
         expect(await screen.findByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
-        expect(screen.getByRole("status")).toHaveTextContent("ocr.downloading:50");
+        expect(screen.getByRole("status", { name: "ocr.download" })).toHaveTextContent("ocr.downloading:50");
         expect(screen.queryByText(/ModelScope/)).not.toBeInTheDocument();
         expect(screen.queryByText(/1\/3/)).not.toBeInTheDocument();
         expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
@@ -152,7 +154,7 @@ describe("General settings accessibility", () => {
 
         // 下载失败时显示简洁错误提示与重试按钮；重试成功后自动保存切换为 local_ppocr_v5。
         await user.click(select);
-        await user.click(screen.getByRole("option", { name: "ocr.local" }));
+        await user.click(screen.getByRole("option", { name: option }));
         await user.click(await screen.findByRole("button", { name: "ocr.download" }));
         await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
         await act(async () => {
@@ -162,7 +164,7 @@ describe("General settings accessibility", () => {
         expect(await screen.findByRole("alert")).toHaveTextContent("network failed");
         await user.click(screen.getByRole("button", { name: "common.retry" }));
         act(() => notify({ payload: { stage: "extracting", downloadedBytes: 10, totalBytes: 10 } }));
-        expect(screen.getByRole("status")).toHaveTextContent("ocr.extracting");
+        expect(screen.getByRole("status", { name: "ocr.download" })).toHaveTextContent("ocr.extracting");
         await act(async () => {
             notify({ payload: { stage: "ready", downloadedBytes: 10, totalBytes: 10, diskBytes: 33_866_974 } });
             finishDownload();
@@ -170,6 +172,22 @@ describe("General settings accessibility", () => {
         await waitFor(() => expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_engine: "local_ppocr_v5" }));
         expect(screen.queryByRole("button", { name: "ocr.remove" })).not.toBeInTheDocument();
         expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
+    });
+
+    it("keeps Vision on unsupported macOS versions even with a saved local preference", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        const invoke = vi.fn(async (command: string) => command === "ocr_model_status"
+            ? { stage: "unsupported" } : bridge.invoke(command));
+        render(<AppThemeProvider><MotionTestProvider><GeneralSettings
+            bridge={{ ...bridge, invoke } as SettingsBridge}
+            config={{ ...DEFAULT_CONFIG, image_ocr_engine: "local_ppocr_v5" }}
+            languages={[]} t={key => key} onSave={vi.fn()}
+        /></MotionTestProvider></AppThemeProvider>);
+        const select = await screen.findByRole("combobox", { name: "ocr.engine" });
+        await waitFor(() => expect(select).toHaveTextContent("Apple Vision"));
+        await userEvent.click(select);
+        expect(screen.getByRole("option", { name: "ocr.macUnavailable" })).toHaveAttribute("aria-disabled", "true");
+        expect(invoke).not.toHaveBeenCalledWith("download_ocr_model");
     });
 
     it("loads the native automatic panel size without entering an error state", async () => {

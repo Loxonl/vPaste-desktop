@@ -52,12 +52,17 @@ jobs:
           trap 'rm -f "$cert"; security delete-keychain "$keychain"' EXIT
           printf '%s' "$CERT" | base64 --decode > "$cert"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
           security import "$cert" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          # codesign resolves the private key through the user search list on hosted runners.
+          security default-keychain -s "$keychain"
+          security list-keychains -d user -s "$keychain"
           identity=$(security find-identity -v -p codesigning "$keychain" | awk '/"Developer ID Application: .*\(J52N7BM6SJ\)"/ {print $2}')
           [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]
-          codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$LIB"
+          echo "Verified a single matching Developer ID identity"
+          codesign --force --options runtime --timestamp --sign "$identity" "$LIB"
           codesign --verify --strict --all-architectures "$LIB"
           zip -X "$ARCHIVE" LICENSE ThirdPartyNotices.txt "$LIB"
 

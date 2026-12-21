@@ -27,5 +27,7 @@ EOT
 done
 mv "$out.tmp" "$out"
 awk -F'\t' 'NR>1{n++; if($8 ~ /通过/) ok++; else bad++} END{printf "rows %d, passed %d, other %d\n", n, ok, bad}' "$out" >&2
-awk -F'\t' 'NR>1 && $8 !~ /通过/' "$out" >&2
+awk -F'\t' 'NR>1 && $8 !~ /通过/{print; bad++} END{exit (NR < 2 || bad > 0)}' "$out" >&2
+status=$?
 [ -n "$show" ] || cat "$out"
+exit "$status"

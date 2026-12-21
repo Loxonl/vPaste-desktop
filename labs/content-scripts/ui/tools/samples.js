@@ -4,6 +4,7 @@
 // written as static pages in light and dark, at 100% and 200% and in a narrow window, so
 // anyone with a browser can open them offline. Usage: node tools/samples.js <out-dir>
 import { writeFileSync, mkdirSync, copyFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import * as panel from "../src/panel.js";
 import * as sel from "../src/selector.js";
@@ -68,7 +69,7 @@ export function page(v, d) {
     `<div class="cs-stage"${d.width ? ` style="max-width:${d.width}"` : ""}>\n${v.html}\n</div>\n</body>\n</html>\n`;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const out = process.argv[2] ?? "samples";
   mkdirSync(out, { recursive: true });
   copyFileSync(new URL("../preview/styles.css", import.meta.url), join(out, "styles.css"));

@@ -173,3 +173,16 @@ pub fn translate_case(name: &str, b: Behavior) -> Case {
 pub fn host_finished(o: &Outcome) -> bool {
     o.frames.iter().any(|f| f.from == 'H' && parse(&f.body, &ParseOptions::WIRE).ok().and_then(|v| v.get("kind").and_then(Json::as_str).map(|k| k == "finish")).unwrap_or(false))
 }
+
+#[cfg(windows)]
+pub fn wire_stub(dir: &Path, name: &str, versions: Option<&str>, keep_wire: bool, fault: Option<&str>) -> PathBuf {
+    let binary = dir.join(format!("{name}.exe"));
+    let status = std::process::Command::new("rustc")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/wire_stub.rs"))
+        .arg("-o").arg(&binary)
+        .env("CS_STUB_EXECUTOR", exe()).env("CS_STUB_VERSIONS", versions.unwrap_or("-"))
+        .env("CS_STUB_KEEP", keep_wire.to_string()).env("CS_STUB_FAULT", fault.unwrap_or(""))
+        .status().expect("rustc for the Windows wire stand-in");
+    assert!(status.success(), "build wire stand-in {name}");
+    binary
+}

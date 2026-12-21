@@ -91,7 +91,7 @@ pub struct TraceEvent { pub at_ms: u128, pub at_us: u128, pub what: String }
 
 pub struct Child {
     run_id: String,
-    proc: Option<Proc>,
+    proc: Option<Arc<Mutex<Proc>>>,
     stdin: Option<ChildStdin>,
     rx: Option<Receiver<Chunk>>,
     buf: Vec<u8>,
@@ -108,6 +108,25 @@ pub struct Child {
 }
 
 impl Child {
+    /// A fault hook can interrupt only this unreaped executor. try_wait caches
+    /// its status for the normal reaper, including the Unix signal evidence.
+    #[cfg(feature = "lab-faults")]
+    pub fn interrupt_for_test(&self) -> impl Fn() -> std::io::Result<ExitStatus> {
+        let proc = Arc::downgrade(self.proc.as_ref().expect("spawned executor"));
+        move || {
+            let proc = proc.upgrade().ok_or_else(|| std::io::Error::other("executor already reaped"))?;
+            let mut child = proc.lock().unwrap();
+            if child.try_wait()?.is_some() { return Err(std::io::Error::other("executor already exited")); }
+            child.kill()?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait()? { return Ok(status); }
+                if Instant::now() >= deadline { return Err(std::io::ErrorKind::TimedOut.into()); }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
     /// Starts `exe --run-id <run_id> --build <build> [--fault f]` with a clean environment.
     /// A failed spawn is recorded, never replaced by an in-process executor.
     pub fn spawn(exe: &std::path::Path, run_id: &str, build: &str, fault: Option<&str>) -> Child { Self::spawn_args(exe, run_id, build, fault, &[]) }
@@ -144,7 +163,7 @@ impl Child {
                     lines.lock().unwrap().extend(s.lines().map(String::from));
                 }));
                 c.rx = Some(rx);
-                c.proc = Some(p);
+                c.proc = Some(Arc::new(Mutex::new(p)));
             }
         }
         c
@@ -196,7 +215,8 @@ impl Child {
     /// killing it after `REAP_MS`. Always reaps, so no zombie or orphan stays behind.
     fn reap(&mut self) {
         self.stdin = None; // EOF on J's stdin: the host has nothing more to say.
-        let Some(mut p) = self.proc.take() else { return };
+        let Some(proc) = self.proc.take() else { return };
+        let mut p = proc.lock().unwrap();
         let deadline = Instant::now() + Duration::from_millis(REAP_MS);
         let status = loop {
             match p.try_wait() {

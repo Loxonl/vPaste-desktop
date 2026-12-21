@@ -513,7 +513,7 @@ file	sha256	state
 44-send-light.html	a0c132c66387138fcd3a8c7b81ef82e0b15bce4b64720917d1803ebc10643524	page=send title=可信确认 · 发送预览
 44-send-reduce.html	b9fca9102bde60a1a590dd55b6fdc3f3cd0aca0d1250d98a4c928749d18cf084	page=send title=可信确认 · 发送预览
 44-send-zoom200.html	e1eb2d0b9860e574c4348177760cb8a5863bf40795cf7d40403a081b63853abd	page=send title=可信确认 · 发送预览
-44-styles.css	027bf30c5d866aa913d330e46b47554edfb3e7987217b5be3e1cfee18a8c9040	css 92 行
+44-styles.css	e179905edfd6762caaf4e854ecb9676ce1ac2538092956272dde70866bd10a4a	css 93 行
 44-trust-dark.html	c49bca21283a3fa2cf576de21793c2d51d4c97e564fef3f96bffde8b9eaf888a	page=trust title=可信确认 · 高权限信任预览
 44-trust-light.html	0dc6cedab68ffe778946cba7a95731038e7f47cf23b12bb4aa95e3e82b9765b4	page=trust title=可信确认 · 高权限信任预览
 44-trust-reduce.html	e605f5e86a6f1c62d6b614be773b461d7285a1aa6e67ce832ad8fec4e8d7268c	page=trust title=可信确认 · 高权限信任预览
@@ -574,7 +574,7 @@ file	sha256	state
 52-library-updates-light.html	03586b03da2ff2bfce7088c0cbd044b1868b068cb50e11894da5e3d90cde4ee3	page=library-updates title=脚本管理 · 可用更新
 52-library-updates-reduce.html	4b33bbad5d29909b06a852bc9e8a8a3f9a29e0a906e3424765b3673a08f6b008	page=library-updates title=脚本管理 · 可用更新
 52-library-updates-zoom200.html	3a6571dbc50f77fc6f3b3d546aa42dd99cb1de6fb91a5446b0ca3c43ecaf4076	page=library-updates title=脚本管理 · 可用更新
-52-styles.css	027bf30c5d866aa913d330e46b47554edfb3e7987217b5be3e1cfee18a8c9040	css 92 行
+52-styles.css	e179905edfd6762caaf4e854ecb9676ce1ac2538092956272dde70866bd10a4a	css 93 行
 60-errata-queue-budget-5000.tsv	47f301f4cc9cef4e5fb7dd75c926d1a3b4508713d3bb9c5183060a8ddd1e404e	queue-budget-5000 OK receipt 1 ["accepted"]
 60-errata-save-disk-failed-after.tsv	9fe24b46722a0c7af1d3fedf6562f49f1d3f2161e732397f838177dd681a6102	save-disk-failed-after STORE_FAILED none ["failed"] [1,0,false]
 60-errata-save-disk-failed-before.tsv	a8f532d4d180b02a93bdce99471b8002f63253ea82eafe333137aef609bcd663	save-disk-failed-before STORE_FAILED none ["notSubmitted"] [0,0,false]

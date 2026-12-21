@@ -9,12 +9,6 @@ mod common;
 use common::*;
 use cs_harness::*;
 
-fn my_children() -> Vec<i32> {
-    let me = std::process::id();
-    std::fs::read_dir("/proc").unwrap().filter_map(Result::ok).filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|p| std::fs::read_to_string(format!("/proc/{p}/stat")).ok().and_then(|s| s.rsplit(')').next()?.split_whitespace().nth(1)?.parse::<u32>().ok()) == Some(me))
-        .collect()
-}
 fn hog() -> String {
     let m = r#"{"id":"example.hog","name":"占内存","description":"一直申请内存，用于上限","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}"#;
     format!("// @vpaste-script 1\n// @manifest {m}\nasync function run(ctx) {{\n  const a = [];\n  for (;;) {{ try {{ a.push(new Array(1 << 16).fill(a.length)); }} catch (e) {{}} }}\n}}\n")
@@ -26,9 +20,10 @@ fn go(tag: &str, pkg: &str, mut case: Case, fault: Option<&'static str>, kill_at
     case.name = tag.into();
     let mut l = Live::with_exec(Child::spawn(&exe(), RUN_ID, BUILD, fault), &dir, &case);
     if let Some(at) = kill_at {
+        let interrupt = l.exec.interrupt_for_test();
         l.hook = Some(Box::new(move |p| if p == at {
             std::thread::sleep(std::time::Duration::from_millis(150));
-            for c in my_children() { unsafe { libc_kill(c, 9); } }
+            assert!(!interrupt().expect("interrupt the running executor").success());
         }));
     }
     let o = run_case(&mut l, pkg, &case);
@@ -49,7 +44,6 @@ fn go(tag: &str, pkg: &str, mut case: Case, fault: Option<&'static str>, kill_at
     let jfail = o.frames.iter().any(|f| f.from == 'J' && f.body.contains("\"kind\":\"fail\""));
     Row { code: e.code.as_str().into(), phase: e.phase.as_str().into(), source: if jfail { "J" } else { "host" }, exit: ev.get("exit").and_then(cs_contract::json::Json::as_int), signal: ev.get("signal").and_then(cs_contract::json::Json::as_int), delivery: o.delivery, clip: o.clipboard.text.clone() }
 }
-extern "C" { #[link_name = "kill"] fn libc_kill(pid: i32, sig: i32) -> i32; }
 
 #[test]
 fn p22_failure_source_decides_the_code() {
@@ -77,6 +71,9 @@ fn p22_failure_source_decides_the_code() {
     assert_eq!(get("heap-cap"), ("LIMIT_EXCEEDED", "run", "J"), "a cap hit inside the engine is reported by J with its evidence");
     assert_eq!(get("killed-while-js").0, "DISCONNECTED", "killed from outside: never guessed as a limit or a timeout");
     assert_eq!(get("killed-while-js").2, "host");
+    #[cfg(windows)]
+    assert_eq!(rows.iter().find(|x| x.0 == "killed-while-js").unwrap().1.exit, Some(1), "Child::kill exit code");
+    #[cfg(not(windows))]
     assert_eq!(rows.iter().find(|x| x.0 == "killed-while-js").unwrap().1.signal, Some(9), "the kill signal is kept as evidence");
     assert_eq!(get("deadline-first"), ("TIMEOUT", "run", "host"));
     assert_eq!(get("deadline-then-hang").0, "TIMEOUT", "the deadline is locked before the child is killed");

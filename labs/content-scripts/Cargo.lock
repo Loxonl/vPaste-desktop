@@ -318,6 +318,7 @@ dependencies = [
  "cs-tool",
  "cs-wire",
  "rusqlite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -92,3 +92,39 @@ fn an_uncaught_service_failure_keeps_its_call_phase() {
     assert_eq!((e.code, e.phase), (Code::ServiceFailed, Phase::Call));
     assert_eq!(r.effects(), vec![Eff::Failed], "a failed row stays failed");
 }
+
+#[test]
+fn service_cannot_skip_consent_or_register_twice() {
+    let mut r = Run::new(10_000, 0);
+    assert!(r.call_local(1, 1));
+    r.consent_wait(1, 2);
+    assert!(!r.call_service(1, "q1", 3));
+    assert!(!r.delegate("q1", 4, Handover::Taken));
+    assert!(r.consent_given(1, 5));
+    assert!(r.call_service(1, "q1", 6));
+    assert!(r.delegate("q1", 7, Handover::Taken));
+    assert!(!r.call_service(1, "q2", 8));
+    assert_eq!(r.effects(), vec![Eff::Pending]);
+}
+
+#[test]
+fn replay_cannot_create_another_handover() {
+    let mut r = Run::new(10_000, 0);
+    assert!(r.call_service(1, "q1", 1));
+    let replay = r.call_service(1, "q1", 2);
+    assert!(r.delegate("q1", 3, Handover::Taken));
+    assert!(!r.delegate("q1", 4, Handover::Taken));
+    assert!(!replay);
+    r.accepted("q1", 5);
+    assert!(!r.call_service(2, "q1", 6));
+    assert!(r.call_service(2, "q2", 7));
+}
+
+#[test]
+fn another_sequence_during_consent_is_still_a_protocol_error() {
+    let mut r = Run::new(10_000, 0);
+    assert!(r.call_local(1, 1));
+    r.consent_wait(1, 2);
+    assert!(!r.call_service(2, "q2", 3));
+    assert_eq!(r.end_str(), "PROTOCOL_ERROR");
+}

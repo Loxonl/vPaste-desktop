@@ -20,6 +20,11 @@ mod common;
 #[path = "../../catalog/tests/common/mod.rs"]
 mod cat;
 use common::*;
+#[cfg(not(windows))]
+#[path = "common/process_stats.rs"]
+mod process_stats;
+#[path = "common/observe.rs"]
+mod observe;
 use cs_harness::ids::IdMap;
 use cs_harness::*;
 use cs_services::Behavior;
@@ -335,13 +340,6 @@ fn p19_shrink_finds_the_minimal_step() {
 
 // ---------- P19-03 / P19-04: a second task at each sync point of the first ----------
 
-fn children_of_me() -> usize {
-    let me = std::process::id().to_string();
-    std::fs::read_dir("/proc").unwrap().filter_map(Result::ok).filter(|e| {
-        std::fs::read_to_string(e.path().join("stat")).ok().and_then(|s| s.rsplit(')').next().map(|r| r.split_whitespace().nth(2) == Some(me.as_str()))).unwrap_or(false)
-    }).count()
-}
-
 #[derive(Debug, Default)]
 struct Inner { at: String, run: String, end: String, clip: String, calls: [u32; 3], children_during: usize, children_after: usize }
 
@@ -358,11 +356,21 @@ fn interleave(tag: &str, outer: Step, inner: Step, point: &'static str) -> (Outc
         let ki = inner.task();
         let (mut li, _) = live_fresh(&d, &ki);
         let run = li.run_ids.run_id.clone();
-        let during = children_of_me();
+        let executor = observe::Executor::watch(li.exec.child_pid.expect("inner executor")).unwrap();
+        assert!(!executor.exited(), "inner executor must be alive before its run");
+        #[cfg(not(windows))]
+        let during = process_stats::my_children().len();
+        #[cfg(windows)]
+        let during = usize::from(!executor.exited());
         let o = run_case(&mut li, &ki.pkg, &ki.case);
         let calls = li.adapter_calls();
         drop(li);
-        *g.borrow_mut() = Some(Inner { at: p.into(), run, end: format!("{}/{}", o.end, o.delivery), clip: o.clipboard.text.clone(), calls, children_during: during, children_after: children_of_me() });
+        assert!(executor.exited(), "inner executor must be gone after its run");
+        #[cfg(not(windows))]
+        let after = process_stats::my_children().len();
+        #[cfg(windows)]
+        let after = usize::from(!executor.exited());
+        *g.borrow_mut() = Some(Inner { at: p.into(), run, end: format!("{}/{}", o.end, o.delivery), clip: o.clipboard.text.clone(), calls, children_during: during, children_after: after });
     }));
     let o = run_case(&mut l, &ko.pkg, &ko.case);
     let calls = l.adapter_calls();

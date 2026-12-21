@@ -6,7 +6,7 @@
 //! - disk budget: the library cannot grow past a cap while a large original is committed.
 //! After each fault: the run ends with a clear code, nothing is delivered, no child or temp
 //! folder is left, and the next ordinary task in the same library succeeds.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 mod common;
 use common::*;
 use cs_harness::*;
@@ -71,6 +71,7 @@ fn library_locked_then_next_task() {
 
 /// Helper: runs one task with a large original under the file size cap its parent set.
 /// Prints one line: end, delivery, and the library's size. Never runs in a normal pass.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore]
 fn helper_large_original_under_cap() {
@@ -87,6 +88,7 @@ fn helper_large_original_under_cap() {
     println!("RESULT\t{}\t{}\t{size}\t{err}\t{panicked}", o.end, o.delivery);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn disk_budget_then_next_task() {
     let dir = fresh("f-budget");
@@ -128,6 +130,7 @@ fn disk_budget_then_next_task() {
 /// its own host-minted id, so nothing is cleared between tasks (P14 deleted the markers and
 /// journal rows here to stand in for a new run id).
 fn ok_next_again(dir: &Path) -> (String, &'static str) { ok_next(dir) }
+#[cfg(target_os = "linux")]
 fn copy_lib(dir: &Path, tag: &str) -> std::path::PathBuf {
     let copy = dir.with_extension(tag);
     let _ = std::fs::remove_dir_all(&copy);
@@ -137,6 +140,7 @@ fn copy_lib(dir: &Path, tag: &str) -> std::path::PathBuf {
 }
 /// Runs the helper in a child process with `ulimit -f <cap>` (in 1 KiB blocks, or "unlimited").
 /// SIGXFSZ is ignored so a write past the cap fails with EFBIG instead of killing the process.
+#[cfg(target_os = "linux")]
 fn helper(dir: &Path, cap: &str) -> Vec<String> {
     let me = std::env::current_exe().unwrap();
     let out = std::process::Command::new("bash")

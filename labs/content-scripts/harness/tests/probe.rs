@@ -212,7 +212,7 @@ fn probe_package_is_generated_from_the_current_interfaces() {
     let mut have = Vec::new();
     fn walk(d: &Path, base: &Path, out: &mut Vec<String>) {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            if e.file_type().unwrap().is_dir() { walk(&e.path(), base, out); } else { out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned()); }
+            if e.file_type().unwrap().is_dir() { walk(&e.path(), base, out); } else { out.push(e.path().strip_prefix(base).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")); }
         }
     }
     walk(&dir, &dir, &mut have);

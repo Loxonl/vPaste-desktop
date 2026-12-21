@@ -19,12 +19,17 @@ use std::time::Duration;
 fn old_exe(dir: &Path) -> PathBuf {
     // The acceptance layer points this at the real cs-executor built from P46-RC2.
     if let Some(real) = std::env::var_os("CS_OLD_EXECUTOR") { return PathBuf::from(real); }
-    let p = dir.join("old-executor.sh");
-    let real = exe();
-    std::fs::write(&p, format!("#!/bin/sh\n# stand-in: executor without wire 1.1\nskip=0\nfor a do\n  shift\n  if [ \"$a\" = \"--wire-versions\" ]; then echo 'usage: --run-id <id> --build <id>' >&2; exit 64; fi\n  if [ \"$skip\" = 1 ]; then skip=0; continue; fi\n  if [ \"$a\" = \"--wire\" ]; then skip=1; continue; fi\n  set -- \"$@\" \"$a\"\ndone\nexec '{}' \"$@\"\n", real.display())).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
+    #[cfg(windows)]
+    { wire_stub(dir, "old-executor", None, false, None) }
+    #[cfg(not(windows))]
+    {
+        let p = dir.join("old-executor.sh");
+        let real = exe();
+        std::fs::write(&p, format!("#!/bin/sh\n# stand-in: executor without wire 1.1\nskip=0\nfor a do\n  shift\n  if [ \"$a\" = \"--wire-versions\" ]; then echo 'usage: --run-id <id> --build <id>' >&2; exit 64; fi\n  if [ \"$skip\" = 1 ]; then skip=0; continue; fi\n  if [ \"$a\" = \"--wire\" ]; then skip=1; continue; fi\n  set -- \"$@\" \"$a\"\ndone\nexec '{}' \"$@\"\n", real.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
 }
 
 struct R { o: Outcome, calls: [u32; 3], withheld: Option<String>, journal: String, view: String, exit: Option<i64>, diag: Vec<String>, wire: String }

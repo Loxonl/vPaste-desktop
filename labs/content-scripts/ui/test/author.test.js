@@ -8,15 +8,15 @@ import { renderAuthor } from "../src/render-author.js";
 /** @type {{ name: string, text: string, result: import("../src/author.js").ImportResult }[]} */
 const IMPORTS = JSON.parse(readFileSync(new URL("./fixtures/import.json", import.meta.url), "utf8"));
 const imp = (/** @type {string} */ name) => { const c = IMPORTS.find((x) => x.name === name); if (!c) throw new Error(name); return c; };
-const DESIGN = process.env.CS_DESIGN_DIR;
-if (!DESIGN) throw new Error("CS_DESIGN_DIR is not set: point it at the private design copy (see RERUN.md)");
-const SPEC = readFileSync(`${DESIGN}/vPaste脚本生成规范.md`, "utf8");
 /** @param {import("../src/author.js").AuthorState} s @param {import("../src/author.js").AuthorEvent[]} es */
 const run = (s, es) => es.reduce(reduce, s);
 /** paste the fixture text, then feed the host's real import outcome @param {string} name */
 const pasteImport = (name) => [{ type: /** @type {const} */ ("paste"), text: imp(name).text }, { type: /** @type {const} */ ("imported"), result: imp(name).result }];
 
 test("one click copies the whole spec, byte for byte, as a host write that is never a selection", () => {
+  const DESIGN = process.env.CS_DESIGN_DIR;
+  if (!DESIGN) throw new Error("CS_DESIGN_DIR is not set: point it at the private design copy (see RERUN.md)");
+  const SPEC = readFileSync(`${DESIGN}/vPaste脚本生成规范.md`, "utf8");
   const s = reduce(author(), { type: "copySpec", spec: SPEC });
   assert.equal(s.clipboard.length, 1);
   assert.equal(s.clipboard[0].text, SPEC, "nothing appended: no system info, recents, installed list or settings");

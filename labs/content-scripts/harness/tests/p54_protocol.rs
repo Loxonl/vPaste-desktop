@@ -15,20 +15,25 @@ use cs_services::Behavior;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A stand-in executor: a shell wrapper around the real one. `versions` is what it answers to
+/// A stand-in executor: a wrapper around the real one. `versions` is what it answers to
 /// `--wire-versions` (None: it does not know the flag, as the P46 binary); `keep_wire` passes
 /// `--wire` on (false: dropped, so it serves the wire 1 table only); `fault` is added to every
 /// run it starts.
 fn wrapper(dir: &Path, name: &str, versions: Option<&str>, keep_wire: bool, fault: Option<&str>) -> PathBuf {
     if name == "undeclared" { if let Some(real) = std::env::var_os("CS_OLD_EXECUTOR") { return PathBuf::from(real); } }
-    let p = dir.join(format!("{name}.sh"));
-    let ver = match versions { None => "echo 'usage: --run-id <id> --build <id>' >&2; exit 64".to_string(), Some(v) => format!("echo '{v}'; exit 0") };
-    let drop_wire = if keep_wire { "" } else { "  if [ \"$a\" = \"--wire\" ]; then skip=1; continue; fi\n" };
-    let extra = fault.map(|f| format!(" --fault {f}")).unwrap_or_default();
-    std::fs::write(&p, format!("#!/bin/sh\n# stand-in executor: {name}\nskip=0\nfor a do\n  shift\n  if [ \"$a\" = \"--wire-versions\" ]; then {ver}; fi\n  if [ \"$skip\" = 1 ]; then skip=0; continue; fi\n{drop_wire}  set -- \"$@\" \"$a\"\ndone\nexec '{}' \"$@\"{extra}\n", exe().display())).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
+    #[cfg(windows)]
+    { wire_stub(dir, name, versions, keep_wire, fault) }
+    #[cfg(not(windows))]
+    {
+        let p = dir.join(format!("{name}.sh"));
+        let ver = match versions { None => "echo 'usage: --run-id <id> --build <id>' >&2; exit 64".to_string(), Some(v) => format!("echo '{v}'; exit 0") };
+        let drop_wire = if keep_wire { "" } else { "  if [ \"$a\" = \"--wire\" ]; then skip=1; continue; fi\n" };
+        let extra = fault.map(|f| format!(" --fault {f}")).unwrap_or_default();
+        std::fs::write(&p, format!("#!/bin/sh\n# stand-in executor: {name}\nskip=0\nfor a do\n  shift\n  if [ \"$a\" = \"--wire-versions\" ]; then {ver}; fi\n  if [ \"$skip\" = 1 ]; then skip=0; continue; fi\n{drop_wire}  set -- \"$@\" \"$a\"\ndone\nexec '{}' \"$@\"{extra}\n", exe().display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
 }
 
 struct R { end: String, finish: bool, withheld: Option<String>, exit: Option<i64>, calls: [u32; 3], journal: String, view: String, note: String, diag: Vec<String>, wire: String }
@@ -95,7 +100,7 @@ fn p54_pairing_outcomes_and_what_a_real_run_then_sends() {
 #[test]
 fn p54_a_pairing_lapses_when_the_executor_changes() {
     let d = fresh("p54-lapse");
-    let x = d.join("cs-executor-copy");
+    let x = d.join(format!("cs-executor-copy{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(exe(), &x).unwrap();
     let p = pair(&x);
     assert!(p.confirmed);

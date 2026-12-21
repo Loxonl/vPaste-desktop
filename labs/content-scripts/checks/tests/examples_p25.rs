@@ -86,7 +86,7 @@ fn scan(root: &Path, label: &str) -> (Vec<Copy>, Vec<String>) {
     for p in fs {
         let Ok(t) = std::fs::read_to_string(&p) else { continue };
         if !t.contains("@vpaste-script 1") { continue; }
-        let rel = format!("{label}{}", p.strip_prefix(root).unwrap().display());
+        let rel = format!("{label}{}", p.strip_prefix(root).unwrap().to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
         for x in texts(&p, &t) {
             let r = check_text(&x);
             match (&r.digest, &r.manifest) {

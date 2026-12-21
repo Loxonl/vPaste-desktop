@@ -5,7 +5,7 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { join, normalize, extname } from "node:path";
+import { join, normalize, extname, sep } from "node:path";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TYPES = /** @type {Record<string, string>} */ ({ ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" });
@@ -15,7 +15,7 @@ export function resolve(url) {
   const path = decodeURIComponent(new URL(url, "http://x").pathname);
   const rel = path === "/" ? "preview/index.html" : path.slice(1);
   const n = normalize(rel);
-  if (n.startsWith("..") || !(n.startsWith("preview/") || n.startsWith("src/")) || !TYPES[extname(n)]) return null;
+  if (n.startsWith("..") || !(n.startsWith("preview" + sep) || n.startsWith("src" + sep)) || !TYPES[extname(n)]) return null;
   return join(ROOT, n);
 }
 

@@ -3,8 +3,14 @@
 //!
 //! - After many runs (normal, cancelled, executor crash) the host has the same open
 //!   descriptors and threads as before, and no child or temp directory is left.
-//! - When the host process dies (SIGKILL, no finish), J sees its stdin close and exits by
+//! - When the host process dies (Child::kill, no finish), J sees its stdin close and exits by
 //!   itself, whether it was waiting for a reply or busy in a loop.
+#[path = "common/observe.rs"]
+mod observe;
+use observe::Executor;
+#[path = "common/process_stats.rs"]
+mod process_stats;
+use process_stats::*;
 use cs_contract::json::{parse, Json, ParseOptions};
 use cs_contract::package::{import_text, StructuralOnly};
 use cs_fixtures::*;
@@ -24,17 +30,9 @@ fn looping() -> String {
 }
 /// The tests here measure process-wide counts: run them one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-fn count(dir: &str) -> usize { std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) }
 fn temp_dirs() -> usize {
     let me = format!("cs-p302h-{}-", std::process::id());
     std::fs::read_dir(std::env::temp_dir()).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().starts_with(&me)).count()
-}
-/// Children of this process still present in /proc (running or zombie).
-fn my_children() -> Vec<u32> {
-    let me = std::process::id();
-    std::fs::read_dir("/proc").unwrap().filter_map(Result::ok).filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|p| std::fs::read_to_string(format!("/proc/{p}/stat")).ok().and_then(|s| s.rsplit(')').next()?.split_whitespace().nth(1)?.parse::<u32>().ok()) == Some(me))
-        .collect()
 }
 fn one(i: usize) -> Json {
     let d = std::env::temp_dir().join(format!("cs-p302h-{}-{i}", std::process::id()));
@@ -57,19 +55,19 @@ fn runs_release_their_process_descriptors_threads_and_temp_files() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Warm up once (lazy statics, the design samples), then measure.
     let _ = one(0);
-    let (fd0, th0) = (count("/proc/self/fd"), count("/proc/self/task"));
+    let (fd0, th0) = (handles(), threads());
     let mut pids = std::collections::BTreeSet::new();
     for i in 0..30 { pids.insert(one(i).get("childPid").and_then(Json::as_int).unwrap()); }
     assert_eq!(pids.len(), 30, "one child per run");
     // Reader threads end when the child's pipes close; give them the reaping window.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (count("/proc/self/fd") != fd0 || count("/proc/self/task") != th0) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
-    assert_eq!(count("/proc/self/fd"), fd0, "descriptors");
-    assert_eq!(count("/proc/self/task"), th0, "threads");
+    while (handles() != fd0 || threads() != th0) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+    assert_eq!(handles(), fd0, "descriptors");
+    assert_eq!(threads(), th0, "threads");
     assert!(my_children().is_empty(), "no child or zombie left: {:?}", my_children());
     assert_eq!(temp_dirs(), 0);
     if let Some(dir) = std::env::var_os("CS_P3_TRACE_DIR") {
-        std::fs::write(Path::new(&dir).join("p302-resources.txt"), format!("runs=30 distinctChildPids={} fdBefore={fd0} fdAfter={} threadsBefore={th0} threadsAfter={} leftoverChildren=0 leftoverTempDirs=0\n", pids.len(), count("/proc/self/fd"), count("/proc/self/task"))).unwrap();
+        std::fs::write(Path::new(&dir).join("p302-resources.txt"), format!("runs=30 distinctChildPids={} fdBefore={fd0} fdAfter={} threadsBefore={th0} threadsAfter={} leftoverChildren=0 leftoverTempDirs=0\n", pids.len(), handles(), threads())).unwrap();
     }
 }
 
@@ -107,25 +105,18 @@ fn host_dies_and_j_follows(which: &str) {
         assert!(out.read_line(&mut line).unwrap() > 0, "helper ended before starting J");
         if let Some(rest) = line.find("CHILD ").map(|i| &line[i + 6..]) { let mut it = rest.split_whitespace(); break (it.next().unwrap().parse::<u32>().unwrap(), it.next().unwrap().to_string()); }
     };
-    assert!(Path::new(&format!("/proc/{child}")).exists(), "J is alive while the host is");
+    let observer = Executor::watch(child);
+    let alive = observer.as_ref().is_ok_and(|j| !j.exited());
     let t0 = Instant::now();
-    helper.kill().unwrap(); // SIGKILL: no finish frame, no cleanup in the host.
-    let _ = helper.wait();
-    // J is reparented; it must exit by itself (stdin closed). Zombie = exited, not yet reaped
-    // by whoever adopted it.
-    let deadline = t0 + Duration::from_secs(10);
-    let gone = loop {
-        let st = std::fs::read_to_string(format!("/proc/{child}/stat")).ok();
-        let exited = match &st { None => true, Some(s) => s.rsplit(')').next().and_then(|r| r.split_whitespace().next()) == Some("Z") };
-        if exited { break Some(t0.elapsed()); }
-        if Instant::now() > deadline { break None; }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let ms = gone.map(|d| d.as_millis());
+    helper.kill().unwrap(); // No finish frame, no cleanup in the host.
+    assert!(!helper.wait().unwrap().success(), "host unexpectedly exited normally");
+    let observer = observer.expect("executor observation unavailable");
+    assert!(alive, "J is alive while the host is");
+    let ms = observer.wait_ms(t0);
     if let Some(dir) = std::env::var_os("CS_P3_TRACE_DIR") {
-        std::fs::write(Path::new(&dir).join(format!("p302-host-exit-{which}.txt")), format!("helperHostPid={} childPid={child} childState={state} hostKilled=SIGKILL childExitedAfterMs={ms:?}\n", helper.id())).unwrap();
+        std::fs::write(Path::new(&dir).join(format!("p302-host-exit-{which}.txt")), format!("helperHostPid={} childPid={child} childState={state} hostKilled=Child::kill childExitedAfterMs={ms:?}\n", helper.id())).unwrap();
     }
-    assert!(gone.is_some(), "J ({state}) still running 10s after its host died");
+    assert!(ms.is_some(), "J ({state}) still running 10s after its host died");
 }
 
 #[test]

@@ -217,7 +217,8 @@ function onGate(n, e) {
 
 /** @param {Shell} n @param {DemoScript} script */
 function launch(n, script) {
-  n.seq += 1;
+  // Restored tasks can already own ids from an earlier session.
+  do { n.seq += 1; } while (n.panels.tasks[`r${n.seq}`]);
   const runId = `r${n.seq}`;
   const interactive = script.output === "panel" || script.output === "replaceText" || script.plan.some((x) => "ask" in x);
   n.panels = panel.reduce(n.panels, { type: "focus", to: { kind: "main" } });

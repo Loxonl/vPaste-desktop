@@ -60,6 +60,7 @@ fn p42_crud_search_and_stale_edits() {
     assert_eq!(p.glossary_search("品牌").unwrap().len(), 1);
     let off = Personal::open(&d.join("history.sqlite"), Experiments::none());
     assert_eq!(off.unwrap().glossary_create("x", &[]), Err(GlossaryError::Off));
+    drop(p);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -92,5 +93,6 @@ fn p42_checkpoint_c_shared_glossary_unbind_and_delete_impact() {
     p.glossary_delete(g, &shown).unwrap();
     assert!(p.glossary_freeze("i-tidy", Some(7)).unwrap().glossaries.is_empty());
     assert!(p.glossary_bindings(g).unwrap().is_empty());
+    drop(p);
     std::fs::remove_dir_all(&d).unwrap();
 }

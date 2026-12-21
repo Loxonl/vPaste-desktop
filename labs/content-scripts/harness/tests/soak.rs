@@ -10,20 +10,15 @@
 //! A normal pass runs one small batch (`one_batch_leaves_nothing_behind`).
 mod common;
 use common::*;
+#[path = "common/process_stats.rs"]
+mod process_stats;
+use process_stats::*;
 use cs_harness::*;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 const KINDS: [(&str, &str); 5] = [("trim-ok", "OK"), ("cancel-in-flight", "CANCELLED"), ("budget-expiry", "TIMEOUT"), ("revoked-before-commit", "REVOKED"), ("executor-crash", "DISCONNECTED")];
 
-fn count(dir: &str) -> usize { std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) }
-fn kb(key: &str) -> u64 { std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0) }
-fn children() -> usize {
-    let me = std::process::id().to_string();
-    std::fs::read_dir("/proc").unwrap().filter_map(Result::ok).filter(|e| {
-        std::fs::read_to_string(e.path().join("stat")).ok().and_then(|s| s.rsplit(')').next().map(|r| r.split_whitespace().nth(1) == Some(me.as_str()))).unwrap_or(false)
-    }).count()
-}
 /// Temp folders this process made (fresh() names them cs-p303-<pid>-...).
 fn leftovers() -> usize {
     let me = format!("cs-p303-{}-", std::process::id());
@@ -51,14 +46,14 @@ struct Snap { rss: u64, fd: usize, threads: usize, children: usize, temp: usize 
 fn settle(fd0: usize, th0: usize) -> Snap {
     // Reader threads end when a child's pipes close; give them the reaping window.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (count("/proc/self/fd") != fd0 || count("/proc/self/task") != th0) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
-    Snap { rss: kb("VmRSS:"), fd: count("/proc/self/fd"), threads: count("/proc/self/task"), children: children(), temp: leftovers() }
+    while (handles() != fd0 || threads() != th0) && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+    Snap { rss: rss_kb(), fd: handles(), threads: threads(), children: my_children().len(), temp: leftovers() }
 }
 
 fn batches(n: usize, repeat: usize, out: &mut String) -> Vec<Snap> {
     // Warm up once (lazy statics, design samples, the allocator), then take the baseline.
     for (k, w) in KINDS { one(k, w, &format!("warm-{k}")); }
-    let (fd0, th0) = (count("/proc/self/fd"), count("/proc/self/task"));
+    let (fd0, th0) = (handles(), threads());
     let base = settle(fd0, th0);
     writeln!(out, "batch\truns\tseconds\tvmRssKb\tfd\tthreads\tchildren\ttempDirs\tlibraryBytesMin\tlibraryBytesMax").unwrap();
     writeln!(out, "0\t0\t0\t{}\t{}\t{}\t{}\t{}\t-\t-", base.rss, base.fd, base.threads, base.children, base.temp).unwrap();

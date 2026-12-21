@@ -1,20 +1,23 @@
 //! P3-04: the run journal under combined failures, with a real executor process and a
 //! separate host process. Each combination runs in a helper host (this test binary started
 //! again); reproducible sync points (Live::hook) stop it exactly at the named step, where it
-//! is killed (SIGKILL), or closes the way the app's exit does. Then this process — a new
+//! is killed (Child::kill), or closes the way the app's exit does. Then this process — a new
 //! process — reopens the same SQLite file, runs recovery and reads what is left. No sleeps
 //! decide anything: the host stops at a hook and prints where it is.
 //!
 //! With $CS_P3_TRACE_DIR set, each combination writes p304-<case>.tsv (one table row).
 mod common;
 use common::*;
+#[path = "common/observe.rs"]
+mod observe;
+use observe::Executor;
 use cs_fixtures::*;
 use cs_harness::*;
 use cs_store::journal::{ActState, Journal, Status};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The helper host. Started only by `host_run` below; ignored in a normal pass.
 #[test]
@@ -27,6 +30,11 @@ fn helper_host() {
     let k = combo(&name);
     let (mut live, _lock) = live(&dir, &k);
     println!("J {}", live.exec.child_pid.map(|p| p.to_string()).unwrap_or_default());
+    // Hold the executor until the parent has acquired its observation handle.
+    std::io::stdout().flush().unwrap();
+    let mut ack = String::new();
+    std::io::stdin().read_line(&mut ack).unwrap();
+    assert_eq!(ack.trim(), "observed");
     let db = dir.join("history.sqlite");
     live.hook = Some(Box::new(move |p: &'static str| {
         if p != stop { return; }
@@ -50,29 +58,27 @@ fn host_run(name: &str, dir: &Path, stop: &str, then: &str) -> HostRun {
     let me = std::env::current_exe().unwrap();
     let mut h = Command::new(me).args(["--exact", "helper_host", "--ignored", "--nocapture", "--test-threads=1"])
         .env("CS_P304_CASE", name).env("CS_P304_DIR", dir).env("CS_P304_STOP", stop).env("CS_P304_THEN", then).env("CS_DESIGN_DIR", design_dir())
-        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut out = BufReader::new(h.stdout.take().unwrap());
     let mut lines = Vec::new();
-    let mut j_pid = None;
+    let mut observer = None;
     let mut killed = false;
     loop {
         let mut line = String::new();
         if out.read_line(&mut line).unwrap() == 0 { break; }
         let line = line.trim_end().to_string();
-        if let Some(i) = line.find("J ") { if j_pid.is_none() { j_pid = line[i + 2..].split_whitespace().next().and_then(|p| p.parse::<u32>().ok()); } }
+        if let Some((_, rest)) = line.split_once("J ") {
+            let pid = rest.split_whitespace().next().unwrap().parse().unwrap();
+            observer = Some(Executor::watch(pid).expect("executor observation unavailable"));
+            h.stdin.take().unwrap().write_all(b"observed\n").unwrap();
+        }
         let at = line.contains("AT ");
         lines.push(line);
         if at && then == "kill" { h.kill().unwrap(); killed = true; break; }
     }
     let _ = h.wait();
     // The executor of a dead or exited host leaves by itself (its stdin closed).
-    let t0 = Instant::now();
-    let j_exited_ms = j_pid.and_then(|p| loop {
-        let st = std::fs::read_to_string(format!("/proc/{p}/stat")).ok();
-        if st.as_ref().map_or(true, |s| s.rsplit(')').next().and_then(|r| r.split_whitespace().next()) == Some("Z")) { break Some(t0.elapsed().as_millis()); }
-        if t0.elapsed() > Duration::from_secs(10) { break None; }
-        std::thread::sleep(Duration::from_millis(5));
-    });
+    let j_exited_ms = observer.and_then(|j| j.wait_ms(Instant::now()));
     HostRun { lines, j_exited_ms, killed }
 }
 

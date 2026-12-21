@@ -103,6 +103,7 @@ fn p45_flow1_install_presets_pin_recommend_run_compare_partial_continue() {
     for t in ["records", "task_journal", "action_journal", "start_markers"] { assert_eq!(c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{t}"); }
     log.step("1", "核对：授权与历史", "正式兼容", "授权 0；历史、启动标记、任务与动作账本 0");
     log.save("flow1.json");
+    drop((p, c));
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -204,6 +205,6 @@ fn p45_flow3_glossary_data_migration_and_dependencies() {
     for t in ["credential_refs", "script_settings"] { assert_eq!(c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0)).unwrap_or(0), 0, "{t}"); }
     log.step("3", "核对：授权、设置、凭据", "正式兼容", "均为 0");
     log.save("flow3.json");
-    drop((p, pb));
+    drop((p, pb, c));
     std::fs::remove_dir_all(&d).unwrap();
 }

@@ -93,6 +93,7 @@ fn p44_checkpoint_d_round_trip_and_nothing_sensitive() {
     let (dc, mut c_lib) = lib("C");
     c_lib.import_pack(&back, &a, Conflict::Skip, None).unwrap();
     assert_eq!(personal_view(&c_lib, &a[..2]), va);
+    drop((a_lib, b_lib, c_lib, c));
     for d in [da, db, dc] { std::fs::remove_dir_all(&d).unwrap(); }
 }
 
@@ -107,6 +108,7 @@ fn p44_optional_parts_only_when_ticked_and_sources_only_for_review() {
     let rc = b.import_pack(&with, &[], Conflict::Skip, None).unwrap();
     assert_eq!(rc.sources_for_review, 1);
     assert_eq!((rc.presets, rc.unbound), (0, 1), "nothing installed; the presets wait unbound");
+    drop((p, b));
     for d in [da, db] { std::fs::remove_dir_all(&d).unwrap(); }
 }
 
@@ -152,6 +154,7 @@ fn p44_conflicts_repeats_damage_and_interruption() {
     for k in 1..=4 { assert!(matches!(dl.import_pack(&text, &bi, Conflict::Skip, Some(k)), Err(PackError::Store(_)))); }
     assert_eq!(personal_view(&dl, &bi), before);
     assert!(dl.unbound_for("example.blanklines").unwrap().is_empty(), "no half set of bindings or bundles");
+    drop((a_lib, b, c, dl));
     for d in [da, db, dc, dd] { std::fs::remove_dir_all(&d).unwrap(); }
 }
 
@@ -162,6 +165,7 @@ fn p44_sample_pack_is_current() {
     let text = a_lib.export_pack(&Choice { installs: a[..2].to_vec(), samples: true, glossaries: true, sources: vec![] }).unwrap() + "\n";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/test/fixtures/sample.vppack.json");
     if std::env::var_os("CS_FIXTURES_WRITE").is_some() { std::fs::write(&path, &text).unwrap(); }
+    drop(a_lib);
     std::fs::remove_dir_all(&da).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), text, "sample pack drifted");
 }
@@ -173,6 +177,7 @@ fn p44_files_go_through_a_temporary_name() {
     let out = write_pack(&da, "我的工具库.vppack", &text).unwrap();
     assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
     assert!(std::fs::read_dir(&da).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+    drop(p);
     std::fs::remove_dir_all(&da).unwrap();
 }
 
@@ -193,5 +198,6 @@ fn p44_same_id_from_another_source_inherits_nothing() {
     let o = b_lib.order_read().unwrap();
     assert!(o.aliases.is_empty() && o.pins.is_empty(), "{o:?}");
     for id in ["example.tidy", "example.jsonfmt", "example.blanklines"] { assert_eq!(b_lib.unbound_for(id).unwrap().len(), 1, "{id}"); }
+    drop((a_lib, b_lib));
     for d in [da, db] { std::fs::remove_dir_all(&d).unwrap(); }
 }

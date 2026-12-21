@@ -83,3 +83,12 @@ test("leaving a running task for the library keeps it in the centre and it can b
   assert.equal(s.stage, "task");
   assert.match(last(s), /焦点：显示/);
 });
+
+test("a manual launch skips restored run ids", () => {
+  const tasks = [{ runId: "r1", script: "old", lines: [{ request: null, kind: "task", reading: "仅保存原文", prompt: "已保存", retryOffered: true }] }];
+  const restored = reduce(shell({ catalog: CAT }), { type: "restart", tasks });
+  const s = play(restored, [k("F6"), k("Enter"), { type: "text", value: "译成" }, k("ArrowDown"), k("Enter"), k("Tab"), k("Enter")]);
+  assert.deepEqual(s.panels.tasks.r1, restored.panels.tasks.r1);
+  assert.deepEqual(Object.keys(s.runs), ["r2"]);
+  assert.equal(s.panels.windows.r2.visible, true);
+});

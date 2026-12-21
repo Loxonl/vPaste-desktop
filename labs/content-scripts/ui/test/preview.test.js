@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -87,10 +88,12 @@ test("the page is offline: strict CSP, local module only", () => {
   assert.ok(!p.includes("<script"));
 });
 
-test("snapshot tool writes every scenario in four display variants", () => {
+test("snapshot and sample tools write every display variant", () => {
   const out = mkdtempSync(join(tmpdir(), "cs-snap-"));
   try {
-    execFileSync(process.execPath, [new URL("../tools/snapshot.js", import.meta.url).pathname, out]);
+    execFileSync(process.execPath, [fileURLToPath(new URL("../tools/snapshot.js", import.meta.url)), out]);
+    execFileSync(process.execPath, [fileURLToPath(new URL("../tools/samples.js", import.meta.url)), join(out, "samples")]);
+    assert.equal(readdirSync(join(out, "samples")).filter((f) => f.endsWith(".html") && f !== "index.html").length, 42);
     const files = readdirSync(out);
     assert.equal(files.filter((f) => f.endsWith(".html")).length, scenarios().length * 4);
     assert.ok(files.includes("44-styles.css") && files.includes("44-index.tsv"));
@@ -101,7 +104,7 @@ test("the static server binds locally and serves only preview and src", async ()
   assert.equal(resolve("/../../etc/passwd"), null);
   assert.equal(resolve("/test/panel.test.js"), null);
   assert.equal(resolve("/preview/%2e%2e/%2e%2e/x.js"), null);
-  assert.ok(resolve("/")?.endsWith("preview/index.html"));
+  assert.ok(resolve("/")?.endsWith(join("preview", "index.html")));
   const s = server();
   await new Promise((r) => s.listen(0, "127.0.0.1", () => r(null)));
   try {

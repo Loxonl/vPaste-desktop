@@ -185,6 +185,6 @@ fn p32_restart_write_failure_and_delete_in_use() {
     // Off: the entry does not exist.
     p.on = Experiments::none();
     assert_eq!(p.preset_create(&w, &m, "x", &j("{}")), Err(PresetError::Off));
-    drop(p);
+    drop((p, holder));
     std::fs::remove_dir_all(&d).unwrap();
 }

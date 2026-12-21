@@ -69,18 +69,30 @@ fn cold_existing_and_upgrade_open_agree() {
     {
         // Another process (Python's own SQLite, standing in for the previous build) is killed
         // in the middle of a run: a committed live row with a pending send, then an uncommitted
-        // transaction left in the WAL when SIGKILL arrives.
+        // transaction left in the WAL when the parent kills the writer.
         let script = r#"
-import os, signal, sqlite3, sys
+import sqlite3, sys
 c = sqlite3.connect(sys.argv[1], isolation_level=None)
 c.execute("INSERT INTO task_journal(run_id, script_id, status, stage) VALUES ('run-old', 'example.mail', 'running', 'js')")
 c.execute("INSERT INTO action_journal VALUES ('run-old', 'req-old', 'mail.send', 'pending', 'chk')")
 c.execute("BEGIN IMMEDIATE")
 c.execute("UPDATE policy SET revision=99")
 c.execute("INSERT INTO action_journal VALUES ('run-old', 'req-ghost', 'mail.send', 'pending', 'chk')")
-os.kill(os.getpid(), signal.SIGKILL)
+print("transaction open", flush=True)
+sys.stdin.readline()
 "#;
-        let st = std::process::Command::new("python3").arg("-I").arg("-c").arg(script).arg(up.join("history.sqlite")).status().unwrap();
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut writer = Command::new(python).arg("-I").arg("-c").arg(script).arg(up.join("history.sqlite"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(writer.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        writer.kill().unwrap();
+        let st = writer.wait().unwrap();
+        assert_eq!(ready.trim(), "transaction open");
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&st), Some(9));
         assert!(!st.success(), "the writer was killed");
     }
     let rec1 = task_str_all(&read_db(&up, true));

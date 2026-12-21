@@ -92,6 +92,7 @@ fn p43_cleanups_plan_first_and_keep_everything_else() {
     let p2 = Personal::open(&l.d.join("history.sqlite"), Experiments::all()).unwrap();
     assert_eq!(p2.inventory(&l.w).unwrap(), before);
     assert_eq!(p2.samples(&l.other.install).unwrap().len(), 1);
+    drop(p2);
     std::fs::remove_dir_all(&l.d).unwrap();
 }
 
@@ -103,6 +104,7 @@ fn p43_in_flight_runs_keep_what_they_froze() {
     l.p.clean(&l.w, &p, false).unwrap();
     assert_eq!(frozen.apply("周会").unwrap().0, "周例会", "the running task finishes with its frozen glossary");
     assert!(l.p.glossary_freeze("inst-a", None).unwrap().glossaries.is_empty(), "the next run has none");
+    drop(l.p);
     std::fs::remove_dir_all(&l.d).unwrap();
 }
 
@@ -129,6 +131,7 @@ fn p43_uninstall_keeps_unbound_data_and_only_the_same_identity_gets_it_back() {
     let w2 = who("inst-c", "local", "d2");
     assert_eq!(l.p.uninstall(&w2, false).unwrap(), None);
     assert!(l.p.unbound_for("example.tidy").unwrap().is_empty());
+    drop(l.p);
     std::fs::remove_dir_all(&l.d).unwrap();
 }
 
@@ -148,6 +151,7 @@ fn p43_cleaning_leaves_history_and_ledgers_alone_and_writes_no_log() {
     // No row anywhere still holds a deleted sample's text.
     let hits: i64 = c.query_row("SELECT count(*) FROM pl_unbound WHERE body LIKE '%周会%'", [], |r| r.get(0)).unwrap();
     assert_eq!(hits, 0);
+    drop((c, l.p));
     std::fs::remove_dir_all(&l.d).unwrap();
 }
 
@@ -160,6 +164,7 @@ fn p43_view_fixture_is_current() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/test/fixtures/inventory.json");
     let text = cs_contract::json::encode_jcs(&fx) + "\n";
     if std::env::var_os("CS_FIXTURES_WRITE").is_some() { std::fs::write(&path, &text).unwrap(); }
+    drop(l.p);
     std::fs::remove_dir_all(&l.d).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), text, "inventory.json drifted");
 }

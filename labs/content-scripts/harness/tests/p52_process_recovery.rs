@@ -2,9 +2,9 @@
 //! binary started again) with the real QuickJS-NG executor as its child. The host stops at a
 //! named sync point (Live::hook; no sleep decides anything) and then one of four things
 //! happens:
-//!   kill      the host is killed (SIGKILL): abnormal host exit;
+//!   kill      the host is killed (Child::kill): abnormal host exit;
 //!   exit      the host runs the app's closing step and exits 0: normal host exit;
-//!   kill-exec the host kills its executor (SIGKILL) and carries on: executor exit only;
+//!   kill-exec the host kills its executor (Child::kill) and carries on: executor exit only;
 //!   reopen    another process opens the library read-only while the host waits, then the
 //!             host carries on: the database is only reopened, no process ends.
 //! Afterwards two fresh processes, one after the other, open the same library and recover.
@@ -15,6 +15,9 @@
 //! With $CS_P52_TRACE_DIR set it is written there as p52-<case>.tsv.
 mod common;
 use common::*;
+#[path = "common/observe.rs"]
+mod observe;
+use observe::Executor;
 use cs_contract::json::{encode_jcs, Json};
 use cs_fixtures::*;
 use cs_harness::wire11::pair;
@@ -24,7 +27,7 @@ use cs_store::journal::{reading, ActState, Journal};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Translate, then ask, then send mail: two external actions in one run.
 fn two_actions() -> Combo {
@@ -66,8 +69,13 @@ fn p52_helper_host() {
     live.refuse_pending_from = refuse_from;
     live.service_log = Some(dir.join("services.log"));
     let jpid = live.exec.child_pid;
+    let interrupt = live.exec.interrupt_for_test();
     println!("PIDS host={} exec={} wire={}", std::process::id(), jpid.map(|p| p.to_string()).unwrap_or_default(), live.host.wire().as_str());
-    let _ = std::io::stdout().flush();
+    // Hold the executor until the parent has acquired its observation handle.
+    std::io::stdout().flush().unwrap();
+    let mut ack = String::new();
+    std::io::stdin().read_line(&mut ack).unwrap();
+    assert_eq!(ack.trim(), "observed");
     let db = dir.join("history.sqlite");
     let mut seen = 0u32;
     live.hook = Some(Box::new(move |at: &'static str| {
@@ -79,12 +87,13 @@ fn p52_helper_host() {
         match then.as_str() {
             "exit" => { Journal::open(&db).unwrap().close_for_exit().unwrap(); println!("CLOSED"); let _ = std::io::stdout().flush(); std::process::exit(0); }
             "kill-exec" => {
-                let pid = jpid.expect("an executor pid");
-                let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
-                // The executor is this process's child: it stays a zombie until the host reaps it.
-                let t0 = Instant::now();
-                while !zombie_or_gone(pid) && t0.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(2)); }
-                println!("EXEC-KILLED {}", zombie_or_gone(pid));
+                let status = interrupt().expect("interrupt the running executor");
+                #[cfg(unix)]
+                assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(9));
+                #[cfg(windows)]
+                assert_eq!(status.code(), Some(1));
+                assert!(!status.success());
+                println!("EXEC-KILLED true");
                 let _ = std::io::stdout().flush();
             }
             "reopen" => {
@@ -116,13 +125,6 @@ fn p52_recover_helper() {
     println!("RECOVERED pid={}\ttask={}\trecords={}\tmarkers={}\tretry={}\tview={}", std::process::id(), task_str(&db), db.records, db.markers, retry, recovery_view(&db));
 }
 
-fn zombie_or_gone(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => true,
-        Ok(s) => s.rsplit(')').next().and_then(|r| r.split_whitespace().next()) == Some("Z"),
-    }
-}
-
 struct HostRun { lines: Vec<String>, host_pid: String, exec_pid: Option<u32>, exec_gone_ms: Option<u128>, peek: Option<String> }
 
 fn host_run(name: &str, dir: &Path, stop: &str, nth: u32, then: &str, wire: &str) -> HostRun {
@@ -132,6 +134,7 @@ fn host_run(name: &str, dir: &Path, stop: &str, nth: u32, then: &str, wire: &str
         .env("CS_P52_WIRE", wire).env("CS_DESIGN_DIR", design_dir())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut stdin = h.stdin.take();
+    let mut observer = None;
     let mut out = BufReader::new(h.stdout.take().unwrap());
     let (mut lines, mut host_pid, mut exec_pid, mut peek) = (Vec::new(), String::new(), None, None);
     loop {
@@ -143,6 +146,8 @@ fn host_run(name: &str, dir: &Path, stop: &str, nth: u32, then: &str, wire: &str
                 if let Some(v) = w.strip_prefix("host=") { host_pid = v.to_string(); }
                 if let Some(v) = w.strip_prefix("exec=") { exec_pid = v.parse().ok(); }
             }
+            observer = exec_pid.map(|p| Executor::watch(p).expect("executor observation unavailable"));
+            stdin.as_mut().unwrap().write_all(b"observed\n").unwrap();
         }
         let at = line.contains("AT ");
         lines.push(line);
@@ -155,12 +160,7 @@ fn host_run(name: &str, dir: &Path, stop: &str, nth: u32, then: &str, wire: &str
         }
     }
     let _ = h.wait();
-    let t0 = Instant::now();
-    let exec_gone_ms = exec_pid.and_then(|p| loop {
-        if zombie_or_gone(p) { break Some(t0.elapsed().as_millis()); }
-        if t0.elapsed() > Duration::from_secs(10) { break None; }
-        std::thread::sleep(Duration::from_millis(5));
-    });
+    let exec_gone_ms = observer.and_then(|j| j.wait_ms(Instant::now()));
     HostRun { lines, host_pid, exec_pid, exec_gone_ms, peek }
 }
 
@@ -204,7 +204,7 @@ fn case(name: &str, stop: &str, nth: u32, then: &str, wire: &str, want: Want, no
     let after = received(&dir);
     let db = read_db(&dir, false);
     let obs = [
-        ("case", tag.clone()), ("wire", wire.into()), ("stop", if stop.is_empty() { "-".into() } else { format!("{stop}#{nth}") }), ("interrupt", match then { "kill" => "宿主异常退出（SIGKILL）", "exit" => "宿主正常退出（关闭步骤后 exit 0）", "kill-exec" => "执行器异常退出（SIGKILL），宿主继续", "reopen" => "仅重开数据库（另一进程只读打开），不退出进程", _ => "无中断（对照）" }.into()),
+        ("case", tag.clone()), ("wire", wire.into()), ("stop", if stop.is_empty() { "-".into() } else { format!("{stop}#{nth}") }), ("interrupt", match then { "kill" => "宿主异常退出（Child::kill）", "exit" => "宿主正常退出（关闭步骤后 exit 0）", "kill-exec" => "执行器异常退出（Child::kill），宿主继续", "reopen" => "仅重开数据库（另一进程只读打开），不退出进程", _ => "无中断（对照）" }.into()),
         ("hostPid", r.host_pid.clone()), ("execPid", r.exec_pid.map(|p| p.to_string()).unwrap_or_default()), ("execGoneMs", format!("{:?}", r.exec_gone_ms)),
         ("end", done_field(&r, "end")), ("withheld", done_field(&r, "withheld")), ("execExit", done_field(&r, "execExit")),
         ("standInReceived", format!("translate={} mail={}", handed[0], handed[1])), ("readOnlyAtStop", r.peek.clone().unwrap_or_else(|| "-".into())),

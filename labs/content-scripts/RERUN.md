@@ -1,6 +1,20 @@
-# 内容脚本实验层：复跑说明（P4 修订，2026-12-17）
+# 内容脚本实验层复跑
 
-本目录是 vPaste 内容脚本的共享实验层（Rust 工作区 + `ui/` 零依赖界面状态机）。它只存在于私有恢复包里，不进公开仓库，也不属于 2.0；3.0 仅为候选。
+本目录是公开的 3.0 候选实验代码，独立于产品构建。请在本目录执行以下合成测试，勿将私有设计、交接包或运行证据加入仓库。
+
+```sh
+cd ui
+node --test --test-skip-pattern="^one click copies the whole spec," test/*.test.js
+cd ..
+cargo test --locked -p cs-core --test run_services
+cargo test --locked -p cs-store --test p18_recovery
+```
+
+Windows 验证环境为 Node 24 和 Rust 1.91。首次运行 Cargo 可能需要下载依赖。上述公开命令显式排除一项依赖私有规范的复制测试。严格验收时将 `CS_DESIGN_DIR` 指向仓库外的 `handoff/design`，在 `ui` 目录运行 `node --test test/*.test.js`。缺少目录或规范文件会导致该项失败。完整的 `cs-core` 测试另需该目录下的 `17-vectors.md`。这些测试不覆盖真实宿主、服务或跨端交互。
+
+## 历史归档说明（P4，2026-12-17）
+
+以下路径、提交和恢复步骤仅适用于当时的私有归档。请勿在当前检出中执行恢复操作。
 
 本说明不依赖任何固定绝对路径。下文用三个变量表示你自己机器上的位置，先赋值再照抄命令：
 

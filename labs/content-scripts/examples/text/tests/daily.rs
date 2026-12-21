@@ -230,6 +230,18 @@ fn json_invalid_input_says_where_and_changes_nothing() {
         ("json-chinese-columns", "{\"名字\":\"张三\"，\"年龄\":3}", "第 1 行第 11 列：这里应是逗号或 }。原文未改动。"),
     ];
     for (name, input, want) in cases { assert_eq!(json_err(&pkg, name, input), want, "{name}"); }
+    // Delimiters in escaped strings do not count. Keep the first syntax error.
+    let quoted = r#""\"[{}]\\\u005b""#;
+    for depth in [511, 512] {
+        let input = format!("{}{quoted}{}", "[".repeat(depth), "]".repeat(depth));
+        let out = json_ok(&pkg, &format!("json-depth-{depth}"), &input);
+        assert_eq!(out.lines().count(), 2 * depth + 1);
+        assert_eq!(out.lines().nth(depth).unwrap().trim(), quoted);
+    }
+    let over = format!("[{quoted},\r\n  {}0{}", "[".repeat(512), "]".repeat(513));
+    assert_eq!(json_err(&pkg, "json-depth-513", &over), "第 2 行第 514 列：嵌套超过 512 层，不做处理。原文未改动。");
+    let malformed = format!("[1,,{}", "[".repeat(600));
+    assert_eq!(json_err(&pkg, "json-first-error", &malformed), "第 1 行第 4 列：无法识别的内容“,[[[[[[[”。原文未改动。");
     let deep = format!("{}{}", "[".repeat(600), "]".repeat(600));
     assert_eq!(json_err(&pkg, "json-deep", &deep), "第 1 行第 513 列：嵌套超过 512 层，不做处理。原文未改动。");
 }

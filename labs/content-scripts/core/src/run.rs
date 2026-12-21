@@ -272,9 +272,17 @@ impl Run {
     /// row is registered already confirmed. Handover and acceptance work as for a send.
     /// If the call is already outstanding (a grant was asked inside it), it is not accepted twice.
     pub fn call_service(&mut self, seq: i64, request: &str, now: u64) -> bool {
-        if self.outstanding == Some(seq) {
-            if self.tick(now) { self.ignored += 1; return false; }
-        } else if !self.accept_call(seq, now) { return false; }
+        if self.tick(now) { self.ignored += 1; return false; }
+        if self.outstanding.is_some_and(|active| active != seq) {
+            self.terminate(Code::ProtocolError, now);
+            return false;
+        }
+        // A resumed call must have cleared consent and must not have an action yet.
+        if self.wait.is_some() || self.actions.iter().any(|a| a.seq == seq || a.request == request) {
+            self.ignored += 1;
+            return false;
+        }
+        self.outstanding = Some(seq);
         self.actions.push(Action { order: self.next_order, seq, request: request.into(), state: Eff::Prepared, confirmed: true, shown: true, deadline: now + USER_WAIT_MS, send: false });
         self.next_order += 1;
         true

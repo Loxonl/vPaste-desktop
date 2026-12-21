@@ -302,6 +302,8 @@ fn ensure_clipboard_pin_columns(conn: &Connection) -> Result<()> {
 fn ensure_clipboard_query_indexes(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_clipboard_time_id ON clipboard(time DESC, id DESC);
+         CREATE INDEX IF NOT EXISTS idx_clipboard_rich_preview ON clipboard(preview_content)
+             WHERE source GLOB 'vpaste-rich:*';
          CREATE INDEX IF NOT EXISTS idx_clipboard_label_time_id ON clipboard(label, time DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_clipboard_type_time_id ON clipboard(item_type, time DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_clipboard_pinned_time_id ON clipboard(pinned DESC, pinned_at DESC, time DESC, id DESC);
@@ -860,6 +862,7 @@ mod tests {
         init_schema(&connection).unwrap();
         let expected_indexes = [
             "idx_clipboard_time_id",
+            "idx_clipboard_rich_preview",
             "idx_clipboard_label_time_id",
             "idx_clipboard_type_time_id",
         ];
@@ -884,6 +887,7 @@ mod tests {
             .execute_batch(
                 "INSERT INTO clipboard(hash,time,content,item_type,label) VALUES('legacy',42,'body','Text',1);
                  DROP INDEX idx_clipboard_time_id;
+                 DROP INDEX idx_clipboard_rich_preview;
                  DROP INDEX idx_clipboard_label_time_id;
                  DROP INDEX idx_clipboard_type_time_id;",
             )

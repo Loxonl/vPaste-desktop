@@ -129,7 +129,7 @@ jobs:
 
           ### ✨ New features
 
-          - **Local OCR**: vPaste can download the signed and notarized Microsoft ONNX Runtime 1.22.1 for Apple Silicon and Intel Macs running macOS 13 or later.
+          - **Local OCR**: vPaste can download the signed and notarized Microsoft ONNX Runtime 1.22.1 for Apple Silicon and Intel Macs running macOS 13.3 or later.
 
           ### ⚠️ Notes
 
@@ -139,7 +139,7 @@ jobs:
 
           ### ✨ 新功能
 
-          - **本地 OCR**：vPaste 可按需下载已签名并通过公证的 Microsoft ONNX Runtime 1.22.1，适用于运行 macOS 13 及以上系统的 Apple Silicon 和 Intel Mac。
+          - **本地 OCR**：vPaste 可按需下载已签名并通过公证的 Microsoft ONNX Runtime 1.22.1，适用于运行 macOS 13.3 及以上系统的 Apple Silicon 和 Intel Mac。
 
           ### ⚠️ 注意事项
 
@@ -148,7 +148,7 @@ jobs:
           <!-- vpaste-downloads:start -->
           | Platform / 平台 | Download / 下载 |
           | --- | --- |
-          | macOS 13+ · Apple Silicon / Intel | [$ARCHIVE](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ARCHIVE) |
+          | macOS 13.3+ · Apple Silicon / Intel | [$ARCHIVE](https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ARCHIVE) |
           <!-- vpaste-downloads:end -->
           NOTES
           gh api markdown -f text="$(cat notes.md)" | grep -F "$TAG/$ARCHIVE"

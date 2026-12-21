@@ -2,7 +2,7 @@
 
 use crate::codec::{decode_body, encode, Decoder};
 use crate::msg::{Dir, Msg};
-use cs_contract::errors::{executor_may_report, Code, Phase, WireError};
+use cs_contract::errors::{allowed_in, executor_may_report, Code, Phase, WireError, WireVer};
 use cs_contract::json::Json;
 use std::collections::BTreeMap;
 
@@ -55,13 +55,28 @@ pub struct Host {
     /// Counts for evidence.
     pub accepted_calls: u32,
     pub discarded_bytes: usize,
+    /// P49: the code table of this session. V1 unless an explicit pairing confirmed both ends.
+    ver: WireVer,
 }
 
 impl Host {
     pub fn new(run_id: &str, build: &str, challenge: &str, request_ids: Box<dyn FnMut() -> String>) -> Self {
         Host { run_id: run_id.into(), build: build.into(), challenge: challenge.into(), state: HState::Init, dec: Decoder::new(),
             next_seq: 1, max_calls: 0, calls: BTreeMap::new(), outstanding: None, locked: None, ended: None, violation: None,
-            request_ids, accepted_calls: 0, discarded_bytes: 0 }
+            request_ids, accepted_calls: 0, discarded_bytes: 0, ver: WireVer::V1 }
+    }
+    /// P49: use the wire 1.1 experimental code table. Only after an explicit pairing test of
+    /// this executor; before hello (the handshake itself is unchanged).
+    pub fn set_wire(&mut self, ver: WireVer) { assert_eq!(self.state, HState::Init, "the code table is fixed before hello"); self.ver = ver; }
+    pub fn wire(&self) -> WireVer { self.ver }
+    /// Whether this session's code table lets the host send `e` in finish.
+    pub fn may_send(&self, e: WireError) -> bool { allowed_in(self.ver, e.phase, e.code) }
+    /// P49: the host could not confirm the intent of the outstanding call's action was durable
+    /// and has not handed it over. Only a wire 1.1 session has a code for it; a wire 1 session
+    /// gets None (E-P17-1 choice A: no frame, the host keeps the terminal to itself).
+    pub fn store_failed_call(&mut self) -> Option<Vec<u8>> {
+        if self.ver != WireVer::V11Lab || self.state != HState::Running || self.outstanding.is_none() { return None; }
+        Some(self.finish(Some(WireError::new(Code::StoreFailed, Phase::Call)), "none"))
     }
     /// The code the host locked on (a violation, a timeout, a peer failure), if any. A
     /// finish does not lock; see [`Host::ended`].
@@ -160,7 +175,7 @@ impl Host {
 
     fn on_body(&mut self, body: Vec<u8>, ev: &mut Vec<HostEvent>) {
         let v = match decode_body(&body) { Ok(v) => v, Err(_) => return self.lock(Code::ProtocolError, Some(Violation::Body), ev) };
-        let m = match Msg::from_json(&v, Dir::ExecToHost) {
+        let m = match Msg::from_json_in(&v, Dir::ExecToHost, self.ver) {
             Ok(m) => m,
             Err(crate::msg::ShapeError::WrongDirection) => return self.lock(Code::ProtocolError, Some(Violation::Direction), ev),
             Err(_) => return self.lock(Code::ProtocolError, Some(Violation::Shape), ev),
@@ -275,13 +290,17 @@ pub struct Exec {
     settled: BTreeMap<i64, Vec<u8>>,
     challenge: Option<String>,
     pub closed_reason: Option<&'static str>,
+    ver: WireVer,
 }
 
 impl Exec {
-    pub fn new(run_id: &str, build: &str) -> Self {
+    pub fn new(run_id: &str, build: &str) -> Self { Self::with_wire(run_id, build, WireVer::V1) }
+    /// P49: an executor started for a session whose host confirmed wire 1.1 by pairing.
+    pub fn with_wire(run_id: &str, build: &str, ver: WireVer) -> Self {
         Exec { run_id: run_id.into(), build: build.into(), state: JState::AwaitHello, dec: Decoder::new(), next_seq: 1,
-            outstanding: None, settled: BTreeMap::new(), challenge: None, closed_reason: None }
+            outstanding: None, settled: BTreeMap::new(), challenge: None, closed_reason: None, ver }
     }
+    pub fn wire(&self) -> WireVer { self.ver }
     pub fn is_closed(&self) -> bool { self.state == JState::Closed }
     pub fn has_outstanding(&self) -> bool { self.outstanding.is_some() }
 
@@ -348,7 +367,7 @@ impl Exec {
 
     fn on_body(&mut self, body: Vec<u8>, ev: &mut Vec<ExecEvent>) {
         let Ok(v) = decode_body(&body) else { return self.close("body", ev) };
-        let Ok(m) = Msg::from_json(&v, Dir::HostToExec) else { return self.close("shape", ev) };
+        let Ok(m) = Msg::from_json_in(&v, Dir::HostToExec, self.ver) else { return self.close("shape", ev) };
         if m.run_id() != self.run_id { return self.close("runId", ev); }
         match (self.state, m) {
             (JState::AwaitHello, Msg::Hello { build, challenge, .. }) => {

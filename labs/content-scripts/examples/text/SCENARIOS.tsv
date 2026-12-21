@@ -1,0 +1,9 @@
+场景	包	来源	权限	预览提示	输出	用例	结束	交付	重启后	相关测试
+S01	example.blanklines	lab		来源未验证	copyText	sc-blank	OK	copied	同一安装、同一摘要、同一轨迹	daily::blank_lines_*
+S02	example.dedupe	lab		来源未验证	copyText	sc-dedupe	OK	copied	同一安装、同一摘要、同一轨迹	daily::dedupe_*
+S03	example.join	lab		来源未验证	copyText	sc-join	OK	copied	同一安装、同一摘要、同一轨迹	daily::join_*
+S04	example.jsonfmt	lab		来源未验证	panel	sc-json	OK	panel	同一安装、同一摘要、同一轨迹	daily::json_*
+S05	local.trim	K5		来源未验证	copyText	sc-trim	OK	copied	同一安装、同一摘要、同一轨迹	daily::trim_*, text::trim_*
+S06	example.prefix	lab	ui	来源未验证	copyText	sc-ask	OK	copied	同一安装、同一摘要、同一轨迹	text::ask_*
+S07	example.crop	K5	ui,image.transform	来源未验证	saveFile	sc-crop	OK	saved	同一安装、同一摘要、同一轨迹	harness image.rs, save_folder.rs
+S08	example.pdf	K5	ui,document.toPdf	来源未验证	saveFile	sc-pdf	OK	saved	同一安装、同一摘要、同一轨迹	harness document.rs, chain.rs

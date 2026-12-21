@@ -64,15 +64,27 @@ pub fn parse_translate(args: &Json, declared: &[String]) -> Result<TranslateRequ
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Behavior { Answer, Refuse, Silent }
+pub enum Behavior {
+    Answer, Refuse, Silent,
+    /// P4 F-11c, sends only: the mail adapter proves it did not take the request (for
+    /// example the account could not be opened), so the service never receives it.
+    /// Translation keeps its own rules and has no such branch.
+    NotTaken,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ServiceOutcome<T> { Done(T), Refused, NoAnswer }
+pub enum ServiceOutcome<T> {
+    Done(T), Refused, NoAnswer,
+    /// P4 F-11c: the adapter proved it did not take the request. Nothing was handed over.
+    NotTaken,
+}
 
 /// Synthetic translations. V1: "周五交付" to en gives "Friday".
-pub struct FakeTranslate { pub behavior: Behavior, pub received: Vec<(TranslateRequest, String)> }
+/// `calls` (P17-03) counts every invocation of `handle`, whatever happens next: the adapter's
+/// own observation, independent of the host's ledger and journal.
+pub struct FakeTranslate { pub behavior: Behavior, pub received: Vec<(TranslateRequest, String)>, pub calls: u32 }
 impl FakeTranslate {
-    pub fn new(behavior: Behavior) -> Self { FakeTranslate { behavior, received: Vec::new() } }
+    pub fn new(behavior: Behavior) -> Self { FakeTranslate { behavior, received: Vec::new(), calls: 0 } }
     pub fn answer_for(req: &TranslateRequest) -> String {
         match (req.text.as_str(), req.to.as_str()) {
             ("周五交付", "en") => "Friday".into(),
@@ -82,11 +94,13 @@ impl FakeTranslate {
     }
     /// The handover: the request and the credential reference reach the fake.
     pub fn handle(&mut self, req: &TranslateRequest, credential_ref: &str) -> ServiceOutcome<String> {
+        self.calls += 1;
         self.received.push((req.clone(), credential_ref.into()));
         match self.behavior {
             Behavior::Answer => ServiceOutcome::Done(Self::answer_for(req)),
             Behavior::Refuse => ServiceOutcome::Refused,
             Behavior::Silent => ServiceOutcome::NoAnswer,
+            Behavior::NotTaken => panic!("the not-taken branch is for sends only (P4 F-11c); translation keeps its own rules"),
         }
     }
 }
@@ -178,15 +192,20 @@ impl Preview {
 }
 
 /// The fake mail service: accepts, rejects, or goes silent after taking the request.
-pub struct FakeMail { pub behavior: Behavior, pub received: Vec<(MailRequest, String)> }
+/// `calls` (P17-03): every invocation of `handle`, taken or not (independent counter).
+pub struct FakeMail { pub behavior: Behavior, pub received: Vec<(MailRequest, String)>, pub calls: u32 }
 impl FakeMail {
-    pub fn new(behavior: Behavior) -> Self { FakeMail { behavior, received: Vec::new() } }
+    pub fn new(behavior: Behavior) -> Self { FakeMail { behavior, received: Vec::new(), calls: 0 } }
     pub fn handle(&mut self, m: &MailRequest, account_ref: &str) -> ServiceOutcome<()> {
+        self.calls += 1;
+        // P4 F-11c: a request the adapter did not take never reaches the service.
+        if self.behavior == Behavior::NotTaken { return ServiceOutcome::NotTaken; }
         self.received.push((m.clone(), account_ref.into()));
         match self.behavior {
             Behavior::Answer => ServiceOutcome::Done(()),
             Behavior::Refuse => ServiceOutcome::Refused,
             Behavior::Silent => ServiceOutcome::NoAnswer,
+            Behavior::NotTaken => unreachable!(),
         }
     }
 }

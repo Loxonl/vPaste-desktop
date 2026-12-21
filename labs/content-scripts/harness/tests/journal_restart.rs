@@ -109,7 +109,8 @@ fn check(name: &str, stop: &str, then: &str, want_end: &str, want_task: &str, wa
 
 #[test] fn trim_ok() { check("trim-ok", "", "", "OK", "Done/OK/js", 1, 1, "对照：正常完成"); }
 #[test] fn budget_expiry() { check("budget-expiry", "", "", "TIMEOUT", "Done/TIMEOUT/delegated", 1, 1, "脚本死循环；J 从未应答 start"); }
-#[test] fn sqlite_busy_at_commit() { check("sqlite-busy", "", "", "STORE_FAILED", "无任务行", 0, 0, "另一连接持写锁；提交段不等待锁，什么也不写；实验层不自动重试"); }
+// P4 F-12 (decision P4-2): was STORE_FAILED without retry in P3; now busy retries outside the arbiter until the start's deadline.
+#[test] fn sqlite_busy_at_commit() { check("sqlite-busy", "", "", "TIMEOUT", "无任务行", 0, 0, "另一连接全程持写锁；提交段不等锁，撤出后在裁决区外等待、复核、再试，到启动截止 TIMEOUT，什么也不写"); }
 #[test] fn revoked_before_commit() { check("revoked-before-commit", "", "", "REVOKED", "无任务行", 0, 0, "策略版本先变，提交段内复核"); }
 #[test] fn paused_while_running() { check("paused-while-running", "", "", "REVOKED", "Done/REVOKED/js", 1, 1, "运行中暂停/撤销"); }
 #[test] fn cancel_with_result_in_flight() { check("cancel-in-flight", "", "", "CANCELLED", "Done/CANCELLED/js", 1, 1, "结果在途时取消，迟到结果丢弃"); }
@@ -124,6 +125,15 @@ fn check(name: &str, stop: &str, then: &str, want_end: &str, want_task: &str, wa
     // Pending was written and the host died before handing over: it reads as 待核实, never as
     // 未发送 (the journal cannot tell whether the handover happened).
     let (db, _) = check("kill-after-intent", "intent", "kill", "-", "Stopped/DISCONNECTED/js/restarted mail.send:Unknown", 1, 1, "意图已落盘、尚未交给服务；重启显示待核实");
+    assert!(db.tasks[0].actions[0].to_verify());
+}
+/// P4 F-11c across a restart: a send the adapter did not take is notSubmitted after the
+/// run, and recovery in a new process leaves it so (it is final, never re-sent).
+#[test] fn not_taken_send_then_restart() { check("mail-not-taken", "", "", "SEND_REJECTED", "Done/SEND_REJECTED/js mail.send:NotSubmitted", 1, 1, "适配器证明未接管：立即结束、未提交；重开后不变"); }
+/// The host dies after the intent, before the adapter's answer: nothing proves "not taken",
+/// so the row reads 待核实 (unknown), never 未提交.
+#[test] fn host_killed_before_the_not_taken_answer() {
+    let (db, _) = check("kill-before-not-taken-answer", "intent", "kill", "-", "Stopped/DISCONNECTED/js/restarted mail.send:Unknown", 1, 1, "意图已落盘、适配器尚未答复即被强杀：不能据此记未提交");
     assert!(db.tasks[0].actions[0].to_verify());
 }
 #[test] fn taken_without_receipt_then_late_receipt() {

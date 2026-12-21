@@ -1,0 +1,9 @@
+// @vpaste-script 1
+// @manifest {"id":"practice.pick-line","name":"抽取一行","description":"从多行里取出指定的一行","version":"1.0.1","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[{"op":"ui"}],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const lines = ctx.input.text.split("\n").filter((l) => l.trim() !== "");
+  const a = await ctx.ui.ask({ title: "取出第几行", fields: [{ key: "n", label: "行号（从 1 开始）", type: "text", required: true }] });
+  const n = Number(a.n);
+  const i = Number.isInteger(n) && n >= 1 && n <= lines.length ? n - 1 : 0;
+  return { type: "text", text: lines[i] };
+}

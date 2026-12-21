@@ -12,5 +12,11 @@ cs-contract = { path = "../contract" }
 # Same crate and version the vPaste app already uses (src-tauri/Cargo.toml).
 rusqlite = { version = "=0.31.0", features = ["bundled"] }
 
+[features]
+# R07: lab fault points (storage faults, upgrade faults). Off in an ordinary build; the
+# crate's own tests turn it on through the dev-dependency on itself below.
+lab-faults = []
+
 [dev-dependencies]
+cs-store = { path = ".", features = ["lab-faults"] }
 cs-fixtures = { path = "../fixtures" }

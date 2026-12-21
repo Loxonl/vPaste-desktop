@@ -12,14 +12,15 @@
  * @typedef {{ version: string, digest: string }} Prev
  * @typedef {{ install: string, origin: "local" | "private" | "curated", source?: string, id: string, name: string, version: string, digest: string,
  *   previous: Prev | null, disabled: null | "user" | "revoked" | "risk" | "broken", grants: string[], secrets: string[], settings: Record<string, any>,
- *   text: string, running: number, deferred?: string }} Install
+ *   text: string, running: number, deferred?: string | null, platforms?: string[], draft?: boolean, hostStart?: string | null,
+ *   pending?: string[], unbound?: string[], recovery?: string | null }} Install
  * @typedef {{ revision: number, expires: number, entries: any[], revoked: { source: string, id: string, version: string }[], delisted: { id: string, version: string }[], riskDisabled: string[], lifted: string[] }} CatalogBody
  * @typedef {"mine" | "curated" | "updates"} Tab
  * @typedef {{ kind: "source", install: string } | { kind: "shareBlocked", install: string }
  *   | { kind: "remove", install: string, script: boolean, settings: boolean, secrets: boolean, problem: string | null }
  *   | { kind: "rollback", install: string, to: string, problem: string | null }
  *   | { kind: "install", entry: any, problem: string | null }
- *   | { kind: "update", install: string, entry: any, added: string[], removed: string[], reselect: string[], problem: string | null, pending: boolean }
+ *   | { kind: "update", install: string, entry: any, added: string[], removed: string[], reselect: string[], problem: string | null, pending: boolean, running?: string | null }
  *   | { kind: "import", text: string, result: any }} Dialog
  */
 
@@ -34,6 +35,9 @@ export function library(o) {
     lastCheck: o.lastCheck ?? null, online: o.online ?? true, platform: o.platform ?? "windows",
     /** @type {Dialog | null} */ dialog: null, /** @type {string | null} */ notice: null,
     /** @type {{ text: string, host: boolean }[]} */ clipboard: [], /** @type {string[]} */ log: [], runs: 0, next: 1, revision: 0,
+    // X-P26-2: every revocation a trusted catalog ever carried, as the host keeps it. A later
+    // catalog that leaves a notice out does not bring that version back.
+    /** @type {{ source: string, id: string, version: string }[]} */ revokedSeen: [...(o.catalog?.revoked ?? [])],
   };
 }
 /** @typedef {ReturnType<typeof library>} LibraryState */
@@ -57,7 +61,7 @@ export function curated(s) {
   /** @type {Map<string, any>} */
   const best = new Map();
   for (const e of c.entries) {
-    if (delisted(c, e.id, e.version) || revoked(c, e.source, e.id, e.version) || c.riskDisabled.includes(e.canonicalSha256)) continue;
+    if (delisted(c, e.id, e.version) || everRevoked(s, e.source, e.id, e.version) || c.riskDisabled.includes(e.canonicalSha256)) continue;
     const k = `${e.source}\0${e.id}`;
     const cur = best.get(k);
     if (!cur || newer(e.version, cur.version)) best.set(k, e);
@@ -81,6 +85,11 @@ export function blocked(s, i) {
   if (i.disabled === "revoked") return "发布已撤回：该版本不能再启动，已开始的任务按取消流程结束";
   if (i.disabled === "broken") return "本地包损坏，等待修复";
   if (i.disabled === "user") return "你已禁用这个脚本";
+  // P10-01: the host's start check also refuses a draft its SDK cannot run and a package not
+  // written for this platform; the page says so instead of offering a run the host refuses.
+  if (i.draft) return "草稿：本机宿主不支持这个脚本的 SDK 版本，不能运行，可以查看源码或删除";
+  const plats = i.platforms ?? manifestOf(i)?.platforms;
+  if (Array.isArray(plats) && !plats.includes(s.platform)) return "当前平台不支持：这个脚本没有写明支持本机系统";
   if (i.origin === "curated" && expired(s)) return "精选证明已过期：联网刷新目录前暂停新运行和切换";
   if (i.origin === "curated" && !s.catalog) return "没有可信目录记录，暂停新运行";
   return null;
@@ -105,10 +114,16 @@ export function secretLike(text) {
   return /(token|secret|password|apikey|api_key|passwd)["'\s:=]*[A-Za-z0-9+/=_-]{20,}/i.test(text);
 }
 
+/** The manifest of an install's stored text, or null. @param {Install} i @returns {any} */
+function manifestOf(i) {
+  const line = i.text.split("\n")[1] ?? "";
+  if (!line.startsWith("// @manifest ")) return null;
+  try { return JSON.parse(line.slice("// @manifest ".length)); } catch { return null; }
+}
+
 /** Capabilities of an install's manifest. @param {Install} i */
 function caps(i) {
-  const line = i.text.split("\n")[1] ?? "";
-  try { return JSON.parse(line.slice("// @manifest ".length)).permissions.map((/** @type {any} */ p) => p.op); } catch { return []; }
+  return (manifestOf(i)?.permissions ?? []).map((/** @type {any} */ p) => p.op);
 }
 
 /** Settings that cannot carry over to an entry's fields. @param {Record<string, any>} saved @param {any[]} fields */
@@ -126,6 +141,9 @@ const find = (s, id) => s.installs.find((i) => i.install === id);
 /** @param {LibraryState} s @param {string} id @param {(i: Install) => Install} f */
 const patch = (s, id, f) => ({ ...s, installs: s.installs.map((i) => (i.install === id ? f(i) : i)) });
 
+/** X-P26-2: revoked by the current catalog or by any earlier one. @param {LibraryState} s @param {string} src @param {string} id @param {string} v */
+const everRevoked = (s, src, id, v) => (!!s.catalog && revoked(s.catalog, src, id, v)) || (s.revokedSeen ?? []).some((r) => r.source === src && r.id === id && r.version === v);
+
 /** Rollback check against the newest trusted state. @param {LibraryState} s @param {Install} i */
 function rollbackProblem(s, i) {
   if (!i.previous) return "没有可回退的已验证版本";
@@ -134,7 +152,7 @@ function rollbackProblem(s, i) {
     const c = s.catalog;
     if (!c || expired(s)) return "精选证明已过期，联网刷新后才能回退";
     const prev = i.previous;
-    if (revoked(c, i.source ?? "", i.id, prev.version)) return `${prev.version} 已撤回，不能回退到这个版本`;
+    if (everRevoked(s, i.source ?? "", i.id, prev.version)) return `${prev.version} 已撤回，不能回退到这个版本`;
     if (c.riskDisabled.includes(prev.digest)) return `${prev.version} 已因风险禁用`;
     if (!c.entries.some((e) => e.source === i.source && e.id === i.id && e.version === prev.version)) return `${prev.version} 已不在可信目录中`;
   }
@@ -149,12 +167,19 @@ function installProblem(s, e) {
   return null;
 }
 
+/** P10-03: tasks already running finish on the version they started with.
+ * @param {Install} i @param {string} to */
+function runningNote(i, to) {
+  return i.running > 0 ? `进行中的 ${i.running} 个任务继续用 ${i.version} 完成，之后的运行使用 ${to}` : null;
+}
+
 /** @param {LibraryState} s @param {Install} i @param {any} e */
 function updateDialog(s, i, e) {
   const old = caps(i);
   const neu = e.capabilities;
   return { kind: /** @type {const} */ ("update"), install: i.install, entry: e, added: neu.filter((/** @type {string} */ x) => !old.includes(x)),
-    removed: old.filter((/** @type {string} */ x) => !neu.includes(x)), reselect: reselect(i.settings, e.settings ?? []), problem: installProblem(s, e), pending: false };
+    removed: old.filter((/** @type {string} */ x) => !neu.includes(x)), reselect: reselect(i.settings, e.settings ?? []), problem: installProblem(s, e), pending: false,
+    running: runningNote(i, e.version) };
 }
 
 /**
@@ -220,10 +245,12 @@ export function reduce(s, e) {
       // unless that very target changed or was withdrawn.
       const c = e.catalog;
       const now = e.now ?? s.now;
-      let n = { ...s, catalog: c, now, lastCheck: now, online: true };
+      const seen = [...(s.revokedSeen ?? [])];
+      for (const r of c.revoked) if (!seen.some((x) => x.source === r.source && x.id === r.id && x.version === r.version)) seen.push(r);
+      let n = { ...s, catalog: c, now, lastCheck: now, online: true, revokedSeen: seen };
       n = { ...n, installs: n.installs.map((i) => {
         if (c.riskDisabled.includes(i.digest) && !c.lifted.includes(i.digest)) return { ...i, disabled: /** @type {const} */ ("risk") };
-        if (i.origin === "curated" && revoked(c, i.source ?? "", i.id, i.version)) return { ...i, disabled: /** @type {const} */ ("revoked") };
+        if (i.origin === "curated" && everRevoked(n, i.source ?? "", i.id, i.version)) return { ...i, disabled: /** @type {const} */ ("revoked") };
         if (i.disabled === "revoked" || (i.disabled === "risk" && c.lifted.includes(i.digest))) return { ...i, disabled: null };
         return i;
       }) };
@@ -242,8 +269,8 @@ export function reduce(s, e) {
       if (d?.kind !== "update" || !d.pending) return s;
       if (!e.ok) return { ...s, dialog: null, notice: `更新没有完成，仍在使用 ${find(s, d.install)?.version}` };
       const n = patch(s, d.install, (i) => ({ ...i, previous: { version: i.version, digest: i.digest }, version: d.entry.version, digest: d.entry.canonicalSha256,
-        grants: [], secrets: [], deferred: undefined, settings: Object.fromEntries(Object.entries(i.settings).filter(([k]) => !d.reselect.includes(k))) }));
-      return { ...n, dialog: null, notice: `已更新到 ${d.entry.version}，需要重新授权和绑定凭据${d.reselect.length ? `，并重新选择：${d.reselect.join("、")}` : ""}` };
+        grants: [], secrets: [], deferred: undefined, platforms: d.entry.platforms, draft: false, settings: Object.fromEntries(Object.entries(i.settings).filter(([k]) => !d.reselect.includes(k))) }));
+      return { ...n, dialog: null, notice: `已更新到 ${d.entry.version}，需要重新授权和绑定凭据${d.reselect.length ? `，并重新选择：${d.reselect.join("、")}` : ""}${d.running ? `。${d.running}` : ""}` };
     }
   }
   return s;
@@ -269,14 +296,14 @@ function confirm(s) {
     case "rollback": {
       if (d.problem) return s;
       const n = patch(s, d.install, (i) => ({ ...i, version: i.previous?.version ?? i.version, digest: i.previous?.digest ?? i.digest,
-        previous: { version: i.version, digest: i.digest }, deferred: i.version, grants: [], secrets: [] }));
+        previous: { version: i.version, digest: i.digest }, deferred: i.version, grants: [], secrets: [], platforms: undefined }));
       return { ...n, dialog: null, notice: `已回退到 ${d.to}，需要重新授权和绑定凭据。已发出的邮件、导出的文件和历史不会撤销` };
     }
     case "install": {
       if (d.problem) return s;
       const e = d.entry;
       const install = { install: `ui-${s.next}`, origin: /** @type {const} */ ("curated"), source: e.source, id: e.id, name: e.name, version: e.version, digest: e.canonicalSha256,
-        previous: null, disabled: null, grants: [], secrets: [], settings: {}, text: "", running: 0 };
+        previous: null, disabled: null, grants: [], secrets: [], settings: {}, text: "", running: 0, platforms: e.platforms, draft: false };
       return { ...s, next: s.next + 1, installs: [...s.installs, install], dialog: null, notice: "已安装此版本，需要时再运行" };
     }
     case "update": return d.problem || d.pending ? s : { ...s, dialog: { ...d, pending: true } };
@@ -284,8 +311,9 @@ function confirm(s) {
       const r = d.result;
       if (!r?.ok) return s;
       const install = { install: `ui-${s.next}`, origin: /** @type {const} */ ("private"), id: r.manifest.id, name: r.manifest.name, version: r.manifest.version, digest: r.digest,
-        previous: null, disabled: null, grants: [], secrets: [], settings: {}, text: r.canonical, running: 0 };
-      return { ...s, next: s.next + 1, installs: [...s.installs, install], dialog: null, notice: "已安装为新的私下脚本，来源未验证，需要时再运行" };
+        previous: null, disabled: null, grants: [], secrets: [], settings: {}, text: r.canonical, running: 0, platforms: r.manifest.platforms, draft: !!r.sdkProblem };
+      return { ...s, next: s.next + 1, installs: [...s.installs, install], dialog: null,
+        notice: r.sdkProblem ? "已保存为草稿：来源未验证，本机宿主不支持它的 SDK 版本，不能运行" : "已安装为新的私下脚本，来源未验证，需要时再运行" };
     }
     default: return { ...s, dialog: null };
   }

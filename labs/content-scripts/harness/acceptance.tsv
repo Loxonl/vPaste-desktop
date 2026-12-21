@@ -1,0 +1,70 @@
+# P5-06: D/A acceptance rows and P4 findings -> executable entries (cloud layer only).
+# id	acceptance	kind	package	target	filter	layer	open (platform or missing shared implementation)
+D01	A01 主动多步	cargo	cs-core	input	trace_startup_and_other_non_gestures_never_probe	U	实机呼出与真实选区（E01–E03）
+D01	A01 主动多步	cargo	cs-harness	cases	v3_trim_basic	U	-
+D02	A02 单次输入	cargo	cs-core	input	one_multi_file_card_is_one_input	U	真实多文件选区
+D02	A02 单次输入	cargo	cs-core	input	external_multi_file_selection_is_one_ordered_input	U	-
+D02	A02 单次输入	cargo	cs-harness	document	v3_files_repeat	U	-
+D03	A03 权限分级	cargo	cs-core	policy	outside_registered_scope_is_refused_without_asking	U	T5 包型权限探针（G-13-2）
+D03	A03 权限分级	cargo	cs-harness	tool	nothing_runs_until_the_user_trusts_this_exact_package	U	-
+D04	A04 逐次预览	cargo	cs-harness	services	a_second_click_on_confirm_hands_over_nothing_more	U	原生可信窗口
+D04	A04 逐次预览	cargo	cs-harness	services	an_expired_preview_sends_nothing	U	-
+D05	A05 双端复用	cargo	cs-harness	probe	-	U	双端同包复跑（E01–E06/E11）
+D05	A05 双端复用	cargo	cs-harness	process	-	P	-
+D06	A06 上沿与焦点	node	ui	entry	-	I	原生窗口焦点与 Enter（G-40-1）
+D07	A07 选区优先	cargo	cs-core	input	selection_beats_a_fresh_screenshot	U	真实截图凭证
+D08	A08 两个入口	node	ui	journey	-	I	原生右键与顶部入口
+D09	A09 执行才入库	cargo	cs-store	commit	new_input_is_one_record_plus_marker_in_one_transaction	U	vPaste 历史表接入（H1）
+D09	A09 执行才入库	cargo	cs-harness	cases	temporary_selection_keeps_nothing	U	-
+D10	A10 输出可知	cargo	cs-core	output	replace_text_only_with_an_unchanged_binding	U	真实写回与目标绑定（E04）
+D10	A10 输出可知	cargo	cs-core	output	slow_or_unobserved_paths_count_as_target_unknown	U	-
+D11	A11 启动保留	cargo	cs-store	commit	a_policy_change_after_the_commit_keeps_the_original	U	真实磁盘满、断电（E05、E11）
+D11	A11 启动保留	cargo	cs-store	commit	busy_lock_	U	-
+D11	A11 启动保留	cargo	cs-store	commit	v3_commit_uncertain_stays_unknown	U	-
+D11	A11 启动保留	cargo	cs-harness	journal_restart	-	P	-
+D12	A12 内置脚本语言	cargo	cs-engine	quickjs_limits	-	U	双端引擎实测
+D12	A12 内置脚本语言	cargo	cs-checks	static	-	U	-
+D13	A13 依赖可知	cargo	cs-fixtures	vectors	tool_denied_at_import	U	依赖安装引导界面
+D13	A13 依赖可知	cargo	cs-catalog	library	curated_install_checks_the_whole_unit_on_this_host	U	-
+D14	A14 在线授权	cargo	cs-core	policy	trace_scope_	U	真实服务（仅模拟）
+D14	A14 在线授权	cargo	cs-core	policy	any_key_change_asks_again	U	-
+D14	A14 在线授权	cargo	cs-core	policy	revocation_never_revives	U	-
+D15	A15 内容信任	cargo	cs-tool	tool	any_change_voids_trust_and_names_what_changed	U	平台签名与发布者核验（G-34-1）
+D15	A15 内容信任	cargo	cs-tool	tool	asset_bytes_are_part_of_trust	U	-
+D16	A16 自由创作	node	ui	author	-	I	原生剪贴板
+D17	A17 一次粘贴	cargo	cs-checks	ai_mirror	-	U	-
+D17	A17 一次粘贴	cargo	cs-checks	ui_fixtures	-	U	-
+D18	A18 设置分离	cargo	cs-store	settings	save_refuses_secrets_and_undeclared_keys	U	系统凭据库
+D18	A18 设置分离	cargo	cs-store	settings	export_has_no_credentials_and_survives_reopen	U	-
+D19	A19 可选试运行	cargo	cs-harness	cases	real_and_simulation_align_step_by_step	U	-
+D20	A20 修复脱敏	cargo	cs-harness	k6	-	U	-
+D21	A21 快操作反馈	node	ui	panel	-	I	原生收起与轻提示
+D22	A22 独立交互	node	ui	actions	-	I	原生独立窗口
+D23	A23 可信外框	node	ui	actions	-	I	原生外框不可被内容伪造
+D24	A24 并行窗口	cargo	cs-core	output	v4_two_windows	U	原生多窗口
+D25	A25 隐藏继续	cargo	cs-core	run_traces	queue_	U	原生任务中心
+D25	A25 隐藏继续	cargo	cs-store	journal	-	U	-
+D26	A26 免注册精选	cargo	cs-catalog	review	signing_is_offline_and_registration_free	U	真实目录托管（不在本轮）
+D26	A26 免注册精选	node	ui	library	-	I	-
+D27	A27 可审阅分享	cargo	cs-catalog	library	preview_runs_nothing_and_private_imports_get_new_identities	U	-
+D27	A27 可审阅分享	cargo	cs-catalog	library	sharing_exports_only_the_package_and_reimports_as_private	U	-
+D28	A28 每版双审	cargo	cs-catalog	review	every_release_needs_both_reviews_of_the_same_unit	U	生产签名（不在本轮）
+D28	A28 每版双审	cargo	cs-catalog	review	any_changed_byte_or_component_voids_the_old_review	U	-
+D29	A29 精选边界	cargo	cs-catalog	review	high_tier_and_any_command_are_never_listed	U	-
+D30	A30 更新回退	cargo	cs-catalog	library	update_shows_the_difference_switches_atomically	U	-
+D30	A30 更新回退	cargo	cs-catalog	library	rollback_	U	-
+D30	A30 更新回退	cargo	cs-catalog	library	an_update_during_a_running_task_leaves_that_task_on_its_version	U	-
+D31	A31 发送边界	cargo	cs-harness	tool	tool_output_cannot_be_sent_to_an_online_service	U	-
+D32	A32 临时与密码	cargo	cs-core	input	paused_shows_hint_only_then_use_once_reads_once_and_saves_nothing	U	真实密码框识别（E02）
+D32	A32 临时与密码	cargo	cs-core	input	trace_password_denied_probe_counts	U	-
+D32	A32 临时与密码	cargo	cs-store	journal	temporary_runs_leave_no_record	U	-
+D33	A33 保护新内容	cargo	cs-core	output	identical_text_copied_by_the_user_is_still_a_conflict	U	真实剪贴板条件写（G-14-1、G-24-1）
+D33	A33 保护新内容	cargo	cs-core	output	two_runs_from_the_same_epoch_only_one_writes	U	-
+D33	A33 保护新内容	cargo	cs-harness	cases	v3_second_copy	U	-
+D34	A34 限定文档转换	cargo	cs-image	image	-	U	PDF 未选库（G-32-1）
+D34	A34 限定文档转换	cargo	cs-harness	document	-	U	-
+F-11c	未接管的发送（P4-1）	cargo	cs-core	run_send_not_taken	-	U	设计方确认终止码
+F-11c	未接管的发送（P4-1）	cargo	cs-harness	send_not_taken	-	U	-
+F-12	共享启动协调（P4-2）	cargo	cs-core	start_commit	-	U	产品截止数值（G-P4-1）
+F-12	共享启动协调（P4-2）	cargo	cs-harness	start_busy	-	P	-
+G-P4-3	p302-exit-after-call 帧时序	cargo	cs-harness	process_host	-	P	P6-05 复查

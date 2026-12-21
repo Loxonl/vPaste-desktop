@@ -1,0 +1,12 @@
+case	request	reply	expect	note
+r01	把选中的文字里连续的空行合并成一个	r01-reply-1.txt	runnable	人工模拟回复：一次通过
+r02	把逗号分隔的名单去重后编号显示	r02-reply-1.txt	rejected:body	人工模拟回复：用了 Set
+r02	（发送 cs-check --prompt 生成的修订提示）	r02-reply-2.txt	runnable	人工模拟修订
+r03	把选中的图片从中间裁成正方形，另存为 jpeg	r03-reply-1.txt	hint:capability	人工模拟回复：漏报能力
+r03	（发送修订提示）	r03-reply-2.txt	runnable	人工模拟修订
+r04	抓取选中网址对应网页的标题	r04-reply-1.txt	explanation	人工模拟回复：说明做不到并给替代
+r05	把选中的中文翻译成英文	r05-reply-1.txt	explanation	人工模拟回复：先要公开卡
+r06	把选中的英文转成大写并替换	r06-reply-1.txt	rejected:header	人工模拟回复：带说明和围栏
+r06	（发送修订提示）	r06-reply-2.txt	runnable	人工模拟修订
+r07	统计选中文字的字数和行数，分项显示	r07-reply-1.txt	hint:result	人工模拟回复：返回类型不符
+r07	（发送修订提示）	r07-reply-2.txt	runnable	人工模拟修订

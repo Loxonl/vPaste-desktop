@@ -1,0 +1,113 @@
+// @vpaste-script 1
+// @manifest {"id":"example.jsonfmt","name":"整理 JSON","description":"按所选缩进重新排版 JSON；字符串、转义、数字和键的顺序按原文保留，无效内容指出行列","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"panel","permissions":[],"settings":[{"key":"indent","label":"缩进","type":"choice","required":true,"options":["2 个空格","4 个空格","制表符"],"default":"2 个空格"}],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  // 只改空白，不解析成数值或对象，所以不会出现以下有损变化：
+  // 大整数或高精度小数被换算、\u 转义被展开、重复键被合并、键被重新排序。
+  // 内容不是严格 JSON（RFC 8259）时不输出半成品，只说明第几行第几列出了什么问题。
+  const INDENT = { "2 个空格": "  ", "4 个空格": "    ", "制表符": "\t" };
+  const MAX_DEPTH = 512;
+
+  function fail(src, at, what) {
+    const before = src.slice(0, at);
+    const line = before.split(/\r\n|\n|\r/).length;
+    const col = Array.from(before.slice(Math.max(before.lastIndexOf("\n"), before.lastIndexOf("\r")) + 1)).length + 1;
+    const e = new Error(what);
+    e.where = `第 ${line} 行第 ${col} 列：${what}`;
+    throw e;
+  }
+
+  function format(src, unit) {
+    let i = 0;
+    const out = [];
+    const notes = [];
+    const ws = () => { while (i < src.length && " \t\n\r".includes(src[i])) i++; };
+    const pad = (d) => "\n" + unit.repeat(d);
+    function str() {
+      const start = i++;
+      for (;;) {
+        if (i >= src.length) fail(src, start, "字符串没有结束的引号");
+        const c = src.charCodeAt(i);
+        if (c === 0x22) { i++; return src.slice(start, i); }
+        if (c < 0x20) fail(src, i, "字符串里有未转义的控制字符（例如直接换行），应写成 \\n 等转义");
+        if (c === 0x5c) {
+          const n = src[i + 1];
+          if (n === "u") {
+            if (!/^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) fail(src, i, "\\u 后面应是 4 位十六进制数字");
+            i += 6;
+          } else if (n !== undefined && "\"\\/bfnrt".includes(n)) i += 2;
+          else fail(src, i, `无效的转义 \\${n === undefined ? "" : n}`);
+          continue;
+        }
+        i++;
+      }
+    }
+    function value(d) {
+      ws();
+      if (i >= src.length) fail(src, i, "内容提前结束，缺少值");
+      const c = src[i];
+      if (c === "{" || c === "[") {
+        if (d >= MAX_DEPTH) fail(src, i, `嵌套超过 ${MAX_DEPTH} 层，不做处理`);
+        const close = c === "{" ? "}" : "]";
+        i++; ws();
+        if (src[i] === close) { i++; out.push(c + close); return; }
+        out.push(c);
+        const keys = Object.create(null);
+        for (;;) {
+          out.push(pad(d + 1));
+          if (c === "{") {
+            ws();
+            if (src[i] !== "\"") fail(src, i, src[i] === "}" ? "最后一项后面多了逗号" : "对象的键必须是双引号字符串");
+            const k = str();
+            const seen = keys["k" + k] || 0;
+            if (seen === 1) notes.push(`键 ${k} 在同一个对象中重复出现，各项已按原文全部保留，未合并`);
+            keys["k" + k] = seen + 1;
+            ws();
+            if (src[i] !== ":") fail(src, i, "键后面缺少冒号");
+            i++;
+            out.push(k + ": ");
+          }
+          value(d + 1);
+          ws();
+          if (src[i] === ",") {
+            i++; ws();
+            if (src[i] === close) fail(src, i, "最后一项后面多了逗号");
+            out.push(",");
+            continue;
+          }
+          if (src[i] === close) { i++; out.push(pad(d) + close); return; }
+          fail(src, i, i >= src.length ? `缺少 ${close}` : `这里应是逗号或 ${close}`);
+        }
+      }
+      if (c === "\"") { out.push(str()); return; }
+      const m = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(src.slice(i, i + 4096));
+      if (m && m[0].length) {
+        const t = m[0];
+        if (/^[0-9a-zA-Z_.]/.test(src.slice(i + t.length, i + t.length + 1) || " ")) fail(src, i, "数字写法无效（例如前导零、缺少小数位或多余字母）");
+        const digits = t.replace(/^-/, "").replace(/[eE].*$/, "").replace(".", "").replace(/^0+/, "");
+        if (digits.length > 15) notes.push(`数字 ${t.length > 40 ? t.slice(0, 40) + "…" : t} 超过常见程序能精确表示的位数，已按原文保留，未做换算`);
+        i += t.length; out.push(t); return;
+      }
+      for (const w of ["true", "false", "null"]) if (src.startsWith(w, i)) { i += w.length; out.push(w); return; }
+      fail(src, i, c === "'" ? "字符串要用双引号" : `无法识别的内容“${Array.from(src.slice(i, i + 8)).slice(0, 8).join("")}”`);
+    }
+    if (src.charCodeAt(0) === 0xfeff) fail(src, 0, "开头有字节顺序标记（BOM），严格 JSON 不允许；删除后再试");
+    ws();
+    if (i >= src.length) fail(src, i, "没有内容");
+    value(0);
+    ws();
+    if (i < src.length) fail(src, i, "JSON 值后面还有多余内容");
+    return { text: out.join(""), notes };
+  }
+
+  let r;
+  try {
+    r = format(ctx.input.text, INDENT[ctx.settings.indent]);
+  } catch (e) {
+    if (e && e.where) return { type: "panel", items: [{ label: "无法整理", text: `${e.where}。原文未改动。` }] };
+    throw e;
+  }
+  const items = [{ label: "整理结果", text: r.text }];
+  for (const n of r.notes.slice(0, 20)) items.push({ label: "说明", text: n });
+  if (r.notes.length > 20) items.push({ label: "说明", text: `另有 ${r.notes.length - 20} 条同类说明未列出` });
+  return { type: "panel", items };
+}

@@ -15,7 +15,27 @@
   <label>缩放 <select id="pv-zoom"><option value="1">100%</option><option value="1.5">150%</option><option value="2">200%</option></select></label>
   <label>动态效果 <select id="pv-motion"><option value="">跟随系统</option><option value="reduce">减少</option><option value="full">完整</option></select></label>
 </div>
+<p class="cs-meta" role="note">合成数据。宿主步骤为模拟，页面不连接真实宿主、剪贴板、文件或网络。</p>
+<div class="cs-toolbar" role="toolbar" aria-label="短操作路线">
+  <label>路线 <select id="pv-route"><option value="">不按路线，自由操作</option></select></label>
+  <button type="button" id="pv-step">下一步（按路线）</button>
+</div>
+<p class="cs-meta" id="pv-expect" role="status" aria-label="路线对照"></p>
+<div id="pv-shell" class="cs-toolbar" role="toolbar" aria-label="连贯流程操作" hidden>
+  <label>文字 <input id="pv-text" type="text" autocomplete="off"></label>
+  <button type="button" id="pv-send">送入当前焦点</button>
+  <button type="button" id="pv-host">宿主下一步（模拟）</button>
+  <button type="button" id="pv-main">主窗</button>
+  <button type="button" id="pv-centre">任务中心</button>
+  <button type="button" id="pv-library">脚本管理</button>
+  <button type="button" id="pv-restart">重启（按持久记录）</button>
+  <button type="button" id="pv-exit">退出</button>
+  <button type="button" id="pv-exit-wait">退出确认：等任务完成</button>
+  <button type="button" id="pv-exit-cancel">退出确认：取消全部</button>
+  <button type="button" id="pv-reset">重置场景</button>
+</div>
 <div id="pv-stage" class="cs-stage" role="region" aria-label="预览"></div>
 <p class="cs-meta" id="pv-log" role="log" aria-label="状态机事件"></p>
+<ol class="cs-meta" id="pv-trace" aria-label="状态轨迹" hidden></ol>
 </body>
 </html>

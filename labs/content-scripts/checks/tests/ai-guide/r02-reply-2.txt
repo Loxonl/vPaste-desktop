@@ -1,0 +1,13 @@
+// @vpaste-script 1
+// @manifest {"id":"local.name-list","name":"名单编号","description":"把逗号分隔的名单去重后编号展示","version":"1.0.1","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"panel","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const names = ctx.input.text.split(/[,，]/).map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+  const seen = Object.create(null);
+  const items = [];
+  for (const n of names) {
+    if (seen["k" + n]) continue;
+    seen["k" + n] = true;
+    items.push({ label: String(items.length + 1), text: n });
+  }
+  return { type: "panel", items: items.length ? items : [{ label: "结果", text: "" }] };
+}

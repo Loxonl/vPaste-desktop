@@ -1,0 +1,26 @@
+# R06 (S13): the one source of the recovery and task-centre wording. Rust (store/src/journal.rs)
+# reads it with include_str!; the UI module ui/src/readings-text.js is generated from it by
+# ui/tools/gen-readings.js and checked by ui/test/r06-readings.test.js. {code} is replaced by
+# the end code. Columns: group, key, text (tab separated). New diagnostics use the same file.
+reading	OriginalOnly	仅保存原文
+reading	Prepared	已准备
+reading	ToConfirm	待确认
+reading	Succeeded	明确成功
+reading	Failed	明确失败
+reading	Uncertain	不确定
+prompt	taskOkUnsaved	已完成，结果未存入历史（重启后结果窗不再保留）
+prompt	taskOk	已完成
+prompt	taskOriginalOnlyCode	原文已保存，脚本未运行（{code}）
+prompt	taskStoreFailed	未提交：本机记录没能写入，没有交出任何动作，结果也没有写出（STORE_FAILED），不会自动重试
+prompt	taskEnded	已结束（{code}），见下方各项
+prompt	taskOriginalOnly	原文已保存，脚本未运行
+prompt	taskUncertain	运行被中断，无法确认是否已产生结果。请先查看结果再决定是否重新运行
+prompt	actPrepared	已准备，未交出（未发送 / 未执行）
+prompt	actPending	已交出，等待回执
+prompt	actUnknown	可能已执行，请先核实，不会自动重试
+prompt	actAccepted	已确认受理
+prompt	actFailed	已确认失败
+effect	accepted	已提交
+effect	notSubmitted	未提交
+effect	unknown	状态未知
+effect	failed	失败

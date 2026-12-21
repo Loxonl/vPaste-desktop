@@ -3,31 +3,20 @@
 //! `CS_UI_FIXTURES=write cargo test -p cs-checks --test ui_fixtures` rewrites the file;
 //! otherwise the committed file must match byte for byte.
 
-use cs_checks::Es2022Strict;
+use cs_checks::author;
 use cs_contract::json::{encode_jcs, Json};
-use cs_contract::package::{check_sdk, import_text};
 
 fn k5() -> Vec<String> {
-    let dir = std::path::PathBuf::from(std::env::var("CS_DESIGN_DIR").unwrap_or("/mnt/project-files/content-scripts/handoff/design".into()));
+    let dir = std::path::PathBuf::from(std::env::var("CS_DESIGN_DIR").expect("CS_DESIGN_DIR is not set: point it at the private design copy (see RERUN.md)"));
     let md = std::fs::read_to_string(dir.join("07-sdk.md")).unwrap();
     let k5 = &md[md.find("## K5").unwrap()..];
     let k5 = &k5[..k5.find("\n## K6").unwrap()];
     k5.split("```javascript\n").skip(1).map(|p| p[..p.find("```").unwrap()].to_string()).collect()
 }
 
-fn outcome(text: &str) -> Json {
-    match import_text(text, &Es2022Strict) {
-        Ok(p) => {
-            let sdk = match check_sdk(&p) { Ok(()) => Json::Null, Err(c) => Json::str(c.as_str()) };
-            Json::obj([("ok", Json::Bool(true)), ("manifest", p.manifest.clone()), ("digest", Json::str(p.digest.clone())),
-                ("canonical", Json::str(p.canonical.clone())), ("sdkProblem", sdk)])
-        }
-        Err(d) => Json::obj([("ok", Json::Bool(false)), ("code", Json::str(d.code.as_str())),
-            ("field", d.field.map(Json::str).unwrap_or(Json::Null)),
-            ("line", d.line.map(|l| Json::Int(l as i64)).unwrap_or(Json::Null)),
-            ("column", d.column.map(|c| Json::Int(c as i64)).unwrap_or(Json::Null))]),
-    }
-}
+/// P9-03: the fact comes from `cs_checks::author::host_import_fact`, the same function the
+/// four-path check (P9-05) uses, so the UI and `cs-check` explain a refusal the same way.
+fn outcome(text: &str) -> Json { author::host_import_fact(text) }
 
 #[test]
 fn author_ui_import_fixtures() {
@@ -79,4 +68,6 @@ fn author_field_table_matches_the_import_contract() {
     rs_sub.extend(strings(opt).into_iter().filter(|k| k != "choice" && k != "secret"));
     assert_eq!(js_list("TOP"), rs_top, "author.js TOP");
     assert_eq!(js_list("SUB"), rs_sub, "author.js SUB vs the contract's nested keys");
+    // P9-02: the public list author tools use to tell an unknown key from a bad value.
+    assert_eq!(cs_contract::package::NESTED_KEYS.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>(), rs_sub, "contract NESTED_KEYS");
 }

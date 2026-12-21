@@ -1,0 +1,17 @@
+[package]
+name = "cs-personal"
+description = "P31-P46: the personal tool library (presets, order, samples, glossaries, data view, offline pack) on a throwaway lab library. Experimental entries are off by default."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cs-contract = { path = "../contract" }
+cs-store = { path = "../store" }
+# Same crate and version the store already uses.
+rusqlite = { version = "=0.31.0", features = ["bundled"] }
+
+[dev-dependencies]
+cs-fixtures = { path = "../fixtures" }

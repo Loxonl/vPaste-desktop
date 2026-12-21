@@ -12,3 +12,8 @@ cs-contract = { path = "../../contract" }
 cs-checks = { path = "../../checks" }
 cs-fixtures = { path = "../../fixtures" }
 cs-harness = { path = "../../harness" }
+
+[dev-dependencies]
+# P8-06: the scenario index imports, previews and installs through the real library code.
+cs-catalog = { path = "../../catalog" }
+cs-image = { path = "../../adapters/image" }

@@ -313,36 +313,36 @@ file	sha256	state
 33-sim-deadline-v8.json	dc40a64d429fcba368a309a422d4e3ea688c09cffbd3e298eba3fc303d6ed982	end="TIMEOUT" delivery="none" effects=["notSubmitted"] counts=[1,1,0,1,0,0,0] files=null
 33-sim-refused-quickjs.json	59e8c09a5ba15b9dd45024d6fef56b74e93e6c26d0265adb80593a07570049af	end="PERMISSION_DENIED" delivery="none" effects=["notSubmitted"] counts=[1,1,0,1,0,0,0] files=null
 33-sim-refused-v8.json	753a828c75fc8bb5e4643d30537139d1b06d5103956f9e8f300dfb0a6a23808b	end="PERMISSION_DENIED" delivery="none" effects=["notSubmitted"] counts=[1,1,0,1,0,0,0] files=null
-33-translate-caught-quickjs.json	69666e2266484defb4b459e9cf6de3369626945dd00dd0bfa39bce91b7f42254	end="OK" delivery="panel" effects=["failed"] counts=[1,1,1,1,1,0,0] files=null
+33-translate-caught-quickjs.json	969b19c960172e1393781d4016c50ddecaaac83f5ffffaf507c3fa5d0cd9f611	end="OK" delivery="panel" effects=["failed"] counts=[1,1,1,1,1,0,0] files=null
 33-translate-caught-v8.json	81dcebb8a02b689093189e11a3fd1845889af71206edf914429927c39db49021	end="OK" delivery="panel" effects=["failed"] counts=[1,1,1,1,1,0,0] files=null
-33-translate-close-quickjs.json	a1b3de1de58f1647b104487a54563bf0952a4e65a302061c5939db6f2fdbf64c	end="PERMISSION_DENIED" delivery="none" effects=- counts=[1,1,1,1,0,0,0] files=null
+33-translate-close-quickjs.json	ce9a15ce8cb484f2536acad71ddd7acd069890aa3057944899f07618ac3f672a	end="PERMISSION_DENIED" delivery="none" effects=- counts=[1,1,1,1,0,0,0] files=null
 33-translate-close-v8.json	05d17831ae022a6c3eb97cc6359fdeb302e45c6ed98779615ddd15497a1f812c	end="PERMISSION_DENIED" delivery="none" effects=- counts=[1,1,1,1,0,0,0] files=null
-33-translate-deny-quickjs.json	5ae4fd0b388ab9814e0fd885d64a7f51ad2c5f05626c9856e395dd67de9a2aac	end="PERMISSION_DENIED" delivery="none" effects=- counts=[1,1,1,1,0,0,0] files=null
+33-translate-deny-quickjs.json	9abccb7a65ccaea7d8b98b5169643dd0b73c5369a788e5da7c709b52ab24b087	end="PERMISSION_DENIED" delivery="none" effects=- counts=[1,1,1,1,0,0,0] files=null
 33-translate-deny-v8.json	ad43a420de9cfbdd590ee92ddd6cfaa4581459788a1c70c7aea30d6ae71b6038	end="PERMISSION_DENIED" delivery="none" effects=- counts=[1,1,1,1,0,0,0] files=null
 33-translate-empty-quickjs.json	f842a66e953d820bba6fcc4b901621361484c52d9e23fe096ee245d752bf6b8d	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
 33-translate-empty-v8.json	7fb8e3e311e3a35d55b1f4a9a91b91e990421961903707c8b01b4015be2d8df9	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
 33-translate-extra-quickjs.json	0248a359adc84fa2daed37c27cd469ce6408a69ef320b4baf31353d9f92ea34c	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
 33-translate-extra-v8.json	49c729961eb9604d4618570f095546cc329ba1dca4cb6803124ee2da33dbcd8a	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
-33-translate-history-quickjs.json	c8c646ee8403707836a3be7026ca5f1fca9d78abd115bab74f02bf90d19f2077	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,1,0,0] files=null
+33-translate-history-quickjs.json	da55b512517ff8c1f9b627ef59369e1ba8c7a4cd7bb8b230dfdc3e2ac67cb25d	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,1,0,0] files=null
 33-translate-history-v8.json	bdc9b192670b0327b1788df585a1c6dee53cce2c69d3c30ae98ff5aaa331f0cc	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,1,0,0] files=null
 33-translate-language-quickjs.json	f346d6ddaae44357c99f678ca172c670e15ec3b865ced32faa2d5af5440e4691	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
 33-translate-language-v8.json	5862655640b13e79a7a854d934169d6967b079eb0c1be1a47cae4c7cf93784c3	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
-33-translate-lost-quickjs.json	d96d52ef91921b7dc8a7eaf9b677bc6a072b0441cec902660ca31f9509542c8c	end="EFFECT_UNKNOWN" delivery="none" effects=["unknown"] counts=[1,1,1,1,1,0,0] files=null
-33-translate-lost-sim-quickjs.json	d2b8dd8d0f0b60c95906345272ce4f573c2dae630113f648d9970488ca969904	end="TIMEOUT" delivery="none" effects=["notSubmitted"] counts=[1,1,0,1,0,0,0] files=null
+33-translate-lost-quickjs.json	672b98c34db572c0ba56659c566594ea030e9c089f0602e9610c9e58c4868f24	end="EFFECT_UNKNOWN" delivery="none" effects=["unknown"] counts=[1,1,1,1,1,0,0] files=null
+33-translate-lost-sim-quickjs.json	16bcd8ed98cfce11fadf00fc584c8133d88d67444610c44e6ef1bf65f06d6499	end="TIMEOUT" delivery="none" effects=["notSubmitted"] counts=[1,1,0,1,0,0,0] files=null
 33-translate-lost-sim-v8.json	47fbed1277a781f64141e982cabdd0a745a758820964ffad9840f147a829653b	end="TIMEOUT" delivery="none" effects=["notSubmitted"] counts=[1,1,0,1,0,0,0] files=null
 33-translate-lost-v8.json	38d0da7e084e819f20fe4c8d6cb3a58a7f892417560c8a67c65114cb30b728d6	end="EFFECT_UNKNOWN" delivery="none" effects=["unknown"] counts=[1,1,1,1,1,0,0] files=null
 33-translate-missing-quickjs.json	b54914347b753290c2d65b92f854d9734995ef1ac00a094f1d1936ac0f0d14b1	end="CAPABILITY_MISSING" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
 33-translate-missing-v8.json	a3ef1611860a16ce186f258e1f305beb6849692c2e0709b4917274df677d065a	end="CAPABILITY_MISSING" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
-33-translate-real-quickjs.json	cbab23d19efb4c5f14c40d14322bb099313f30fd2092e56587ce2f33e34c7d74	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,1,1,1,0,0] files=null
-33-translate-real-sim-quickjs.json	490aa26fbc63f4f61b740c05457dac7614a62605f31613071d832d69e2540408	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,0,0,0] files=null
+33-translate-real-quickjs.json	cef46f4456269e3d13135b4917111d84e5f891e931bb48851c7bc073ea2a7124	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,1,1,1,0,0] files=null
+33-translate-real-sim-quickjs.json	84c2defe06a80659883125a316cfb8beba00d7ff9bbc4a489d6c4b1ff8c2879b	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,0,0,0] files=null
 33-translate-real-sim-v8.json	eb99791348ffa87b20c5df82a9c216847cc0665797a902c79357a2ddbda8ce45	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,0,0,0] files=null
 33-translate-real-v8.json	07ec25bd7bd98f3d33576b973bfeca462e8bfa48b290c2eba8e71f8c36c865dd	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,1,1,1,0,0] files=null
-33-translate-refused-real-quickjs.json	7fe92fef0d52403673950cf6e0f748e060a741aac4c8baa87a5182e119a1be71	end="SERVICE_FAILED" delivery="none" effects=["failed"] counts=[1,1,1,1,1,0,0] files=null
+33-translate-refused-real-quickjs.json	7d050763b348a4c09195283e8c653ccc658e920cad30ee90a00a965e2c930e94	end="SERVICE_FAILED" delivery="none" effects=["failed"] counts=[1,1,1,1,1,0,0] files=null
 33-translate-refused-real-v8.json	677e588e28d8c338b0ad554a492764e89e6423a360d0da8a02e5296b3ecc6706	end="SERVICE_FAILED" delivery="none" effects=["failed"] counts=[1,1,1,1,1,0,0] files=null
-33-translate-refused-simulation-quickjs.json	27094e03bec0f4f726ec21c5f9dca066e61e1aa79c8a8c15fe66df9b5c7a744b	end="SERVICE_FAILED" delivery="none" effects=["failed"] counts=[1,1,0,1,0,0,0] files=null
+33-translate-refused-simulation-quickjs.json	583adb4a9ea5e4ef4b0769c6f80536fb1649e70bd2b23c04b4c296d8211dea6a	end="SERVICE_FAILED" delivery="none" effects=["failed"] counts=[1,1,0,1,0,0,0] files=null
 33-translate-refused-simulation-v8.json	e5e4d14b30f769b74f9720221b380207f0f87e93865f3cdf0babf83c4c171632	end="SERVICE_FAILED" delivery="none" effects=["failed"] counts=[1,1,0,1,0,0,0] files=null
-33-translate-remember-quickjs.json	4bbc514ebf79f6477e0bc7edfe08201f0ecf4c7d171631237e1488c70e91bb41	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,1,1,1,0,0] files=null
-33-translate-remember-temporary-quickjs.json	3c50a9a92f44e5fc7ff9bb94788eafa3af3ce2872d005ad1f3822e640966139e	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,1,0,0] files=null
+33-translate-remember-quickjs.json	6b1f7522d12c158d2b8fbf29c143aa5619b4e5a200a372f4aae6bdc5b7aa9aa8	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,1,1,1,0,0] files=null
+33-translate-remember-temporary-quickjs.json	afe9a29ce7d05f557272b032caa577fe8fccc835753ce3450a2a1c2e7c4ce1ef	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,1,0,0] files=null
 33-translate-remember-temporary-v8.json	09de8858648387887ee398d61cedbe12bc86c1f44649aaf59b3817a4c8bcf98a	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,0,1,1,0,0] files=null
 33-translate-remember-v8.json	19b4ba0f499669ac2f82e55dbd6f7fc9e18267c9bf575d3883933fd41b300caf	end="OK" delivery="panel" effects=["accepted"] counts=[1,1,1,1,1,0,0] files=null
 33-translate-unbound-quickjs.json	1fd60f7cc7943b8bb5416e07997fc273e715e83951b164b12b195c1b5777c3be	end="CAPABILITY_MISSING" delivery="none" effects=- counts=[1,0,0,0,0,0,0] files=null
@@ -411,10 +411,10 @@ file	sha256	state
 44-author-explanation-light.html	da10056869703ac69d39bd8c8a72fed97cb0e196dbbd42319ef99206de1c2866	page=author-explanation title=新建脚本 · 粘贴了说明（错误）
 44-author-explanation-reduce.html	7796c8f8a10f2729ff251daf89311fbce1f4867ed3e4485cba24eb11d3e67f71	page=author-explanation title=新建脚本 · 粘贴了说明（错误）
 44-author-explanation-zoom200.html	36b10a39f47b1e0a88639aaeda12b06c9237a43bfbe4e1d27b8bb5e2197e9484	page=author-explanation title=新建脚本 · 粘贴了说明（错误）
-44-author-format-dark.html	8a5c4ef452b663be1e601c802787fb4c5e723303e25cb594a256bd2eebe4b7e4	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
-44-author-format-light.html	0c9e1194370a770ff9b9b164b17e1069b0244f44bfb94ae54487f9fb73b00fab	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
-44-author-format-reduce.html	ad49452e2715c4d13c7b96f872bdf7e8712bb5257f2bea526513a0a3d044aee9	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
-44-author-format-zoom200.html	4d8f9b5b2bbd5c137e16381413759da15106cfe05dad8fb6b52cd31f0b5c14f1	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
+44-author-format-dark.html	4988aa1e0fbc27d76a0f4b44656ab81b5e99bcb38e5bf636cdbd0107d1e8d2dc	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
+44-author-format-light.html	ed03d43b0649c35bb1bab519689565fa7436073a9c80d72357f05eb9b4488254	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
+44-author-format-reduce.html	d0ad11a898f1137bf0cb53b718f6abc7075955735acae17f172dff2e052b1719	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
+44-author-format-zoom200.html	105c3a2d3d440d066773e5171a7ed2bedadeb4f24b787038f3ff98bfd09052ad	page=author-format title=新建脚本 · 格式错误与修复提示（错误）
 44-author-preview-dark.html	93f844281ab512c7a823da0cd4249d48f8c34140cc7f0caeee6aafb0a6f534ad	page=author-preview title=新建脚本 · 导入预览
 44-author-preview-light.html	fc1723d6237beca01549efb34887f2fa1046f9cfd23c5f7f8f05b759165e5718	page=author-preview title=新建脚本 · 导入预览
 44-author-preview-reduce.html	b149182abef85d810311e862647173db315405ea0c2c9b7f254ac19384fa9f6d	page=author-preview title=新建脚本 · 导入预览
@@ -431,6 +431,14 @@ file	sha256	state
 44-centre-mixed-light.html	b1c85aedf59d7ec917dad0ebc426730815ffc2c0357691db0d48cc58532725d0	page=centre-mixed title=任务中心 · 等待、运行、完成
 44-centre-mixed-reduce.html	01de00913d904404a2797580d688216f56dfc58816fe570cf0be6360af298465	page=centre-mixed title=任务中心 · 等待、运行、完成
 44-centre-mixed-zoom200.html	065e7f08316f983f006728296b1845325eb20a5f4b08caa149ef23cd06426e6e	page=centre-mixed title=任务中心 · 等待、运行、完成
+44-centre-restored-dark.html	f76fb5af119c1c7a770a5f144ce648044f45f31926887ed8c3ee1713a73df76a	page=centre-restored title=任务中心 · 重启后按记录恢复
+44-centre-restored-light.html	a106589027ca69a621905216e92f6541a6902a54bf567f8c071e36cf0247487e	page=centre-restored title=任务中心 · 重启后按记录恢复
+44-centre-restored-reduce.html	b8fa7d32824f2aedce65f66a294b75a39299e629012e88cac5e77296d9c196b9	page=centre-restored title=任务中心 · 重启后按记录恢复
+44-centre-restored-zoom200.html	d3bcb1be29a0a5c779e40420f0acf2c057d5bb12b3e2bd7e073235e25651fc7e	page=centre-restored title=任务中心 · 重启后按记录恢复
+44-centre-unsaved-dark.html	99ff97269283e74a1e303d354209edcd36d5c34b00ff392779668dd6f6a6e499	page=centre-unsaved title=任务中心 · 已受理但记录未保存（错误）
+44-centre-unsaved-light.html	f60bdabac033ff126f79db3bfd8a268f69970b21392eb999d3c4efec26044c2a	page=centre-unsaved title=任务中心 · 已受理但记录未保存（错误）
+44-centre-unsaved-reduce.html	1b6a9515cb843e521fc63b90742f57925c8d04907332986ef9a4f68326e1f01a	page=centre-unsaved title=任务中心 · 已受理但记录未保存（错误）
+44-centre-unsaved-zoom200.html	ff097408cb1231f779b4c483dc5191df4649f23a4a1e63f1ee03c7b498b7adf9	page=centre-unsaved title=任务中心 · 已受理但记录未保存（错误）
 44-consent-dark.html	b7da7737689800bfc68f8b2baacbc5c882db1f75e4fa07e642b58e69d6353050	page=consent title=可信确认 · 转换丢透明
 44-consent-light.html	dedc76d8753e2a354a57a22064c5af90d552ab04666a0151ea653fa14eca0d13	page=consent title=可信确认 · 转换丢透明
 44-consent-reduce.html	69df158810e21bc3c5ae77d74d2ac930ef1e06ee7dc18cecb243b679816bf0be	page=consent title=可信确认 · 转换丢透明
@@ -455,36 +463,40 @@ file	sha256	state
 44-entry-text-light.html	bc59b51ec7c601c5dc7a0381c95d8e7cc7cb15c2270d853ae4d3a8c67ab8f1d5	page=entry-text title=主窗 · 选中文字
 44-entry-text-reduce.html	f87fa814417e62a68493058191095a369e4112787ea4fc5530c8eac0e2a7c68d	page=entry-text title=主窗 · 选中文字
 44-entry-text-zoom200.html	a89bc4ab727fb26c0f635b38efc36268846544aad633d27d59a6e35003f43139	page=entry-text title=主窗 · 选中文字
-44-grant-dark.html	ce93a35f7852f68da2ca43fe6c05a5515cde6d22808f8b8d5e31acf3f532a8ea	page=grant title=可信确认 · 在线处理授权
-44-grant-light.html	71aded57ac89a8e2f998c5ff77ecd0fb5b85c78bd63df2791407292dc5e578c8	page=grant title=可信确认 · 在线处理授权
-44-grant-reduce.html	dec315db4ac011603d3f948dc4c686f3bd00f232f67f196dd7c1fbf3ffd1518c	page=grant title=可信确认 · 在线处理授权
-44-grant-zoom200.html	fb84c3e42ca5405707f8b2afee50d0ae1955dd39b04e029093ac4d2e6e09e9bf	page=grant title=可信确认 · 在线处理授权
-44-index.tsv	8f0fb2fba3b478cf7a0997d090ca74071a7dbffc8718e40d9d48d9da60109b15	96 行
-44-keyboard.tsv	af13dc482f815c38ba2af192d0b49b47d3b9652e7bcd53221feaff41d4e2487f	97 行
-44-panel-busy-dark.html	d29c31404035e25d6e8f39f2397342315dd0279dc036da9e7cd09bb30d5cee3a	page=panel-busy title=任务窗 · 无总量进度（忙）
-44-panel-busy-light.html	7a60a24755f8f4cf7f5218a7d6aadc6e5572a9c4a83f3deacbaa14adf7ba6d31	page=panel-busy title=任务窗 · 无总量进度（忙）
-44-panel-busy-reduce.html	a05a1f96d8df592b51b33c4c7f92893b17754990e157f106feb5df1310da498c	page=panel-busy title=任务窗 · 无总量进度（忙）
-44-panel-busy-total-dark.html	9d328d091a9bffbf3036a0a449b4b96c2fd60dcaebfcfa3af6c35a336f739f3e	page=panel-busy-total title=任务窗 · 有总量进度（忙）
-44-panel-busy-total-light.html	ebc4b1f3fc0b1c3c7cef4d3ce41ccb5e52dec437ef180cd52de11f7a40eaac77	page=panel-busy-total title=任务窗 · 有总量进度（忙）
-44-panel-busy-total-reduce.html	15289120aa623b0e9871e49ea16cb5b2d374ae5423c790ade1942a6d13700482	page=panel-busy-total title=任务窗 · 有总量进度（忙）
-44-panel-busy-total-zoom200.html	ac658ca1caa7f667bdb027c5910062315448089ff68427e2fe6c8bda265b2a55	page=panel-busy-total title=任务窗 · 有总量进度（忙）
-44-panel-busy-zoom200.html	c8758479b225d1be6b4381e41ee29a8b18f71f737d19b0dce2e708bf479e1d02	page=panel-busy title=任务窗 · 无总量进度（忙）
-44-panel-cancelled-dark.html	31ba3601337ed6193f956e32ea5cadb07933c1824526f2742cb2b2ca72a05112	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
-44-panel-cancelled-light.html	8d7f0d97d9b478d15cbbc9377cf4df294dd54ae98d4457fe1358b40657c2575e	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
-44-panel-cancelled-reduce.html	034f2bde98a56e1103fbcac343b75270a03d2bd83e2c73235548d23dbcaf70f5	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
-44-panel-cancelled-zoom200.html	460d7fe8cadb2f7e1c6e128accb95d50395a88408b11192c90e759af5bbf41db	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
-44-panel-question-dark.html	7e1c8ce3b1a01dc6e01df23d1bf38ca51324467a7668b9253dcb5b917ac9c2a0	page=panel-question title=任务窗 · 普通问题
-44-panel-question-light.html	102e45d3b8400cea6127a775046923bf2e2d9d1149ce7dd25900659852bea3f2	page=panel-question title=任务窗 · 普通问题
-44-panel-question-reduce.html	f3f014d4df37f745a740c796fe09f56169d43bfcde8ebb8a57e345f15b0adf86	page=panel-question title=任务窗 · 普通问题
-44-panel-question-zoom200.html	deb01064048b98fc493a5c16b4302bab20b84a0849104a05d8a8c0d674f30d28	page=panel-question title=任务窗 · 普通问题
-44-panel-results-dark.html	11d13bdce08df5fc562beb1a81396b44f14b8a55a49a23bff5c429e178ee9cc5	page=panel-results title=任务窗 · 三条译文
-44-panel-results-light.html	107fedf41939e8d2ba4f0408b59ce01f21dcd9e6a2010deef47a548f2932f3f9	page=panel-results title=任务窗 · 三条译文
-44-panel-results-reduce.html	93070d30b5466cfd68ff2a3a9c67fedb63d7176fdd1dbff62712ee1dbc6d6162	page=panel-results title=任务窗 · 三条译文
-44-panel-results-zoom200.html	fee880e8a26bca0a17b814008a0bbc05794343ded12e1b82e61fb82e33775f05	page=panel-results title=任务窗 · 三条译文
-44-panel-timeout-dark.html	21dddfe93e784545eeda5dfea8dc10d8624b8f53822d4923541c4d8d8294a2a9	page=panel-timeout title=任务窗 · 确认超时（错误）
-44-panel-timeout-light.html	2e3f63642110c2e8240d9be60da6f57e20d3850f3baba2f3baaabf372c4ba22f	page=panel-timeout title=任务窗 · 确认超时（错误）
-44-panel-timeout-reduce.html	794f512bb3fe871be413861d583cb6f703d4a87fffba6f92cb81b5423038b1b3	page=panel-timeout title=任务窗 · 确认超时（错误）
-44-panel-timeout-zoom200.html	2ca2e591af9c034ac8a7340648c1990259b74e496495937a69dfb632dab3bf1d	page=panel-timeout title=任务窗 · 确认超时（错误）
+44-grant-dark.html	0f61696586779803edffbbbbdf85d53529c90bc0e3a99cb1eb4e3924693ea2f2	page=grant title=可信确认 · 在线处理授权
+44-grant-light.html	de811c1c9727a0b7ae5da4c8bd4ece8518be28a988ba0efa399d7aae83384217	page=grant title=可信确认 · 在线处理授权
+44-grant-reduce.html	18ee179d372d65f5585c8f3a35b05baa8275aff69ab6901a1d556b5367c40a82	page=grant title=可信确认 · 在线处理授权
+44-grant-zoom200.html	de14721bf5820b02e040bd33a2a27b5696face25100b79652e5b0379e1ad29b1	page=grant title=可信确认 · 在线处理授权
+44-index.tsv	13903dad8a3da667c2040259d101723701314e6a9cdceeaeb42e74f7db2ff8d6	108 行
+44-journey-dark.html	8304bb3035f64e4fb81c7f63ad622ff9481ff8174e46e2f57e71cc381e34ce91	page=journey title=连贯流程 · 选区到结果（可交互，可重置）
+44-journey-light.html	282f0e7af31ab90be566cce2f2df09ef002f1f5f6db6a4f3104c8a756d9827c0	page=journey title=连贯流程 · 选区到结果（可交互，可重置）
+44-journey-reduce.html	ee69fb39ae0e70c2860616cbeb1f4bced0a32ec1aaeda3a307471686a18aecfa	page=journey title=连贯流程 · 选区到结果（可交互，可重置）
+44-journey-zoom200.html	cdf0d48b29c95d45a247adc51d1727f8e06722181b308ee02cc3627fe97f810d	page=journey title=连贯流程 · 选区到结果（可交互，可重置）
+44-keyboard.tsv	b61f4c11e85c7be19c28dc13711e03af0ab98fd1189a16ef1f8f9815b07d611d	107 行
+44-panel-busy-dark.html	5af8e46dd649d72ec07a8223e3e97285f0e6d1915a035791a82058fbc3375ea6	page=panel-busy title=任务窗 · 无总量进度（忙）
+44-panel-busy-light.html	586aeff3913624c77f65e74c41d20561781b03a892c99a0d762e44cf61a4f4cc	page=panel-busy title=任务窗 · 无总量进度（忙）
+44-panel-busy-reduce.html	1d399e84d2733ebfa23ca3cf061fdc85300d3b3312770fc4feb77da5a3a6454d	page=panel-busy title=任务窗 · 无总量进度（忙）
+44-panel-busy-total-dark.html	07e478c2387fcccb1526cfba6c9b43d8e1797d1a33496650da2871566a188c7f	page=panel-busy-total title=任务窗 · 有总量进度（忙）
+44-panel-busy-total-light.html	fc3ae1a7375beba4f4125906254bd9d3352da2eb98e7bf613bb593a87940b360	page=panel-busy-total title=任务窗 · 有总量进度（忙）
+44-panel-busy-total-reduce.html	abbc988a722b8e3f00912415e5dfb5b2df112b8d631378f9bc8b179e40c37211	page=panel-busy-total title=任务窗 · 有总量进度（忙）
+44-panel-busy-total-zoom200.html	6107dc6779c41cfc371d970eba8c4904bc8031c3de137255f22d4deebbb89937	page=panel-busy-total title=任务窗 · 有总量进度（忙）
+44-panel-busy-zoom200.html	9844f2158bdae4c3ad0b460d5c5e690b853d27537b277a5e7a8c7f3e65c4b0eb	page=panel-busy title=任务窗 · 无总量进度（忙）
+44-panel-cancelled-dark.html	354abdf0992d7724e40fb2905d21e56abe08d706065b885bd6784e78a3c10489	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
+44-panel-cancelled-light.html	7534b919b8601ea165095aa2a00f62c235e8f7fc0424f0d268fc7dfa46d52627	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
+44-panel-cancelled-reduce.html	5fb1faa3eb880709cd6c3928bb9d767a09babc0bc5381c0651a51c117586eeb2	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
+44-panel-cancelled-zoom200.html	bf1ed09cc6edc5a2066cf3f8338520783d004a279429a0002ac64e13b21f8817	page=panel-cancelled title=任务窗 · 取消后效果如实（错误）
+44-panel-question-dark.html	77b2b2e3b7c3f54503aee6c31684fdb6e0e1c091b6c68564773afdb667b8610b	page=panel-question title=任务窗 · 普通问题
+44-panel-question-light.html	8ca402ae67950e37db02a9ceec09ea1cadf550ad1fe9240caa42a2e072eef02c	page=panel-question title=任务窗 · 普通问题
+44-panel-question-reduce.html	c46b8be5f74d39a8a34fe1168468161cb124cbc2966d5067199b163fe0b30cf1	page=panel-question title=任务窗 · 普通问题
+44-panel-question-zoom200.html	f40809d41d89aa2a03bf04442341d06c617a164ba7a38ad58cba1908401d6198	page=panel-question title=任务窗 · 普通问题
+44-panel-results-dark.html	9bf242f1073f9af118d3a5f82ddd8f062c68a19269d2a4f607bec0bf0d938d60	page=panel-results title=任务窗 · 三条译文
+44-panel-results-light.html	e17cc4e9583feed167431eb6749ae7a0770a12bec134b32ac057ef6477533384	page=panel-results title=任务窗 · 三条译文
+44-panel-results-reduce.html	3f26382157ddee6298d69a83331de3bcf4584a5a11008b1d8322d8fff0d88c8b	page=panel-results title=任务窗 · 三条译文
+44-panel-results-zoom200.html	779ed2c23764dad68c1ac685eb6a694699b2dda88b0ef22ba3e358ffa147eacf	page=panel-results title=任务窗 · 三条译文
+44-panel-timeout-dark.html	e92bc6b55369987c5eef1b574e71e13336eb635ba80ce89c1c66b94967fb9fb3	page=panel-timeout title=任务窗 · 确认超时（错误）
+44-panel-timeout-light.html	c565a6ad5433fe5902c3d135f0396d24f14a0f3503efafe517e1d48ca2a196ac	page=panel-timeout title=任务窗 · 确认超时（错误）
+44-panel-timeout-reduce.html	43c5337bc504055b7e316a898902b4381049456c6030ecfdcb7ce8774e586f0b	page=panel-timeout title=任务窗 · 确认超时（错误）
+44-panel-timeout-zoom200.html	cbdee94e0e15863b09c6d21b319666bc3acf50638f3f70f24d1e3962eea5873a	page=panel-timeout title=任务窗 · 确认超时（错误）
 44-results-dark.html	9493a79cf7a8ef5febe1d680300f1ff484941fe6320923f215262e4ab3804be8	page=results title=结果 · 多译文与另存
 44-results-light.html	1e2e4aef88435b4f5176a74d4c27f1b70e12301a40ffaec336097488d478526e	page=results title=结果 · 多译文与另存
 44-results-reduce.html	8a7eecaf3c94b63ea5784b2277bb060d4a687ce978a66c2b302826dbbbdea9d5	page=results title=结果 · 多译文与另存
@@ -501,7 +513,7 @@ file	sha256	state
 44-send-light.html	a0c132c66387138fcd3a8c7b81ef82e0b15bce4b64720917d1803ebc10643524	page=send title=可信确认 · 发送预览
 44-send-reduce.html	b9fca9102bde60a1a590dd55b6fdc3f3cd0aca0d1250d98a4c928749d18cf084	page=send title=可信确认 · 发送预览
 44-send-zoom200.html	e1eb2d0b9860e574c4348177760cb8a5863bf40795cf7d40403a081b63853abd	page=send title=可信确认 · 发送预览
-44-styles.css	eceb728dc930a359db2ecefa54719cd889f2f1b354a3a47169c5b64b6184083e	css 69 行
+44-styles.css	027bf30c5d866aa913d330e46b47554edfb3e7987217b5be3e1cfee18a8c9040	css 92 行
 44-trust-dark.html	c49bca21283a3fa2cf576de21793c2d51d4c97e564fef3f96bffde8b9eaf888a	page=trust title=可信确认 · 高权限信任预览
 44-trust-light.html	0dc6cedab68ffe778946cba7a95731038e7f47cf23b12bb4aa95e3e82b9765b4	page=trust title=可信确认 · 高权限信任预览
 44-trust-reduce.html	e605f5e86a6f1c62d6b614be773b461d7285a1aa6e67ce832ad8fec4e8d7268c	page=trust title=可信确认 · 高权限信任预览
@@ -562,7 +574,7 @@ file	sha256	state
 52-library-updates-light.html	03586b03da2ff2bfce7088c0cbd044b1868b068cb50e11894da5e3d90cde4ee3	page=library-updates title=脚本管理 · 可用更新
 52-library-updates-reduce.html	4b33bbad5d29909b06a852bc9e8a8a3f9a29e0a906e3424765b3673a08f6b008	page=library-updates title=脚本管理 · 可用更新
 52-library-updates-zoom200.html	3a6571dbc50f77fc6f3b3d546aa42dd99cb1de6fb91a5446b0ca3c43ecaf4076	page=library-updates title=脚本管理 · 可用更新
-52-styles.css	eceb728dc930a359db2ecefa54719cd889f2f1b354a3a47169c5b64b6184083e	css 69 行
+52-styles.css	027bf30c5d866aa913d330e46b47554edfb3e7987217b5be3e1cfee18a8c9040	css 92 行
 60-errata-queue-budget-5000.tsv	47f301f4cc9cef4e5fb7dd75c926d1a3b4508713d3bb9c5183060a8ddd1e404e	queue-budget-5000 OK receipt 1 ["accepted"]
 60-errata-save-disk-failed-after.tsv	9fe24b46722a0c7af1d3fedf6562f49f1d3f2161e732397f838177dd681a6102	save-disk-failed-after STORE_FAILED none ["failed"] [1,0,false]
 60-errata-save-disk-failed-before.tsv	a8f532d4d180b02a93bdce99471b8002f63253ea82eafe333137aef609bcd663	save-disk-failed-before STORE_FAILED none ["notSubmitted"] [0,0,false]
@@ -573,28 +585,28 @@ file	sha256	state
 61-04-entry.html	136ae944e9e6c63697183c24f5ccb8043c5b1082421e617ac40c6268c4ffa4f4	page=journey-entry title=选区入口
 61-05-selector.html	1f3897e4d65a7077bdccaa803b65eed34bbf5a78eb031ddfcd72e9b2c1cda3f2	page=journey-selector title=选择器启动锁定身份
 61-06-centre.html	05c1ee79ab2fb98a6eb437e8f0b5465c1777c0760b38873c8f723be7344850d4	page=journey-centre title=任务中心：甲等待、乙完成
-61-07-task-window.html	22fc503c50ffbf3711ad6184fe631bff3c1a6f567ae38d75edd78438c081fb43	page=journey-task-window title=找回甲后两条结果
-61-08-update-pending.html	7b1cdf27b17e3687cebc9065f6ee4f2084ae4fe8ab8fba83913cf5ef0b988747	page=journey-update-pending title=等待宿主切换
+61-07-task-window.html	cc930f5f83dc381a782bc424a0565e50e88a25921f27ad14f3972427485bc514	page=journey-task-window title=找回甲后两条结果
+61-08-update-pending.html	9444b933bacd1e0d83dff99fe051f47175dc9865023339050ce58e96e5602581	page=journey-update-pending title=等待宿主切换
 61-09-rollback.html	57795a5c4c34212ab9054ed929a8fd57a41dd2e4bc80ec635aea59427ec64016	page=journey-rollback title=回退确认
 61-journey.tsv	03ee59145afd2e2a5c8516760513a095ad1e283ad91b0d6eb24a6ea3d66f76cb	步骤 文件 说明 渲染 | 1 61-01-generate-preview.html 生成后导入预览 未渲染（云端无浏览器，G-40-1） | 2 61-02-import-preview.html 私下导入只预览 未渲染（云端无浏览器，G-40-1） | 3 61-03-library.html 三种来源并列 未渲染（云端无浏览器，G-40-1） | 4 61-04-entry.html 选区入口 未渲染（云端无浏览器，G-40-1） | 5 61-05-selector.html 选择器启动锁定身份 未渲染（云端无浏览器，G-40-1） | 6 61-06-centre.html 任务中心：甲等待、乙完成 未渲染（云端无浏览器，G-40-1） | 7 61-07-task-window.html 找回甲后两条结果 未渲染（云端无浏览器，G-40-1） | 8 61-08-update-pending.html 等待宿主切换 未渲染（云端无浏览器，G-40-1） | 9 61-09-rollback.html 回退确认 未渲染（云端无浏览器，G-40-1）
 62-01-trim-selector.html	b148f22d1c9e61eb1b4d8ae1673ce941131d0ed4054f0dafb7732c8e3e438ffd	page=flow-trim-selector title=选区启动去首尾空白
 62-02-trim-centre.html	d5187c16aed1015dee6b6e01e8d01b03b6d59c6befd3129a26fdf1933dba2aa6	page=flow-trim-centre title=任务中心只记一条已完成
 62-03-convert-consent.html	eb511ab403bf823faeaa7a153c4efeb40ec480a2adc5080f0ab458d3b17822f4	page=flow-convert-consent title=转换前确认透明区域
 62-04-convert-saved.html	c788857a11fdbaaaf581b2b8cd959f535c617ff45d01786b49d46db8e1c05292	page=flow-convert-saved title=另存为 JPEG 后
-62-05-merge-result.html	a09d9b1a3442c5be4672fd06c1bc209e7abf18c2a425f775d6547c5c8e70bacc	page=flow-merge-result title=合并结果待复制
-62-06-json-error.html	fe89064630202421f671c079eedf95ab133145ac013d47ed5f7c8e3bc3371341	page=flow-json-error title=JSON 错误只显示说明
+62-05-merge-result.html	dceaeb6022fa94aade0bd3e42b87f795f48a6319e4786c1a6cbeec659e9ce658	page=flow-merge-result title=合并结果待复制
+62-06-json-error.html	6c896ec63a1278ce8c8f99fd7f88217a9b443ffee4f9c741d73d0f2581b103a3	page=flow-json-error title=JSON 错误只显示说明
 62-07-crop-invalid.html	bab6c4a2662368b0bfb8ec8d75ac99b4e7bf0312ac2403676cb87c83f2a09560	page=flow-crop-invalid title=选框超出图片
 62-08-pdf-unavailable.html	bdd2718ad0fa64672434f893ddba72ee548fc3a4d58262e6cd25314e25859449	page=flow-pdf-unavailable title=缺少转换器时的原因
 62-09-pdf-save-cancelled.html	878568b76e40493df1f613547a40c2ae929866a49651826fe9eadce8e82b2e85	page=flow-pdf-save-cancelled title=取消另存后结果仍在
-62-10-translate-grant.html	4edd20513fc6c7d38e5eda56191493d46694047331b3d189892a2ae063e2ab24	page=flow-translate-grant title=临时输入只能允许本次
-62-11-translate-running.html	38a8803ecef789836672c39522063bf03439274a2637ba99ebc33c8e3cf898bd	page=flow-translate-running title=运行窗口标出在线服务
-62-12-import-problem.html	9696ca7d001ab8d251a66f89975ef411f974738f235ad9b50fe8ec4f2e225a4a	page=flow-import-problem title=导入失败指出字段和行
+62-10-translate-grant.html	968a13b3306d0dfb6b4265a1cb46b3e8f0a9269c695a21d5183671304aeda9b0	page=flow-translate-grant title=临时输入只能允许本次
+62-11-translate-running.html	ae0e349a8b6ee2340a57859592e4b9ac02625c745f1a13c169a6326f9e1fd7a2	page=flow-translate-running title=运行窗口标出在线服务
+62-12-import-problem.html	3117ffd733c0cfd3484184bd01c7875cd4a896c435fb58addf225fe0f6dd060a	page=flow-import-problem title=导入失败指出字段和行
 62-13-import-saved.html	0ded95914808fe310ef96d574ebcb2d0055362910b2e8369c33c86a065621f2c	page=flow-import-saved title=保存后未运行
 62-14-update-failed.html	fe9e312462703566eac590c64441a789e3bd55e2ead627aa5628c1928f5f0941	page=flow-update-failed title=更新失败仍用旧版
 62-15-update-rolled-back.html	3e2602bef8034752aa873bbdbb6bdc89c0a806a64b16ad041431ca59bbd6c0bd	page=flow-update-rolled-back title=回退后需要重新授权
 62-16-continuity-centre.html	9e0615d1e4b8419d1c6cae989deaeb995fae57bf4edf8da71347565d45e9dffb	page=flow-continuity-centre title=关窗后结果留在任务中心
-62-17-cancel-cancelled.html	6d1970e203d419955def26447103461e582882bdaacb90fd8cfc1bf7b4f5f113	page=flow-cancel-cancelled title=取消后已提交动作仍在
-62-18-pin-trusted.html	86d7930cc84e97907ef7f8f15a2b9b8d6c57508c0efbb81012c1fc6eaeacc795	page=flow-pin-trusted title=宿主确认默认返回
+62-17-cancel-cancelled.html	6cc09cc0ab6701ad47e7a97ac88336d531388ca4b4469a0cfccdf176d5419143	page=flow-cancel-cancelled title=取消后已提交动作仍在
+62-18-pin-trusted.html	ab814d6b079d2b599fe0aa5d12c6f1fe906a4c223023f6ba2d77a3c40dbde2bd	page=flow-pin-trusted title=宿主确认默认返回
 62-19-long-window.html	def74d9855f97d6f4a3c41db133388cbf5063e265e5c3af8542bc94857fb518c	page=flow-long-window title=长文本只截取证据前 4000 字
 62-20-permission-trust.html	e1751dd32bd8d7bbd78519759c9077cd0dbe1df4704a1509c68349d8cd0b8eac	page=flow-permission-trust title=高权限信任预览
 62-21-permission-send.html	fb376e5c6132525ef9b313e917d34a3d61dc940f9e7919ec74c321d6bca48e55	page=flow-permission-send title=发送预览默认返回
@@ -603,6 +615,22 @@ file	sha256	state
 70-chinese-whitespace-v8.json	86976b26daaa3ff8866ac053f2db3f6a634e6139e26118a88da4a9d79670ff0c	end="OK" delivery="copied" effects=- counts=[1,1,1,0,0,0,1] files=null
 70-trim-basic-quickjs.json	4bc20119bfacef56e94c47e96e6ac2b2e486d560918a0484e7e1e8cbb581c8e5	end="OK" delivery="copied" effects=- counts=[1,1,1,0,0,0,1] files=null
 70-trim-basic-v8.json	6381c32a35f0b0beccf93eea5b4fb6d656daa62d656077458b7ba21c12bbd1f0	end="OK" delivery="copied" effects=- counts=[1,1,1,0,0,0,1] files=null
+f11c-edit-cancel-quickjs.json	6505df4543bd5c4ec0cb8aed629921c6fe30eea721cb4b4a97f4b5ab5e0f5b29	end="CANCELLED" delivery="none" effects=["notSubmitted","notSubmitted"] counts=[1,1,1,2,0,0,0] files=null
+f11c-edit-not-taken-quickjs.json	bc11819934b9729a137957a72367977a94e1b82511c2f165a68f15cd3603aec5	end="SEND_REJECTED" delivery="none" effects=["notSubmitted","notSubmitted"] counts=[1,1,1,2,0,0,0] files=null
+f11c-not-taken-double-quickjs.json	fcceecbf607304fae4c92169bf25e337cf5f8a32d08e20cf1fbd61943f94080a	end="SEND_REJECTED" delivery="none" effects=["notSubmitted"] counts=[1,1,1,1,0,0,0] files=null
+f11c-not-taken-expired-quickjs.json	cb9ae98b1631a1e24765ee12104c40a5d2d2e44c8f692b52ecc8e7a3f8170959	end="TIMEOUT" delivery="none" effects=["notSubmitted"] counts=[1,1,1,1,0,0,0] files=null
+f11c-not-taken-quickjs.json	77dc5bafba25df9e76cd2217b06ed0d248ffa775831649be85b2ee0d18a20fb1	end="SEND_REJECTED" delivery="none" effects=["notSubmitted"] counts=[1,1,1,1,0,0,0] files=null
+f11c-refused-quickjs.json	24f96da9d263ffa5071bdff865cea0d8688130b1ac9b0e770018c6b568c6d2c8	end="SEND_REJECTED" delivery="none" effects=["failed"] counts=[1,1,1,1,1,0,0] files=null
+f12-busy-cancel.tsv	e5a6ee2415a1b88edcda7e2981f05d619ea20eb0efeb977eeda3c712c352f231	case end phase records markers task released firstJs externalActions attempts busy | busy-cancel CANCELLED prepare 0 0 无任务行 0 false 0 1 1 | # arbiter log | # t=0 arbitrated Cancel at once (other connection holds the write lock: true) | # t=0 busy #1: waited outside until 20 | # t=20 recheck Cancel -> CANCELLED
+f12-busy-deadline.tsv	280df76005cfcb50b7e948b79514386e8aead42e9d0e965ac39cc51cbc64b6d6	27 行
+f12-busy-input-changed.tsv	71f2cfa68f08c97e91ce60379ffcc2e3ac4977046287404c54b653d180bc55a0	case end phase records markers task released firstJs externalActions attempts busy | busy-input-changed INPUT_CHANGED prepare 0 0 无任务行 0 false 0 1 1 | # arbiter log | # t=0 arbitrated InputChanged at once (other connection holds the write lock: true) | # t=0 busy #1: waited outside until 20 | # t=20 recheck InputChanged -> INPUT_CHANGED
+f12-busy-mail.tsv	3459d4f4c94babc4b84d5560098b923e3e8914fb289dc4e424b120047589df40	case end phase records markers task released firstJs externalActions attempts busy | busy-mail OK - 1 1 Done/OK/js mail.send:Accepted 1 true 1 2 1 | # arbiter log | # t=0 other connection released the write lock | # t=0 busy #1: waited outside until 20
+f12-busy-pause.tsv	41b71acf170d9b074ff3dad6531d8fb424a1f47a899d82ef4d0fae3fbffddec6	case end phase records markers task released firstJs externalActions attempts busy | busy-pause REVOKED prepare 0 0 无任务行 0 false 0 1 1 | # arbiter log | # t=0 arbitrated Pause at once (other connection holds the write lock: true) | # t=0 busy #1: waited outside until 20 | # t=20 recheck Pause -> REVOKED
+f12-busy-revoke.tsv	cebc0c1a95851ff574db1135260f95684b6ce96fddf714c98fb52f29fd85120d	case end phase records markers task released firstJs externalActions attempts busy | busy-revoke REVOKED prepare 0 0 无任务行 0 false 0 2 2 | # arbiter log | # t=0 busy #1: waited outside until 20 | # t=20 arbitrated Revoke at once (other connection holds the write lock: true) | # t=20 busy #2: waited outside until 60 | # t=60 recheck Revoke -> REVOKED
+f12-busy-store-failed.tsv	35f6788443a19d458a4954b7c64384a1f1981c28c6dc3da6e19150e8389fd7a3	case end phase records markers task released firstJs externalActions attempts busy | busy-store-failed STORE_FAILED prepare 0 0 无任务行 0 false 0 2 1 | # arbiter log | # t=0 other connection released the write lock | # t=0 busy #1: waited outside until 20
+f12-busy-temporary.tsv	32cec153783553d32c4725de416d90ce856a4be63d2505e561d10858e048fdc2	case end phase records markers task released firstJs externalActions attempts busy | busy-temporary OK - 0 0 无任务行 1 true 0 1 0 | # arbiter log
+f12-busy-uncertain.tsv	f9668e7e73a5945428375de1b2c352759d4c084a1b32907915c97a6bf1a52444	case end phase records markers task released firstJs externalActions attempts busy | busy-uncertain COMMIT_UNKNOWN prepare 1 1 Done/COMMIT_UNKNOWN/approved null false 0 2 1 | # arbiter log | # t=0 other connection released the write lock | # t=0 busy #1: waited outside until 20
+f12-short-busy.tsv	f7ff357c9ea8689167bd1cab360fbe25edb01196ecb49f8a68bbcee283b26a14	case end phase records markers task released firstJs externalActions attempts busy | short-busy OK - 1 1 Done/OK/js 1 true 0 3 2 | # arbiter log | # t=0 busy #1: waited outside until 20 | # t=20 other connection released the write lock | # t=20 busy #2: waited outside until 60
 k6-bad-extra-quickjs.json	9d14487f394d9a0b31c3a3aeafc447aad0e7f876fccc812c3563fdc66ae55b6d	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
 k6-bad-extra-v8.json	1c73da0cec9fb4317f00dc0873a3266a8417cc14c91f32805d9834d27439626c	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null
 k6-bad-language-quickjs.json	6271fc4f7d4162981af63f4f41bbccad3711df4db351e7af7dfbee56262a3b37	end="ARG_INVALID" delivery="none" effects=- counts=[1,1,1,0,0,0,0] files=null

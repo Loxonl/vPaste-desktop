@@ -1,0 +1,16 @@
+{
+  "note": "P34-03 reviewable capability map. A row binds a trusted identity (curated origin and script id, or a local script by its exact digest) and a version range. Tools not listed keep the plain list. Never matched by script name, and never from an unverified source.",
+  "version": 1,
+  "rows": [
+    { "origin": "curated:官方精选", "id": "example.link", "min": "1.0.0", "below": "2.0.0", "fits": ["url"] },
+    { "origin": "curated:官方精选", "id": "example.jsonfmt", "min": "1.0.0", "below": "2.0.0", "fits": ["json"] },
+    { "origin": "curated:官方精选", "id": "example.pdfmerge", "min": "1.0.0", "below": "2.0.0", "fits": ["images"] },
+    { "origin": "local", "id": "example.tidy", "digest": "demo:example.tidy@1.0.0", "min": "1.0.0", "below": "2.0.0", "fits": ["multiline"] },
+    { "origin": "local", "id": "example.blanklines", "digest": "demo:example.blanklines@1.0.0", "min": "1.0.0", "below": "2.0.0", "fits": ["multiline"] },
+    { "origin": "local", "id": "example.dedupe", "digest": "demo:example.dedupe@1.0.0", "min": "1.0.0", "below": "2.0.0", "fits": ["multiline"] },
+    { "origin": "local", "id": "example.tidy", "digest": "9544a3871972e8f6042608f23560bef861f99aa5ad231d38b6b001eb24fc258b", "min": "1.0.0", "below": "2.0.0", "fits": ["multiline"], "about": "lab package examples/text/packages/example.tidy.vps" },
+    { "origin": "local", "id": "example.dedupe", "digest": "16eea0400620ed85c7427865ae512598c9bdd6b7fb1209be1fa762c2a37698b8", "min": "1.0.0", "below": "2.0.0", "fits": ["multiline"], "about": "lab package example.dedupe.vps" },
+    { "origin": "local", "id": "example.blanklines", "digest": "f302391c4e7236544c3ac6346d575352af9a5ac6ea2c39ea00fd4539d4a28b26", "min": "1.0.0", "below": "2.0.0", "fits": ["multiline"], "about": "lab package example.blanklines.vps" },
+    { "origin": "local", "id": "example.code", "digest": "demo:example.code@1.0.0", "min": "1.0.0", "below": "2.0.0", "fits": ["multiline"] }
+  ]
+}

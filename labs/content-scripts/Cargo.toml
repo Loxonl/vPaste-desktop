@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["contract", "fixtures", "checks", "wire", "engine", "executor", "core", "store", "harness", "examples/text", "adapters/image", "adapters/document", "adapters/services", "adapters/tool", "catalog", "regress"]
+members = ["contract", "fixtures", "checks", "wire", "engine", "executor", "core", "store", "harness", "examples/text", "adapters/image", "adapters/document", "adapters/services", "adapters/tool", "catalog", "regress", "personal"]
 
 [workspace.package]
 edition = "2021"

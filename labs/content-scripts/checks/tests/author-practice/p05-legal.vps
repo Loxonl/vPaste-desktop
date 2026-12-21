@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"practice.line-stats","name":"逐行字数","description":"在面板里列出每行的字数","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"panel","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const lines = ctx.input.text.split("\n");
+  return { type: "panel", items: lines.map((l, i) => ({ label: "第 " + String(i + 1) + " 行", text: String(Array.from(l).length) + " 字" })) };
+}

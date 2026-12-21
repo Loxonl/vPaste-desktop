@@ -317,11 +317,12 @@ fn a_late_confirm_of_the_edited_request_is_never_delegated() {
     assert_eq!(r.effects(), vec![Eff::NotSubmitted, Eff::Accepted]);
 }
 
-/// Review P2-D6 F-11 (P3-06), part three, kept as is and pinned. A send the adapter can
-/// prove it did not take is notSubmitted (C5 "委托前"), but the design names no end code
-/// for it, so the run does not invent one: the call stays outstanding and the run ends on
-/// its own runMs as TIMEOUT, with zero handovers and nothing to retry. A late receipt for
-/// the row changes nothing. Owner decision recorded in evidence/p3-06.
+/// Review P2-D6 F-11 (P3-06), part three. P3 pinned this as "call stays outstanding, run
+/// ends on runMs as TIMEOUT" because the design named no end code. P4 decision P4-1
+/// (errata E-P4-1, F-11c) gives it one: a send the adapter provably did not take ends the
+/// call at once with the existing SEND_REJECTED (phase call), row notSubmitted, zero
+/// handovers. Changed expectation, reason: the owner's phase-4 instruction §2. Still
+/// nothing is retried and a late receipt changes nothing.
 #[test]
 fn a_send_the_adapter_did_not_take_is_not_submitted_and_never_retried() {
     let mut r = Run::new(RUN_MS, 0);
@@ -329,11 +330,11 @@ fn a_send_the_adapter_did_not_take_is_not_submitted_and_never_retried() {
     assert!(r.confirm("q1", 1_000));
     assert!(r.delegate("q1", 1_000, Handover::NotTaken));
     assert_eq!(r.effects(), vec![Eff::NotSubmitted]);
-    assert_eq!((r.end_str(), r.delegations), ("running".to_string(), Some(0)));
+    assert_eq!((r.end_str(), r.delivery, r.delegations), ("SEND_REJECTED".to_string(), "none", Some(0)));
     assert!(!r.delegate("q1", 2_000, Handover::Taken), "a not-taken row is not handed over again");
     r.late_receipt("q1", true);
     assert_eq!(r.effects(), vec![Eff::NotSubmitted]);
     r.cancel(RUN_MS + 1_000);
-    assert_eq!((r.end_str(), r.delivery, r.delegations), ("TIMEOUT".to_string(), "none", Some(0)));
+    assert_eq!((r.end_str(), r.delivery, r.delegations), ("SEND_REJECTED".to_string(), "none", Some(0)));
     assert_eq!(r.effects(), vec![Eff::NotSubmitted]);
 }

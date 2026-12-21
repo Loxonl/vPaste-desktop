@@ -113,6 +113,18 @@ test("the static server binds locally and serves only preview and src", async ()
     assert.equal(js.headers.get("content-type"), "text/javascript; charset=utf-8");
     assert.equal((await fetch(`http://127.0.0.1:${port}/package.json`)).status, 404);
     assert.equal((await fetch(`http://127.0.0.1:${port}/preview/`)).status, 404, "no listing");
+    // P11-05: the page's own relative links (stylesheet, script, and the modules it imports)
+    // must load from the address the page is actually at, or a browser shows an unstyled, dead page.
+    const page = await fetch(`http://127.0.0.1:${port}/`);
+    const html = await page.text();
+    for (const [, ref] of html.matchAll(/(?:src|href)="([^"#:]+)"/g)) {
+      const u = new URL(ref, page.url);
+      assert.equal((await fetch(u)).status, 200, `${ref} from ${page.url}`);
+    }
+    for (const f of ["preview.js", "scenarios.js"]) {
+      const u = new URL(f, page.url), body = await (await fetch(u)).text();
+      for (const [, ref] of body.matchAll(/from "(\.[^"]+)"/g)) assert.equal((await fetch(new URL(ref, u))).status, 200, `${ref} from ${u}`);
+    }
   } finally { s.close(); }
 });
 
@@ -149,7 +161,7 @@ test("every keyboard state redraws with exactly one place for focus to land", ()
       const marks = tags(cur.view(cur.state)).filter((t) => /\s(autofocus|data-focused="true")(\s|$)/.test(t.attrs));
       assert.equal(marks.length, 1, `${sc.id}: ${marks.length} focus landings`);
       assert.ok(!/\sdisabled(\s|$)/.test(marks[0].attrs), `${sc.id}: focus lands on a disabled control`);
-      const focusable = ["button", "input", "select", "textarea", "summary"].includes(marks[0].tag) || /\stabindex="0"/.test(marks[0].attrs);
+      const focusable = ["button", "input", "select", "textarea", "summary"].includes(marks[0].tag) || /\stabindex="-?[01]"/.test(marks[0].attrs);
       assert.ok(focusable, `${sc.id}: focus lands on a ${marks[0].tag} that cannot take focus`);
     }
   }

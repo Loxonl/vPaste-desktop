@@ -100,10 +100,17 @@ fn temporary_run_is_memory_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// P3 pinned a busy start as STORE_FAILED with no retry. P4 decision P4-2 (F-12, owner's
+/// phase-4 instruction §3): busy leaves the commit section, waits outside the arbiter and
+/// retries within the start's own deadline; a lock held through the whole deadline ends as
+/// TIMEOUT (prepare) with nothing written. Changed expectation, reason recorded there.
 #[test]
 fn busy_store_writes_nothing_and_is_not_retried() {
     let (o, seen, dir) = run_watched("sqlite-busy", "busy");
-    assert_eq!(o.end, "STORE_FAILED");
+    assert_eq!(o.end, "TIMEOUT");
+    assert_eq!(o.error.map(|e| e.phase), Some(cs_contract::errors::Phase::Prepare));
+    let busy = o.stages.iter().find(|s| s.stage == "commit" && s.status == "busy").expect("busy attempts recorded");
+    assert!(busy.detail.get("busy").and_then(cs_contract::json::Json::as_int).unwrap() > 1, "retried while busy: {busy:?}");
     assert!(!seen.iter().any(|s| s.0 == "delegated" || s.0 == "started"), "nothing started: {seen:?}");
     let db = read_db(&dir, true);
     assert_eq!((task_str(&db).as_str(), db.records, db.markers), ("无任务行", 0, 0));
@@ -138,5 +145,21 @@ fn journal_keeps_only_states_and_ids() {
     }
     let t = &j.summaries().unwrap()[0];
     assert_eq!((t.status, t.stage), (Status::Done, Stage::Js));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// P4 F-11c on the real run path: the intent is durable before the handover; the adapter
+/// then proves it did not take the request, the row moves pending -> notSubmitted, and the
+/// task settles SEND_REJECTED before J is told. The service received nothing.
+#[test]
+fn a_not_taken_send_settles_pending_to_not_submitted_before_j_is_told() {
+    let (o, seen, dir) = run_watched("mail-not-taken", "nottaken");
+    assert_eq!((o.end.as_str(), o.delivery), ("SEND_REJECTED", "none"));
+    assert_eq!((o.effects.clone(), o.received, o.counts[4]), (vec!["notSubmitted".to_string()], [0, 0], Some(0)));
+    assert_eq!(at(&seen, "intent").1, "Running/-/js mail.send:Pending");
+    assert_eq!(at(&seen, "settling").1, "Done/SEND_REJECTED/js mail.send:NotSubmitted");
+    let db = read_db(&dir, true);
+    assert_eq!(task_str(&db), "Done/SEND_REJECTED/js mail.send:NotSubmitted");
+    assert_eq!((db.records, db.markers), (1, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }

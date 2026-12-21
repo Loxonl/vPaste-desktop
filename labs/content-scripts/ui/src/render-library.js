@@ -18,6 +18,10 @@ function row(s, i) {
   return el("li", { class: "cs-lib-row", "data-install": i.install },
     el("h3", {}, esc(i.name)) + el("p", {}, `${badge} 版本 ${esc(i.version)}${i.previous ? ` · 保留 ${esc(i.previous.version)}` : ""}${i.origin === "curated" ? "" : " · 仅本地，无自动更新"}`)
     + (why ? el("p", { class: "cs-blocked", role: "note" }, esc(why)) : "")
+    // P10-06: whatever just happened, the row still says the way back and what waits for the user.
+    + (why && i.recovery ? el("p", { class: "cs-recovery" }, `恢复：${esc(i.recovery)}`) : "")
+    + (i.pending?.length ? el("p", { class: "cs-pending" }, `待确认权限：${esc(i.pending.join("、"))}（下次运行时询问）`) : "")
+    + (i.unbound?.length ? el("p", { class: "cs-pending" }, `待绑定凭据：${esc(i.unbound.join("、"))}`) : "")
     + (i.deferred ? el("p", {}, `已暂缓 ${esc(i.deferred)}`) : "")
     + el("div", { class: "cs-actions" }, b("source", "查看源码") + b("share", "分享", i.origin === "curated" && !i.text) + b("disable", user ? "启用" : "禁用", !!i.disabled && !user)
       + b("rollback", "回退", !i.previous) + b("remove", "删除")));
@@ -92,6 +96,7 @@ function renderDialogBox(s) {
         + el("h3", {}, "减少的能力") + (d.removed.length ? list(d.removed) : el("p", {}, "无"))
         + (d.reselect.length ? el("h3", {}, "需要重新选择的设置") + list(d.reselect) : "")
         + el("p", {}, "更新后需要重新授权和绑定凭据，保留当前版本以便回退")
+        + (d.running ? el("p", {}, esc(d.running)) : "")
         + (d.pending ? el("p", { role: "status" }, "正在核验并切换…") : ""),
       btn("cancel", "取消", { autofocus: true }) + btn("defer", "暂缓") + btn("confirm", "更新", { disabled: !!d.problem || d.pending }));
     }

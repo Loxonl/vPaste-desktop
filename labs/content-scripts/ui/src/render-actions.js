@@ -4,7 +4,7 @@
  * script content goes through `content()` and is rendered as text only.
  */
 import { esc, el } from "./html.js";
-import { validBox } from "./actions.js";
+import { validBox, opWords } from "./actions.js";
 
 const FIELD_NAMES = /** @type {Record<string, string>} */ ({ version: "版本", packageDigest: "代码", assets: "随附项", platform: "平台", tools: "外部工具", permissions: "权限", source: "来源", id: "标识", install: "安装" });
 
@@ -69,7 +69,9 @@ export function renderDialog(d, o = {}) {
     case "grant":
       return el("section", { role: "alertdialog", "aria-label": "在线处理授权" },
         el("h2", {}, `允许把${esc(d.data.shown)}交给 ${esc(d.data.service)}？`)
-        + el("p", {}, `数据类型：${d.data.types.map(esc).join("、")}`) + el("p", { role: "note" }, "在线服务会收到所示数据，提供方可能留存，离开设备后无法保证删除")
+        + (d.data.op ? el("p", {}, `动作：${esc(opWords(d.data.op))}`) : "")
+        + (d.data.purpose ? el("p", {}, `用途：${esc(d.data.purpose)}`) : "")
+        + el("p", {}, `内容类别：${d.data.types.map(esc).join("、")}`) + el("p", { role: "note" }, "在线服务会收到所示数据，提供方可能留存，离开设备后无法保证删除")
         + (d.data.canRemember ? "" : el("p", {}, "这是临时输入，只能允许本次")) + buttons(d));
     case "trust": {
       const what = d.data.changed === "new" ? "首次运行，需要你核对并信任" : `与上次信任的版本不同：${d.data.changed.map((/** @type {string} */ f) => FIELD_NAMES[f] ?? "其他").join("、")}`;

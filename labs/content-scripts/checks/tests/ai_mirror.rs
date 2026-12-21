@@ -10,7 +10,7 @@ use cs_contract::package::{check_sdk, import_text, Package};
 use cs_contract::settings::{resolve, Resolve};
 
 fn spec() -> String {
-    let dir = std::path::PathBuf::from(std::env::var("CS_DESIGN_DIR").unwrap_or("/mnt/project-files/content-scripts/handoff/design".into()));
+    let dir = std::path::PathBuf::from(std::env::var("CS_DESIGN_DIR").expect("CS_DESIGN_DIR is not set: point it at the private design copy (see RERUN.md)"));
     std::fs::read_to_string(dir.join("vPaste脚本生成规范.md")).expect("AI subset spec")
 }
 fn example(spec: &str) -> String {

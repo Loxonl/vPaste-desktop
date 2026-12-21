@@ -1,0 +1,13 @@
+编号	未验证内容	原因	谁能解决
+U-01	Windows 与 macOS 上的全部平台项（checklist 46 项、E04 四格 60 项、探针 28 条）	云端没有对应系统	双端工程师按 DAY-ONE.md 第 7 步
+U-02	真实选区 → local.trim → 条件写回	前置门槛未满足，且 G-62-2 未签	见 DAY-ONE.md 第 9 步
+U-03	G-62-2 独立复核	实现方不得自签	用户指定的未参与实现的复核人
+U-04	V8 对照复跑	本环境没有 RUSTY_V8_ARCHIVE	有可信 V8 资源的环境
+U-05	浏览器真实渲染、输入法、读屏	本环境没有浏览器	前端与体验工程师在真实浏览器
+U-06	WinUI 与 macOS 原生视图	未实现	双端工程师
+U-07	preflight.ps1 在 Windows、preflight.sh 与 takeover.sh 在 macOS bash 3.2 和 Git Bash	本环境只有 Linux bash	双端工程师首日第 2 步
+U-08	在线服务、本机工具、PDF 转换	只有进程内替身（G-33-1、G-34-1、G-32-1）	另行批准的真实服务与选定的转换库
+U-09	磁盘满时提示“空间不足”而不是 COMMIT_UNKNOWN	按 C3.4 设计如此	负责人决定是否加区分
+U-10	提交后日志写入被拒时，已送达任务恢复为 stopped	已知限制，见 faults.rs	负责人决定是否修改恢复语义
+U-11	性能数字	云端 CPU 共享，波动大	本机按 harness/PERF.md 复测
+U-12	S/U/X/A/M 五个字母的含义	设计与交接材料均未定义	负责人确认，模板暂用 E2 字段

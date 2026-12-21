@@ -1,0 +1,20 @@
+项目	来源与取值	结论	P9-01 处理
+传输上限（字节）	SDK=2097152；导入器=2097152；作者界面=2097152	一致	—
+规范化全文上限（字节）	生成规范=1048576；SDK=1048576；导入器=1048576	一致	—
+清单 JSON 上限（字节）	生成规范=262144；SDK=262144；导入器=262144	一致	—
+清单深度	生成规范=12；SDK=12；导入器=12	一致	—
+随附物解码合计（字节）	SDK=131072；导入器=131072	一致	—
+输出种类	生成规范=copyText,mailReceipt,panel,replaceText,saveFile；SDK=copyText,mailReceipt,panel,replaceText,saveFile；导入器=copyText,mailReceipt,panel,replaceText,saveFile；作者界面=copyText,mailReceipt,panel,replaceText,saveFile；作者界面说明=copyText,mailReceipt,panel,replaceText,saveFile	一致	—
+返回对象 type	生成规范=file,panel,receipt,text；SDK=file,panel,receipt,text；宿主结果检查=file,panel,receipt,text	一致	—
+输入种类	生成规范=files,image,text；SDK=files,image,text；导入器=files,image,text；作者界面=files,image,text	一致	—
+设置项类型	生成规范=boolean,choice,secret,text；SDK=boolean,choice,secret,text；导入器=boolean,choice,secret,text	一致	—
+名称上限（标量）	生成规范=40；导入器=40	一致	—
+说明上限（标量）	生成规范=160；导入器=160	一致	—
+设置项 label 上限（标量）	生成规范=40；SDK=40；导入器=40	一致	生成规范与 SDK 补写 40 标量上限
+ui.ask title 上限（标量）	生成规范=40；SDK=40；宿主 K3=40	一致	生成规范与 SDK 补写 40 标量上限（D-30-1）
+ui.progress label 上限（标量）	生成规范=40；SDK=40；宿主 K3=40	一致	宿主补实现 progress 校验（D-P9-1）
+另存建议名上限（UTF-8 字节）	生成规范=255；SDK=255；宿主 K4=255	一致	生成规范与 SDK 补写 255 字节、结尾规则
+panel 行 label 规则	生成规范=label 为非空单行文本，text 可为空串；SDK=label 为非空单行文本，text 可为空串；宿主 K4=label 为非空单行文本，text 可为空串	一致	生成规范与 SDK 补写 label 非空单行、text 可空（D-30-2）
+执行器暴露的调用均由宿主处理	执行器暴露=document.toPdf,image.transform,local.exec,mail.send,process.translate,ui.ask,ui.crop,ui.order,ui.progress；宿主处理=document.toPdf,image.transform,local.exec,mail.send,process.translate,ui.ask,ui.crop,ui.order,ui.progress	一致	宿主补 ui.progress（原先回 CAPABILITY_MISSING）
+权限种类	导入器=document.toPdf,image.transform,local.exec,mail.send,process.translate,ui；作者预览=document.toPdf,image.transform,local.exec,mail.send,process.translate,ui；生成规范=document.toPdf,image.transform,local.exec,mail.send,process.translate,ui	一致	—
+错误码	契约=ARG_INVALID,CANCELLED,CAPABILITY_MISSING,COMMIT_UNKNOWN,CONVERSION_FAILED,DEPENDENCY_MISSING,DISCONNECTED,EFFECT_UNKNOWN,FORMAT_INVALID,INPUT_CHANGED,LIMIT_EXCEEDED,PERMISSION_DENIED,PLATFORM_UNSUPPORTED,PROTOCOL_ERROR,RESULT_INVALID,REVOKED,SCRIPT_ERROR,SDK_UNSUPPORTED,SEND_REJECTED,SERVICE_FAILED,STORE_FAILED,TIMEOUT,TOOL_FAILED；作者界面归属表=ARG_INVALID,CANCELLED,CAPABILITY_MISSING,COMMIT_UNKNOWN,CONVERSION_FAILED,DEPENDENCY_MISSING,DISCONNECTED,EFFECT_UNKNOWN,FORMAT_INVALID,INPUT_CHANGED,LIMIT_EXCEEDED,PERMISSION_DENIED,PLATFORM_UNSUPPORTED,PROTOCOL_ERROR,RESULT_INVALID,REVOKED,SCRIPT_ERROR,SDK_UNSUPPORTED,SEND_REJECTED,SERVICE_FAILED,STORE_FAILED,TIMEOUT,TOOL_FAILED	一致	作者界面按全部 23 码区分脚本问题与本机处理，并补列号

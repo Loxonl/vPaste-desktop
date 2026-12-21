@@ -1,0 +1,10 @@
+// @vpaste-script 1
+// @manifest {"id":"practice.number-lines","name":"给每行编号","description":"询问起始编号后给每行加上序号","version":"1.0.1","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[{"op":"ui"}],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  await ctx.ui.progress({ step: 1, total: 2, label: "等待填写" });
+  const a = await ctx.ui.ask({ title: "给每行编号", fields: [{ key: "start", label: "起始编号", type: "text", required: true }] });
+  const first = Number(a.start);
+  const n = Number.isInteger(first) ? first : 1;
+  const lines = ctx.input.text.split("\n");
+  return { type: "text", text: lines.map((l, i) => String(n + i) + ". " + l).join("\n") };
+}

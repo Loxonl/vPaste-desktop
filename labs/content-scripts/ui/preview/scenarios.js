@@ -18,6 +18,8 @@ import { renderDialog } from "../src/render-actions.js";
 import * as lib from "../src/library.js";
 import { renderLibrary } from "../src/render-library.js";
 import { CATALOG, IMPORTS } from "./library-data.js";
+import * as shellM from "../src/shell.js";
+import { READINGS } from "./readings.js";
 
 /** @typedef {{ id: string, title: string, covers: ("empty" | "busy" | "error" | "normal")[], state: any, reduce: (s: any, e: any) => any, view: (s: any) => string, toEvent: (key: string, shift: boolean) => any, keys?: [string, boolean][] }} Scenario */
 
@@ -67,6 +69,10 @@ const libScene = (id, title, covers, state) => ({ id, title, covers, state, redu
 export function scenarios() {
   const p = panel.panels();
   return [
+    // P11-01: the connected path. Same reducers as every scene below; the toolbar adds text
+    // input, the host's next step, page switches and the reset.
+    { id: "journey", title: "连贯流程 · 选区到结果（可交互，可重置）", covers: ["normal"], state: shellM.shell({ catalog: CATALOG }), reduce: shellM.reduce, view: shellM.view, toEvent: keyEv,
+      keys: [["F6", false], ["Enter", false], ["ArrowDown", false], ["ArrowDown", false], ["ArrowDown", false], ["Enter", false], ["Tab", false], ["Enter", false], ["Escape", false]] },
     { id: "entry-none", title: "主窗 · 无候选（空）", covers: ["empty"], state: entry.mainWindow(cards), reduce: entry.reduce, view: renderMain, toEvent: keyEv },
     { id: "entry-text", title: "主窗 · 选中文字", covers: ["normal"], state: entry.mainWindow(cards, { candidate: { show: "selection", kind: "text", count: 24 } }), reduce: entry.reduce, view: renderMain, toEvent: keyEv },
     { id: "entry-paused", title: "主窗 · 暂停中仅本次", covers: ["normal"], state: entry.mainWindow(cards, { candidate: { show: "tempOnly" } }), reduce: entry.reduce, view: renderMain, toEvent: keyEv },
@@ -83,6 +89,14 @@ export function scenarios() {
       { type: "launch", runId: "r-yi", script: "裁剪并压缩", input: "已选中图片", output: "saveFile", interactive: true, mainGen: 1 }, { type: "hide", runId: "r-yi" },
       { type: "launch", runId: "r-bing", script: "对照大小写", input: "临时输入", temporary: true, output: "panel", interactive: true, mainGen: 1 }, { type: "finish", runId: "r-bing", items: three }, { type: "close", runId: "r-bing", generation: 1, how: "frame" }]),
       reduce: panel.reduce, view: renderCentre, toEvent: () => null },
+    // P27-02: after a restart (durable readings only) and a finished run whose record was not saved.
+    { id: "centre-restored", title: "任务中心 · 重启后按记录恢复", covers: ["normal", "error"], state: replay(panel.reduce, p, [{ type: "restored", tasks: READINGS }]),
+      reduce: panel.reduce, view: (s) => renderCentre(s, 0), toEvent: () => null },
+    { id: "centre-unsaved", title: "任务中心 · 已受理但记录未保存（错误）", covers: ["error"], state: replay(panel.reduce, p, [
+      { type: "launch", runId: "r-n", script: "通知同事（模拟）", input: "已选中文本", output: "panel", interactive: true, mainGen: 1 },
+      { type: "effect", runId: "r-n", effect: { label: "通知 1", state: "accepted" } }, { type: "finish", runId: "r-n", items: [{ label: "回执", text: "模拟服务已受理" }] },
+      { type: "unsaved", runId: "r-n", note: "通知已受理。记录未保存，重启后可能显示为“不确定”，请先查看，不会自动重试" }, { type: "hide", runId: "r-n" }]),
+      reduce: panel.reduce, view: (s) => renderCentre(s, 0), toEvent: () => null },
     { id: "author-start", title: "新建脚本 · 三步引导（空）", covers: ["empty"], state: auth.author(), reduce: auth.reduce, view: renderAuthor, toEvent: () => null },
     { id: "author-explanation", title: "新建脚本 · 粘贴了说明（错误）", covers: ["error"], state: replay(auth.reduce, auth.author(), [{ type: "paste", text: "抱歉，我不能生成这个脚本。" }]), reduce: auth.reduce, view: renderAuthor, toEvent: () => null },
     { id: "author-format", title: "新建脚本 · 格式错误与修复提示（错误）", covers: ["error"], state: replay(auth.reduce, auth.author(), [{ type: "paste", text: trimText.replace("copyText", "clipboardAll") },

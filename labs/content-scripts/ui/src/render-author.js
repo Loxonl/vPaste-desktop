@@ -22,7 +22,8 @@ function problem(s) {
   if (!p) return "";
   const where = p.line ? el("span", { class: "cs-where" }, `（第 ${p.line} 行${p.column ? `第 ${p.column} 列` : ""}）`) : "";
   const fix = p.fixable ? el("button", { type: "button", id: "preview-fix" }, "预览修复提示词") : "";
-  return el("div", { role: "alert", class: "cs-problem", "data-code": p.code }, el("p", {}, `${esc(p.stage)}：${esc(p.message)}`) + where + fix);
+  return el("div", { role: "alert", class: "cs-problem", "data-code": p.code }, el("p", {}, `${esc(p.stage)}：${esc(p.message)}`) + where
+    + (p.fix ? el("p", { class: "cs-fix" }, `改法：${esc(p.fix)}`) : "") + fix);
 }
 
 /** @param {import("./author.js").AuthorState} s */

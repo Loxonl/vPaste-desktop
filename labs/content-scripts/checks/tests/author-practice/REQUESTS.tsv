@@ -1,0 +1,11 @@
+编号	类别	虚构需求	支持情况	合法包	错误包	期望	错误行	定位文字	修正版	运行输入	期望结果
+p01	简单清理	把选中文字每行末尾的空格和制表符去掉	支持	p01-legal.vps	p01-error.vps	rejected:body:FORMAT_INVALID	4	Map	p01-fixed.vps	text:甲 \t\n乙\t\n丙	copied:甲\n乙\n丙
+p02	多项合并	把多行名单合并成一行，用中文分号隔开，空行不要	支持	p02-legal.vps	p02-error.vps	rejected:field:FORMAT_INVALID:/output	2	"clipboardAll"	p02-fixed.vps	text:张三\n\n 李四 \n王五	copied:张三；李四；王五
+p03	图像	把选中的图片四周各裁掉十分之一，另存为 PNG	支持	p03-legal.vps	p03-error.vps	hint:capability	8	ctx.image.transform	p03-fixed.vps	image:20x10	saved:去边.png:16x8
+p04	表单	先问我从几开始编号，再给每行加序号	支持	p04-legal.vps	p04-error.vps	hint:param	4	{ step	p04-fixed.vps	text:甲\n乙;ask:start=3	copied:3. 甲\n4. 乙
+p05	离线面板	在面板里逐行显示字数，不改剪贴板	支持	p05-legal.vps	p05-error.vps	hint:result	5	{ type	p05-fixed.vps	text:春天\n夏	panel:第 1 行=2 字;第 2 行=1 字
+p06	受限在线	把选中的中文译成英文并替换（服务 ID 来自公开卡）	受限：需已登记的翻译服务和凭据	p06-legal.vps	p06-error.vps	rejected:capability:FORMAT_INVALID:/permissions/0/credential	2	"token"	p06-fixed.vps	text:周五交付;translate;replace	replaced:Friday
+p07	不支持后改写	从多行里随机抽一行	不支持随机；改为让用户给出行号	-	p07-error.vps	rejected:body:FORMAT_INVALID	5	random	p07-fixed.vps	text:甲\n乙\n丙;ask:n=2	copied:乙
+p08	不支持	抓取选中网址对应网页的标题	不支持：脚本不能联网	-	-	explanation	-	-	p08-explain.txt	-	-
+p09	不支持	每小时自动整理一次剪贴板	不支持：脚本不能定时或常驻	-	-	explanation	-	-	p09-explain.txt	-	-
+p10	不支持	读取桌面上所有文本文件并合并	不支持：脚本不能自行读取本机文件	-	-	explanation	-	-	p10-explain.txt	-	-

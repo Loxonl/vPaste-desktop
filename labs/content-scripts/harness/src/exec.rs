@@ -44,14 +44,16 @@ pub trait ExecSide {
     fn finish(&mut self, frame: Option<&[u8]>) -> Ended;
     /// Evidence about the boundary (mode, pids, exit status, diagnostics).
     fn evidence(&self) -> Json;
+    /// The run id this executor was started with (P16-02: one executor per run id).
+    fn run_id(&self) -> &str;
 }
 
 // ---------------------------------------------------------------- in process
 
-pub struct InProc<B: Backend> { session: Session<B>, gone: bool }
+pub struct InProc<B: Backend> { session: Session<B>, gone: bool, run_id: String }
 
 impl<B: Backend> InProc<B> {
-    pub fn new(backend: B, run_id: &str, build: &str) -> Self { InProc { session: Session::new(backend, run_id, build, Fault::None), gone: false } }
+    pub fn new(backend: B, run_id: &str, build: &str) -> Self { InProc { session: Session::new(backend, run_id, build, Fault::None), gone: false, run_id: run_id.into() } }
     fn step(&mut self, frame: &[u8]) -> Next {
         let outs = self.session.on_bytes(frame);
         let mut next = Next::Silent;
@@ -73,6 +75,7 @@ impl<B: Backend> ExecSide for InProc<B> {
         Ended { extra: Vec::new(), clean: true }
     }
     fn evidence(&self) -> Json { Json::obj(vec![("mode", Json::str("inProcess"))]) }
+    fn run_id(&self) -> &str { &self.run_id }
 }
 
 // ---------------------------------------------------------------- child process
@@ -84,9 +87,10 @@ pub const REAP_MS: u64 = 5_000;
 
 /// A record of one boundary event, for traces (content-free: kinds, sizes, pids, statuses).
 #[derive(Debug, Clone)]
-pub struct TraceEvent { pub at_ms: u128, pub what: String }
+pub struct TraceEvent { pub at_ms: u128, pub at_us: u128, pub what: String }
 
 pub struct Child {
+    run_id: String,
     proc: Option<Proc>,
     stdin: Option<ChildStdin>,
     rx: Option<Receiver<Chunk>>,
@@ -106,12 +110,15 @@ pub struct Child {
 impl Child {
     /// Starts `exe --run-id <run_id> --build <build> [--fault f]` with a clean environment.
     /// A failed spawn is recorded, never replaced by an in-process executor.
-    pub fn spawn(exe: &std::path::Path, run_id: &str, build: &str, fault: Option<&str>) -> Child {
-        let mut c = Child { proc: None, stdin: None, rx: None, buf: Vec::new(), eof: false, child_pid: None, host_pid: std::process::id(),
+    pub fn spawn(exe: &std::path::Path, run_id: &str, build: &str, fault: Option<&str>) -> Child { Self::spawn_args(exe, run_id, build, fault, &[]) }
+    /// P49: as `spawn`, with extra arguments (`--wire 1.1` after a confirmed pairing).
+    pub fn spawn_args(exe: &std::path::Path, run_id: &str, build: &str, fault: Option<&str>, extra: &[&str]) -> Child {
+        let mut c = Child { run_id: run_id.into(), proc: None, stdin: None, rx: None, buf: Vec::new(), eof: false, child_pid: None, host_pid: std::process::id(),
             spawn_error: None, status: None, killed: false, stderr: Arc::new(Mutex::new(Vec::new())), err_thread: None, t0: Instant::now(), trace: Vec::new() };
         let mut cmd = Command::new(exe);
         cmd.args(["--run-id", run_id, "--build", build]).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(f) = fault { cmd.args(["--fault", f]); }
+        cmd.args(extra);
         match cmd.spawn() {
             Err(e) => { c.spawn_error = Some(format!("{:?}", e.kind())); c.eof = true; c.note(format!("spawn failed kind={:?}", e.kind())); }
             Ok(mut p) => {
@@ -143,7 +150,11 @@ impl Child {
         c
     }
 
-    fn note(&mut self, what: String) { self.trace.push(TraceEvent { at_ms: self.t0.elapsed().as_millis(), what }); }
+    /// Reaps a child the run never addressed (the host decided `noRun` before any frame).
+    /// Drop would reap it too; calling this first makes the exit status part of the evidence.
+    pub fn close_unused(&mut self) { if self.proc.is_some() { self.note("closed: host sent nothing".into()); self.reap(); } }
+
+    fn note(&mut self, what: String) { { let e = self.t0.elapsed(); self.trace.push(TraceEvent { at_ms: e.as_millis(), at_us: e.as_micros(), what }); } }
 
     /// Diagnostics the child wrote to stderr (kinds, sizes, reasons).
     pub fn diagnostics(&self) -> Vec<String> { self.stderr.lock().unwrap().clone() }
@@ -215,6 +226,7 @@ fn kind_of(frame: &[u8]) -> String {
 }
 
 impl ExecSide for Child {
+    fn run_id(&self) -> &str { &self.run_id }
     fn hello(&mut self, frame: &[u8], window: Duration) -> Next { self.write(frame); self.next_frame(window) }
     fn send(&mut self, frame: &[u8], window: Duration) -> Next { self.write(frame); self.next_frame(window) }
     fn send_then(&mut self, frame: &[u8], window: Duration, written: &mut dyn FnMut()) -> Next { self.write(frame); written(); self.next_frame(window) }

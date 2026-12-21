@@ -1,0 +1,15 @@
+// @vpaste-script 1
+// @manifest {"id":"example.join","name":"多行合并为一行","description":"把所选文字的各行按选定的分隔符合并成一行，可跳过空项、可去掉重复项","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[{"key":"separator","label":"分隔符","type":"choice","required":true,"options":["逗号","顿号","分号","空格","制表符","竖线"],"default":"逗号"},{"key":"skipEmpty","label":"跳过空项","type":"boolean","required":true,"default":true},{"key":"dedupe","label":"去掉重复项","type":"boolean","required":true,"default":false}],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  // 只处理本次选中的这一段文字，一行算一项，不读取历史或其他记录。
+  // 项的顺序与原文相同；去重时保留第一次出现的位置。项内的空格原样保留。
+  const SEP = { "逗号": ", ", "顿号": "、", "分号": "; ", "空格": " ", "制表符": "\t", "竖线": " | " };
+  // 文末换行是最后一项的结束，不算一项。
+  let items = ctx.input.text.replace(/(\r\n|\n|\r)$/, "").split(/\r\n|\n|\r/);
+  if (ctx.settings.skipEmpty) items = items.filter((s) => !/^[ \t\u3000]*$/.test(s));
+  if (ctx.settings.dedupe) {
+    const seen = Object.create(null);
+    items = items.filter((s) => (seen["k" + s] ? false : (seen["k" + s] = true)));
+  }
+  return { type: "text", text: items.join(SEP[ctx.settings.separator]) };
+}

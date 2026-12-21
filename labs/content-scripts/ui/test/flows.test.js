@@ -67,6 +67,13 @@ function choose(/** @type {any} */ input, /** @type {string} */ id, platform = "
 const jsdomPath = process.env.CS_JSDOM;
 const JSDOM = jsdomPath ? createRequire(import.meta.url)(jsdomPath).JSDOM : null;
 
+// P4 §4: a skipped DOM pass must be visible in the log, not silent. This test always runs and
+// passes; its diagnostic line says whether every step below was also parsed by jsdom.
+// Look for "DOM 检查：已启用" or "DOM 检查：已跳过" in the test output.
+test("DOM check status is reported", (t) => {
+  t.diagnostic(JSDOM ? "DOM 检查：已启用（CS_JSDOM 已设置）" : "DOM 检查：已跳过（未设置 CS_JSDOM）");
+});
+
 /** @param {string} html */
 function domCheck(html) {
   if (!JSDOM || !html) return;
@@ -156,7 +163,7 @@ test("JSON error: a script error ends the run, writes nothing, and script markup
   assert.equal(P.tasks.j.result, null);
   assert.deepEqual(P.clipboard, []);
   const html = renderTaskWindow(P, "j");
-  assert.match(html, /role="alert">未完成/);
+  assert.match(html, /role="alert">脚本出错，已停止。没有写入任何内容。/);
   const blocks = act.content([{ kind: "error", text: "第 3 行第 9 列：缺少逗号 <b>" }, { kind: "button", text: "重试" }, { kind: "text", text: "x", onClick: "y" }]);
   assert.deepEqual(blocks.refused, ["button", "text"]);
   assert.equal(renderContent(blocks.kept), '<p class="cs-error">第 3 行第 9 列：缺少逗号 &lt;b&gt;</p>');

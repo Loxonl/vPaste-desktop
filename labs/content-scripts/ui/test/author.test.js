@@ -8,7 +8,8 @@ import { renderAuthor } from "../src/render-author.js";
 /** @type {{ name: string, text: string, result: import("../src/author.js").ImportResult }[]} */
 const IMPORTS = JSON.parse(readFileSync(new URL("./fixtures/import.json", import.meta.url), "utf8"));
 const imp = (/** @type {string} */ name) => { const c = IMPORTS.find((x) => x.name === name); if (!c) throw new Error(name); return c; };
-const DESIGN = process.env.CS_DESIGN_DIR ?? "/mnt/project-files/content-scripts/handoff/design";
+const DESIGN = process.env.CS_DESIGN_DIR;
+if (!DESIGN) throw new Error("CS_DESIGN_DIR is not set: point it at the private design copy (see RERUN.md)");
 const SPEC = readFileSync(`${DESIGN}/vPaste脚本生成规范.md`, "utf8");
 /** @param {import("../src/author.js").AuthorState} s @param {import("../src/author.js").AuthorEvent[]} es */
 const run = (s, es) => es.reduce(reduce, s);
@@ -30,7 +31,9 @@ test("the boundary takes only one raw script and never guesses from a chat", () 
   assert.equal(boundary("抱歉，我不能生成这个脚本。").kind, "explanation");
   assert.match(/** @type {any} */ (boundary("好的，下面是脚本：\n" + trim)).message, /应从第 1 行开始，现在在第 2 行/);
   assert.equal(/** @type {any} */ (boundary("```javascript\n" + trim + "```\n")).kind, "notOne", "fences are document layout, not part of a script");
-  assert.equal(/** @type {any} */ (boundary(trim + "\n" + trim)).kind, "notOne", "two scripts: pick none");
+  // P9-05: a text that starts with the header goes to the host, which alone decides; a second
+  // header line is kept as the hint shown if the host refuses (two scripts: pick none).
+  assert.equal(/** @type {any} */ (boundary(trim + "\n" + trim)).hint?.kind, "notOne", "two scripts: pick none");
   assert.equal(boundary(" \n").ok, false);
   assert.equal(/** @type {any} */ (boundary("x".repeat(2_097_153))).kind, "limit");
   // The pasted draft is kept for editing when the boundary refuses it.
@@ -61,7 +64,7 @@ test("format errors keep the draft, point at line and column, and never touch th
   s = run(s, pasteImport("bad-output"));
   assert.equal(s.step, "start");
   assert.equal(s.draft?.text, imp("bad-output").text);
-  assert.match(s.problem?.message ?? "", /^第 2 行 output 不支持，选择 copyText、replaceText、panel、saveFile、mailReceipt 之一$/);
+  assert.match(s.problem?.message ?? "", /^第 2 行第 182 列：output 不支持，选择 copyText、replaceText、panel、saveFile、mailReceipt 之一$/);
   assert.deepEqual(s.installed, before);
   const html = renderAuthor(s);
   assert.match(html, /（第 2 行第 182 列）/);

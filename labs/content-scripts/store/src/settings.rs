@@ -11,6 +11,13 @@
 //! - Every declared service is a required capability: a missing binding blocks the start
 //!   with CAPABILITY_MISSING even if its secret field is optional.
 //! - Export carries ordinary values only.
+//! - P10-04: values and bindings are kept per script key: the manifest id, or the local
+//!   install identity plus id when the host scopes the manifest with `for_install` (two
+//!   installs of one id never share; a reinstall starts empty, A18). Each switch to a new
+//!   settings revision keeps the previous revision's values as a snapshot, so a rollback gets
+//!   that version's own values back (11-library "独立配置快照"); bindings are never revived.
+//!   A migration is one transaction; a storage error or a damaged row blocks the start with
+//!   STORE_FAILED instead of crashing, and a failed write leaves the last complete state.
 
 use cs_contract::errors::Code;
 use cs_contract::json::{encode_jcs, parse, Json, ParseOptions};
@@ -22,6 +29,13 @@ use std::path::Path;
 const SCHEMA: &str = r#"
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS script_settings(
+  script_id TEXT PRIMARY KEY,
+  revision TEXT NOT NULL,
+  declaration TEXT NOT NULL,
+  ordinary TEXT NOT NULL,
+  reselect TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS script_settings_previous(
   script_id TEXT PRIMARY KEY,
   revision TEXT NOT NULL,
   declaration TEXT NOT NULL,
@@ -51,13 +65,17 @@ pub enum Blocked {
     Invalid(String),
     /// A declared service has no usable binding.
     Capability(String),
+    /// P10-04: the settings could not be read or written (damaged row, storage error).
+    Store(String),
 }
 impl Blocked {
-    pub fn code(&self) -> Option<Code> { matches!(self, Blocked::Capability(_)).then_some(Code::CapabilityMissing) }
+    pub fn code(&self) -> Option<Code> {
+        match self { Blocked::Capability(_) => Some(Code::CapabilityMissing), Blocked::Store(_) => Some(Code::StoreFailed), _ => None }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SaveError { Undeclared(String), Secret(String), Invalid(String), Reselect(String) }
+pub enum SaveError { Undeclared(String), Secret(String), Invalid(String), Reselect(String), Store(String) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BindError { NotSecret(String), NoService(String), SharedAcrossServices(String) }
@@ -98,9 +116,28 @@ fn obj_entries(v: &Json) -> Vec<(String, Json)> { v.as_obj().map(|o| o.to_vec())
 fn arr_strings(v: &Json) -> Vec<String> { v.as_arr().unwrap_or(&[]).iter().filter_map(|s| s.as_str().map(String::from)).collect() }
 fn to_arr(v: &[String]) -> Json { Json::Arr(v.iter().map(|s| Json::str(s.clone())).collect()) }
 
+/// Host-side scope: the same manifest, keyed to one local install identity. The marker is not
+/// a manifest field a package can carry (the package parser refuses unknown keys).
+pub const INSTALL_SCOPE: &str = "$install";
+pub fn for_install(m: &Json, install: &str) -> Json {
+    let mut kv: Vec<(String, Json)> = m.as_obj().unwrap_or(&[]).iter().filter(|(k, _)| k != INSTALL_SCOPE).cloned().collect();
+    kv.push((INSTALL_SCOPE.into(), Json::str(install)));
+    Json::Obj(kv)
+}
+fn script_id(m: &Json) -> &str { m.get("id").and_then(Json::as_str).unwrap() }
+/// The storage key: `install/id` when scoped, else the id.
+pub fn key_of(m: &Json) -> String {
+    match m.get(INSTALL_SCOPE).and_then(Json::as_str) { Some(i) => format!("{i}/{}", script_id(m)), None => script_id(m).to_string() }
+}
+
 pub struct SettingsStore { pub conn: Connection }
 
+#[derive(Clone)]
 struct Row { revision: String, declaration: Json, ordinary: Vec<(String, Json)>, reselect: Vec<String> }
+
+enum Fault { Damaged(String), Sql(String) }
+impl Fault { fn text(self) -> String { match self { Fault::Damaged(s) | Fault::Sql(s) => s } } }
+fn sql(e: rusqlite::Error) -> Fault { Fault::Sql(format!("settings storage: {e}")) }
 
 impl SettingsStore {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -109,34 +146,46 @@ impl SettingsStore {
         Ok(SettingsStore { conn })
     }
 
-    fn row(&self, id: &str) -> Option<Row> {
-        self.conn.query_row("SELECT revision, declaration, ordinary, reselect FROM script_settings WHERE script_id=?1", [id], |r| {
+    fn row_in(&self, table: &str, key: &str) -> Result<Option<Row>, Fault> {
+        let raw = self.conn.query_row(&format!("SELECT revision, declaration, ordinary, reselect FROM {table} WHERE script_id=?1"), [key], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-        }).optional().unwrap().map(|(rev, d, o, s)| Row {
-            revision: rev,
-            declaration: parse(&d, &ParseOptions::MANIFEST).unwrap(),
-            ordinary: obj_entries(&parse(&o, &ParseOptions::MANIFEST).unwrap()),
-            reselect: arr_strings(&parse(&s, &ParseOptions::MANIFEST).unwrap()),
-        })
+        }).optional().map_err(sql)?;
+        let Some((rev, d, o, sel)) = raw else { return Ok(None) };
+        let damaged = || Fault::Damaged(format!("damaged settings row for {key}"));
+        let declaration = parse(&d, &ParseOptions::MANIFEST).map_err(|_| damaged())?;
+        let ordinary = parse(&o, &ParseOptions::MANIFEST).map_err(|_| damaged())?;
+        let reselect = parse(&sel, &ParseOptions::MANIFEST).map_err(|_| damaged())?;
+        if ordinary.as_obj().is_none() || reselect.as_arr().is_none() { return Err(damaged()); }
+        Ok(Some(Row { revision: rev, declaration, ordinary: obj_entries(&ordinary), reselect: arr_strings(&reselect) }))
     }
-    fn put(&self, id: &str, m: &Json, ordinary: &[(String, Json)], reselect: &[String]) {
-        let decl = Json::Obj(vec![
+    fn row(&self, key: &str) -> Result<Option<Row>, Fault> { self.row_in("script_settings", key) }
+
+    fn put_in(&self, table: &str, key: &str, r: &Row) -> Result<(), Fault> {
+        self.conn.execute(
+            &format!("INSERT INTO {table}(script_id, revision, declaration, ordinary, reselect) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(script_id) DO UPDATE SET revision=?2, declaration=?3, ordinary=?4, reselect=?5"),
+            params![key, r.revision, encode_jcs(&r.declaration), encode_jcs(&Json::Obj(r.ordinary.clone())), encode_jcs(&to_arr(&r.reselect))],
+        ).map_err(sql)?;
+        Ok(())
+    }
+    fn row_for(m: &Json, ordinary: Vec<(String, Json)>, reselect: Vec<String>) -> Row {
+        let declaration = Json::Obj(vec![
             ("permissions".into(), m.get("permissions").cloned().unwrap_or(Json::Arr(vec![]))),
             ("settings".into(), m.get("settings").cloned().unwrap_or(Json::Arr(vec![]))),
         ]);
-        self.conn.execute(
-            "INSERT INTO script_settings(script_id, revision, declaration, ordinary, reselect) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(script_id) DO UPDATE SET revision=?2, declaration=?3, ordinary=?4, reselect=?5",
-            params![id, revision(m), encode_jcs(&decl), encode_jcs(&Json::Obj(ordinary.to_vec())), encode_jcs(&to_arr(reselect))],
-        ).unwrap();
+        Row { revision: revision(m), declaration, ordinary, reselect }
     }
 
     /// Store what the user entered in the generated controls. Secrets are refused here:
-    /// they go to the platform keychain and only `bind` records a reference.
+    /// they go to the platform keychain and only `bind` records a reference. One save is
+    /// all or nothing; a damaged stored row is replaced (that is the repair).
     pub fn save(&self, m: &Json, values: &Json) -> Result<(), SaveError> {
-        let id = m.get("id").and_then(Json::as_str).unwrap();
-        self.migrate(m);
-        let row = self.row(id);
+        let key = key_of(m);
+        let row = match self.try_migrate(m) {
+            Ok(_) => self.row(&key).map_err(|f| SaveError::Store(f.text()))?,
+            Err(Fault::Damaged(_)) => None,
+            Err(f) => return Err(SaveError::Store(f.text())),
+        };
         let mut ordinary = row.as_ref().map(|r| r.ordinary.clone()).unwrap_or_default();
         let mut reselect = row.map(|r| r.reselect).unwrap_or_default();
         for (k, v) in obj_entries(values) {
@@ -148,44 +197,61 @@ impl SettingsStore {
             reselect.retain(|x| x != &k);
         }
         ordinary.sort_by(|a, b| a.0.cmp(&b.0));
-        self.put(id, m, &ordinary, &reselect);
-        Ok(())
+        self.put_in("script_settings", &key, &Self::row_for(m, ordinary, reselect)).map_err(|f| SaveError::Store(f.text()))
     }
 
-    /// Bring stored values and bindings in line with a new declaration (script update).
-    /// Returns the keys that now need a new choice.
-    pub fn migrate(&self, m: &Json) -> Vec<String> {
-        let id = m.get("id").and_then(Json::as_str).unwrap();
-        let Some(row) = self.row(id) else { return Vec::new() };
-        if row.revision == revision(m) { return row.reselect; }
-        let mut ordinary = Vec::new();
-        let mut reselect: Vec<String> = row.reselect.into_iter().filter(|k| field(m, k).map(|f| ty(f) != "secret").unwrap_or(false)).collect();
-        for (k, v) in row.ordinary {
-            let Some(new) = field(m, &k) else { continue }; // field removed: value dropped
-            let old_ty = field(&row.declaration, &k).map(ty).unwrap_or("");
-            if ty(new) == "secret" { continue; }
-            if ty(new) != old_ty || !value_fits(new, &v) {
-                if !reselect.contains(&k) { reselect.push(k); }
-                continue;
+    /// Bring stored values and bindings in line with a new declaration (script update or
+    /// rollback). Returns the keys that now need a new choice.
+    pub fn migrate(&self, m: &Json) -> Result<Vec<String>, String> { self.try_migrate(m).map_err(Fault::text) }
+
+    fn try_migrate(&self, m: &Json) -> Result<Vec<String>, Fault> {
+        let key = key_of(m);
+        let Some(cur) = self.row(&key)? else { return Ok(Vec::new()) };
+        let rev = revision(m);
+        if cur.revision == rev { return Ok(cur.reselect); }
+        // Rollback (or forward again): the snapshot saved under this very revision is that
+        // version's own state. Otherwise carry what still fits from the current values.
+        let prev = match self.row_in("script_settings_previous", &key) { Ok(p) => p, Err(Fault::Damaged(_)) => None, Err(f) => return Err(f) };
+        let (ordinary, reselect) = match prev {
+            Some(p) if p.revision == rev => (p.ordinary, p.reselect),
+            _ => {
+                let mut ordinary = Vec::new();
+                let mut reselect: Vec<String> = cur.reselect.iter().filter(|k| field(m, k).map(|f| ty(f) != "secret").unwrap_or(false)).cloned().collect();
+                for (k, v) in &cur.ordinary {
+                    let Some(new) = field(m, k) else { continue }; // field removed: value dropped
+                    let old_ty = field(&cur.declaration, k).map(ty).unwrap_or("");
+                    if ty(new) == "secret" { continue; }
+                    if ty(new) != old_ty || !value_fits(new, v) {
+                        if !reselect.contains(k) { reselect.push(k.clone()); }
+                        continue;
+                    }
+                    ordinary.push((k.clone(), v.clone()));
+                }
+                (ordinary, reselect)
             }
-            ordinary.push((k, v));
-        }
+        };
+        let tx = self.conn.unchecked_transaction().map_err(sql)?;
         // Bindings: the reference survives only if the field is still a secret used for
-        // the same service and purpose.
+        // the same service and purpose. A rollback never re-arms one.
         let now = uses(m);
-        let mut stmt = self.conn.prepare("SELECT key, service, purpose FROM credential_refs WHERE script_id=?1").unwrap();
-        let refs: Vec<(String, String, String)> = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+        let refs: Vec<(String, String, String)> = {
+            let mut stmt = self.conn.prepare("SELECT key, service, purpose FROM credential_refs WHERE script_id=?1").map_err(sql)?;
+            let rows = stmt.query_map([&key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(sql)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?
+        };
         for (k, service, purpose) in refs {
             let still = field(m, &k).map(|f| ty(f) == "secret").unwrap_or(false) && now.iter().any(|(nk, ns, np)| nk == &k && ns == &service && np == &purpose);
-            if !still { self.conn.execute("UPDATE credential_refs SET needs_rebind=1 WHERE script_id=?1 AND key=?2", params![id, k]).unwrap(); }
+            if !still { self.conn.execute("UPDATE credential_refs SET needs_rebind=1 WHERE script_id=?1 AND key=?2", params![key, k]).map_err(sql)?; }
         }
-        self.put(id, m, &ordinary, &reselect);
-        reselect
+        self.put_in("script_settings_previous", &key, &cur)?;
+        self.put_in("script_settings", &key, &Self::row_for(m, ordinary, reselect.clone()))?;
+        tx.commit().map_err(sql)?;
+        Ok(reselect)
     }
 
     /// Bind a secret field to one account of the one service that uses it.
     pub fn bind(&self, m: &Json, key: &str, account_ref: &str) -> Result<(), BindError> {
-        let id = m.get("id").and_then(Json::as_str).unwrap();
+        let id = key_of(m);
         match field(m, key) { Some(f) if ty(f) == "secret" => {}, _ => return Err(BindError::NotSecret(key.into())) }
         let us: Vec<_> = uses(m).into_iter().filter(|(k, _, _)| k == key).collect();
         let Some((_, service, purpose)) = us.first().cloned() else { return Err(BindError::NoService(key.into())) };
@@ -199,15 +265,15 @@ impl SettingsStore {
     }
 
     /// The account behind a binding changed (re-authorised, removed, switched in the
-    /// keychain). The host never switches accounts by itself.
+    /// keychain). The host never switches accounts by itself. `script_id` is `key_of(m)`.
     pub fn account_changed(&self, script_id: &str, key: &str) {
         self.conn.execute("UPDATE credential_refs SET needs_rebind=1 WHERE script_id=?1 AND key=?2", params![script_id, key]).unwrap();
     }
 
     pub fn status(&self, m: &Json, key: &str) -> CredStatus {
-        let id = m.get("id").and_then(Json::as_str).unwrap();
-        self.migrate(m);
-        match self.conn.query_row("SELECT needs_rebind FROM credential_refs WHERE script_id=?1 AND key=?2", params![id, key], |r| r.get::<_, i64>(0)).optional().unwrap() {
+        let id = key_of(m);
+        let _ = self.try_migrate(m);
+        match self.conn.query_row("SELECT needs_rebind FROM credential_refs WHERE script_id=?1 AND key=?2", params![id, key], |r| r.get::<_, i64>(0)).optional().ok().flatten() {
             None => CredStatus::NotConfigured,
             Some(0) => CredStatus::Configured,
             Some(_) => CredStatus::NeedsRebind,
@@ -217,27 +283,44 @@ impl SettingsStore {
     /// `ctx.settings` for a start: ordinary values only, after migration and capability
     /// checks. Any error means zero starts.
     pub fn project(&self, m: &Json) -> Result<Json, Blocked> {
-        let id = m.get("id").and_then(Json::as_str).unwrap();
-        let reselect = self.migrate(m);
+        let key = key_of(m);
+        let reselect = self.try_migrate(m).map_err(|f| Blocked::Store(f.text()))?;
         if let Some(k) = fields(m).iter().filter_map(|f| f.get("key").and_then(Json::as_str)).find(|k| reselect.iter().any(|r| r == k)) {
             return Err(Blocked::Reselect(k.into()));
         }
         for (key, _, _) in uses(m) {
             if self.status(m, &key) != CredStatus::Configured { return Err(Blocked::Capability(key)); }
         }
-        let stored = self.row(id).map(|r| Json::Obj(r.ordinary)).unwrap_or(Json::Obj(vec![]));
+        let stored = self.row(&key).map_err(|f| Blocked::Store(f.text()))?.map(|r| Json::Obj(r.ordinary)).unwrap_or(Json::Obj(vec![]));
         resolve(fields(m), &stored).map_err(|e| match e { Resolve::Missing(k) => Blocked::Missing(k), Resolve::Reselect(k) => Blocked::Reselect(k), Resolve::Invalid(k) => Blocked::Invalid(k) })
     }
 
-    /// Copying a script or sharing its configuration: ordinary values only.
+    /// Copying a script or sharing its configuration: ordinary values only, under the
+    /// script id (never the local install identity).
     pub fn export(&self, m: &Json) -> Json {
-        let id = m.get("id").and_then(Json::as_str).unwrap();
-        self.migrate(m);
-        let ordinary = self.row(id).map(|r| r.ordinary).unwrap_or_default();
+        let _ = self.try_migrate(m);
+        let ordinary = self.row(&key_of(m)).ok().flatten().map(|r| r.ordinary).unwrap_or_default();
         Json::Obj(vec![
-            ("id".into(), Json::str(id)),
+            ("id".into(), Json::str(script_id(m))),
             ("settings".into(), Json::Obj(ordinary)),
             ("settingsRevision".into(), Json::str(revision(m))),
         ])
+    }
+
+    /// "清除设置": this script's values and snapshot only.
+    pub fn clear(&self, m: &Json) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for t in ["script_settings", "script_settings_previous"] { tx.execute(&format!("DELETE FROM {t} WHERE script_id=?1"), [key_of(m)])?; }
+        tx.commit()
+    }
+    /// "解绑凭据": every reference of this script; the keychain entry is the platform's.
+    pub fn unbind(&self, m: &Json) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM credential_refs WHERE script_id=?1", [key_of(m)]).map(|_| ())
+    }
+    /// "移除脚本": values, snapshot and references, together.
+    pub fn forget(&self, m: &Json) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for t in ["script_settings", "script_settings_previous", "credential_refs"] { tx.execute(&format!("DELETE FROM {t} WHERE script_id=?1"), [key_of(m)])?; }
+        tx.commit()
     }
 }

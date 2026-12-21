@@ -46,6 +46,9 @@ for mode in $modes; do
   expect 3 "tampered file vs SHA256SUMS" run sums "$t/del-bad" "$t/del-bad/SHA256SUMS"
   fresh "$t/ok";        expect 0 "restore into clean clone at base" run restore "$tgz" "$man" "$t/ok"
   expect 0 "verify restored tree" run verify "$t/ok" "$man"
+  # X-P51-1: the README runs it as `bash checkpoint.sh restore ...` from the delivery folder.
+  mkdir -p "$t/rel"; cp "$CK" "$t/rel/checkpoint.sh"; fresh "$t/okrel"
+  expect 0 "restore run by bare name from its own folder" bash -c "cd '$t/rel' && PATH='$P' bash checkpoint.sh restore '$tgz' '$man' '$t/okrel'"
   echo tamper >> "$t/ok/$(awk '/^--$/{f=1;next} f{print $2; exit}' "$man")"
   expect 3 "verify after editing a lab file" run verify "$t/ok" "$man"
   fresh "$t/wrong";     git -C "$t/wrong" checkout -q --detach "$base~1"

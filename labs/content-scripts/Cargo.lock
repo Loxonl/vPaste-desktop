@@ -228,6 +228,7 @@ name = "cs-checks"
 version = "0.0.0"
 dependencies = [
  "cs-contract",
+ "cs-fixtures",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -273,10 +274,12 @@ dependencies = [
 name = "cs-examples-text"
 version = "0.0.0"
 dependencies = [
+ "cs-catalog",
  "cs-checks",
  "cs-contract",
  "cs-fixtures",
  "cs-harness",
+ "cs-image",
 ]
 
 [[package]]
@@ -299,6 +302,7 @@ dependencies = [
 name = "cs-harness"
 version = "0.0.0"
 dependencies = [
+ "cs-catalog",
  "cs-checks",
  "cs-contract",
  "cs-core",
@@ -306,7 +310,9 @@ dependencies = [
  "cs-engine",
  "cs-executor",
  "cs-fixtures",
+ "cs-harness",
  "cs-image",
+ "cs-personal",
  "cs-services",
  "cs-store",
  "cs-tool",
@@ -323,6 +329,16 @@ dependencies = [
  "jpeg-decoder",
  "jpeg-encoder",
  "png",
+]
+
+[[package]]
+name = "cs-personal"
+version = "0.0.0"
+dependencies = [
+ "cs-contract",
+ "cs-fixtures",
+ "cs-store",
+ "rusqlite",
 ]
 
 [[package]]
@@ -346,6 +362,7 @@ version = "0.0.0"
 dependencies = [
  "cs-contract",
  "cs-fixtures",
+ "cs-store",
  "rusqlite",
 ]
 

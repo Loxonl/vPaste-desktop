@@ -407,3 +407,26 @@ fn v4_two_windows() {
     let writes: u32 = got.values().map(|d| d.automatic_writes().unwrap()).sum();
     assert_eq!(writes as i64, exp.get("automaticWrites").and_then(Json::as_int).unwrap());
 }
+
+/// P17-05: the replace write-back asks for its durable intent after every hold check and right
+/// before the write. Refused: nothing written, the result stays in the window. A hold found
+/// first never asks (no pending row for a write that was never going to happen).
+#[test]
+fn p17_replace_intent_gate() {
+    let mut clip = Clipboard::new(17, "old");
+    let mut t = target();
+    let mut asked = 0;
+    let d = deliver_text_gated(&replace_plan(), "a b", 1, &facts(), &mut clip, Some(&mut t), &mut || { asked += 1; false });
+    assert_eq!(d, Delivered::Panel { hold: Some(Hold::RecordFailed), note: None });
+    assert_eq!((asked, t.text.as_str(), d.automatic_writes(), d.effect()), (1, "  a  b  ", Some(0), None));
+    let mut asked = 0;
+    let mut moved = target();
+    moved.switch_gen += 1;
+    let d = deliver_text_gated(&replace_plan(), "a b", 1, &facts(), &mut clip, Some(&mut moved), &mut || { asked += 1; true });
+    assert!(matches!(d, Delivered::Panel { hold: Some(Hold::TargetChanged), .. }));
+    assert_eq!(asked, 0, "a hold found first never writes an intent");
+    let mut asked = 0;
+    let mut t = target();
+    assert_eq!(deliver_text_gated(&replace_plan(), "a b", 1, &facts(), &mut clip, Some(&mut t), &mut || { asked += 1; true }), Delivered::Replaced);
+    assert_eq!((asked, t.text.as_str()), (1, "  a b  "));
+}

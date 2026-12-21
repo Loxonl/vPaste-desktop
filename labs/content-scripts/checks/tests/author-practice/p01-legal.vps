@@ -1,0 +1,7 @@
+// @vpaste-script 1
+// @manifest {"id":"practice.trim-line-ends","name":"去掉行尾空白","description":"去掉每行末尾的空格和制表符","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const lines = ctx.input.text.split("\n");
+  const out = lines.map((line) => line.replace(/[ \t]+$/, ""));
+  return { type: "text", text: out.join("\n") };
+}

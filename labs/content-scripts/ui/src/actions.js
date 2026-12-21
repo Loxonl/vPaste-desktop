@@ -95,8 +95,42 @@ export function sendPreview(mail) {
   return dialog("send", [{ id: "back", label: "返回" }, { id: "edit", label: "编辑" }, { id: "confirm", label: "确认发送" }], { mail, deliveries: 0 });
 }
 
-/** Grant page for an online service. Temporary input can only be allowed once. @param {{ service: string, types: string[], shown: string, canRemember: boolean }} g */
+const SCOPE_WORDS = /** @type {Record<string, string>} */ ({
+  original: "选中的原文", fileNameAttrs: "文件名及属性", image: "图片", fileContent: "文件内容",
+  settings: "脚本设置", answer: "你填写的回答", toolOutput: "外部程序的输出",
+});
+
+/**
+ * S3 "接收范围" in words, one phrase per category the host names (P8-05). A category the
+ * page does not know is refused rather than shown as something harmless.
+ * @param {string[]} scope
+ */
+export function scopeWords(scope) {
+  return scope.map((c) => {
+    if (Object.hasOwn(SCOPE_WORDS, c)) return SCOPE_WORDS[c];
+    const m = /^serviceResult:(.+)$/.exec(c);
+    if (m) return `${m[1]} 返回的结果`;
+    throw new Error(`unknown scope ${c}`);
+  });
+}
+
+const OP_WORDS = /** @type {Record<string, string>} */ ({
+  "process.translate": "翻译", "mail.send": "发送邮件", "document.toPdf": "合成 PDF", "local.exec": "启动外部程序",
+});
+
+/** P24-02: the action a grant is for, in words; an action the page does not know is refused. @param {string} op */
+export function opWords(op) {
+  if (Object.hasOwn(OP_WORDS, op)) return OP_WORDS[op];
+  throw new Error(`unknown op ${op}`);
+}
+
+/**
+ * Grant page for an online service. Temporary input can only be allowed once. `types` are the
+ * category words (scopeWords), `op` the action asked for; neither ever carries a secret.
+ * @param {{ service: string, types: string[], shown: string, canRemember: boolean, op?: string, purpose?: string }} g
+ */
 export function grantPage(g) {
+  if (g.op !== undefined) opWords(g.op);
   /** @type {Control[]} */
   const c = [{ id: "deny", label: "拒绝" }, { id: "once", label: "仅本次" }];
   if (g.canRemember) c.push({ id: "remember", label: "记住此范围" });

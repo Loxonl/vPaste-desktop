@@ -1,0 +1,10 @@
+// @vpaste-script 1
+// @manifest {"id":"practice.trim-border","name":"裁掉边框","description":"裁掉图片四周各十分之一并另存为 PNG","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["image"],"output":"saveFile","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const img = ctx.input.image;
+  const dx = Math.floor(img.width / 10);
+  const dy = Math.floor(img.height / 10);
+  const crop = { x: dx, y: dy, width: img.width - 2 * dx, height: img.height - 2 * dy };
+  const file = await ctx.image.transform({ image: img, crop, format: "png" });
+  return { type: "file", file, suggestedName: "去边.png" };
+}

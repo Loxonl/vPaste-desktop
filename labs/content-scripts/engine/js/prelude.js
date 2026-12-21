@@ -11,6 +11,9 @@
   const ObjectProto = Object.prototype, ArrayProto = Array.prototype;
   const jsonParse = JSON.parse, jsonStringify = JSON.stringify;
   const charCodeAt = uncurry(String.prototype.charCodeAt);
+  // P12-05: the engine's own well-formedness check, captured before any script runs. The
+  // interpreted loop below stays as the fallback for an engine without it.
+  const isWellFormed = typeof String.prototype.isWellFormed === "function" ? uncurry(String.prototype.isWellFormed) : null;
   const hasOwn = uncurry(Object.prototype.hasOwnProperty);
   const isSafeInteger = Number.isSafeInteger, objectIs = Object.is;
   const PromiseCtor = Promise, then = uncurry(Promise.prototype.then);
@@ -45,6 +48,7 @@
   // Each UTF-16 unit encodes to at least one byte, so the length is a lower bound checked before scanning.
   function s_len(s) { return s.length; }
   function quote(s) {
+    if (isWellFormed !== null) { if (!isWellFormed(s)) throw BAD; return jsonStringify(s); }
     for (let i = 0; i < s.length; i++) {
       const c = charCodeAt(s, i);
       if (c >= 0xd800 && c <= 0xdbff) {

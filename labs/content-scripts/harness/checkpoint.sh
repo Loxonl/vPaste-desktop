@@ -20,6 +20,7 @@
 set -euo pipefail
 LAB=labs/content-scripts
 export LC_ALL=C
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 
 die() { local code=$1; shift; echo "$*" >&2; exit "$code"; }
 
@@ -132,7 +133,8 @@ restore)
   [ "$n" = "$(field files "$man")" ] || die 4 "tarball holds $n files, manifest says $(field files "$man"); target left unchanged"
   mkdir -p "$root/labs"; mv "$stage/$LAB" "$root/$LAB"
   rm -rf "$stage"; trap - EXIT
-  "$0" verify "$root" "$man"
+  # X-P51-1: "$0" is a bare name when run as `bash checkpoint.sh` from its own folder; call the file by its path.
+  bash "$SELF" verify "$root" "$man"
   ;;
 ledger)
   [ $# -eq 4 ] || die 1 "usage: ledger <ledger-dir> <out-dir> <label>"

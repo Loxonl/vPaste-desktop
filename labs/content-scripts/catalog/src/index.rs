@@ -92,7 +92,9 @@ pub fn publish(root: &Root, signers: &[&Key], revision: u64, prev_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal { Malformed, BadSignature, Rollback, Expired, Clock, RootExpired }
+pub enum Refusal { Malformed, BadSignature, Rollback, Expired, Clock, RootExpired,
+    /// X-P26-1: the device's stored root rotations cannot be verified (see Library::recover).
+    TrustChain }
 
 impl Refusal {
     pub fn text(self) -> &'static str {
@@ -103,6 +105,7 @@ impl Refusal {
             Refusal::Expired => "目录已过期",
             Refusal::Clock => "本机时间异常",
             Refusal::RootExpired => "可信根已过期",
+            Refusal::TrustChain => "本机可信根记录无法验证，暂停接收目录",
         }
     }
 }

@@ -1,4 +1,4 @@
-//! `cs-executor --run-id <32 hex> --build <id> [--fault <hook>]`
+//! `cs-executor --run-id <32 hex> --build <id> [--fault <hook>] [--wire 1|1.1]`  |  `cs-executor --wire-versions`
 //! The executor J for exactly one run (P3-02). stdin: host frames; stdout: J frames;
 //! stderr: one diagnostic line per event, without bodies, inputs, settings or results.
 
@@ -16,10 +16,13 @@ fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let pid = std::process::id();
     let diag = |s: &str| { let _ = writeln!(std::io::stderr(), "cs-executor pid={pid} {s}"); };
+    // P49: an explicit capability query for pairing; never part of a run.
+    if args.iter().any(|a| a == "--wire-versions") { println!("{}", cs_executor::WIRE_VERSIONS); return 0; }
+    let wire = match arg(&args, "--wire").as_deref() { None | Some("1") => cs_contract::errors::WireVer::V1, Some("1.1") => cs_contract::errors::WireVer::V11Lab, Some(_) => { diag("unknown wire version"); return exit::USAGE; } };
     let (Some(run_id), Some(build)) = (arg(&args, "--run-id"), arg(&args, "--build")) else { diag("usage: --run-id <id> --build <id> [--fault <hook>]"); return exit::USAGE; };
     let fault = match arg(&args, "--fault") { None => Fault::None, Some(f) => match Fault::parse(&f) { Some(f) => f, None => { diag("unknown fault hook"); return exit::USAGE; } } };
-    diag(&format!("start engine={} fault={fault:?}", engine_name()));
-    let mut session = Session::new(engine(), &run_id, &build, fault);
+    diag(&format!("start engine={} fault={fault:?} wire={}", engine_name(), wire.as_str()));
+    let mut session = Session::with_wire(engine(), &run_id, &build, fault, wire);
     let canceller = session.canceller();
 
     // Reader thread: forwards host bytes and interrupts the engine at finish or EOF.

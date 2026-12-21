@@ -1,0 +1,5 @@
+测试程序	测试	为什么只在进程内
+cases	replay_detects_a_changed_tape	这里只验证磁带回放能发现被改过的磁带；J 在进程内只为得到一份磁带，跨边界的同一用例由 on_engines 在子进程模式下另跑
+q4	a_crash_at_boot_is_a_lost_connection_not_a_memory_error	Crashing 是假引擎后端，只能在进程内注入；子进程里的真实崩溃由 process.rs 的 an_executor_that_dies_* 覆盖
+q4	a_crash_after_cancel_keeps_the_earlier_terminal	同上：取消后崩溃的四个注入点只在进程内；子进程只覆盖其中经 on_engines 的对照一次
+q4	the_next_run_after_a_crash_is_clean	崩溃一次用 Crashing 后端在进程内；随后的正常任务经 on_engines，会在子进程模式下再跑

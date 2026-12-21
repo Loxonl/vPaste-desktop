@@ -1,0 +1,5 @@
+// @vpaste-script 1
+// @manifest {"id":"local.upper-case","name":"转成大写","description":"把选中文字里的英文字母转成大写","version":"1.0.1","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"replaceText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  return { type: "text", text: ctx.input.text.toUpperCase() };
+}

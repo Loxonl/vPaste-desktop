@@ -1,0 +1,16 @@
+文件	测试	反例	为什么重点看
+harness/tests/faults.rs	library_locked_after_commit_then_next_task	提交后另一连接持排他锁，日志写入被拒	P12-04 修复点：此前三处 unwrap 让宿主崩溃；现在记 journal-refused，恢复后已送达任务显示为 stopped/DISCONNECTED（已知限制）
+harness/tests/faults.rs	disk_budget_then_next_task	子进程把文件上限压到 256 块后写原文	磁盘满表现为 COMMIT_UNKNOWN 而不是“空间不足”，库大小与记录不变、无残留 -journal
+harness/tests/faults.rs	write_failure_at_commit_then_next_task	库切到只读后提交	STORE_FAILED 后下一次普通任务仍须 OK/copied
+harness/tests/races.rs	unknown_commit_and_the_marker_cannot_be_read	提交结果未知且标记读不到	未知不得被当成成功或失败重放
+harness/tests/races.rs	realclock_negative_control_a_sleeping_wait_is_detected	真实时钟下的负对照	证明竞态测试能发现睡眠式等待，不是永远通过
+harness/tests/process.rs	a_spawn_failure_is_reported_and_never_falls_back	执行器无法启动	子进程模式没有进程内回退，失败必须可见
+harness/tests/process.rs	an_executor_that_dies_while_running_is_a_lost_connection	运行中执行器被杀	DISCONNECTED、零交付、进程已回收
+harness/tests/process.rs	bytes_that_are_not_a_frame_are_a_protocol_error	执行器写出非帧字节	协议错误不被当成结果
+harness/tests/journal_run.rs	busy_store_writes_nothing_and_is_not_retried	库忙	不写入、不重试
+engine/tests/transfer_cost.rs	transfer_refuses_exactly_the_unpaired_surrogates	含孤立代理项的字符串跨边界	P12-05 改用 isWellFormed 后仍须逐个拒绝，包括脚本覆盖原型的情况
+harness/tests/q4.rs	a_crash_at_boot_is_a_lost_connection_not_a_memory_error	引擎启动即崩溃	只在进程内用 Crashing 后端验证，见 inprocess-reasons.tsv
+harness/tests/compare.rs	the_two_synthetic_reports_show_missing_items_and_a_version_mismatch	两份合成双端报告	P13-04：缺项与版本错配必须被发现，模拟不能算通过
+harness/tests/compare.rs	the_writeback_gate_opens_only_on_real_passes_without_problems	写回门槛	P13-05：任一前置未真实通过或比对有问题，真实选区写回保持关闭
+harness/tests/handover_probes.rs	probe_templates_cover_every_experiment_category_and_platform	探针模板	P13-03：七类各自独立、两端对齐、合成输入摘要一致
+ui/test/share.test.js	held results and copy requests cannot be changed through the state	界面状态共享冻结结果	P12-05 性能修复后不可变性仍须成立

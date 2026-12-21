@@ -60,7 +60,7 @@ samples() { # name, command...
 }
 printf 'step\tsamples\tp50_ms\tp95_ms\tmax_ms\tfailures\tall_ms\n' > "$out/62-replay.tsv"
 samples cargo_test cargo test --workspace --locked --offline -q
-samples ui_test bash -c 'cd ui && npm test'
+samples ui_test bash -c 'cd ui && NODE_DISABLE_COMPILE_CACHE=1 npm test'
 cat "$out/62-replay.tsv" | tee -a "$log"
 note "load_after $(cut -d' ' -f1-3 /proc/loadavg)"
 

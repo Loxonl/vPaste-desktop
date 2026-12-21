@@ -235,11 +235,13 @@ pub enum ToolScript {
 }
 
 /// The scripted stand-in. It never runs anything; it only records the request.
-pub struct FakeTool { pub script: ToolScript, pub received: Vec<(ExecRequest, String)> }
+/// `calls` (P17-04): every invocation of `handle`, started or not (independent counter).
+pub struct FakeTool { pub script: ToolScript, pub received: Vec<(ExecRequest, String)>, pub calls: u32 }
 impl FakeTool {
-    pub fn new(script: ToolScript) -> Self { FakeTool { script, received: Vec::new() } }
+    pub fn new(script: ToolScript) -> Self { FakeTool { script, received: Vec::new(), calls: 0 } }
     /// The handover. `fingerprint` is what the host verified just before it.
     pub fn handle(&mut self, req: &ExecRequest, fingerprint: &str) -> ToolScript {
+        self.calls += 1;
         if self.script != ToolScript::NotStarted { self.received.push((req.clone(), fingerprint.into())); }
         self.script.clone()
     }

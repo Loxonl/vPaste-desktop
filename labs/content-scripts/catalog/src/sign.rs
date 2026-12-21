@@ -119,7 +119,9 @@ impl Root {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RootRefusal { Malformed, NotNextVersion, OldRootThreshold, NewRootThreshold }
+pub enum RootRefusal { Malformed, NotNextVersion, OldRootThreshold, NewRootThreshold,
+    /// X-P26-1: no rotation on top of a stored chain that cannot be verified.
+    TrustChain }
 
 /// Rotation: version N+1, signed by the old root role's threshold and by its own.
 pub fn rotate(current: &Root, env: &Json) -> Result<Root, RootRefusal> {

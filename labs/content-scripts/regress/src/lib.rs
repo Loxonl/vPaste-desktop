@@ -21,7 +21,7 @@ pub fn volatile(name: &str) -> bool {
 /// (44, 52), catalog (50), errata (60), the interface journey (61), the selector flows (62),
 /// the text examples (70), the high-permission tool runs (k6) and the engine-failure runs (q4).
 /// The last three were written but not compared before review finding F-15.
-pub const PREFIXES: &[&str] = &["26-", "30-", "31-", "32-", "33-", "34-", "44-", "50-", "52-", "60-", "61-", "62-", "70-", "k6-", "q4-"];
+pub const PREFIXES: &[&str] = &["26-", "30-", "31-", "32-", "33-", "34-", "44-", "50-", "52-", "60-", "61-", "62-", "70-", "k6-", "q4-", "f11c-", "f12-"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row { pub sha256: String, pub state: String }

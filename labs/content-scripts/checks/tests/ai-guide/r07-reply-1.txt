@@ -1,0 +1,8 @@
+// @vpaste-script 1
+// @manifest {"id":"local.count-chars","name":"统计字数","description":"统计选中文字的字符数和行数","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"panel","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const t = ctx.input.text;
+  const chars = Array.from(t).length;
+  const lines = t.length === 0 ? 0 : t.split("\n").length;
+  return { type: "text", text: "字符 " + chars + "，行 " + lines };
+}

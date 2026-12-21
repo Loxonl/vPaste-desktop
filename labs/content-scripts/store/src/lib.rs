@@ -10,6 +10,7 @@
 use cs_contract::errors::Code;
 
 pub mod settings;
+pub mod layout;
 pub mod journal;
 use cs_contract::sha256_hex;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
@@ -76,11 +77,22 @@ pub enum MarkerCheck { Committed, NotCommitted, Unreadable }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Fault { #[default] None, FailMarkerInsert, AmbiguousCommitApplied, AmbiguousCommitRolledBack }
 
-pub struct Store { pub conn: Connection, pub fault: Fault }
+pub struct Store {
+    pub conn: Connection,
+    /// R07 (S11): fault injection exists in test builds only (feature `lab-faults`).
+    #[cfg(feature = "lab-faults")]
+    pub fault: Fault,
+    pub layout: layout::Layout,
+    /// P31-04: whether the personal library tables (layout 3) are available.
+    pub personal: bool,
+}
 
+/// X-P21-1: `records.id` is the card's instance id and is never reused after a delete
+/// (AUTOINCREMENT, as in the host's own `clipboard` table). Libraries made by the earlier lab
+/// layout keep plain rowids; none exist outside tests (see P21 evidence).
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS records(
-  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, format TEXT NOT NULL, payload BLOB NOT NULL, sha TEXT NOT NULL,
+  id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, format TEXT NOT NULL, payload BLOB NOT NULL, sha TEXT NOT NULL,
   origin TEXT NOT NULL, source TEXT NOT NULL, seq INTEGER NOT NULL, revision INTEGER NOT NULL, no_auto_egress INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS start_markers(run_id TEXT PRIMARY KEY, record_id INTEGER);
 CREATE TABLE IF NOT EXISTS preview_queue(id INTEGER PRIMARY KEY, record_id INTEGER NOT NULL);
@@ -89,20 +101,32 @@ CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY CHECK(id=1), revision I
 INSERT OR IGNORE INTO policy(id, revision) VALUES (1, 7);
 ";
 
-fn is_busy(e: &rusqlite::Error) -> bool {
+/// SQLITE_BUSY / SQLITE_LOCKED: the write lock was not available and nothing was written.
+pub fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == ErrorCode::DatabaseBusy || f.code == ErrorCode::DatabaseLocked)
 }
 
 impl Store {
-    pub fn open(path: &Path) -> rusqlite::Result<Store> {
-        let conn = Connection::open(path)?;
+    /// P20-03 fault injection (lab tests only): a per-connection pragma such as
+    /// `query_only=1` (a read-only connection) or `max_page_count=N` (a file that cannot grow).
+    #[cfg(feature = "lab-faults")]
+    pub fn inject_pragma(&self, pragma: &str) -> rusqlite::Result<()> { self.conn.execute_batch(&format!("PRAGMA {pragma};")) }
+    pub fn open(path: &Path) -> rusqlite::Result<Store> { Self::open_with(path, layout::UpgradeFault::None) }
+    /// R05: open with a lab fault in the layout upgrade (test builds only, R07).
+    #[cfg(feature = "lab-faults")]
+    pub fn open_with_upgrade_fault(path: &Path, f: layout::UpgradeFault) -> rusqlite::Result<Store> { Self::open_with(path, f) }
+    fn open_with(path: &Path, upgrade: layout::UpgradeFault) -> rusqlite::Result<Store> {
+        let mut conn = Connection::open(path)?;
         // Never wait for the lock inside the commit section.
         conn.busy_timeout(Duration::from_millis(0))?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         conn.execute_batch(SCHEMA)?;
         // The task journal lives in the same file so the start commit can include its row (P3-03).
         conn.execute_batch(journal::SCHEMA)?;
-        Ok(Store { conn, fault: Fault::None })
+        // R04/R05: the earlier layout is upgraded once (or stays Legacy and refuses identity).
+        let layout = layout::open(&mut conn, &path.to_string_lossy(), upgrade);
+        let personal = layout.ready() && layout::personal_step(&mut conn, upgrade);
+        Ok(Store { conn, #[cfg(feature = "lab-faults")] fault: Fault::None, layout, personal })
     }
 
     pub fn policy_revision(&self) -> i64 { self.conn.query_row("SELECT revision FROM policy", [], |r| r.get(0)).unwrap() }
@@ -118,8 +142,8 @@ impl Store {
     /// Positive control: the ordinary clipboard listener path.
     pub fn ordinary_copy(&self, o: &Original, source: &str) -> rusqlite::Result<i64> {
         let seq = Self::next_seq(&self.conn)?;
-        self.conn.execute("INSERT INTO records(kind,format,payload,sha,origin,source,seq,revision,no_auto_egress) VALUES (?1,?2,?3,?4,'listener',?5,?6,1,0)",
-            params![o.kind, o.format, o.bytes, sha256_hex(&o.bytes), source, seq])?;
+        self.conn.execute("INSERT INTO records(kind,format,payload,sha,origin,source,seq,revision,no_auto_egress) VALUES (?1,?2,?3,?4,'listener',?5,?6,?7,0)",
+            params![o.kind, o.format, o.bytes, sha256_hex(&o.bytes), source, seq, self.layout.first_revision()])?;
         let id = self.conn.last_insert_rowid();
         self.conn.execute("INSERT INTO search_index(record_id, body) VALUES (?1, ?2)", params![id, o.bytes])?;
         if o.kind == "link" { self.conn.execute("INSERT INTO preview_queue(record_id) VALUES (?1)", params![id])?; }
@@ -135,7 +159,12 @@ impl Store {
     /// "approved" task row are one transaction. A temporary run writes none of them.
     pub fn commit_start_with(&mut self, run_id: &str, o: &Original, mode: &Mode, policy_revision: i64, source: &str, script_id: Option<&str>) -> Result<Started, CommitError> {
         if *mode == Mode::Temporary { return Ok(Started::InMemory); }
+        #[cfg(feature = "lab-faults")]
         let fault = self.fault;
+        #[cfg(not(feature = "lab-faults"))]
+        let fault = Fault::None;
+        let first_rev = self.layout.first_revision();
+        let layout_ready = self.layout.ready();
         let tx = match self.conn.transaction_with_behavior(TransactionBehavior::Immediate) {
             Ok(t) => t,
             Err(e) if is_busy(&e) => return Err(CommitError::Busy),
@@ -145,6 +174,8 @@ impl Store {
         let rev: i64 = tx.query_row("SELECT revision FROM policy", [], |r| r.get(0)).map_err(|_| CommitError::StoreFailed)?;
         if rev != policy_revision { return Err(CommitError::Revoked); }
         let started = match mode {
+            // R04: a card's identity is only reliable once the layout is upgraded.
+            Mode::Existing { .. } if !layout_ready => return Err(CommitError::InputChanged),
             Mode::Existing { record, revision } => {
                 let row: Option<(i64, String, String, Vec<u8>)> = tx.query_row("SELECT revision, kind, format, payload FROM records WHERE id=?1", params![record],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().map_err(|_| CommitError::StoreFailed)?;
@@ -164,8 +195,8 @@ impl Store {
                 else if !same.is_empty() { return Err(CommitError::NotStorable); }
                 else {
                     let seq = Self::next_seq(&tx).map_err(|_| CommitError::StoreFailed)?;
-                    tx.execute("INSERT INTO records(kind,format,payload,sha,origin,source,seq,revision,no_auto_egress) VALUES (?1,?2,?3,?4,'script',?5,?6,1,1)",
-                        params![o.kind, o.format, o.bytes, sha256_hex(&o.bytes), source, seq]).map_err(|_| CommitError::StoreFailed)?;
+                    tx.execute("INSERT INTO records(kind,format,payload,sha,origin,source,seq,revision,no_auto_egress) VALUES (?1,?2,?3,?4,'script',?5,?6,?7,1)",
+                        params![o.kind, o.format, o.bytes, sha256_hex(&o.bytes), source, seq, first_rev]).map_err(|_| CommitError::StoreFailed)?;
                     // Searchable like any record, but never queued for previews or other egress.
                     let id = tx.last_insert_rowid();
                     tx.execute("INSERT INTO search_index(record_id, body) VALUES (?1, ?2)", params![id, o.bytes]).map_err(|_| CommitError::StoreFailed)?;
@@ -197,6 +228,20 @@ impl Store {
     pub fn count(&self, table: &str) -> i64 { self.conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap() }
     pub fn payload(&self, id: i64) -> Option<(String, Vec<u8>, i64)> {
         self.conn.query_row("SELECT format, payload, no_auto_egress FROM records WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().unwrap()
+    }
+    /// P21-05: the user's history delete (the host's own entry in the product; modelled here so
+    /// the lab can check who may delete what). One write transaction removes every copy of the
+    /// body this library holds (the record, its search copy, a queued preview). The start marker
+    /// stays as evidence that the start committed, but no longer points at a record. Journal
+    /// rows hold no body and stay. Returns whether a record was there.
+    pub fn delete_history(&self, id: i64) -> rusqlite::Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let n = tx.execute("DELETE FROM records WHERE id=?1", params![id])?;
+        tx.execute("DELETE FROM search_index WHERE record_id=?1", params![id])?;
+        tx.execute("DELETE FROM preview_queue WHERE record_id=?1", params![id])?;
+        tx.execute("UPDATE start_markers SET record_id=NULL WHERE record_id=?1", params![id])?;
+        tx.commit()?;
+        Ok(n > 0)
     }
     /// Preview queue check: script records are refused even if someone tries to enqueue them.
     pub fn enqueue_preview(&self, record: i64) -> Result<(), Code> {

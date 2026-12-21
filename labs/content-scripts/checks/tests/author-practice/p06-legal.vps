@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"practice.to-english","name":"译成英文","description":"通过已登记的翻译服务译成英文并替换","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"replaceText","permissions":[{"op":"process.translate","service":"translate.demo","types":["text"],"credential":"token"}],"settings":[{"key":"token","label":"翻译服务凭据","type":"secret","required":true}],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const text = await ctx.process.translate({ service: "translate.demo", text: ctx.input.text, to: "en" });
+  return { type: "text", text };
+}

@@ -1,0 +1,32 @@
+// @vpaste-script 1
+// @manifest {"id":"example.tidy","name":"文本整理","description":"按设置整理多行文字：去掉行首行尾空白、合并连续空行、保留缩进或加项目符号","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[{"key":"trimLines","label":"去掉每行首尾空白","type":"boolean","required":true,"default":true},{"key":"keepIndent","label":"保留行首缩进","type":"boolean","required":true,"default":false},{"key":"collapseBlank","label":"合并连续空行","type":"boolean","required":true,"default":true},{"key":"bullet","label":"项目符号","type":"choice","required":true,"default":"none","options":["none","dash"]},{"key":"heading","label":"标题行（可空）","type":"text","required":false,"default":""}],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  // P31-05: lab example for the personal tool library. Lines keep their own line breaks; a
+  // final line break stays a line break, never an extra line.
+  const text = ctx.input.text;
+  const set = ctx.settings;
+  const out = [];
+  const re = /\r\n|\n|\r/g;
+  let at = 0;
+  let m;
+  const parts = [];
+  while ((m = re.exec(text)) !== null) { parts.push({ body: text.slice(at, m.index), eol: m[0] }); at = m.index + m[0].length; }
+  if (at < text.length) parts.push({ body: text.slice(at), eol: "" });
+  let lastBlank = false;
+  for (const p of parts) {
+    let body = p.body;
+    const indent = /^[ \t]*/.exec(body)[0];
+    if (set.keepIndent) body = indent + body.slice(indent.length).replace(/[ \t\u3000]+$/, "");
+    else if (set.trimLines) body = body.replace(/^[ \t\u3000]+|[ \t\u3000]+$/g, "");
+    const blank = body.trim() === "";
+    if (blank && set.collapseBlank && lastBlank) continue;
+    lastBlank = blank;
+    if (!blank && set.bullet === "dash") {
+      const lead = set.keepIndent ? /^[ \t]*/.exec(body)[0] : "";
+      body = lead + "- " + body.slice(lead.length);
+    }
+    out.push(body + p.eol);
+  }
+  const head = typeof set.heading === "string" && set.heading !== "" ? set.heading + "\n" : "";
+  return { type: "text", text: head + out.join("") };
+}

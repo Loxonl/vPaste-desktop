@@ -9,13 +9,11 @@ use std::path::{Path, PathBuf};
 pub const VECTORS_VERSION: &str = "0.2.1";
 pub const SETS: [&str; 4] = ["samples", "frames", "traces", "boundaries"];
 
-/// The cloud lab's location of the design package, used only when `CS_DESIGN_DIR` is unset.
-pub const DEFAULT_DESIGN_DIR: &str = "/mnt/project-files/content-scripts/handoff/design";
-
 /// Location of the read-only design package (CS-0.2-r1, kept outside the repository).
 /// Set `CS_DESIGN_DIR` to the restored `handoff/design` directory; see RERUN.md.
 pub fn design_dir() -> PathBuf {
-    std::env::var_os("CS_DESIGN_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_DESIGN_DIR))
+    // P4: no built-in machine path; the private design copy is wherever the restorer put it.
+    std::env::var_os("CS_DESIGN_DIR").map(PathBuf::from).expect("CS_DESIGN_DIR is not set: point it at the private design copy (handoff/design, see RERUN.md)")
 }
 
 /// Reads one design file. A missing design package fails with what to set, not a bare
@@ -102,3 +100,15 @@ pub fn frame_bytes(item: &Json) -> Vec<u8> {
 }
 
 pub fn digest(b: &[u8]) -> String { sha256_hex(b) }
+
+/// P14-01: a test scratch directory that is removed when the test's thread ends (libtest runs
+/// each test on its own thread), pass or fail. Before, eight store and catalog helpers left
+/// about 80 directories in the temp folder on every full run.
+pub fn remove_at_end(dir: &Path) {
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    thread_local!(static GONE: std::cell::RefCell<Vec<Gone>> = const { std::cell::RefCell::new(Vec::new()) });
+    GONE.with(|g| g.borrow_mut().push(Gone(dir.to_path_buf())));
+}

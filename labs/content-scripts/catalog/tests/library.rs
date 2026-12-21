@@ -10,6 +10,7 @@ use std::path::PathBuf;
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("cs-catalog-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    cs_fixtures::remove_at_end(&d); // P14-01: no dirs left behind
     d
 }
 

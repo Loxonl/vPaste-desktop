@@ -24,6 +24,9 @@ pub struct Action {
     confirmed: bool,
     shown: bool,
     deadline: u64,
+    /// P4 F-11c: a send (mail.send preview) as opposed to online processing or a tool.
+    /// Only a send ends the call at once when the adapter proves it did not take it.
+    send: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,7 +180,7 @@ impl Run {
     }
     fn register_preview(&mut self, seq: i64, request: &str, now: u64) {
         self.pause_clock(now);
-        self.actions.push(Action { order: self.next_order, seq, request: request.into(), state: Eff::Prepared, confirmed: false, shown: false, deadline: now + USER_WAIT_MS });
+        self.actions.push(Action { order: self.next_order, seq, request: request.into(), state: Eff::Prepared, confirmed: false, shown: false, deadline: now + USER_WAIT_MS, send: true });
         self.next_order += 1;
         self.wait = Some(Wait::Preview { request: request.into() });
     }
@@ -241,7 +244,14 @@ impl Run {
         let Some(i) = self.actions.iter().position(|a| a.request == request && a.confirmed && a.state == Eff::Prepared) else { self.ignored += 1; return false };
         match h {
             Handover::Taken => { self.actions[i].state = Eff::Pending; self.delegations = self.delegations.map(|d| d + 1); }
-            Handover::NotTaken => { self.actions[i].state = Eff::NotSubmitted; }
+            Handover::NotTaken => {
+                self.actions[i].state = Eff::NotSubmitted;
+                // P4 F-11c (decision P4-1, errata E-P4-1): a send the adapter provably did
+                // not take ends the call now with SEND_REJECTED. Nothing was handed over, so
+                // the row stays notSubmitted and the delegation count is unchanged. Online
+                // processing keeps its rule (row notSubmitted, call waits for its deadline).
+                if self.actions[i].send { self.terminate(Code::SendRejected, now); }
+            }
             Handover::ThrewAfterConsume => {
                 self.actions[i].state = Eff::Unknown;
                 self.delegations = None;
@@ -265,7 +275,7 @@ impl Run {
         if self.outstanding == Some(seq) {
             if self.tick(now) { self.ignored += 1; return false; }
         } else if !self.accept_call(seq, now) { return false; }
-        self.actions.push(Action { order: self.next_order, seq, request: request.into(), state: Eff::Prepared, confirmed: true, shown: true, deadline: now + USER_WAIT_MS });
+        self.actions.push(Action { order: self.next_order, seq, request: request.into(), state: Eff::Prepared, confirmed: true, shown: true, deadline: now + USER_WAIT_MS, send: false });
         self.next_order += 1;
         true
     }
@@ -308,7 +318,7 @@ impl Run {
     /// registered already confirmed (trust was the confirmation) and not yet started.
     pub fn call_tool(&mut self, seq: i64, request: &str, now: u64) -> bool {
         if !self.accept_call(seq, now) { return false; }
-        self.actions.push(Action { order: self.next_order, seq, request: request.into(), state: Eff::Prepared, confirmed: true, shown: true, deadline: now + USER_WAIT_MS });
+        self.actions.push(Action { order: self.next_order, seq, request: request.into(), state: Eff::Prepared, confirmed: true, shown: true, deadline: now + USER_WAIT_MS, send: false });
         self.next_order += 1;
         true
     }

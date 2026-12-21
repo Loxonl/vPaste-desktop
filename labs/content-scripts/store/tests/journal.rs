@@ -6,6 +6,7 @@ use std::path::PathBuf;
 fn db(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("cs-journal-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    cs_fixtures::remove_at_end(&d); // P14-01: no dirs left behind
     std::fs::create_dir_all(&d).unwrap();
     d.join("journal.sqlite")
 }
@@ -149,4 +150,51 @@ fn action_states_only_move_forward() {
     assert!(!j.action("run-n", "req-2", "mail.send", ActState::Pending, "chk").unwrap(), "notSubmitted is final");
     j.status("run-n", Status::Done, Some("OK"), false).unwrap();
     assert!(!j.action("run-n", "req-3", "mail.send", ActState::Prepared, "chk").unwrap(), "an ended task takes no new action");
+}
+
+/// P20-01/02 (X-P20-1, X-P20-2): with another connection holding the write lock, every
+/// journal write comes back busy at once with nothing written (no hidden wait, no half
+/// upgrade), and the same write succeeds once the lock is released.
+#[test]
+fn p20_busy_is_immediate_and_writes_nothing() {
+    let path = db("p20-busy");
+    let j = Journal::open(&path).unwrap();
+    j.begin("run-p", "example.mail", false).unwrap();
+    j.action("run-p", "req-1", "mail.send", ActState::Prepared, "chk").unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t0 = std::time::Instant::now();
+    let a = j.action("run-p", "req-1", "mail.send", ActState::Pending, "chk");
+    let s = j.status("run-p", Status::Done, Some("OK"), false);
+    let g = j.stage("run-p", cs_store::journal::Stage::Delegated);
+    let ms = t0.elapsed().as_millis();
+    assert!(a.as_ref().err().map_or(false, cs_store::is_busy), "{a:?}");
+    assert!(s.as_ref().err().map_or(false, cs_store::is_busy), "{s:?}");
+    assert!(g.as_ref().err().map_or(false, cs_store::is_busy), "{g:?}");
+    assert!(ms < 500, "a busy journal write waited {ms} ms inside the step");
+    other.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(j.action_state("run-p", "req-1").unwrap(), Some(ActState::Prepared));
+    assert!(j.action("run-p", "req-1", "mail.send", ActState::Pending, "chk").unwrap());
+    assert_eq!(j.action_state("run-p", "req-1").unwrap(), Some(ActState::Pending));
+}
+
+/// P20-03: a write that needs a new page in a library that cannot grow is refused as FULL,
+/// not as busy (no waiting for it), and nothing of it is written.
+#[test]
+fn p20_full_write_is_refused_and_not_busy() {
+    let path = db("p20-full");
+    let j = Journal::open(&path).unwrap();
+    j.begin("run-f", "example.mail", false).unwrap();
+    j.fill_to_limit().unwrap();
+    let mut i = 0;
+    let err = loop {
+        match j.action("run-f", &format!("req-{i:04}"), "mail.send", ActState::Pending, &"c".repeat(64)) {
+            Ok(_) => i += 1,
+            Err(e) => break e,
+        }
+        assert!(i < 100_000);
+    };
+    assert!(!cs_store::is_busy(&err), "{err:?}");
+    assert!(matches!(&err, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull), "{err:?}");
+    assert_eq!(j.action_state("run-f", &format!("req-{i:04}")).unwrap(), None);
 }

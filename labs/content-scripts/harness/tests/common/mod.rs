@@ -55,6 +55,8 @@ pub fn combo(name: &str) -> Combo {
         "kill-before-delegation" | "kill-after-intent" => { pkg = mail(); mail_case(&mut c, Behavior::Answer); }
         "taken-no-receipt" => { pkg = mail(); mail_case(&mut c, Behavior::Silent); }
         "mail-accepted" => { pkg = mail(); mail_case(&mut c, Behavior::Answer); }
+        // P4 F-11c: the mail adapter proves it did not take the request.
+        "mail-not-taken" | "kill-before-not-taken-answer" => { pkg = mail(); mail_case(&mut c, Behavior::NotTaken); }
         "not-taken" => {
             pkg = tool(); c.input = "第一行".into(); c.tool = Some(ToolScript::NotStarted); c.trust = TrustAct::Trust;
             c.bindings = vec![Binding { key: "toolA".into(), platform: "windows".into(), publisher: "Synthetic Ltd".into(), version: "1.0.0".into(), fingerprint: "f1".repeat(32), object: "synthetic-tool-A".into() }];
@@ -72,7 +74,17 @@ pub fn combo(name: &str) -> Combo {
 /// A Live over a real executor child, with the store prepared as the combination asks.
 /// Returns the live and, for a held write lock, the connection that holds it.
 pub fn live(dir: &Path, k: &Combo) -> (Live<Child>, Option<rusqlite::Connection>) {
-    let mut l = Live::with_exec(Child::spawn(&exe(), RUN_ID, BUILD, k.fault), dir, &k.case);
+    prepare(Live::with_exec(Child::spawn(&exe(), RUN_ID, BUILD, k.fault), dir, &k.case), dir, k)
+}
+/// P16: as `live`, with a host-minted run identity (the normal path).
+pub fn live_fresh(dir: &Path, k: &Combo) -> (Live<Child>, Option<rusqlite::Connection>) {
+    prepare(Live::spawn_fresh(&exe(), dir, &k.case, k.fault, &mut cs_harness::ids::OsIds::default()).expect("run ids"), dir, k)
+}
+/// P16-03: as `live`, with ids from an explicit source (deterministic tests).
+pub fn live_from(dir: &Path, k: &Combo, src: &mut dyn cs_harness::ids::IdSource) -> Result<(Live<Child>, Option<rusqlite::Connection>), cs_harness::ids::IdError> {
+    Ok(prepare(Live::spawn_fresh(&exe(), dir, &k.case, k.fault, src)?, dir, k))
+}
+fn prepare(mut l: Live<Child>, dir: &Path, k: &Combo) -> (Live<Child>, Option<rusqlite::Connection>) {
     let mut lock = None;
     match k.store {
         StoreFirst::Nothing => {}
@@ -129,4 +141,35 @@ pub fn table_row(cols: &[(&str, String)]) {
         let line = cols.iter().map(|(k, v)| format!("{k}={}", v.replace(['\t', '\n'], " "))).collect::<Vec<_>>().join("\t");
         std::fs::write(Path::new(&dir).join(format!("p304-{name}.tsv")), line + "\n").unwrap();
     }
+}
+
+// ---- P15 risk entry (harness/tests/risks.rs). P14 used the fixed run id ("fixed"); P16
+// mints one per run ("random").
+pub fn ids_mode() -> &'static str { "random" }
+/// The next task's Live in a library that may already hold earlier tasks.
+pub fn next_live(dir: &Path, k: &Combo) -> (Live<Child>, Option<rusqlite::Connection>) { live_fresh(dir, k) }
+/// What the current session tells the user about records it could not save (P18-02:
+/// Live::session_note; P14 had nothing).
+pub fn session_note(l: &Live<Child>) -> String { l.session_note().unwrap_or_default() }
+/// What recovery shows (P18-03: cs_store::journal::reading, from durable rows only; P14 said
+/// "未产生结果" for every task short of `js`).
+pub fn recovery_view(db: &Db) -> String {
+    db.tasks.iter().map(|t| cs_store::journal::reading(t).iter()
+        .map(|l| format!("{}{}:{}", l.request.as_deref().map(|r| format!("{}/", r)).unwrap_or_default(), l.reading.as_str(), l.prompt))
+        .collect::<Vec<_>>().join(" | ")).collect::<Vec<_>>().join("; ")
+}
+
+// ---- P17: translate in real mode (one consent answer, bound credential).
+pub fn translate_pkg() -> String { sample("example.translate") }
+pub fn translate_case(name: &str, b: Behavior) -> Case {
+    let mut c = Case::new(name, "周五交付");
+    c.mode = RunMode::Real;
+    c.translate = Some(b);
+    c.answers = vec![Answer::Submit(Json::str("once"))];
+    c.bind = vec!["token".into()];
+    c
+}
+/// Whether the host sent a finish frame (P17: withheld for a terminal wire 1 cannot carry).
+pub fn host_finished(o: &Outcome) -> bool {
+    o.frames.iter().any(|f| f.from == 'H' && parse(&f.body, &ParseOptions::WIRE).ok().and_then(|v| v.get("kind").and_then(Json::as_str).map(|k| k == "finish")).unwrap_or(false))
 }

@@ -10,6 +10,9 @@ rust-version.workspace = true
 [features]
 # The explicit comparison backend: also run every case on V8 and require identical frames.
 v8 = ["cs-engine/v8", "cs-executor/v8"]
+# R07 (S11/S12): storage and journal fault points for the lab tests. Off in an ordinary build;
+# this crate's own tests turn it on through the dev-dependency on itself below.
+lab-faults = ["cs-store/lab-faults"]
 
 [dependencies]
 cs-contract = { path = "../contract" }
@@ -23,11 +26,25 @@ cs-image = { path = "../adapters/image" }
 cs-document = { path = "../adapters/document" }
 cs-services = { path = "../adapters/services" }
 cs-tool = { path = "../adapters/tool" }
+# P35: the sample check reads samples and presets (cs-personal never depends on this crate).
+cs-personal = { path = "../personal" }
 rusqlite = { version = "=0.31.0", features = ["bundled"] }
 
 [[bin]]
 name = "cs-executor"
 path = "src/bin/cs-executor.rs"
 
+# P13-04: compare the two platforms' probe evidence reports (synthetic or redacted input only).
+[[bin]]
+name = "cs-compare"
+path = "src/bin/cs-compare.rs"
+
 [dev-dependencies]
+cs-harness = { path = ".", features = ["lab-faults"] }
+cs-store = { path = "../store", features = ["lab-faults"] }
 cs-fixtures = { path = "../fixtures" }
+# P9-05 only: the four-path test reads the library and the curated gate (the library itself
+# never depends on an engine or this host).
+cs-catalog = { path = "../catalog" }
+# P31–P46: the personal tool library (presets, samples, chains) driven through real runs.
+cs-personal = { path = "../personal" }

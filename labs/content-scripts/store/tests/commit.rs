@@ -5,6 +5,7 @@ use std::path::PathBuf;
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("cs-store-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    cs_fixtures::remove_at_end(&d); // P14-01: no dirs left behind
     std::fs::create_dir_all(&d).unwrap();
     d.join("t.db")
 }

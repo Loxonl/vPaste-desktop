@@ -16,6 +16,20 @@ pub enum Cat { Original, FileNameAttrs, Image, FileContent, Settings, Answer, Se
 
 pub type Cats = BTreeSet<Cat>;
 
+/// The name the grant page and the trace use for a category (S3 "接收范围").
+pub fn cat_name(c: &Cat) -> String {
+    match c {
+        Cat::Original => "original".into(),
+        Cat::FileNameAttrs => "fileNameAttrs".into(),
+        Cat::Image => "image".into(),
+        Cat::FileContent => "fileContent".into(),
+        Cat::Settings => "settings".into(),
+        Cat::Answer => "answer".into(),
+        Cat::ServiceResult(s) => format!("serviceResult:{s}"),
+        Cat::ToolOutput => "toolOutput".into(),
+    }
+}
+
 /// Categories the input projection hands to JS.
 pub fn input_cats(p: &InputPayload) -> Cats {
     match p {

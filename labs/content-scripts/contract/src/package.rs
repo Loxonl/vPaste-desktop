@@ -90,7 +90,9 @@ pub fn import_text(text: &str, body_check: &dyn BodyCheck) -> Result<Package, Di
     if &n[..l1_end] != LINE1 { return Err(at(&n, 0, Code::FormatInvalid, None)); }
     // Line 2.
     let l2_start = l1_end + 1;
-    let l2_end = l2_start + n[l2_start..].find('\n').unwrap();
+    // X-P25-1: a text with only line 1 has no line 2 at all; that is a format error at line
+    // 2, column 1, not a crash.
+    let l2_end = l2_start + n[l2_start..].find('\n').ok_or_else(|| at(&n, l2_start, Code::FormatInvalid, None))?;
     let line2 = &n[l2_start..l2_end];
     if !line2.starts_with(LINE2_PREFIX) { return Err(at(&n, l2_start, Code::FormatInvalid, None)); }
     let mstart = l2_start + LINE2_PREFIX.len();
@@ -148,7 +150,12 @@ pub type VResult = Result<(), (Code, String, Pos)>;
 fn bad(ptr: impl Into<String>) -> (Code, String, Pos) { (Code::FormatInvalid, ptr.into(), Pos::Value) }
 fn missing(ptr: impl Into<String>) -> (Code, String, Pos) { (Code::FormatInvalid, ptr.into(), Pos::Close) }
 
-const TOP: [&str; 13] = ["id", "name", "description", "version", "sdk", "platforms", "tier", "input", "output", "permissions", "settings", "dependencies", "assets"];
+/// Top-level manifest keys, all required. Public so author tools can tell an unknown key
+/// from a bad value without restating the rules (P9-02).
+pub const TOP: [&str; 13] = ["id", "name", "description", "version", "sdk", "platforms", "tier", "input", "output", "permissions", "settings", "dependencies", "assets"];
+/// Every nested key some manifest object accepts (permissions, settings, dependencies,
+/// assets). cs-checks ui_fixtures pins it to the `exact_keys` lists below and to author.js.
+pub const NESTED_KEYS: [&str; 15] = ["op", "service", "types", "credential", "key", "label", "type", "required", "options", "default", "kind", "platform", "version", "sha256", "data"];
 
 /// K2 dotted identifier, total length 2–64.
 pub fn valid_id(s: &str) -> bool {

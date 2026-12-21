@@ -152,6 +152,9 @@ pub const MAX_WRITE_WAIT_MS: u64 = 2_000;
 pub enum Hold {
     Temporary, Empty, Declared, ClipboardChanged, TargetChanged, UserActed, CompetingWrite,
     NoConditionalWrite, NoReliableMark, BlindKeysOnly, Unreadable, NoSelection, TooLate, EventsMissed,
+    /// P17-05: the write-back's intent could not be made durable, so nothing was written and
+    /// the result stays in the window (C5: a constrained action never runs unrecorded).
+    RecordFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +196,12 @@ fn panel(hold: Hold) -> Delivered {
 
 /// Deliver a valid text result. `text` is what the script returned for the declared output.
 pub fn deliver_text(plan: &Plan, text: &str, op: OpId, facts: &Facts, clip: &mut Clipboard, target: Option<&mut Target>) -> Delivered {
+    deliver_text_gated(plan, text, op, facts, clip, target, &mut || true)
+}
+
+/// P17-05: as [`deliver_text`], with `intent` asked right before the one write (after every
+/// hold check). false: nothing is written and the result stays in the window.
+pub fn deliver_text_gated(plan: &Plan, text: &str, op: OpId, facts: &Facts, clip: &mut Clipboard, target: Option<&mut Target>, intent: &mut dyn FnMut() -> bool) -> Delivered {
     // A pause or policy change *after* the start revokes write-back. A temporary run was
     // started under the pause on purpose and keeps its window.
     if facts.policy_revision != plan.policy_revision || (facts.paused && !plan.temporary) { return Delivered::Revoked; }
@@ -211,6 +220,7 @@ pub fn deliver_text(plan: &Plan, text: &str, op: OpId, facts: &Facts, clip: &mut
             if clip.competing_write { return panel(Hold::CompetingWrite); }
             if !clip.conditional { return panel(Hold::NoConditionalWrite); }
             if !clip.reliable_mark { return panel(Hold::NoReliableMark); }
+            if !intent() { return panel(Hold::RecordFailed); }
             match clip.write_if(plan.clipboard_epoch, text, op) {
                 Commit::Done(epoch) => Delivered::Copied { epoch },
                 Commit::Conflict => panel(Hold::ClipboardChanged),
@@ -229,6 +239,7 @@ pub fn deliver_text(plan: &Plan, text: &str, op: OpId, facts: &Facts, clip: &mut
             if !same { return panel(Hold::TargetChanged); }
             let (a, b) = t.range;
             let (Some(head), Some(tail)) = (t.text.get(..a), t.text.get(b..)) else { return panel(Hold::Unreadable) };
+            if !intent() { return panel(Hold::RecordFailed); }
             t.text = format!("{head}{text}{tail}");
             t.range = (a, a + text.len());
             Delivered::Replaced
@@ -287,6 +298,8 @@ pub struct Save {
     /// Whether the result store offers "choose a location again".
     pub reclaim: bool,
     pub ignored: u32,
+    /// Times the chosen name already existed and the user was sent back to the dialog.
+    pub conflicts: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +308,7 @@ pub enum DiskFail { BeforeHandover, AfterHandover }
 impl Save {
     pub fn register(now_ms: u64, run_left_ms: u64) -> Self {
         Save { stage: Stage::Dialog, registered_ms: now_ms, run_left_ms, handed_ms: None, lease: true, input_replaced: false,
-            end: None, delivery: "none", effect: Eff::Prepared, handoffs: Some(0), files: Some(0), reclaim: false, ignored: 0 }
+            end: None, delivery: "none", effect: Eff::Prepared, handoffs: Some(0), files: Some(0), reclaim: false, ignored: 0, conflicts: 0 }
     }
     pub fn ended(&self) -> bool { self.end.is_some() }
     pub fn end_str(&self) -> String {
@@ -353,6 +366,12 @@ impl Save {
     pub fn reach_deadline(&mut self) -> u64 { let d = self.deadline(); self.tick(d); d }
 
     pub fn choose(&mut self, now: u64) { if !self.tick(now) && self.stage == Stage::Dialog { self.stage = Stage::Chosen; } else { self.ignored += 1; } }
+    /// The chosen name already exists in the chosen folder (C5 "冲突重选"): back to the
+    /// dialog before anything is handed over. The credential stays unconsumed and the
+    /// dialog keeps its deadline from registration; nothing is ever overwritten.
+    pub fn conflict(&mut self, now: u64) {
+        if !self.tick(now) && self.stage == Stage::Chosen { self.stage = Stage::Dialog; self.conflicts += 1; } else { self.ignored += 1; }
+    }
 
     /// Consume the delivery credential and hand the product to the save proxy.
     pub fn handover(&mut self, now: u64, h: Handover) {

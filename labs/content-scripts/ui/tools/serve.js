@@ -21,6 +21,9 @@ export function resolve(url) {
 
 export function server() {
   return createServer(async (req, res) => {
+    // The page links its stylesheet and script relatively, so it must be served from its own
+    // folder: "/" redirects there rather than serving the page at the wrong address.
+    if (req.method === "GET" && new URL(req.url ?? "/", "http://x").pathname === "/") { res.writeHead(302, { location: "/preview/index.html" }).end(); return; }
     const file = req.method === "GET" ? resolve(req.url ?? "/") : null;
     if (!file) { res.writeHead(404).end(); return; }
     try {

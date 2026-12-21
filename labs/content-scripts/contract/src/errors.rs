@@ -67,6 +67,23 @@ pub fn allowed(phase: Phase, code: Code) -> bool {
     specific.contains(&code) || ACTIVE_COMMON.contains(&code)
 }
 
+/// P49 (decision 2026-12-19): the wire code table a session uses. `V1` is the default and the
+/// only table without an explicit pairing. `V11Lab` is the wire 1.1 experimental candidate: it
+/// adds exactly one pair, STORE_FAILED in the call phase, which only the host may send (in
+/// finish) when it could not confirm an action's intent was durable and has not handed that
+/// action over. The handshake is unchanged (wire 1); a session uses `V11Lab` only after both
+/// ends were confirmed by an explicit pairing test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WireVer { #[default] V1, V11Lab }
+impl WireVer {
+    pub fn as_str(self) -> &'static str { match self { WireVer::V1 => "1", WireVer::V11Lab => "1.1-lab" } }
+}
+
+/// The phase table of a session's wire version.
+pub fn allowed_in(ver: WireVer, phase: Phase, code: Code) -> bool {
+    allowed(phase, code) || (ver == WireVer::V11Lab && phase == Phase::Call && code == Code::StoreFailed)
+}
+
 /// Codes the executor J may itself report in `fail` (Q4).
 pub fn executor_may_report(phase: Phase, code: Code) -> bool {
     use Code::*;
@@ -89,13 +106,14 @@ impl WireError {
     pub fn to_json(self) -> Json {
         Json::obj([("code", Json::str(self.code.as_str())), ("phase", Json::str(self.phase.as_str())), ("retryable", Json::Bool(false))])
     }
-    pub fn from_json(v: &Json) -> Option<WireError> {
+    pub fn from_json(v: &Json) -> Option<WireError> { Self::from_json_in(v, WireVer::V1) }
+    pub fn from_json_in(v: &Json, ver: WireVer) -> Option<WireError> {
         let o = v.as_obj()?;
         if o.len() != 3 { return None; }
         let code = Code::parse(v.get("code")?.as_str()?)?;
         let phase = Phase::parse(v.get("phase")?.as_str()?)?;
         if v.get("retryable")?.as_bool()? { return None; }
-        if !allowed(phase, code) { return None; }
+        if !allowed_in(ver, phase, code) { return None; }
         Some(WireError { code, phase })
     }
 }

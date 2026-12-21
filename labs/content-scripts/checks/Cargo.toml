@@ -15,3 +15,7 @@ oxc_ast_visit = "=0.116.0"
 oxc_parser = "=0.116.0"
 oxc_semantic = "=0.116.0"
 oxc_span = "=0.116.0"
+
+[dev-dependencies]
+# Workspace path only (the design samples reader); no new external dependency.
+cs-fixtures = { path = "../fixtures" }

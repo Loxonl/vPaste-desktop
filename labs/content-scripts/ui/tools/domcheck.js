@@ -120,10 +120,10 @@ export function run() {
   return { rows, states };
 }
 
-/** Static pages written by tools/snapshot.js (44-*, 52-*, 61-*). @param {string} dir */
+/** Static pages written by tools/snapshot.js (44-*, 52-*, 61-*) or tools/samples.js (view.display.html). @param {string} dir */
 export function pages(dir) {
   /** @type {string[]} */ const rows = [];
-  const files = readdirSync(dir).filter((f) => /^(44|52|61)-.*\.html$/.test(f)).sort();
+  const files = readdirSync(dir).filter((f) => /^((44|52|61)-.*|[a-z-]+\.(light|dark)-[0-9a-z-]+)\.html$/.test(f)).sort();
   for (const f of files) for (const [rule, detail] of check(readFileSync(join(dir, f), "utf8"), { keyboard: false })) rows.push(`${f}\t-\t-\t${rule}\t${detail.replace(/\s+/g, " ")}`);
   return { rows, files: files.length };
 }

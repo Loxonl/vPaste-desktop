@@ -73,7 +73,7 @@ for e in quickjs v8; do "$bin/$e" life $e 1000; done > "$out/life.jsonl"
   echo "== e06 in release (both engines)"
   cargo test -q --offline --locked --release -p cs-engine --features v8 --test e06 2>&1 | grep -E '^test result|FAILED|panicked' || true
 } > "$out/tests.txt"
-ev=${CS_EVIDENCE:-/mnt/project-files/content-scripts/work/evidence}
+ev=${CS_EVIDENCE:?set CS_EVIDENCE to the evidence directory to compare (see RERUN.md)}
 python3 -I - "$ev" >> "$out/tests.txt" <<'EOF'
 import glob, json, os, sys
 same = diff = 0

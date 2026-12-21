@@ -1,0 +1,43 @@
+// @vpaste-script 1
+// @manifest {"id":"example.blanklines","name":"整理空行","description":"合并连续空行或删除全部空行，去掉开头和结尾的空行，其余内容和换行符原样保留","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[{"key":"mode","label":"空行处理","type":"choice","required":true,"options":["合并连续空行","删除全部空行"],"default":"合并连续空行"}],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  // 按行拆分：每行连同它自己的换行符（\r\n、\n 或 \r）一起保存，混用的换行符不会被统一。
+  // 文末的换行符是最后一行的结束，不算多出的一行。
+  function lines(text) {
+    const out = [];
+    const re = /\r\n|\n|\r/g;
+    let at = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      out.push({ body: text.slice(at, m.index), eol: m[0] });
+      at = m.index + m[0].length;
+    }
+    if (at < text.length || out.length === 0) out.push({ body: text.slice(at), eol: "" });
+    return out;
+  }
+  // 拼回文字：最后保留的一行只有在原文以换行结尾时才带换行。
+  function join(kept, endsWithBreak) {
+    if (!kept.length) return "";
+    const last = kept[kept.length - 1];
+    const tail = endsWithBreak ? (last.eol || "\n") : "";
+    return kept.slice(0, -1).map((l) => l.body + l.eol).join("") + last.body + tail;
+  }
+  // 只含空格、制表符或全角空格的行算空行，删除时连同其中的空白一起删除。
+  const blank = (l) => /^[ \t\u3000]*$/.test(l.body);
+  const text = ctx.input.text;
+  const all = lines(text);
+  let first = 0;
+  while (first < all.length && blank(all[first])) first++;
+  let last = all.length - 1;
+  while (last >= first && blank(all[last])) last--;
+  const kept = [];
+  for (let i = first; i <= last; i++) {
+    const l = all[i];
+    if (blank(l)) {
+      if (ctx.settings.mode === "删除全部空行") continue;
+      if (blank(kept[kept.length - 1])) continue;
+    }
+    kept.push(l);
+  }
+  return { type: "text", text: join(kept, /[\r\n]$/.test(text)) };
+}

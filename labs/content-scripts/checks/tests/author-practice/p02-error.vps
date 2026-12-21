@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"practice.join-semicolon","name":"合并为一行","description":"把多行合并成一行，用中文分号隔开","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"clipboardAll","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const items = ctx.input.text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== "");
+  return { type: "text", text: items.join("；") };
+}

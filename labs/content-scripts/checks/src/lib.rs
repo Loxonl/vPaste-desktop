@@ -2,6 +2,8 @@
 //! Rejects what can be decided statically; anything undecidable is left to the runtime
 //! guards (K3/K4). Offsets returned are byte offsets into the body text.
 
+pub mod author;
+
 use cs_contract::package::BodyCheck;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;

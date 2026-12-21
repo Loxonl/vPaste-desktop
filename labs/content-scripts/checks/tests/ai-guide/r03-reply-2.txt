@@ -1,0 +1,9 @@
+// @vpaste-script 1
+// @manifest {"id":"local.square-crop","name":"裁成正方形","description":"从中间裁成正方形并另存为 JPEG","version":"1.0.1","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["image"],"output":"saveFile","permissions":[{"op":"image.transform"}],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const img = ctx.input.image;
+  const side = Math.min(img.width, img.height);
+  const crop = { x: Math.floor((img.width - side) / 2), y: Math.floor((img.height - side) / 2), width: side, height: side };
+  const file = await ctx.image.transform({ image: img, crop, format: "jpeg", quality: 85 });
+  return { type: "file", file: file, suggestedName: "方形.jpg" };
+}

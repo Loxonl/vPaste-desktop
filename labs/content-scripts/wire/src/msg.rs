@@ -1,6 +1,6 @@
 //! Q2 frame shapes. Every field exactly once, no optional extensions.
 
-use cs_contract::errors::{Code, Phase, WireError};
+use cs_contract::errors::{Code, Phase, WireError, WireVer};
 use cs_contract::json::Json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +53,11 @@ impl Msg {
         }
     }
 
-    /// Validate shape for a frame received travelling in `dir`.
-    pub fn from_json(v: &Json, dir: Dir) -> Result<Msg, ShapeError> {
+    /// Validate shape for a frame received travelling in `dir` (wire 1 code table).
+    pub fn from_json(v: &Json, dir: Dir) -> Result<Msg, ShapeError> { Self::from_json_in(v, dir, WireVer::V1) }
+    /// As `from_json`, with the code table of the session's confirmed wire version (P49).
+    /// Frame kinds, fields and the handshake are the same in both.
+    pub fn from_json_in(v: &Json, dir: Dir, ver: WireVer) -> Result<Msg, ShapeError> {
         let kind = v.get("kind").and_then(Json::as_str).ok_or(ShapeError::MissingField("kind"))?;
         let d = Msg::dir_of(kind).ok_or(ShapeError::UnknownKind)?;
         let fields: &[&'static str] = match kind {
@@ -78,7 +81,7 @@ impl Msg {
         let hex = |f: &'static str, n: usize| st(f).and_then(|s| if is_hex(&s, n) { Ok(s) } else { Err(ShapeError::BadField(f)) });
         let int = |f: &'static str, lo: i64, hi: i64| v.get(f).and_then(Json::as_int).filter(|n| *n >= lo && *n <= hi).ok_or(ShapeError::BadField(f));
         let run_id = hex("runId", 32)?;
-        let werr = |f: &'static str| v.get(f).and_then(WireError::from_json).ok_or(ShapeError::BadField(f));
+        let werr = |f: &'static str| v.get(f).and_then(|x| WireError::from_json_in(x, ver)).ok_or(ShapeError::BadField(f));
         Ok(match kind {
             "hello" | "ready" => {
                 if v.get("wire").and_then(Json::as_int) != Some(1) { return Err(ShapeError::BadField("wire")); }
@@ -118,7 +121,7 @@ impl Msg {
                     if !matches!(e, Json::Null) { return Err(ShapeError::BadField("error")); }
                     None
                 } else {
-                    let we = WireError::from_json(e).ok_or(ShapeError::BadField("error"))?;
+                    let we = WireError::from_json_in(e, ver).ok_or(ShapeError::BadField("error"))?;
                     if we.code.as_str() != end { return Err(ShapeError::BadField("end")); }
                     Some(we)
                 };

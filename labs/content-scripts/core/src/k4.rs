@@ -58,6 +58,20 @@ impl Form {
     }
 }
 
+/// K3 `ctx.ui.progress({step,total,label})`: exactly those three keys, `total` a positive
+/// integer, `step` an integer with 0 ≤ step ≤ total, and a non-empty plain label. The label
+/// reuses the 40-scalar display cap of titles (provisional, D-P9-1; 07-sdk only says
+/// "non-empty"). `Err` names the first offending JSON pointer. The reply is `null`.
+pub fn progress(args: &Json) -> Result<(i64, i64, String), String> {
+    let o = args.as_obj().ok_or("/")?;
+    if o.len() != 3 { return Err("/".into()); }
+    let total = args.get("total").and_then(Json::as_int).filter(|t| *t > 0).ok_or("/total")?;
+    let step = args.get("step").and_then(Json::as_int).filter(|s| *s >= 0 && *s <= total).ok_or("/step")?;
+    let label = args.get("label").ok_or("/label")?;
+    if !plain_text(label, TITLE_MAX) { return Err("/label".into()); }
+    Ok((step, total, label.as_str().unwrap().into()))
+}
+
 /// K4 for copyText / replaceText: exactly `{type:"text", text:string}`.
 pub fn text(v: &Json) -> Option<String> {
     let o = v.as_obj()?;

@@ -11,6 +11,9 @@ use cs_engine::{ops_for, Backend, Canceller, Runner, Step};
 use cs_wire::session::{Exec, ExecEvent};
 use cs_wire::MAX_BODY;
 
+/// P49: the wire code tables this executor build can serve (printed by `--wire-versions`).
+pub const WIRE_VERSIONS: &str = "1 1.1-lab";
+
 /// Exit codes of the child (diagnostics only; the host decides from the stream, Q3).
 pub mod exit {
     /// finish received: the run is over on both sides.
@@ -93,8 +96,13 @@ fn kind_of(frame: &[u8]) -> String {
 }
 
 impl<B: Backend> Session<B> {
-    pub fn new(backend: B, run_id: &str, build: &str, fault: Fault) -> Self {
-        Session { exec: Exec::new(run_id, build), backend: Some(backend), runner: None, fault, frames_out: 0, diag: Vec::new() }
+    pub fn new(backend: B, run_id: &str, build: &str, fault: Fault) -> Self { Self::with_wire(backend, run_id, build, fault, cs_contract::errors::WireVer::V1) }
+    /// P49: J for a session the host confirmed as wire 1.1 (experimental) by pairing. The only
+    /// difference: a finish with STORE_FAILED in the call phase is a finish, not a bad frame.
+    /// Either way finish ends the run at once: the pending call never settles, the script
+    /// cannot catch it and go on, and nothing is retried.
+    pub fn with_wire(backend: B, run_id: &str, build: &str, fault: Fault, ver: cs_contract::errors::WireVer) -> Self {
+        Session { exec: Exec::with_wire(run_id, build, ver), backend: Some(backend), runner: None, fault, frames_out: 0, diag: Vec::new() }
     }
 
     /// The canceller of this run's engine, for the thread that watches the host's stream.

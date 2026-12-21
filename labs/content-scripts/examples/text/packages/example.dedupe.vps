@@ -1,0 +1,39 @@
+// @vpaste-script 1
+// @manifest {"id":"example.dedupe","name":"按行去重","description":"保留每行第一次出现的位置，删除后面重复的行，顺序不变","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[{"key":"ignoreEdgeSpace","label":"比较时忽略行首行尾空白","type":"boolean","required":true,"default":false},{"key":"keepBlank","label":"保留所有空行","type":"boolean","required":true,"default":true}],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  // 稳定去重：结果中各行的先后与原文相同，保留的是第一次出现的那一行（原样，不改空白）。
+  // 比较按完整文字，区分大小写和全角半角。
+  // 按行拆分：每行连同它自己的换行符（\r\n、\n 或 \r）一起保存，混用的换行符不会被统一。
+  // 文末的换行符是最后一行的结束，不算多出的一行。
+  function lines(text) {
+    const out = [];
+    const re = /\r\n|\n|\r/g;
+    let at = 0;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      out.push({ body: text.slice(at, m.index), eol: m[0] });
+      at = m.index + m[0].length;
+    }
+    if (at < text.length || out.length === 0) out.push({ body: text.slice(at), eol: "" });
+    return out;
+  }
+  // 拼回文字：最后保留的一行只有在原文以换行结尾时才带换行。
+  function join(kept, endsWithBreak) {
+    if (!kept.length) return "";
+    const last = kept[kept.length - 1];
+    const tail = endsWithBreak ? (last.eol || "\n") : "";
+    return kept.slice(0, -1).map((l) => l.body + l.eol).join("") + last.body + tail;
+  }
+  const text = ctx.input.text;
+  // 只用允许的全局对象：以无原型对象记已见过的行，键加前缀避免与特殊属性名冲突。
+  const seen = Object.create(null);
+  const kept = [];
+  for (const l of lines(text)) {
+    if (ctx.settings.keepBlank && /^[ \t\u3000]*$/.test(l.body)) { kept.push(l); continue; }
+    const key = ctx.settings.ignoreEdgeSpace ? l.body.replace(/^[ \t\u3000]+|[ \t\u3000]+$/g, "") : l.body;
+    if (seen["k" + key]) continue;
+    seen["k" + key] = true;
+    kept.push(l);
+  }
+  return { type: "text", text: join(kept, /[\r\n]$/.test(text)) };
+}

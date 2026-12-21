@@ -212,3 +212,17 @@ test("the frame is the host's: warnings, distinct copy names, indeterminate prog
   const counted = run(panels(), [{ ...jia, total: 3 }, { type: "progress", runId: "r-jia", step: "b", done: 2 }]);
   assert.match(renderTaskWindow(counted, "r-jia"), /aria-valuemax="3" aria-valuenow="2"/);
 });
+
+test("P4 F-11c: a send that was never handed over reads 发送未提交, a refused one reads 拒收", () => {
+  const mail = { type: /** @type {const} */ ("launch"), runId: "r-m", script: "发信", input: "周报", output: "mailReceipt", interactive: true, mainGen: 1, services: ["mail.demo"] };
+  const ended = (/** @type {string} */ state) => run(panels(), [mail, { type: "effect", runId: "r-m", effect: { label: "发送", state } },
+    { type: "fail", runId: "r-m", code: "SEND_REJECTED", phase: "call" }]);
+  const notTaken = renderTaskWindow(ended("notSubmitted"), "r-m");
+  assert.match(notTaken, /发送未提交/);
+  assert.ok(!/拒收|拒绝/.test(notTaken), "never says the other side refused");
+  assert.match(notTaken, /发送：未提交/);
+  const refused = renderTaskWindow(ended("failed"), "r-m");
+  assert.match(refused, /拒收了已提交的发送/);
+  assert.ok(!refused.includes("发送未提交"));
+  assert.match(refused, /发送：失败/);
+});

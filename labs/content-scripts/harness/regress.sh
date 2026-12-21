@@ -17,12 +17,15 @@ LAB=$(pwd)
 update=0; v8=0
 for a in "$@"; do case "$a" in --update) update=1;; --with-v8) v8=1;; *) echo "unknown option $a" >&2; exit 2;; esac; done
 # The tests read the private design package outside the repository (RERUN.md, review F-05).
-design=${CS_DESIGN_DIR:-/mnt/project-files/content-scripts/handoff/design}
+design=${CS_DESIGN_DIR:-}
+[ -n "$design" ] || { echo "CS_DESIGN_DIR is not set: point it at the private design copy (handoff/design, see RERUN.md)" >&2; exit 2; }
 [ -f "$design/17-vectors.md" ] || { echo "design package not found at $design: restore handoff/design and set CS_DESIGN_DIR (see RERUN.md)" >&2; exit 2; }
 export CS_DESIGN_DIR="$design"
 feat=(); mode=default; ckey=cargo
 [ $v8 = 1 ] && { feat=(--features cs-harness/v8,cs-engine/v8); mode=with-v8; ckey=cargo-v8; }
 work=${REGRESS_KEEP:-$(mktemp -d)}; mkdir -p "$work/evidence"
+# X-P30-1b: temporary libraries of this run stay inside $work (kept or removed with it).
+mkdir -p "$work/tmp"; export TMPDIR="$work/tmp"
 ev="$work/evidence"
 fail=0
 say() { printf '%s\n' "$*"; }
@@ -32,12 +35,12 @@ base="$work/baseline.tsv"
 if [ $v8 = 1 ]; then cp regress/baseline.tsv "$base"; else awk -F'\t' 'NR==1 || $1 !~ /-v8\.json$/' regress/baseline.tsv > "$base"; fi
 
 say "== 1/6 Rust 全量测试"
-cargo test --workspace "${feat[@]}" 2>&1 > "$work/cargo.log" || fail=1
+cargo test --workspace "${feat[@]}" > "$work/cargo.log" 2>&1 || fail=1
 read -r cp cf < <(cargo run -q -p cs-regress -- totals "$work/cargo.log")
 say "通过 $cp，失败 $cf"
 
 say "== 2/6 界面测试"
-(cd ui && npm test > "$work/ui.log" 2>&1) || fail=1
+(cd ui && NODE_DISABLE_COMPILE_CACHE=1 npm test > "$work/ui.log" 2>&1) || fail=1
 read -r up uf < <(cargo run -q -p cs-regress -- totals "$work/ui.log")
 say "通过 $up，失败 $uf"
 

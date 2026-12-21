@@ -6,7 +6,7 @@ fn body(inner: &str) -> String { format!("{HEAD}{inner}\n}}\n") }
 
 #[test]
 fn k5_samples_pass_static_check() {
-    let dir = std::path::PathBuf::from(std::env::var("CS_DESIGN_DIR").unwrap_or("/mnt/project-files/content-scripts/handoff/design".into()));
+    let dir = std::path::PathBuf::from(std::env::var("CS_DESIGN_DIR").expect("CS_DESIGN_DIR is not set: point it at the private design copy (see RERUN.md)"));
     let md = std::fs::read_to_string(dir.join("07-sdk.md")).unwrap();
     let k5 = &md[md.find("## K5").unwrap()..];
     let k5 = &k5[..k5.find("\n## K6").unwrap()];

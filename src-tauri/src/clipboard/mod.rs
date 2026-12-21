@@ -2986,7 +2986,14 @@ pub fn insert_with_source_and_app(
     app_source: &str,
     app_icon_path: &str,
 ) -> bool {
-    insert_history_item(item, search_content, source, app_source, app_icon_path)
+    insert_history_item(
+        item,
+        search_content,
+        source,
+        app_source,
+        app_icon_path,
+        None,
+    )
 }
 
 fn insert_history_item(
@@ -2995,6 +3002,7 @@ fn insert_history_item(
     source: &str,
     app_source: &str,
     app_icon_path: &str,
+    upgrade_from: Option<&str>,
 ) -> bool {
     let _cleanup = crate::auto_cleanup::pause();
     let existing_count = match try_count_by_hash(&item.hash) {
@@ -3004,7 +3012,10 @@ fn insert_history_item(
             return false;
         }
     };
-    if existing_count > 0 {
+    if let Some(previous_hash) = (existing_count > 0)
+        .then_some(item.hash.as_str())
+        .or(upgrade_from)
+    {
         let conn = match db::try_db() {
             Ok(conn) => conn,
             Err(err) => {
@@ -3017,7 +3028,7 @@ fn insert_history_item(
         let stored_preview_content = item.preview_content.clone();
         let state = conn.execute(
             "update clipboard
-                set time = ?1,
+                set time = ?1, hash = ?11,
                     search_index = 0,
                     app_source = case when ?9 = 1 or source_is_remote = 1 or ?2 <> '' then ?2 else app_source end,
                     app_icon_path = case when ?9 = 1 or source_is_remote = 1 or ?3 <> '' then ?3 else app_icon_path end,
@@ -3034,15 +3045,20 @@ fn insert_history_item(
                 app_icon_path,
                 stored_source,
                 item.item_type.to_string(),
-                item.hash,
+                previous_hash,
                 stored_content,
                 stored_preview_content,
                 item.source_metadata.is_remote,
                 item.source_metadata.bundle_id,
+                item.hash,
             ],
         );
         return match state {
+            Ok(0) => false,
             Ok(_) => {
+                if previous_hash != item.hash {
+                    engine::delete(previous_hash);
+                }
                 if let Ok((row_id, pinned, pinned_at)) = conn.query_row(
                     "select id, coalesce(pinned, 0), coalesce(pinned_at, 0) from clipboard where hash = ?1",
                     [&item.hash],
@@ -3188,7 +3204,18 @@ fn store_captured_item(
     app_source: &str,
     app_icon_path: &str,
     context: CaptureContext,
+    upgrade_from: Option<&str>,
 ) -> bool {
+    let store_history = || {
+        insert_history_item(
+            item,
+            search_content,
+            source,
+            app_source,
+            app_icon_path,
+            upgrade_from,
+        )
+    };
     if let Some(epoch) = context.queue_epoch {
         let replacement_paths = internal_paths_for_cleanup(
             &item.item_type.to_string(),
@@ -3208,8 +3235,7 @@ fn store_captured_item(
             .optional()
             .ok()
             .flatten();
-        let history_stored =
-            insert_history_item(item, search_content, source, app_source, app_icon_path);
+        let history_stored = store_history();
         let queue_stored = match crate::paste_queue::capture_item_for_epoch(item, source, epoch) {
             Ok(()) => true,
             Err(err) => {
@@ -3233,7 +3259,7 @@ fn store_captured_item(
         }
         history_stored || queue_stored
     } else {
-        insert_history_item(item, search_content, source, app_source, app_icon_path)
+        store_history()
     }
 }
 
@@ -3292,6 +3318,106 @@ fn rich_text_history_hash(
         hasher.write(bytes);
     }
     format!("{:016x}", hasher.finish())
+}
+
+const RICH_CANDIDATES: &str = "SELECT * FROM clipboard
+    WHERE preview_content = ?1 AND source GLOB 'vpaste-rich:*' LIMIT 9";
+
+fn standalone_rtf(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && !bytes.split(|&byte| byte == b'\\').any(|part| {
+            let word = &part[..part.iter().take_while(|b| b.is_ascii_alphabetic()).count()];
+            [
+                "pict",
+                "object",
+                "objdata",
+                "bin",
+                "shp",
+                "NeXTGraphic",
+                "datafield",
+            ]
+            .iter()
+            .any(|token| word.eq_ignore_ascii_case(token.as_bytes()))
+        })
+}
+
+// The preview only narrows the lookup. Require one unambiguous, byte-identical
+// text/HTML pair and verify the saved payload against its original history key.
+fn compatible_rich_capture(
+    hash: &str,
+    text: &str,
+    preview: &str,
+    html: &[u8],
+    rtf: Option<&[u8]>,
+) -> Option<(String, Option<Vec<u8>>)> {
+    if html.is_empty()
+        || is_semantically_blank_text(text)
+        || should_hash_rich_text_by_plain_text(text)
+        || try_count_by_hash(hash).ok()? != 0
+    {
+        return None;
+    }
+    let conn = db::try_db().ok()?;
+    let mut statement = conn.prepare_cached(RICH_CANDIDATES).ok()?;
+    let rows = statement.query_map([preview], read_stored_item).ok()?;
+    let mut found = None;
+    for (index, row) in rows.enumerate() {
+        // Give up on crowded previews instead of doing unbounded attachment I/O.
+        if index == 8 {
+            return None;
+        }
+        let row = row.ok()?;
+        let meta = rich_meta_from_source(&row.source)?;
+        if meta.version != 1
+            || !meta.png_path.is_empty()
+            || meta.html_path.is_empty()
+            || !matches!(row.item_type.as_str(), "Text" | "TextFile" | "Link")
+        {
+            continue;
+        }
+        if row.item_type == "TextFile" && !is_path_inside_history_storage(Path::new(&row.content)) {
+            return None;
+        }
+        if plain_text_from_stored_item(&row).ok()? != text {
+            continue;
+        }
+        if !is_path_inside_history_storage(Path::new(&meta.html_path)) {
+            return None;
+        }
+        let budget = crate::clipboard_budget::RICH_CAPTURE_BYTES.checked_sub(text.len())?;
+        if history_store::file_len(&meta.html_path).ok()? != html.len() as u64
+            || crate::clipboard_budget::read_file_limited(&meta.html_path, html.len()).ok()? != html
+        {
+            continue;
+        }
+        if found.is_some()
+            || meta.rtf_path.is_empty() != rtf.is_some()
+            || rtf.is_some_and(|bytes| !standalone_rtf(bytes))
+        {
+            return None;
+        }
+        let saved = if meta.rtf_path.is_empty() {
+            None
+        } else {
+            if !is_path_inside_history_storage(Path::new(&meta.rtf_path)) {
+                return None;
+            }
+            let bytes = crate::clipboard_budget::read_file_limited(
+                &meta.rtf_path,
+                budget.checked_sub(html.len())?,
+            )
+            .ok()?;
+            if !standalone_rtf(&bytes) {
+                return None;
+            }
+            Some(bytes)
+        };
+        if rich_text_history_hash(text, Some(html), saved.as_deref(), None) != row.hash {
+            return None;
+        }
+        found = Some((row.hash, saved));
+    }
+    found
 }
 
 fn rich_format_storage_key(
@@ -3378,7 +3504,7 @@ pub fn capture_rich_text_from_app(
 fn insert_rich_text_from_app_impl(
     plain_text: String,
     html: Option<Vec<u8>>,
-    rtf: Option<Vec<u8>>,
+    mut rtf: Option<Vec<u8>>,
     png: Option<Vec<u8>>,
     app_source: &str,
     app_icon_path: &str,
@@ -3413,7 +3539,21 @@ fn insert_rich_text_from_app_impl(
         && convert_type(normalized_plain_text) == ItemType::Link)
         .then(|| normalized_plain_text.to_string());
 
-    let hash = rich_text_history_hash(&plain_text, html.as_deref(), rtf.as_deref(), png.as_deref());
+    let preview_content: String = plain_text.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
+    let mut hash =
+        rich_text_history_hash(&plain_text, html.as_deref(), rtf.as_deref(), png.as_deref());
+    let mut upgrade_from = None;
+    let had_rtf = rtf.is_some();
+    if let Some(html) = html.as_deref().filter(|_| png.is_none()) {
+        match compatible_rich_capture(&hash, &plain_text, &preview_content, html, rtf.as_deref()) {
+            Some((existing, Some(saved))) => {
+                hash = existing;
+                rtf = Some(saved);
+            }
+            Some((existing, None)) => upgrade_from = Some(existing),
+            None => {}
+        }
+    }
     let storage_key = rich_format_storage_key(
         &hash,
         html.as_deref(),
@@ -3436,12 +3576,22 @@ fn insert_rich_text_from_app_impl(
             .map(|bytes| save_rich_format_to_disk(bytes, &storage_key, "png"))
             .unwrap_or_default(),
     };
+    // Never replace a valid row if writing its richer attachments failed.
+    if upgrade_from.is_some() || had_rtf != rtf.is_some() {
+        for (path, bytes) in [
+            (&meta.html_path, html.as_deref()?),
+            (&meta.rtf_path, rtf.as_deref()?),
+        ] {
+            if crate::clipboard_budget::read_file_limited(path, bytes.len()).ok()? != bytes {
+                return None;
+            }
+        }
+    }
     let source = format!(
         "{}{}",
         RICH_META_PREFIX,
         serde_json::to_string(&meta).unwrap_or_default()
     );
-    let preview_content: String = plain_text.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
     let (content, item_type) = if plain_text.len() > LARGE_TEXT_THRESHOLD_BYTES {
         (
             save_captured_data(plain_text.as_bytes(), &hash)?,
@@ -3479,6 +3629,7 @@ fn insert_rich_text_from_app_impl(
         app_source,
         app_icon_path,
         request.context,
+        upgrade_from.as_deref(),
     )
     .then_some(hash)
 }
@@ -3590,6 +3741,7 @@ fn insert_text_from_app_impl(
         app_source,
         app_icon_path,
         request.context,
+        None,
     )
     .then_some(hash)
 }
@@ -3683,6 +3835,7 @@ fn insert_image_with_text_and_app_impl(
         app_source,
         app_icon_path,
         request.context,
+        None,
     );
     if saved {
         crate::image_ocr::captured(&hash);
@@ -3760,6 +3913,7 @@ fn insert_file_from_app_impl(
         app_source,
         app_icon_path,
         request.context,
+        None,
     )
     .then_some(hash)
 }
@@ -5429,6 +5583,166 @@ mod tests {
     }
 
     #[test]
+    fn rich_rtf_compatibility_preserves_history_in_both_orders() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        rebuild_search_index().unwrap();
+        let tag = create_tag("sample").unwrap();
+        for text in ["first", "second"] {
+            let html = format!("<b>{text}</b>").into_bytes();
+            let rtf = format!("{{\\rtf1 {text}}}").into_bytes();
+            let rich = rich_text_history_hash(text, Some(&html), Some(&rtf), None);
+            let capture = |time, full: bool| {
+                capture_rich_text_from_app(
+                    text.into(),
+                    Some(html.clone()),
+                    full.then(|| rtf.clone()),
+                    None,
+                    if full { "Local" } else { "" },
+                    "",
+                    CaptureContext {
+                        time,
+                        queue_epoch: None,
+                    }
+                    .with_source(SourceMetadata {
+                        is_remote: !full,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap()
+            };
+            let full_first = text == "first";
+            let first = capture(1, full_first);
+            let id = stored_history_item(&first).unwrap().id;
+            set_favorite(&first, true).unwrap();
+            let pinned_at = set_pin(&first, true).unwrap();
+            assign_tag(&first, tag.id).unwrap();
+            for (time, full) in [(2, !full_first), (3, true), (4, false)] {
+                assert_eq!(capture(time, full), rich);
+                assert_eq!(
+                    engine::search_page(text, 0, 10).unwrap().hashes,
+                    [rich.clone()]
+                );
+                let item = try_get_by_hash(&rich).unwrap();
+                assert_eq!(item.id, id);
+                assert_eq!(item.time, time);
+                assert_eq!(item.source_metadata.is_remote, !full);
+                assert_eq!(item.label, 1);
+                assert!(item.pinned);
+                assert_eq!(item.pinned_at, pinned_at);
+                assert_eq!(item.tags[0].id, tag.id);
+                let meta = rich_clipboard_meta(&rich).unwrap();
+                assert_eq!(history_store::read_file(&meta.rtf_path).unwrap(), rtf);
+                assert_eq!(history_store::read_file(&meta.html_path).unwrap(), html);
+                assert_eq!(
+                    count_by_hash(&rich_text_history_hash(text, Some(&html), None, None)),
+                    0
+                );
+            }
+        }
+        crate::paste_queue::set_active(true);
+        let queued = capture_rich_text_from_app(
+            "first".into(),
+            Some(b"<b>first</b>".to_vec()),
+            None,
+            None,
+            "",
+            "",
+            true,
+        )
+        .unwrap();
+        let queued_meta = crate::paste_queue::rich_clipboard_meta(&queued).unwrap();
+        assert_eq!(
+            history_store::read_file(&queued_meta.rtf_path).unwrap(),
+            br"{\rtf1 first}"
+        );
+        crate::paste_queue::set_active(false);
+        assert!(Path::new(&rich_clipboard_meta(&queued).unwrap().rtf_path).is_file());
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn rich_rtf_compatibility_requires_unique_matching_payloads() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+        let plan: String = db()
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {RICH_CANDIDATES}"),
+                ["sample"],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("idx_clipboard_rich_preview"),
+            "{plan}"
+        );
+
+        let capture = |text: &str, html: &str, rtf: Option<&str>, png: Option<u8>| {
+            insert_rich_text_from_app(
+                text.into(),
+                Some(html.as_bytes().to_vec()),
+                rtf.map(|s| s.as_bytes().to_vec()),
+                png.map(|b| vec![b]),
+                "",
+                "",
+            )
+            .unwrap()
+        };
+        let bold = Some(r"{\rtf1\b example}");
+        let italic = Some(r"{\rtf1\i example}");
+        let a = capture("example", "html", bold, None);
+        let b = capture("example", "html", italic, None);
+        let c = capture("example", "html", None, None);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+        assert_eq!(capture("example", "html", bold, None), a);
+        assert_eq!(capture("example", "html", None, None), c);
+        for hash in [a, b, c] {
+            assert_eq!(count_by_hash(&hash), 1);
+        }
+
+        let plain = insert_text_from_app("sample".into(), "", "").unwrap();
+        let html = capture("sample", "<b>sample</b>", None, None);
+        assert_ne!(plain, html);
+        assert_ne!(html, capture("sample", "<i>sample</i>", bold, None));
+        assert_ne!(html, capture("sample", "<b>sample</b>", bold, Some(1)));
+        assert_ne!(
+            html,
+            capture("sample", "<b>sample</b>", Some(r"{\rtf1{\pict 00}}"), None)
+        );
+        assert_eq!(count_by_hash(&html), 1);
+
+        let png = capture("image", "html", bold, Some(2));
+        assert_ne!(png, capture("image", "html", None, None));
+        let object = capture("object", "html", Some(r"{\rtf1{\object\objdata 00}}"), None);
+        assert_ne!(object, capture("object", "html", None, None));
+        let broken = capture("broken", "html", bold, None);
+        let meta = rich_clipboard_meta(&broken).unwrap();
+        fs::remove_file(meta.rtf_path).unwrap();
+        assert_ne!(broken, capture("broken", "html", None, None));
+        let prefix = "x".repeat(CARD_TEXT_PREVIEW_CHARS);
+        let long = capture(&prefix, "html", bold, None);
+        assert_ne!(long, capture(&format!("{prefix} "), "html", None, None));
+        reset_test_storage_config();
+    }
+
+    #[test]
     fn rich_url_keeps_hyperlink_target_separate_from_plain_url() {
         let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
         let app_data = tempfile::tempdir().unwrap();
@@ -5606,7 +5920,7 @@ mod tests {
             pinned_at: 0,
             tags: Vec::new(),
         };
-        assert!(!insert_history_item(&item, "hello", "", "", ""));
+        assert!(!insert_history_item(&item, "hello", "", "", "", None));
     }
 
     #[cfg(not(windows))]

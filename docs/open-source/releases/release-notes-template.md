@@ -11,17 +11,23 @@ are a published example, not a list of changes to copy into later versions.
    `v1.7.1-rc.1`. Start the body with `## English`; do not repeat the product
    and version in a `# vPaste ...` heading.
 2. Put `## English` before `## 中文`, with matching user-facing changes in
-   both languages. Under each language, use these categories in order and omit
-   empty categories:
+   both languages. Only these two `##` sections are extracted into the in-app
+   `changelog.json` feed. Under each language, use these categories in order and
+   omit empty categories:
    - `### ✨ New features` / `### ✨ 新功能`
    - `### ⚙️ Improvements` / `### ⚙️ 优化`
    - `### 🐛 Fixes` / `### 🐛 修复`
-   - `### ⚠️ Notes` / `### ⚠️ 注意事项`, only for relevant warnings or actions
+   - `### ⚠️ Notes` / `### ⚠️ 注意事项`, **only** for release-specific warnings
+     or required actions (omit for routine releases)
 
    Only when a major change requires action before upgrading, put that warning
-   alone under a leading Notes heading in both languages. Keep routine notices
-   such as Windows signing under a separate Notes heading at the end. The app
-   follows the order you write on GitHub.
+   under a leading `### ⚠️ Notes` / `### ⚠️ 注意事项` heading in both languages.
+   The app follows the order you write on GitHub. Do **not** place recurring
+   standing notices (Windows App Runtime / WebView fallback, unsigned Windows
+   SmartScreen warning, macOS compatibility / Liquid Glass fallback, or generic
+   rollback instructions) inside `## English` or `## 中文`; put them in the
+   separate `## Install & compatibility notes / 安装与兼容说明` section below
+   `## 中文` instead.
 3. Use unordered lists. Each item is `- **Feature name**: one short sentence`
    or `- **功能名称**：一句简短说明`. Use the actual feature or component name,
    such as **Mouse controls**, **Preview focus**, **鼠标操作**, or **预览焦点**.
@@ -31,26 +37,39 @@ are a published example, not a list of changes to copy into later versions.
 4. Describe the addition, adjustment, or bug directly in one sentence. Do not
    substitute generated PR titles for reviewed bilingual summaries; original
    PR references may remain in a collapsed details block.
-5. Notes must apply to the current release. Do not carry forward stock
-   v1.6.x history-format or old-backup reminders by default. Keep a compatibility
-   warning when the actual release requires user action or changes support.
-   While Windows packages remain unsigned, retain the Unknown publisher and
-   SmartScreen warning in both language sections.
+5. Keep `## English` and `## 中文` scoped to what actually changed in this
+   release. Do not carry forward stock v1.6.x history-format reminders, old
+   backup prompts, or standing platform boilerplate into `### ⚠️ Notes` /
+   `### ⚠️ 注意事项`. Put standing GitHub-only notices—Windows App Runtime
+   2.6.5+ & `--main-ui=webview` fallback, unsigned Windows packages ("Unknown
+   publisher" / SmartScreen) while the unsigned policy is active, macOS 11+ /
+   Liquid Glass fallback, and rollback instructions—under the separate
+   `## Install & compatibility notes / 安装与兼容说明` heading after `## 中文`,
+   with `### English` and `### 中文` subsections. Because `release-changelog.mjs`
+   only parses `## English` and `## 中文`, this section stays visible on GitHub
+   Releases without repeating in the in-app changelog. If a rare GitHub-only
+   block must appear inside a language section, wrap it in
+   `<!-- vpaste-changelog:ignore-start -->` and
+   `<!-- vpaste-changelog:ignore-end -->` (or a `<details>` block).
 6. Do not add a `Packages / 安装包` section or package-type boilerplate.
-   Source and compare links may occupy one shared line after the language
-   sections and before the download table. **Always verify both links before
-   publishing or editing:** `<full-source-sha>` must match the exact commit SHA
-   targeted by this tag, and `<new-tag>` in `compare/<previous-tag>...<new-tag>`
-   must match the current Release tag (do not leave an earlier RC tag or commit
-   SHA when revising notes across consecutive RCs).
+   Source and compare links may occupy one shared line after
+   `## Install & compatibility notes / 安装与兼容说明` and before the download
+   table. **Always verify both links before publishing or editing:**
+   `<full-source-sha>` must match the exact commit SHA targeted by this tag,
+   and `<new-tag>` in `compare/<previous-tag>...<new-tag>` must match the
+   current Release tag (do not leave an earlier RC tag or commit SHA when
+   revising notes across consecutive RCs).
 7. End the body with the managed manual-download table immediately above Assets.
    The download block contains only the table: no `Downloads / 下载` heading,
    explanatory paragraphs, checksum links, or metadata links. Checksums,
    licenses, signatures, and updater archives remain available in Assets;
    removing note text does not remove those files or their validation.
-8. Preview the final body with GitHub's Markdown renderer. Check category order,
-   bold labels, bilingual content, current warnings, exact footer Source/compare
-   links, and actual download URLs.
+8. Before publishing, run `npm run check:release-notes -- <path-to-notes.md>`
+   to verify bilingual structure and confirm no standing notices were
+   accidentally placed under `## English` or `## 中文` `Notes`. Preview the
+   final body with GitHub's Markdown renderer. Check category order, bold
+   labels, bilingual content, release-specific warnings, standing install notes,
+   exact footer Source/compare links, and actual download URLs.
    When editing historical notes, preserve maintenance warnings and lifecycle
    metadata unless their removal was explicitly approved; never replace assets,
    tags, release dates, Stable/RC status, or updater feeds to restyle a page.
@@ -58,8 +77,11 @@ are a published example, not a list of changes to copy into later versions.
 ## Copyable body
 
 Replace the example labels and descriptions, remove empty categories, and fill
-in the actual source SHA and comparison tags. Keep the Windows warning while
-the unsigned-package policy is active.
+in the actual source SHA and comparison tags. Add `### ⚠️ Notes` /
+`### ⚠️ 注意事项` inside `## English` / `## 中文` **only** when this specific
+release has a breaking change or required upgrade action. Keep the standing
+`## Install & compatibility notes / 安装与兼容说明` section below `## 中文`
+for GitHub Release visitors.
 
 ```markdown
 ## English
@@ -76,10 +98,6 @@ the unsigned-package policy is active.
 
 - **Component name**: Describe the bug fixed in one short sentence
 
-### ⚠️ Notes
-
-- **Windows signature**: Windows packages are unsigned and may show “Unknown publisher” or SmartScreen warnings
-
 ## 中文
 
 ### ✨ 新功能
@@ -94,9 +112,21 @@ the unsigned-package policy is active.
 
 - **组件名称**：用一句话说明修复的问题
 
-### ⚠️ 注意事项
+## Install & compatibility notes / 安装与兼容说明
 
-- **Windows 签名**：Windows 安装包暂未签名，可能显示「未知发布者」或 SmartScreen 提示
+### English
+
+- **Windows App Runtime & fallback**: WinUI 3 requires Windows 10 1809+ and x64 Windows App Runtime 2.6.5+; Windows 10 1709+ or systems without the runtime fall back automatically to WebView, and you can quit vPaste and launch with `--main-ui=webview` anytime
+- **Windows signature**: Windows packages are currently unsigned and may show “Unknown publisher” or SmartScreen warnings
+- **macOS compatibility**: Supports macOS 11.0+ on Apple silicon and Intel (Developer ID signed and notarized); Liquid Glass requires macOS 26+, while macOS 11–15 automatically uses native frosted glass (`NSVisualEffectView`)
+- **Rollback**: History storage remains backward-compatible with previous stable releases; on Windows, uninstall the current version first (user data is kept by default) before installing an older version because the installer blocks direct downgrades
+
+### 中文
+
+- **Windows App Runtime 与回退**：WinUI 3 需要 Windows 10 1809+ 与 x64 Windows App Runtime 2.6.5+；Windows 10 1709+ 或未安装运行时将自动安全回退到 WebView，也可随时完全退出后通过 `--main-ui=webview` 手动切换
+- **Windows 签名**：Windows 安装包暂未进行代码签名，可能显示「未知发布者」或 SmartScreen 提示
+- **macOS 版本兼容**：最低支持 macOS 11.0（Apple 芯片与 Intel，已完成 Developer ID 签名与公证）；液态玻璃（Liquid Glass）需 macOS 26+，macOS 11–15 将自动降级为原生磨砂材质（`NSVisualEffectView`）
+- **旧版回退**：历史数据保持向后兼容；Windows 安装器默认阻止直接降级，回退前请先卸载当前版本（默认保留数据）再安装旧版
 
 [Source / 源码](https://github.com/Loxonl/vPaste-desktop/commit/<full-source-sha>) · [Full changelog / 完整变更](https://github.com/Loxonl/vPaste-desktop/compare/<previous-tag>...<new-tag>)
 ```

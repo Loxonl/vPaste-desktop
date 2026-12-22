@@ -17,6 +17,7 @@
 ## Release notes
 
 - When preparing or editing a Release, follow the shared [Release Notes Format and Template](docs/open-source/releases/release-notes-template.md) and [release checklist](docs/open-source/releases/release-checklist.md). Use the same format for Windows, macOS, Stable, and RC releases; do not reconstruct it from previous chat history or generated PR titles.
+- Keep `## English` and `## 中文` strictly for changes in this release. Put `### ⚠️ Notes` / `### ⚠️ 注意事项` inside those language sections **only** for release-specific breaking changes or required upgrade actions, and omit it for routine releases. Put standing notices (Windows App Runtime 2.6.5+ / `--main-ui=webview`, unsigned Windows SmartScreen warnings, macOS 11+ / Liquid Glass fallback, and rollback instructions) in the separate `## Install & compatibility notes / 安装与兼容说明` section after `## 中文` so they appear on GitHub Releases without repeating in the in-app changelog. Before publishing, validate the draft with `npm run check:release-notes -- <notes-file>`.
 
 ## UI Governance (React/MUI/Motion)
 

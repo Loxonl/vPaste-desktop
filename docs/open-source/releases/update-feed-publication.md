@@ -61,12 +61,16 @@ in place for a deployment check and rerun.
 
 ## Changelog format
 
-`scripts/release-changelog.mjs` reads the English and Chinese sections of the
-[release notes template](release-notes-template.md), discards the managed download
-table, collapsed references, and footer links, and emits plain text items. Each
-channel keeps up to 20 versions, deduplicated and sorted newest first. The feed
-starts with the first publication using this workflow and grows with subsequent
-releases. Each language needs at least one structured item per release.
+`scripts/release-changelog.mjs` reads only the `## English` and `## 中文`
+sections of the [release notes template](release-notes-template.md), discards
+any subsequent top-level `##` section (including the standing
+`## Install & compatibility notes / 安装与兼容说明` block), the managed download
+table, `<!-- vpaste-changelog:ignore-start -->...<!-- vpaste-changelog:ignore-end -->`
+blocks, collapsed `<details>` references, and footer links, and emits plain text
+items. Each channel keeps up to 20 versions, deduplicated and sorted newest
+first. The feed starts with the first publication using this workflow and grows
+with subsequent releases. Each language needs at least one structured item per
+release.
 
 ```json
 {
@@ -88,15 +92,27 @@ releases. Each language needs at least one structured item per release.
 
 The generator sets `preserveNoteOrder: true` on each new release in both the
 snapshot and the channel feed. Each language keeps GitHub section and bullet
-order, normally New features → Improvements → Fixes → Notes. A major upgrade
-warning can lead under its own Notes heading. Merging leaves older releases
-untouched, so schema version 1 can contain both formats.
+order, normally New features → Improvements → Fixes (plus `Notes` only when the
+release has a specific breaking change or required upgrade action). A major
+upgrade warning can lead under its own Notes heading. Standing notices (Windows
+App Runtime, unsigned Windows SmartScreen warning, macOS compatibility, and
+generic rollback steps) belong in `## Install & compatibility notes / 安装与兼容说明`
+after `## 中文` and are excluded from `changelog.json`. Merging leaves older
+releases untouched, so schema version 1 can contain both formats.
 
 Item types are `note`, `feature`, `improvement`, and `fix`. The optional
 `platform` value is `windows`, `macos`, or `linux`. A clearly scoped label
-such as `Windows signature` or `Windows 签名` produces a Windows-only item.
-Published Windows and macOS builds also embed a snapshot of their own version
-from the Release event for offline use.
+such as `WinUI 3 panel transparency` or `Windows installer` produces a
+Windows-only item. Published Windows and macOS builds also embed a snapshot of
+their own version from the Release event for offline use.
+
+Before publishing a Release, run `npm run check:release-notes -- <notes-file>`
+(`node scripts/release-changelog.mjs --check <notes-file>`). The pre-flight
+check validates bilingual structure and fails if recurring standing notices are
+placed under `## English` or `## 中文` `Notes`. During `tag-release.yml`
+execution, the parser keeps strict structural boundaries without silently
+deleting entries or aborting builds on heuristic matches—it logs a warning if a
+standing notice is detected inside `Notes`.
 
 ## One-time setup
 

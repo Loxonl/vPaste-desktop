@@ -49,6 +49,30 @@ describe("release download table", () => {
     expect(renderReleaseNotes({ body: result, assets }, repo, tag)).toBe(result);
   });
 
+  it("keeps the standalone Install & compatibility notes section after 中文 and before the download table", () => {
+    const body = [
+      "## 中文", "", "### 🐛 修复", "", "- **Windows 安装器**：移除阻塞的进程关闭等待", "",
+      "## English", "", "### 🐛 Fixes", "", "- **Windows installer**: Remove a blocking shutdown wait", "",
+      "## Install & compatibility notes / 安装与兼容说明", "",
+      "### English", "", "- **Windows signature**: Packages are unsigned and may show SmartScreen warnings", "",
+      "### 中文", "", "- **Windows 签名：**安装包暂未签名，可能显示 SmartScreen 提示", "",
+      "[Source / 源码](https://github.com/Loxonl/vPaste-desktop/commit/abc123)",
+    ].join("\n");
+    const result = renderReleaseNotes({ body, assets }, repo, tag);
+    const englishIndex = result.indexOf("## English");
+    const chineseIndex = result.indexOf("## 中文");
+    const standingIndex = result.indexOf("## Install & compatibility notes / 安装与兼容说明");
+    const sourceIndex = result.indexOf("[Source / 源码]");
+    const downloadsIndex = result.indexOf("<!-- vpaste-downloads:start -->");
+    expect(englishIndex).toBe(0);
+    expect(chineseIndex).toBeGreaterThan(englishIndex);
+    expect(standingIndex).toBeGreaterThan(chineseIndex);
+    expect(sourceIndex).toBeGreaterThan(standingIndex);
+    expect(downloadsIndex).toBeGreaterThan(sourceIndex);
+    expect(result).toContain("- **Windows 签名**：安装包暂未签名，可能显示 SmartScreen 提示");
+    expect(renderReleaseNotes({ body: result, assets }, repo, tag)).toBe(result);
+  });
+
   it("replaces legacy download boilerplate only inside the managed block", () => {
     const body = [
       "## English", "Keep this warning", "", "## 中文", "保留这条提醒", "",

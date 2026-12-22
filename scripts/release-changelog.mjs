@@ -12,6 +12,43 @@ const CATEGORIES = {
 };
 const TYPES = new Set(CATEGORIES.en.values());
 const PLATFORMS = new Set(["windows", "macos", "linux"]);
+const STANDING_NOTE_RULES = [
+  {
+    id: "windows-signature",
+    matches: (title, text) =>
+      /^Windows\s*(?:signature|code\s*signing|签名|代码签名)$/i.test(title)
+      || (/\bWindows\b/i.test(title) && /(?:SmartScreen|Unknown publisher|未知发布者)/i.test(text)),
+  },
+  {
+    id: "windows-app-runtime",
+    matches: (title, text) =>
+      /^Windows\s+App\s+Runtime(?:\s*(?:&|and|\/|与|和)\s*(?:fallback|WebView(?:\s+fallback)?|回退(?:说明)?))?$/i.test(title)
+      || (/(?:Windows\s+App\s+Runtime|\bWinUI\b)/i.test(title)
+        && /--main-ui=webview/i.test(text)
+        && /(?:fall\s*back|fallback|回退)/i.test(text)),
+  },
+  {
+    id: "macos-compatibility",
+    matches: (title, text) =>
+      /^macOS\s*(?:compatibility|version\s+compatibility|版本兼容|兼容说明)$/i.test(title)
+      || (/\bmacOS\b/i.test(title)
+        && /(?:NSVisualEffectView|Liquid Glass|液态玻璃)/i.test(text)
+        && /(?:11\.0|11[–-]15)/i.test(text)),
+  },
+  {
+    id: "rollback-guidance",
+    matches: (title, text) =>
+      /^(?:Rollback(?:\s*(?:&|and|\/)\s*previous\s+stable)?|Previous\s+stable|旧版兜底(?:与回退)?|旧版回退|上一稳定版兜底)(?:\s*[（(][^）)]*[）)])?$/i.test(title)
+      || (/(?:blocks?\s+direct\s+downgrades?|installer\s+downgrade\s+block|阻止直接降级)/i.test(text)
+        && /(?:uninstall|卸载)/i.test(text)),
+  },
+  {
+    id: "rc-channel-switch",
+    matches: (title, text) =>
+      /^RC\s*(?:users?|测试用户(?:升级提醒)?)(?:\s*[（(][^）)]*[）)])?$/i.test(title)
+      || /(?:switch\s+(?:back\s+)?to\s+the\s+stable\s+channel|切回\s*stable\s*通道)/i.test(text),
+  },
+];
 
 function parseVersion(version) {
   const match = typeof version === "string" && VERSION_PATTERN.exec(version);
@@ -52,11 +89,31 @@ function stripReleaseExtras(markdown) {
     }
     return "";
   }).join("\n");
-  const markers = /<!--\s*vpaste-downloads:start\s*-->[\s\S]*?(?:<!--\s*vpaste-downloads:end\s*-->|$)|<!--[\s\S]*?-->|<\/?details\b[^>]*>/gi;
+  const markers = /<!--\s*vpaste-downloads:start\s*-->[\s\S]*?(?:<!--\s*vpaste-downloads:end\s*-->|$)|<!--\s*vpaste-changelog:ignore-(start|end)\s*-->|<!--[\s\S]*?-->|<\/?details\b[^>]*>/gi;
   let text = "";
   let depth = 0;
+  let inIgnore = false;
   let end = 0;
   for (const match of body.matchAll(markers)) {
+    const ignoreDirective = match[1]?.toLowerCase();
+    if (ignoreDirective) {
+      if (depth > 0) continue;
+      if (ignoreDirective === "start") {
+        if (inIgnore) {
+          throw new Error("Malformed vpaste-changelog:ignore markers: nested ignore-start marker");
+        }
+        text += body.slice(end, match.index);
+        inIgnore = true;
+      } else {
+        if (!inIgnore) {
+          throw new Error("Malformed vpaste-changelog:ignore markers: unexpected ignore-end marker");
+        }
+        inIgnore = false;
+      }
+      end = match.index + match[0].length;
+      continue;
+    }
+    if (inIgnore) continue;
     const openingDetails = /^<details\b/i.test(match[0]);
     const closingDetails = /^<\/details\b/i.test(match[0]);
     if (depth === 0) {
@@ -67,6 +124,9 @@ function stripReleaseExtras(markdown) {
     end = match.index + match[0].length;
     if (openingDetails) depth += 1;
     if (closingDetails) depth -= 1;
+  }
+  if (inIgnore) {
+    throw new Error("Malformed vpaste-changelog:ignore markers: missing closing ignore-end marker");
   }
   if (depth === 0) text += body.slice(end);
   return text.replace(/^[ \t]*\[Source \/ 源码\]\(.*\)\s*·\s*\[Full changelog \/ 完整变更\]\(.*\)[ \t]*$/gim, "");
@@ -157,6 +217,57 @@ function validateRelease(release, channel) {
   }
 }
 
+export function findStandingNotes(notes) {
+  const matches = [];
+  for (const language of ["en", "zh"]) {
+    for (const entry of notes?.[language] ?? []) {
+      if (entry?.type !== "note") continue;
+      const rule = STANDING_NOTE_RULES.find(candidate => candidate.matches(entry.title ?? "", entry.text ?? ""));
+      if (rule) {
+        matches.push({ language, rule: rule.id, title: entry.title, text: entry.text });
+      }
+    }
+  }
+  return matches;
+}
+
+function formatStandingNoteSummary(standingNotes) {
+  return standingNotes
+    .map(item => `  - [${item.language}] "${item.title}" (${item.rule})`)
+    .join("\n");
+}
+
+function warnStandingNotes(notes, version) {
+  const standingNotes = findStandingNotes(notes);
+  if (standingNotes.length === 0) return;
+  console.warn(
+    `Warning: Release v${version} includes standing notice(s) under ## English / ## 中文 Notes:\n`
+    + `${formatStandingNoteSummary(standingNotes)}\n`
+    + "Move standing notices into the standalone '## Install & compatibility notes / 安装与兼容说明' section "
+    + "(or wrap with <!-- vpaste-changelog:ignore-start --> / <!-- vpaste-changelog:ignore-end -->) "
+    + "so they do not repeat in the in-app changelog.",
+  );
+}
+
+export function checkReleaseNotes(markdown) {
+  const notes = parseReleaseNotes(markdown);
+  for (const language of ["en", "zh"]) {
+    if (!Array.isArray(notes[language]) || notes[language].length === 0) {
+      throw new Error(`Release notes have no structured ${language} items; use the bilingual release template`);
+    }
+  }
+  const standingNotes = findStandingNotes(notes);
+  if (standingNotes.length > 0) {
+    throw new Error(
+      "Standing notice(s) found inside ## English / ## 中文 Notes (would repeat in the in-app changelog):\n"
+      + `${formatStandingNoteSummary(standingNotes)}\n`
+      + "Move them to '## Install & compatibility notes / 安装与兼容说明' after '## 中文' "
+      + "(or wrap with <!-- vpaste-changelog:ignore-start --> / <!-- vpaste-changelog:ignore-end -->).",
+    );
+  }
+  return notes;
+}
+
 export function releaseFromGitHub(payload, channel, expectedTag) {
   const source = payload?.release ?? payload;
   const tag = source?.tag_name ?? source?.tagName;
@@ -172,6 +283,7 @@ export function releaseFromGitHub(payload, channel, expectedTag) {
     notes: parseReleaseNotes(source.body),
   };
   validateRelease(release, channel);
+  warnStandingNotes(release.notes, release.version);
   return release;
 }
 
@@ -200,14 +312,43 @@ export function mergeChangelog(existing, release, channel) {
   return validateChangelog({ schemaVersion: 1, channel, releases: releases.slice(0, MAX_RELEASES) }, channel);
 }
 
+function readReleaseMarkdown(filePath) {
+  const raw = fs.readFileSync(filePath, "utf8");
+  const trimmed = raw.trimStart();
+  if (filePath.toLowerCase().endsWith(".json") || trimmed.startsWith("{")) {
+    const parsed = JSON.parse(raw);
+    const body = parsed?.release?.body ?? parsed?.body;
+    if (typeof body !== "string") {
+      throw new Error(`JSON file ${filePath} does not contain a release body string`);
+    }
+    return body;
+  }
+  return raw;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  try {
-    const [, , releaseFile, outputFile, channel, tag] = process.argv;
-    const release = releaseFromGitHub(JSON.parse(fs.readFileSync(releaseFile, "utf8")), channel, tag);
-    fs.mkdirSync(path.dirname(outputFile), { recursive: true });
-    fs.writeFileSync(outputFile, `${JSON.stringify(mergeChangelog(null, release, channel), null, 2)}\n`);
-  } catch (error) {
-    console.error(`Generating release changelog failed: ${error.message}`);
-    process.exitCode = 1;
+  const args = process.argv.slice(2);
+  if (args[0] === "--check") {
+    try {
+      const targetFile = args[1];
+      if (!targetFile || args.length !== 2) {
+        throw new Error("Usage: node scripts/release-changelog.mjs --check <release-notes.md|release.json>");
+      }
+      const notes = checkReleaseNotes(readReleaseMarkdown(targetFile));
+      console.log(`Release notes check passed: ${notes.en.length} en item(s), ${notes.zh.length} zh item(s), 0 standing note(s) in language sections.`);
+    } catch (error) {
+      console.error(`Release notes check failed: ${error.message}`);
+      process.exitCode = 1;
+    }
+  } else {
+    try {
+      const [releaseFile, outputFile, channel, tag] = args;
+      const release = releaseFromGitHub(JSON.parse(fs.readFileSync(releaseFile, "utf8")), channel, tag);
+      fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+      fs.writeFileSync(outputFile, `${JSON.stringify(mergeChangelog(null, release, channel), null, 2)}\n`);
+    } catch (error) {
+      console.error(`Generating release changelog failed: ${error.message}`);
+      process.exitCode = 1;
+    }
   }
 }

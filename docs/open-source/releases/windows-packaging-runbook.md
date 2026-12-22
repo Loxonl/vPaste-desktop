@@ -323,8 +323,10 @@ checksum, and manifest. Rebuild the entire chain instead of patching an asset.
 
 The current Release workflow intentionally skips steps 2 and 4. It verifies
 that both Windows artifacts are unsigned, then generates the updater signature
-and checksums from the final installer bytes. Release notes must retain the
-Unknown publisher and SmartScreen warning while this policy is active.
+and checksums from the final installer bytes. GitHub Release pages must retain
+the Unknown publisher and SmartScreen warning in the standalone
+`## Install & compatibility notes / 安装与兼容说明` section (excluded from the
+in-app changelog) while this policy is active.
 
 ## Draft Release and publication
 
@@ -363,9 +365,14 @@ handwritten content, normalizing the language sections to English before Chinese
 Use the shared [Release Notes Format and Template](release-notes-template.md)
 for both platform maintainers. English comes before Chinese; changes use
 emoji-prefixed categories, bold feature names, and one-sentence descriptions.
-Do not repeat the product/version in the body or add a Packages section. Keep
-the unsigned Windows warning under Notes in both languages, and do not carry
-forward obsolete compatibility reminders unless relevant to this release.
+Do not repeat the product/version in the body or add a Packages section. Put
+`### ⚠️ Notes` / `### ⚠️ 注意事项` inside `## English` / `## 中文` only for
+release-specific warnings or required actions, and keep standing notices
+(unsigned Windows SmartScreen warning, Windows App Runtime 2.6.5+ /
+`--main-ui=webview`, macOS compatibility, and rollback steps) in the separate
+`## Install & compatibility notes / 安装与兼容说明` section after `## 中文` so
+they do not repeat in the in-app changelog. Run
+`npm run check:release-notes -- <path-to-notes.md>` before publishing.
 The final download block is only a table, with no heading, explanatory text,
 checksum links, or metadata links; those files remain in Assets.
 

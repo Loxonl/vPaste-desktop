@@ -28,7 +28,7 @@ describe("in-app release notes", () => {
         expect(screen.getByText("自 v1.5.0 以来的更新")).toBeVisible();
         expect(versionHeadings()).toEqual(["v1.6.0", "v1.5.5", "v1.5.4"]);
         const version = screen.getByRole("region", { name: "v1.6.0" });
-        expect(within(version).getAllByRole("listitem")[2]).toHaveTextContent(/^注意Windows 签名/);
+        expect(within(version).getAllByRole("listitem")[2]).toHaveTextContent(/^注意快捷键迁移/);
         const toggle = screen.getByRole("button", { name: "还有 3 个更早的版本" });
         expect(toggle).toHaveAttribute("aria-expanded", "false");
         await user.click(toggle);
@@ -44,10 +44,10 @@ describe("in-app release notes", () => {
 
     it.each(["upgrade", "history"] as const)("repairs legacy v2.0.1 Notes order in %s", scenario => {
         const release = previewReleases[0];
-        const [feature, improvement, signature] = release.notes.en;
+        const [feature, improvement, migration] = release.notes.en;
         const en: ChangelogItem[] = [
             { type: "note", title: "About this changelog", text: "Includes v2.0.0" },
-            signature, feature, { ...feature, title: "Image OCR" }, improvement,
+            migration, feature, { ...feature, title: "Image OCR" }, improvement,
             { type: "fix", title: "Upgrade", text: "Show release notes" },
         ];
         renderNotes({
@@ -55,7 +55,7 @@ describe("in-app release notes", () => {
             releases: [{ ...release, version: "2.0.1", notes: { ...release.notes, en } }],
         }, "en");
         expect(screen.getAllByRole("listitem").map(row => row.querySelector("strong")?.textContent)).toEqual([
-            "Release notes", "Image OCR", "Quick search", "Upgrade", "About this changelog", "Windows signature",
+            "Release notes", "Image OCR", "Quick search", "Upgrade", "About this changelog", "Shortcut migration",
         ]);
     });
 
@@ -77,7 +77,7 @@ describe("in-app release notes", () => {
         }];
         renderNotes(payload, "en");
         expect(screen.getByRole("heading", { name: "Updated to v1.6.0" })).toBeVisible();
-        expect(screen.queryByText("Windows signature")).not.toBeInTheDocument();
+        expect(screen.queryByText("Shortcut migration")).not.toBeInTheDocument();
         expect(screen.queryByRole("heading", { name: "v1.5.6" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: /View.*details|View full changelog/ })).not.toBeInTheDocument();
         expect(screen.getByText("Quick search")).toBeVisible();

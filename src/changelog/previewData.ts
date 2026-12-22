@@ -15,7 +15,7 @@ export const previewReleases = [
     release("1.6.0", "2026-12-01T08:00:00Z",
         item("feature", ["Release notes", "Review what changed across the versions you installed"], ["更新日志", "一次回顾本次升级跨过的版本"]),
         item("improvement", ["Quick search", "Keep the search results visible while switching filters"], ["快速搜索", "切换筛选条件时保留搜索结果"]),
-        item("note", ["Windows signature", "Unsigned packages may show a SmartScreen warning"], ["Windows 签名", "未签名的安装包可能显示 SmartScreen 提示"], "windows"),
+        item("note", ["Shortcut migration", "Windows builds migrated legacy global paste shortcuts to the new profile format"], ["快捷键迁移", "Windows 版本已将旧版全局粘贴快捷键迁移至新的配置格式"], "windows"),
     ),
     release("1.5.5", "2026-11-27T08:00:00Z",
         item("feature", ["Paste queue", "Undo the removal of a queue item"], ["粘贴队列", "可撤销移除队列项目的操作"]),

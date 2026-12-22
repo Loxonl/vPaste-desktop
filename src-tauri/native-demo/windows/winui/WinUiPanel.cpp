@@ -464,6 +464,15 @@ HRESULT g_startResult = E_PENDING;
 bool g_startFinished = false;
 VisibilityChanged g_visibilityChanged = nullptr;
 PanelRequest g_request = nullptr;
+#ifdef VPASTE_TRIM_DEBUG
+bool g_trim = false;
+double TrimMs() {
+    using namespace std::chrono;
+    static const auto origin = steady_clock::now();
+    return duration<double, std::milli>(steady_clock::now() - origin).count();
+}
+winrt::Microsoft::UI::Xaml::Media::CompositionTarget::Rendering_revoker g_trimRendering;
+#endif
 bool g_english = false;
 bool g_singleClickPaste = true;
 bool g_updatingLanguage = false;
@@ -1888,6 +1897,9 @@ void ApplyNaturalImageBounds(HistoryRowVisual &row) {
 }
 
 void RequestCardDetails(const std::wstring &hash, bool refresh, bool force) {
+#ifdef VPASTE_TRIM_DEBUG
+    if (g_trim) return;
+#endif
     auto *row = FindCard(hash);
     if (!row || (!force && row->detailState == CardDetailState::Loading)) return;
     if (row->itemType == L"Link") {
@@ -3859,6 +3871,9 @@ void ReadHistoryRemovalState(winrt::Windows::Data::Json::JsonObject const &data)
     UpdateHistoryRemovalUndo();
 }
 
+#ifdef VPASTE_TRIM_DEBUG
+#include "../content-debug/TrimPanel.inl"
+#endif
 void ApplyResponse(const std::string &bytes) {
     bool applyingQuery = false;
     try {
@@ -3866,6 +3881,9 @@ void ApplyResponse(const std::string &bytes) {
         const auto response = JsonObject::Parse(winrt::to_hstring(bytes));
         const auto id = static_cast<std::uint64_t>(response.GetNamedNumber(L"id", 0));
         const auto operation = response.GetNamedString(L"op", L"");
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim && operation == L"trimState") { trim::Update(response); return; }
+#endif
         if (operation == L"historyRemovalDiscarded") {
             const bool refresh = HistoryRemovalRefreshPending();
             ResetHistoryRemovalUndo();
@@ -4761,6 +4779,9 @@ void ApplyResponse(const std::string &bytes) {
             // Retain unchanged rendered cards/decoded bitmaps, not just the
             // special case where the entire response is byte-for-byte equal.
             retainedRows = std::move(g_panel.rows);
+#ifdef VPASTE_TRIM_DEBUG
+            if (g_trim) { trim::cards.clear(); retainedRows.clear(); }
+#endif
             g_hashes.clear();
             g_selectedHash.clear();
             g_favorites.clear();
@@ -4831,6 +4852,9 @@ void ApplyResponse(const std::string &bytes) {
             headerContent.ColumnDefinitions().GetAt(1).Width(GridLength{1, GridUnitType::Auto});
             headerContent.ColumnDefinitions().GetAt(2).Width(GridLength{1, GridUnitType::Auto});
             TextBlock typeText = MakeText(typeLabel, 13);
+#ifdef VPASTE_TRIM_DEBUG
+            if (g_trim) typeText.Text(item.GetNamedString(L"title"));
+#endif
             typeText.FontWeight(winrt::Microsoft::UI::Text::FontWeights::Bold());
             typeText.TextWrapping(TextWrapping::NoWrap);
             typeText.TextTrimming(TextTrimming::CharacterEllipsis);
@@ -5080,6 +5104,9 @@ void ApplyResponse(const std::string &bytes) {
             cardFrame.Children().Append(surface);
             cardFrame.Children().Append(hoverBorder);
             cardFrame.Children().Append(outline);
+#ifdef VPASTE_TRIM_DEBUG
+            if (g_trim) trim::Attach(cardFrame, surface, item);
+#endif
             const auto rowHash = std::wstring(hash);
             const CardTarget target{rowHash, static_cast<std::uint64_t>(item.GetNamedNumber(L"id", 0))};
             const auto requestCardAction = GuardedCardAction(target);
@@ -5325,6 +5352,14 @@ void ApplyResponse(const std::string &bytes) {
             if (!g_hashes.empty()) ScheduleHistoryFocus();
         }
 #ifdef _DEBUG
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim && operation == L"query") {
+            std::fprintf(stderr,"dock applied ms=%.3f\n",TrimMs());
+            g_dispatcher.DispatcherQueue().TryEnqueue([] {
+                std::fprintf(stderr,"dock dispatched ms=%.3f\n",TrimMs());
+            });
+        }
+#endif
         if (operation == L"query") std::fprintf(stderr, "WinUI query render: id=%llu rows=%zu applyMs=%.2f\n",
             static_cast<unsigned long long>(id), g_panel.rows.size(),
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - responseStarted).count());
@@ -5404,6 +5439,9 @@ void ApplyDockVisibility(bool visible, bool entering, bool animate) {
         ShowWindow(g_panel.window, visible ? SW_SHOW : SW_HIDE);
     }
     if (visible) {
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim) return; // Do not attach to another foreground thread.
+#endif
         const bool activated = vpaste::winui::ActivateWindowFromBackground(g_panel.window);
         if (!activated && g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->SetInputActive(false);
         if (g_panel.onboarding) g_panel.onboarding->Shown();
@@ -5429,6 +5467,9 @@ void FinishDockReveal(std::uint64_t generation, [[maybe_unused]] bool rendered) 
     try {
         CancelDockReveal();
         g_panel.dockFramePresented = true;
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim) std::fprintf(stderr, "dock finish ms=%.3f\n", TrimMs());
+#endif
 #ifdef _DEBUG
         std::fprintf(stderr, "WinUI first dock frame: rendered=%d\n", rendered);
 #endif
@@ -5461,12 +5502,28 @@ bool PrepareDockReveal(bool animate) {
             [commit, window, generation](auto const &, auto const &) noexcept {
                 try {
                     const auto content = g_panel.xamlSource.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>();
+
+#ifdef VPASTE_TRIM_DEBUG
+                    if (g_trim) std::fprintf(stderr, "dock Rendered commit=%d loaded=%d ms=%.3f\n", int(commit.Status()), content && content.IsLoaded(), TrimMs());
+#endif
                     if (commit.Status() == AsyncStatus::Completed && content && content.IsLoaded()) {
                         // Leave the render callback before mapping/activating the HWND.
                         PostMessageW(window, kDockRevealReady, generation, 0);
                     }
                 } catch (...) { LogWinUiError("dock_first_frame_render", winrt::to_hresult()); }
             });
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim) {
+            std::fprintf(stderr, "dock prepare ms=%.3f\n", TrimMs());
+            g_trimRendering = CompositionTarget::Rendering(winrt::auto_revoke, [](auto const &, auto const &) {
+                g_trimRendering.revoke();
+                std::fprintf(stderr,"dock Rendering ms=%.3f\n",TrimMs());
+            });
+            commit.Completed([](auto const &, AsyncStatus status) {
+                std::fprintf(stderr,"dock commit=%d ms=%.3f\n",int(status),TrimMs());
+            });
+        }
+#endif
         g_panel.dockRevealAnimate = animate;
         g_panel.dockRevealTimer = SetTimer(window, generation, static_cast<UINT>(kDockRevealTimeout.count()), nullptr);
         winrt::check_bool(g_panel.dockRevealTimer != 0);
@@ -6486,6 +6543,20 @@ HRESULT CreatePanel() noexcept {
         root.RowDefinitions().GetAt(1).Height(GridLength{1, GridUnitType::Star});
         root.Background(vpaste::winui::WindowCanvasBackground());
         g_panel.root = root;
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim) {
+            std::fprintf(stderr,"dock root ms=%.3f\n",TrimMs());
+            root.Loading([](auto const &, auto const &) { std::fprintf(stderr,"dock loading ms=%.3f\n",TrimMs()); });
+            root.SizeChanged([](auto const &, auto const &) { std::fprintf(stderr,"dock size ms=%.3f\n",TrimMs()); });
+            root.LayoutUpdated([](auto const &, auto const &) {
+                static int events{};
+                if (++events <= 3) std::fprintf(stderr,"dock layout ms=%.3f\n",TrimMs());
+            });
+            root.Loaded([](auto const &, auto const &) {
+                std::fprintf(stderr,"dock loaded ms=%.3f\n",TrimMs());
+            });
+        }
+#endif
         g_panel.menuInput = vpaste::winui::TrackMenuOpeningInput(root);
         // A sibling background receives inline shadows on Windows 10; it must
         // not be an ancestor of any caster. Keep existing child indices stable.
@@ -6657,6 +6728,12 @@ HRESULT CreatePanel() noexcept {
         g_panel.searchCompositionEnded = g_panel.search.TextCompositionEnded(winrt::auto_revoke,
             [](auto const &sender, auto const &) { SearchCompositionChanged(false, sender.Text()); });
         root.PreviewKeyDown([](auto const &, auto const &args) {
+#ifdef VPASTE_TRIM_DEBUG
+            if (g_trim) {
+                if (args.Key() == winrt::Windows::System::VirtualKey::Escape) SetVisible(false);
+                return;
+            }
+#endif
             if (g_panel.onboarding) {
                 if (args.Key() == winrt::Windows::System::VirtualKey::Escape && g_panel.onboarding->CancelPreview())
                     args.Handled(true);
@@ -7407,6 +7484,9 @@ HRESULT CreatePanel() noexcept {
         Canvas::SetZIndex(g_panel.headerHighlight, 11);
         root.Children().Append(g_panel.headerHighlight);
 
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim) trim::Mount(root);
+#endif
         g_panel.xamlSource.Content(g_panel.dockHost);
         const auto initialScale = GetDpiForWindow(g_panel.window) / 96.0;
         g_dockedLayout = {0, 0, static_cast<int>(std::lround(kWindowWidth * initialScale)),
@@ -7433,6 +7513,10 @@ HRESULT CreatePanel() noexcept {
         UpdateHistoryState();
         ResizeIsland();
         g_panel.xamlSource.SiteBridge().Show();
+#ifdef VPASTE_TRIM_DEBUG
+        if (g_trim) RequestHistory();
+        else
+#endif
         (void)SendRequest(L"appState");
         return S_OK;
     } catch (const winrt::hresult_error &error) {
@@ -7489,6 +7573,9 @@ void RunUiThread() noexcept {
     }
 
     // Release UI objects on their STA even when startup failed, before COM ends.
+#ifdef VPASTE_TRIM_DEBUG
+    if (g_trim) { g_trimRendering.revoke(); trim::Clear(); }
+#endif
     g_panel.dockMotion.reset();
     g_panel.tabIndicator.reset();
     g_panel.indicatorSelection = {};
@@ -7680,6 +7767,9 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_set_diagnostics_log_path(
     return S_OK;
 }
 
+#ifdef VPASTE_TRIM_DEBUG
+extern "C" __declspec(dllexport) void vpaste_enable_trim_debug() noexcept { g_trim = true; }
+#endif
 extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     VisibilityChanged visibilityChanged, PanelRequest request, bool english,
     bool singleClickPaste) noexcept {
@@ -8275,6 +8365,12 @@ winrt::Windows::Foundation::IAsyncAction CaptureNativeView(
     winrt::Windows::Storage::StorageFolder folder, winrt::hstring name) {
     co_await CaptureNativeViewWithBackdrop(view, folder, name, std::nullopt);
 }
+#ifdef VPASTE_TRIM_DEBUG
+#include "../content-debug/TrimVerify.inl"
+extern "C" __declspec(dllexport) void vpaste_verify_trim_debug() noexcept {
+    if (g_trim) g_dispatcher.DispatcherQueue().TryEnqueue([] { trim::Verify(); });
+}
+#endif
 
 // Local regression test only: exercise the real controls with synthetic records.
 // The Rust test initializes the shell without an AppHandle or clipboard service.

@@ -16313,6 +16313,23 @@ fn main() {
     if text_scripts::worker_requested() {
         std::process::exit(text_scripts::worker());
     }
+    #[cfg(all(windows, debug_assertions, not(feature = "content-trim-debug")))]
+    if std::env::args_os().any(|arg| arg == "--synthetic-trim") {
+        // A mismatched Debug build must not forward the experiment to a daily instance.
+        std::process::exit(2);
+    }
+    #[cfg(all(windows, debug_assertions, feature = "content-trim-debug"))]
+    if std::env::args_os().any(|arg| arg == "--synthetic-trim") {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if args.len() != 1 || args[0] != "--synthetic-trim" {
+            std::process::exit(2);
+        }
+        if let Err(error) = winui_panel::trim::run() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().any(|argument| argument == "--winui-build-info") {
         let info = serde_json::json!({
             "version": APP_VERSION,

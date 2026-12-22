@@ -1,0 +1,10 @@
+[
+  ["trim", "\uFEFF　🌿 é  文\r\n\t", "🌿 é  文"],
+  ["trim", " \t\r\n　", ""],
+  ["dedupe", "é\r\né\né\r🌿\n🌿\n", "é\r\né\n🌿\n"],
+  ["dedupe", "A\n A\n\n\nA", "A\n A\n\n"],
+  ["blank.collapse", "\n甲\r\n　\r\t\n乙\r\n\n", "甲\r\n　\r乙\r\n"],
+  ["blank.delete", "\n甲\r\n　\r\t\n乙\r\n\n", "甲\r\n乙\r\n"],
+  ["blank.collapse", "　\n\t\r\n", ""],
+  ["blank.delete", "　\n\t\r\n", ""]
+]

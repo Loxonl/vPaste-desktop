@@ -135,6 +135,11 @@ impl Child {
         let mut c = Child { run_id: run_id.into(), proc: None, stdin: None, rx: None, buf: Vec::new(), eof: false, child_pid: None, host_pid: std::process::id(),
             spawn_error: None, status: None, killed: false, stderr: Arc::new(Mutex::new(Vec::new())), err_thread: None, t0: Instant::now(), trace: Vec::new() };
         let mut cmd = Command::new(exe);
+        #[cfg(all(windows, feature = "windows-content-debug", debug_assertions))]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for the GUI host's pipe-only child.
+        }
         cmd.args(["--run-id", run_id, "--build", build]).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(f) = fault { cmd.args(["--fault", f]); }
         cmd.args(extra);

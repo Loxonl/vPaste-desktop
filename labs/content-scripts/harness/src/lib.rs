@@ -76,7 +76,11 @@ pub enum Source {
 /// Something that happens while the executor's terminal frame is in flight, or (for
 /// `CardEdited`) between the click and the start commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum During { Nothing, UserCopy(String), Cancel, Revoke, CardEdited }
+pub enum During {
+    Nothing, UserCopy(String), Cancel, Revoke, CardEdited,
+    #[cfg(feature = "windows-content-debug")]
+    ReviewCopy,
+}
 
 /// What the synthetic user does with each ask form, in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -1977,6 +1981,8 @@ pub fn run_case(env: &mut dyn Env, package_text: &str, case: &Case) -> Outcome {
         During::UserCopy(t) => { clip.user_copy(t); stages.push(st("during", "done", Json::obj(vec![("userCopy", Json::Int(clip.epoch as i64))]))); }
         During::Cancel => { run.cancel(1); stages.push(st("during", "done", Json::str("cancel"))); }
         During::Revoke => { policy = Policy { revision: rev + 1, paused: true, ..policy }; run.revoke(1); stages.push(st("during", "done", Json::str("revoke"))); }
+        #[cfg(feature = "windows-content-debug")]
+        During::ReviewCopy => {}
         During::Nothing | During::CardEdited => {}
     }
 
@@ -2646,7 +2652,11 @@ pub fn run_case(env: &mut dyn Env, package_text: &str, case: &Case) -> Outcome {
                         let plan = Plan { output: out, temporary: inp.retention == Retention::Temporary, origin: inp.origin, clipboard_epoch: case.clipboard_epoch,
                             policy_revision: rev, target: bound.map(|t| t.target.clone()), registered_ms: 2 };
                         let cur = env.policy_now();
-                        let facts = Facts { policy_revision: if cur != rev { cur } else { policy.revision }, paused: policy.paused, user_acted: false, events_missed: false, now_ms: 2 };
+                        #[cfg(feature = "windows-content-debug")]
+                        let user_acted = case.during == During::ReviewCopy && out == Output::CopyText;
+                        #[cfg(not(feature = "windows-content-debug"))]
+                        let user_acted = false;
+                        let facts = Facts { policy_revision: if cur != rev { cur } else { policy.revision }, paused: policy.paused, user_acted, events_missed: false, now_ms: 2 };
                         // P17-05 (C5 写回): replacing text in another app's document is a constrained
                         // action: its intent is made durable right before the one write; refused,
                         // nothing is written and the result stays in the window. A clipboard copy

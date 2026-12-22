@@ -95,6 +95,7 @@ drag = "=2.1.1"
 block = "=0.1.6"
 
 [features]
+content-trim-debug = ["winui"]
 custom-protocol = ["tauri/custom-protocol"]
 mac-app-store = []
 winui = ["custom-protocol"]

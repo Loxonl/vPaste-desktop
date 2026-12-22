@@ -8,6 +8,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+windows-content-debug = ["dep:windows-sys"]
 # The explicit comparison backend: also run every case on V8 and require identical frames.
 v8 = ["cs-engine/v8", "cs-executor/v8"]
 # R07 (S11/S12): storage and journal fault points for the lab tests. Off in an ordinary build;
@@ -51,3 +52,16 @@ cs-personal = { path = "../personal" }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", optional = true, features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[[bin]]
+name = "vpaste-content-debug"
+path = "../../../src-tauri/native-demo/windows/content-debug/main.rs"
+required-features = ["windows-content-debug"]
+
+[[bin]]
+name = "vpaste-trim-host"
+path = "../../../src-tauri/native-demo/windows/content-debug/pipe.rs"
+required-features = ["windows-content-debug"]

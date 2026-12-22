@@ -377,6 +377,12 @@ fn build_winui_panel() {
     let nuget_dir = nuget_packages_dir();
     let msbuild = find_msbuild();
     let mut command = Command::new(&msbuild);
+    if configuration == "Debug" && env::var_os("CARGO_FEATURE_CONTENT_TRIM_DEBUG").is_some() {
+        println!("cargo:rerun-if-changed=native-demo/windows/content-debug/TrimPanel.inl");
+        println!("cargo:rerun-if-changed=native-demo/windows/content-debug/TrimVerify.inl");
+        command.arg("/p:VPasteTrimDebug=true");
+        command.arg("/p:PreferredToolArchitecture=x64");
+    }
     command
         .current_dir(&project_dir)
         .args([PROJECT, "/restore", "/nologo", "/m", "/verbosity:minimal"])

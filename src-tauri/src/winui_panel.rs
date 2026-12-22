@@ -12,6 +12,8 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Listener, Manager};
 
 mod actions;
+#[cfg(all(debug_assertions, feature = "content-trim-debug"))]
+pub(crate) mod trim;
 mod app_actions;
 mod behavior;
 pub(crate) mod bridge;

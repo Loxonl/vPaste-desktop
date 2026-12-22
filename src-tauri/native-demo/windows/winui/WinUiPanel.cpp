@@ -1356,7 +1356,7 @@ void StylePinGlyph(HistoryRowVisual const &row, bool contrast) {
         row.pinButton.Background(resources.Lookup(winrt::box_value(L"VPaste.PinBadgeBackgroundBrush")).as<Media::Brush>());
         pinGlyph.Foreground(resources.Lookup(winrt::box_value(L"VPaste.PinBadgeForegroundBrush")).as<Media::Brush>());
     } else {
-        row.pinButton.Background(nullptr);
+        row.pinButton.ClearValue(Control::BackgroundProperty());
         pinGlyph.Foreground(Media::SolidColorBrush{winrt::Windows::UI::Color{217, 255, 255, 255}});
     }
     pinGlyph.FontSize(12);
@@ -8397,13 +8397,66 @@ winrt::Microsoft::UI::Xaml::Controls::AnimatedIcon ReadAnimatedIcon(
     return button.Content().as<Grid>().Children().GetAt(0).as<AnimatedIcon>();
 }
 
+// 验证卡片图标按钮背景非空、水平三点归属自身，且中心与上下内侧采样点首命中均满足 IsCardAction（防止穿透触发卡片粘贴）。
+bool CheckCardActionInnerHits(winrt::Microsoft::UI::Xaml::Controls::Button const &button,
+    winrt::Microsoft::UI::Xaml::UIElement const &searchRoot) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    if (!button) return false;
+    const bool hasBackground = button.Background() != nullptr;
+    if (!hasBackground) {
+        std::fprintf(stderr, "WinUI card action miss: target=%ls has nullptr Background\n",
+            winrt::get_class_name(button).c_str());
+    }
+    const bool horizontalOwned = OwnsNativePointer(button, false, searchRoot);
+    const auto w = static_cast<float>(button.ActualWidth());
+    const auto h = static_cast<float>(button.ActualHeight());
+    if (w <= 0.0f || h <= 0.0f) return false;
+    bool verticalOwned = true;
+    const std::array<winrt::Windows::Foundation::Point, 3> verticalSamples{{
+        {w / 2.0f, h / 2.0f},
+        {w / 2.0f, h * 0.25f},
+        {w / 2.0f, h * 0.75f},
+    }};
+    for (const auto &sample : verticalSamples) {
+        const auto point = button.TransformToVisual(nullptr).TransformPoint(sample);
+        const auto hits = Media::VisualTreeHelper::FindElementsInHostCoordinates(point,
+            searchRoot ? searchRoot : g_panel.root, false);
+        auto first = hits.First();
+        if (!first.HasCurrent()) {
+            std::fprintf(stderr, "WinUI card action miss: empty hit list at %.1f,%.1f\n", point.X, point.Y);
+            verticalOwned = false;
+            break;
+        }
+        const auto firstHit = first.Current();
+        if (!IsCardAction(firstHit)) {
+            std::fprintf(stderr, "WinUI card action miss: firstHit=%ls at %.1f,%.1f is not card action\n",
+                winrt::get_class_name(firstHit).c_str(), point.X, point.Y);
+            verticalOwned = false;
+            break;
+        }
+        bool owned = false;
+        for (auto element = firstHit.as<DependencyObject>(); element;
+            element = Media::VisualTreeHelper::GetParent(element)) {
+            if (element == button) { owned = true; break; }
+        }
+        if (!owned) {
+            std::fprintf(stderr, "WinUI card action miss: firstHit=%ls at %.1f,%.1f not owned by target button\n",
+                winrt::get_class_name(firstHit).c_str(), point.X, point.Y);
+            verticalOwned = false;
+            break;
+        }
+    }
+    return hasBackground && horizontalOwned && verticalOwned;
+}
+
 void CheckIconScale(winrt::Microsoft::UI::Xaml::Controls::Button const &button,
                     winrt::Microsoft::UI::Xaml::UIElement const &root,
-                    winrt::Microsoft::UI::Xaml::FrameworkElement const &glyph) {
+                    winrt::Microsoft::UI::Xaml::FrameworkElement const &glyph,
+                    bool checkCornerEdges = true) {
     using winrt::Microsoft::UI::Composition::Vector3KeyFrameAnimation;
     using vpaste::winui::IconInteraction;
     const auto key = winrt::box_value(vpaste::winui::IconScaleResource);
-    winrt::check_hresult(glyph && !glyph.IsHitTestVisible() && OwnsNativePointer(button, true, root) ? S_OK : E_FAIL);
+    winrt::check_hresult(glyph && !glyph.IsHitTestVisible() && OwnsNativePointer(button, checkCornerEdges, root) ? S_OK : E_FAIL);
     vpaste::winui::SetGlyphInteraction(glyph, IconInteraction::PointerOver, true);
     const auto hover = glyph.Resources().Lookup(key).as<Vector3KeyFrameAnimation>();
     vpaste::winui::SetGlyphInteraction(glyph, IconInteraction::Pressed, true);
@@ -8411,13 +8464,13 @@ void CheckIconScale(winrt::Microsoft::UI::Xaml::Controls::Button const &button,
     winrt::check_hresult(hover.Target() == L"Scale" && hover.KeyFrameCount() == 3 &&
         hover.Duration() == std::chrono::milliseconds(180) && press.KeyFrameCount() == 2 &&
         press.Duration() == std::chrono::milliseconds(120) &&
-        OwnsNativePointer(button, true, root) && !button.Resources().HasKey(key) ? S_OK : E_FAIL);
+        OwnsNativePointer(button, checkCornerEdges, root) && !button.Resources().HasKey(key) ? S_OK : E_FAIL);
     vpaste::winui::SetGlyphInteraction(glyph, IconInteraction::ReleasedOver, true);
     winrt::check_hresult(glyph.Resources().Lookup(key).as<Vector3KeyFrameAnimation>().Duration() ==
         std::chrono::milliseconds(180) ? S_OK : E_FAIL);
     vpaste::winui::SetGlyphInteraction(glyph, IconInteraction::PointerOver, false);
     winrt::check_hresult(!glyph.Resources().HasKey(key) && glyph.Scale().x == 1 && glyph.Scale().y == 1 &&
-        OwnsNativePointer(button, true, root) ? S_OK : E_FAIL);
+        OwnsNativePointer(button, checkCornerEdges, root) ? S_OK : E_FAIL);
 }
 
 winrt::Windows::Foundation::IAsyncAction AwaitNativeLoaded(
@@ -14850,21 +14903,33 @@ winrt::Windows::Foundation::IAsyncAction TestGalleryIcons(std::uint32_t &stage, 
     const auto favoriteCard = FindCard(L"motion-favorite");
     const auto retryCard = FindCard(L"motion-retry");
     winrt::check_hresult(favoriteCard && retryCard ? S_OK : E_FAIL);
+    favoriteCard->pointerOver = true;
+    UpdatePinButtonVisibility(*favoriteCard);
     SetCardDetailState(*retryCard, CardDetailState::Failed);
     co_await NextNativeFrame();
-    for (const auto &button : {favoriteCard->favoriteButton, retryCard->retryDetails}) {
+    for (const auto &button : {favoriteCard->favoriteButton, favoriteCard->pinButton, retryCard->retryDetails}) {
+        const bool isPin = button == favoriteCard->pinButton;
+        const bool isFavorite = button == favoriteCard->favoriteButton;
         winrt::check_hresult(IsCardAction(button) && IsCardAction(button.Content()) ? S_OK : E_FAIL);
-        CheckIconScale(button, g_panel.root, button.Content().as<IconElement>());
+        if (isPin) {
+            // 置顶按钮保留 CornerRadius(12) 圆形轮廓，采用圆形内侧采样校验中心与上下命中区域，避免四角圆角外误报。
+            winrt::check_hresult(CheckCardActionInnerHits(button, g_panel.root) ? S_OK : E_FAIL);
+        }
+        CheckIconScale(button, g_panel.root, button.Content().as<IconElement>(), !isPin);
         const auto previous = requests.size();
         invoke(button);
         co_await NextNativeFrame();
-        const auto command = button == favoriteCard->favoriteButton;
+        const winrt::hstring expectedOp = isFavorite ? L"favorite" : (isPin ? L"pin" : L"card");
+        const winrt::hstring expectedHash = (isFavorite || isPin) ? L"motion-favorite" : L"motion-retry";
         winrt::check_hresult(std::any_of(requests.begin() + previous, requests.end(), [&](const auto &bytes) {
             const auto request = JsonObject::Parse(winrt::to_hstring(bytes));
-            return request.GetNamedString(L"op") == (command ? L"favorite" : L"card") &&
-                request.GetNamedString(L"hash", L"") == (command ? L"motion-favorite" : L"motion-retry");
+            return request.GetNamedString(L"op") == expectedOp &&
+                request.GetNamedString(L"hash", L"") == expectedHash;
         }) ? S_OK : E_FAIL);
     }
+    g_pendingPinSelection.reset();
+    g_pendingPinBounce.reset();
+    g_pendingFavoriteBounce.reset();
     std::fprintf(stderr, "WinUI Gallery icons: shared hover scaling, official press and search, reduced motion and card hit targets\n");
 }
 
@@ -14997,8 +15062,13 @@ winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
     hoverCard->favorite = false;
     StyleFavoriteGlyph(*hoverCard, contrast);
 
-    // 额外校验卡片置顶图钉悬停显隐、点击置顶切换、弹性微弹及菜单快捷键。
+    // 额外校验卡片置顶图钉悬停显隐、真实 XAML 命中测试、点击置顶切换、取消置顶及多主题回退。
     require(hoverCard->pinButton && hoverCard->pinButton.Visibility() == Visibility::Visible);
+    ApplyRowTheme(contrast);
+    co_await NextNativeFrame();
+    require(hoverCard->pinButton.Background() != nullptr &&
+        CheckCardActionInnerHits(hoverCard->pinButton, g_panel.root));
+
     const auto beforePin = requests.size();
     TriggerPinChange(CardTarget{L"b1-hover", hoverCard->recordId}, true);
     require(requests.size() > beforePin && hoverCard->pinned &&
@@ -15007,12 +15077,38 @@ winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
         require(hoverCard->pinButton.Content().as<FrameworkElement>().Resources()
             .HasKey(winrt::box_value(vpaste::winui::PinBounceResource)));
     }
+    co_await NextNativeFrame();
+    require(CheckCardActionInnerHits(hoverCard->pinButton, g_panel.root));
+
+    // 取消置顶回到未置顶态后，仍须保留非空透明背景与中心命中区域，不得退化为命中黑洞。
     hoverCard->pinned = false;
     if (const auto pinIndex = static_cast<std::size_t>(hoverCard - g_panel.rows.data()); pinIndex < g_pinned.size()) {
         g_pinned[pinIndex] = false;
     }
     StylePinGlyph(*hoverCard, contrast);
     UpdatePinButtonVisibility(*hoverCard);
+    co_await NextNativeFrame();
+    require(hoverCard->pinButton.Background() != nullptr &&
+        CheckCardActionInnerHits(hoverCard->pinButton, g_panel.root));
+
+    // 切换 Light / Dark / HighContrast 主题后复测未置顶态 pinButton 命中区域，再恢复原主题。
+    const auto originalThemeForPin = g_themeMode;
+    WindowProc(g_panel.window, kSetTheme, 1, 0);
+    ApplyRowTheme(false);
+    co_await NextNativeFrame();
+    require(CheckCardActionInnerHits(hoverCard->pinButton, g_panel.root));
+    WindowProc(g_panel.window, kSetTheme, 2, 0);
+    ApplyRowTheme(false);
+    co_await NextNativeFrame();
+    require(CheckCardActionInnerHits(hoverCard->pinButton, g_panel.root));
+    ApplyRowTheme(true);
+    co_await NextNativeFrame();
+    require(CheckCardActionInnerHits(hoverCard->pinButton, g_panel.root));
+    WindowProc(g_panel.window, kSetTheme, originalThemeForPin, 0);
+    ApplyRowTheme(contrast);
+    co_await NextNativeFrame();
+    require(CheckCardActionInnerHits(hoverCard->pinButton, g_panel.root));
+
     g_pendingPinSelection.reset();
     g_pendingPinBounce.reset();
 

@@ -2773,6 +2773,8 @@ void RequestHistory(bool preserveSearchSubmit, bool removalRefresh) {
 #endif
     const auto sent = SendRequest(L"query");
     if (!sent) {
+        // 严禁写入搜索关键词，仅记录发送失败事件用于排障。
+        LogWinUiError("send_history_query", E_FAIL, "SendRequest(query) returned 0");
         // A failed dispatch has no reply to retire the pending Enter.
         FailHistoryQuery(Text(L"查询无法发送，请缩短搜索词或重试。", L"Could not send the query. Shorten the search text or try again."));
         return;
@@ -4499,8 +4501,10 @@ void ApplyResponse(const std::string &bytes) {
                 ShowFeedback(g_panel.status.Text(), true);
             }
             if (operation == L"query") {
+                LogWinUiError("query_response_error", E_FAIL, winrt::to_string(g_panel.status.Text()));
                 FailHistoryQuery(g_panel.status.Text());
             } else if (operation == L"queryMore") {
+                LogWinUiError("query_more_response_error", E_FAIL, winrt::to_string(g_panel.status.Text()));
                 g_historyView.pageFailed = true;
                 g_historyLoading = false;
                 g_panel.more.IsEnabled(g_hasMore);
@@ -5450,13 +5454,22 @@ void ApplyResponse(const std::string &bytes) {
         if (operation == L"query" || operation == L"queryMore") SyncVisibleLinkPreviews();
     } catch (const winrt::hresult_error &error) {
         g_updatingHistorySelection = false;
-        std::fprintf(stderr, "WinUI response failed: 0x%08X %s\n", static_cast<unsigned>(error.code()), winrt::to_string(error.message()).c_str());
+        const auto messageText = winrt::to_string(error.message());
+        std::fprintf(stderr, "WinUI response failed: 0x%08X %s\n", static_cast<unsigned>(error.code()), messageText.c_str());
+        LogWinUiError(
+            applyingQuery ? "receive_query_response" : "receive_response",
+            error.code(),
+            messageText);
         if (g_panel.status) {
             g_panel.status.Text(error.message());
             if (applyingQuery) FailHistoryQuery(error.message());
         }
     } catch (...) {
         g_updatingHistorySelection = false;
+        LogWinUiError(
+            applyingQuery ? "receive_query_response" : "receive_response",
+            winrt::to_hresult(),
+            "unknown exception");
         if (g_panel.status) {
             g_panel.status.Text(Text(L"无法显示剪贴板历史", L"Could not display clipboard history"));
             if (applyingQuery) FailHistoryQuery(g_panel.status.Text());

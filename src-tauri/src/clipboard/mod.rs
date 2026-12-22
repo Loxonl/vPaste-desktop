@@ -1066,7 +1066,10 @@ pub(crate) fn history_ref_seek(
     if query.keywords.trim().is_empty() {
         visit(None)?;
     } else {
-        let session = search_index_session(&query.keywords)?;
+        let Some(session) = search_index_session_with_cancellation(&query.keywords, &is_current)?
+        else {
+            return Err("history view expired".into());
+        };
         session.visit_hashes(SEARCH_RESULT_DB_CHUNK_SIZE, &is_current, |hashes| {
             visit(Some(hashes))
         })?;
@@ -1211,8 +1214,14 @@ fn search_stored_batch_with_cancellation(
         has_more = stored_items.len() == limit;
         items.extend(stored_items);
     } else {
-        if !engine::is_ready() {
-            rebuild_search_index()?;
+        if !is_current() {
+            return Ok(None);
+        }
+        if !engine::is_ready() && !ensure_search_index_ready(&is_current)? {
+            return Ok(None);
+        }
+        if !is_current() {
+            return Ok(None);
         }
         let mut stored_items = Vec::new();
         let query_limit = limit.saturating_add(1);
@@ -1220,7 +1229,10 @@ fn search_stored_batch_with_cancellation(
         let mut candidate_count = 0;
         let mut database_elapsed = Duration::ZERO;
         let session_started = Instant::now();
-        let search_session = search_index_session(keywords)?;
+        let Some(search_session) = search_index_session_with_cancellation(keywords, &is_current)?
+        else {
+            return Ok(None);
+        };
         let mut index_elapsed = session_started.elapsed();
         loop {
             if !is_current() {
@@ -1298,12 +1310,17 @@ fn native_search_stored_batch(
     if !is_current() {
         return Ok(None);
     }
-    if !engine::is_ready() {
-        rebuild_search_index()?;
+    if !engine::is_ready() && !ensure_search_index_ready(&is_current)? {
+        return Ok(None);
+    }
+    if !is_current() {
+        return Ok(None);
     }
     let filter = parse_search_filter(label);
     let mut index_cursor = cursor.to_sort_key();
-    let session = search_index_session(keywords)?;
+    let Some(session) = search_index_session_with_cancellation(keywords, &is_current)? else {
+        return Ok(None);
+    };
     let mut items = Vec::new();
     loop {
         if !is_current() {
@@ -1345,13 +1362,31 @@ fn native_search_stored_batch(
     }))
 }
 
-fn search_index_session(keywords: &str) -> Result<engine::SearchSession, String> {
+fn search_index_session_with_cancellation(
+    keywords: &str,
+    is_current: impl Fn() -> bool,
+) -> Result<Option<engine::SearchSession>, String> {
+    if !is_current() {
+        return Ok(None);
+    }
+    let attempted_dir = engine::current_active_dir();
     match engine::start_search(keywords) {
-        Ok(session) => Ok(session),
+        Ok(session) => Ok(Some(session)),
         Err(_) => {
-            engine::invalidate();
-            rebuild_search_index()?;
-            engine::start_search(keywords)
+            if !is_current() {
+                return Ok(None);
+            }
+            // 仅当活跃世代仍与本次失败时一致才触发失效，防止并发场景误推翻其他线程刚建好的新世代。
+            if let Some(dir) = attempted_dir.as_deref() {
+                engine::invalidate_if_active_dir(dir);
+            }
+            if !ensure_search_index_ready(&is_current)? {
+                return Ok(None);
+            }
+            if !is_current() {
+                return Ok(None);
+            }
+            engine::start_search(keywords).map(Some)
         }
     }
 }
@@ -1380,7 +1415,7 @@ pub(crate) fn stored_item_search_content(stored: &StoredItem) -> String {
     .join("\n")
 }
 
-pub(crate) fn rebuild_search_index() -> Result<(), String> {
+fn load_rebuild_documents() -> Result<Vec<engine::RebuildDocument>, String> {
     let stored_items = {
         let conn = db::try_db().map_err(|err| err.to_string())?;
         let mut statement = conn
@@ -1393,7 +1428,7 @@ pub(crate) fn rebuild_search_index() -> Result<(), String> {
             .map_err(|err| err.to_string())?;
         collected
     };
-    let documents = stored_items
+    Ok(stored_items
         .iter()
         .map(|stored| engine::RebuildDocument {
             id: stored.id as u64,
@@ -1403,7 +1438,23 @@ pub(crate) fn rebuild_search_index() -> Result<(), String> {
             content: stored_item_search_content(stored),
             hash: stored.hash.clone(),
         })
-        .collect();
+        .collect())
+}
+
+/// 按需自愈重建：仅在索引未就绪且当前请求仍有效时重建，配合 engine Double-Checked Locking 消除并发重建风暴。
+pub(crate) fn ensure_search_index_ready(is_current: impl Fn() -> bool) -> Result<bool, String> {
+    match engine::ensure_rebuilt_if_needed(load_rebuild_documents, &is_current)? {
+        engine::EnsureReadyOutcome::Cancelled => Ok(false),
+        engine::EnsureReadyOutcome::AlreadyReady => Ok(is_current()),
+        engine::EnsureReadyOutcome::Rebuilt => {
+            engine::resume_pending_updates()?;
+            Ok(is_current())
+        }
+    }
+}
+
+pub(crate) fn rebuild_search_index() -> Result<(), String> {
+    let documents = load_rebuild_documents()?;
     engine::rebuild_entries(documents)?;
     engine::resume_pending_updates()
 }
@@ -7543,6 +7594,105 @@ mod tests {
         );
 
         crate::config::save(crate::config::Config::default());
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn concurrent_searches_only_rebuild_once_when_index_not_ready() {
+        use std::sync::{Arc, Barrier};
+
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().to_string_lossy().into());
+        crate::config::save(crate::config::Config::default());
+        db::init();
+        engine::shutdown_runtime_for_tests();
+        db().execute(
+            "INSERT INTO clipboard(hash,time,content,preview_content,item_type,source,app_source,app_icon_path,title_color,search_index,label)
+             VALUES ('storm-1', 100, 'concurrent storm needle', 'concurrent storm needle', 'Text', '', 'Browser', '', '', 0, 0)",
+            [],
+        )
+        .unwrap();
+        engine::invalidate();
+        assert!(!engine::is_ready());
+        engine::reset_rebuild_executions_for_tests();
+
+        let barrier = Arc::new(Barrier::new(3));
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                history_ref_page_for_winui(
+                    "storm needle",
+                    HistoryCursor::default(),
+                    10,
+                    "__all",
+                    || true,
+                )
+            }));
+        }
+        for handle in handles {
+            let page = handle
+                .join()
+                .expect("search worker thread joined")
+                .expect("concurrent search should succeed")
+                .expect("active search should not be cancelled");
+            assert_eq!(page.list.len(), 1);
+            assert_eq!(page.list[0].hash, "storm-1");
+        }
+        assert_eq!(
+            engine::rebuild_executions_for_tests(),
+            1,
+            "多个并发搜索同时撞上 !is_ready() 时，通过 Double-Checked Locking 只应执行 1 次全量重建"
+        );
+
+        engine::shutdown_runtime_for_tests();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn cancelled_search_skips_on_demand_rebuild() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().to_string_lossy().into());
+        crate::config::save(crate::config::Config::default());
+        db::init();
+        engine::shutdown_runtime_for_tests();
+        db().execute(
+            "INSERT INTO clipboard(hash,time,content,preview_content,item_type,source,app_source,app_icon_path,title_color,search_index,label)
+             VALUES ('cancel-1', 100, 'cancelled query needle', 'cancelled query needle', 'Text', '', 'Browser', '', '', 0, 0)",
+            [],
+        )
+        .unwrap();
+        engine::invalidate();
+        assert!(!engine::is_ready());
+        engine::reset_rebuild_executions_for_tests();
+
+        // 模拟进入搜索前有效，但即将进入按需重建时已被新输入淘汰。
+        let calls = AtomicUsize::new(0);
+        let result = search_stored_batch_with_cancellation(
+            "cancelled query",
+            HistoryCursor::default(),
+            10,
+            "__all",
+            || calls.fetch_add(1, Ordering::SeqCst) == 0,
+        )
+        .unwrap();
+        assert!(result.is_none(), "已淘汰的查询应直接取消返回 None");
+        assert_eq!(
+            engine::rebuild_executions_for_tests(),
+            0,
+            "已淘汰的查询绝不应触发按需重建"
+        );
+
+        engine::shutdown_runtime_for_tests();
         *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }
 }

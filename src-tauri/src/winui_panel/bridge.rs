@@ -92,6 +92,13 @@ pub(crate) fn response(id: u64, op: &str, result: Result<Value, String>) -> Opti
         MAX_RESPONSE_BYTES
     };
     if bytes.len() > limit {
+        log::warn!(
+            "WinUI bridge response exceeded limit: id={} op={} bytes={} limit={}",
+            id,
+            op,
+            bytes.len(),
+            limit
+        );
         return serde_json::to_vec(&json!({"id":id, "op":op,
             "error":"Native result is too large; narrow the filter and retry / 返回内容过大，请缩小筛选范围后重试"})).ok();
     }
@@ -181,5 +188,18 @@ mod tests {
             decoded["data"]["text"].as_str().unwrap().len(),
             MAX_RESPONSE_BYTES
         );
+        let oversized = super::response(
+            8,
+            "query",
+            Ok(json!({"items": "x".repeat(MAX_RESPONSE_BYTES + 16)})),
+        )
+        .unwrap();
+        let oversized: Value = serde_json::from_slice(&oversized).unwrap();
+        assert_eq!(oversized["id"], 8);
+        assert_eq!(oversized["op"], "query");
+        assert!(oversized["error"]
+            .as_str()
+            .unwrap()
+            .contains("Native result is too large"));
     }
 }

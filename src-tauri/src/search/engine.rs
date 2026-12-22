@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::str::Chars;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lazy_static::lazy_static;
-use log::error;
+use log::{error, warn};
 use tantivy::collector::TopDocs;
-use tantivy::directory::MmapDirectory;
+use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
+use tantivy::directory::{
+    Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, WatchCallback, WatchHandle, WritePtr,
+};
 use tantivy::query::{BooleanQuery, Occur, PhraseQuery, Query, TermQuery};
 use tantivy::schema::*;
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
@@ -19,10 +23,34 @@ use tantivy::{DocId, Index, IndexReader, IndexWriter, Searcher, SegmentReader, T
 use crate::app_runtime_dir;
 
 const INDEX_READY_MARKER: &str = ".vpaste-search-v3";
+#[cfg(test)]
 const LEGACY_INDEX_READY_MARKER: &str = ".vpaste-search-v2";
+const ACTIVE_GENERATION_FILE: &str = "active-generation";
+const GENERATION_DIR_PREFIX: &str = "gen-";
+const INDEX_WRITER_NUM_THREADS: usize = 1;
+const INDEX_WRITER_HEAP_BYTES: usize = 50_000_000;
 const INDEX_BATCH_DELAY: Duration = Duration::from_millis(120);
 const INDEX_BATCH_SIZE: usize = 32;
 const MAX_PENDING_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const CLEAN_REBUILD_RETRY_DELAY: Duration = Duration::from_millis(50);
+const DIRECTORY_IO_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(15),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(150),
+];
+#[cfg(not(test))]
+const INCREMENTAL_COMMIT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(300),
+];
+#[cfg(test)]
+const INCREMENTAL_COMMIT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+];
 // 超长短语会构造数百个单字 positions 交集导致秒级卡顿；超过阈值时改用分段短锚点 PhraseQuery + SQLite 精确复核。
 const MAX_PHRASE_QUERY_CHARS: usize = 32;
 
@@ -103,13 +131,20 @@ struct PendingUpdates {
     wake_queued: AtomicBool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnsureReadyOutcome {
+    AlreadyReady,
+    Rebuilt,
+    Cancelled,
+}
+
 enum IndexCommand {
     Update,
-    Rebuild(Vec<RebuildDocument>, mpsc::Sender<Result<(), String>>),
 }
 
 struct IndexRuntime {
-    path: PathBuf,
+    root_path: PathBuf,
+    active_path: PathBuf,
     history_path: PathBuf,
     reader: IndexReader,
     pending: Arc<PendingUpdates>,
@@ -126,19 +161,334 @@ impl Drop for IndexRuntime {
     }
 }
 
+/// 包装 Tantivy MmapDirectory，对 Windows 杀软/过滤驱动引发的瞬时 PermissionDenied (code 5)
+/// 与 SharingViolation (code 32) 执行短指数退避重试，防止单次文件创建/替换抖动杀死 IndexWriter。
+#[derive(Clone, Debug)]
+struct RetryingMmapDirectory {
+    inner: MmapDirectory,
+}
+
+impl RetryingMmapDirectory {
+    fn open(path: &Path) -> Result<Self, String> {
+        let inner = MmapDirectory::open(path).map_err(|err| err.to_string())?;
+        Ok(Self { inner })
+    }
+}
+
+fn is_retryable_io_error(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::PermissionDenied)
+        || matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+fn is_retryable_commit_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("permissiondenied")
+        || lower.contains("permission denied")
+        || lower.contains("os error 5")
+        || lower.contains("code: 5")
+        || lower.contains("os error 32")
+        || lower.contains("code: 32")
+        || lower.contains("access is denied")
+        || lower.contains("sharing violation")
+        || message.contains("拒绝访问")
+        || lower.contains("writer was killed")
+}
+
+impl Directory for RetryingMmapDirectory {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let mut attempt = 0;
+        loop {
+            match self.inner.get_file_handle(path) {
+                Ok(handle) => return Ok(handle),
+                Err(OpenReadError::IoError { io_error, filepath })
+                    if attempt < DIRECTORY_IO_RETRY_DELAYS.len()
+                        && is_retryable_io_error(&io_error) =>
+                {
+                    let _ = filepath;
+                    thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        let mut attempt = 0;
+        loop {
+            match self.inner.delete(path) {
+                Ok(()) => return Ok(()),
+                Err(DeleteError::IoError { io_error, filepath })
+                    if attempt < DIRECTORY_IO_RETRY_DELAYS.len()
+                        && is_retryable_io_error(&io_error) =>
+                {
+                    let _ = filepath;
+                    thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        self.inner.exists(path)
+    }
+
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        let mut attempt = 0;
+        loop {
+            match self.inner.open_write(path) {
+                Ok(writer) => return Ok(writer),
+                Err(OpenWriteError::IoError { io_error, filepath })
+                    if attempt < DIRECTORY_IO_RETRY_DELAYS.len()
+                        && is_retryable_io_error(&io_error) =>
+                {
+                    let _ = filepath;
+                    thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let mut attempt = 0;
+        loop {
+            match self.inner.atomic_read(path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(OpenReadError::IoError { io_error, filepath })
+                    if attempt < DIRECTORY_IO_RETRY_DELAYS.len()
+                        && is_retryable_io_error(&io_error) =>
+                {
+                    let _ = filepath;
+                    thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        let mut attempt = 0;
+        loop {
+            match self.inner.atomic_write(path, data) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt < DIRECTORY_IO_RETRY_DELAYS.len() && is_retryable_io_error(&err) =>
+                {
+                    thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        self.inner.sync_directory()
+    }
+
+    fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+        let mut attempt = 0;
+        loop {
+            match self.inner.acquire_lock(lock) {
+                Ok(guard) => return Ok(guard),
+                Err(LockError::IoError(io_error))
+                    if attempt < DIRECTORY_IO_RETRY_DELAYS.len()
+                        && is_retryable_io_error(&io_error) =>
+                {
+                    thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        self.inner.watch(watch_callback)
+    }
+}
+
 fn index_dir() -> PathBuf {
     PathBuf::from(app_runtime_dir(&["search"]))
 }
 
+fn is_valid_generation_name(name: &str) -> bool {
+    name.starts_with(GENERATION_DIR_PREFIX)
+        && name.len() > GENERATION_DIR_PREFIX.len()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn read_active_generation(root: &Path) -> Option<String> {
+    let pointer = root.join(ACTIVE_GENERATION_FILE);
+    let mut attempt = 0;
+    let raw = loop {
+        match fs::read_to_string(&pointer) {
+            Ok(content) => break content,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+            Err(err)
+                if attempt < DIRECTORY_IO_RETRY_DELAYS.len() && is_retryable_io_error(&err) =>
+            {
+                thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                attempt += 1;
+            }
+            Err(_) => return None,
+        }
+    };
+    let name = raw.trim();
+    is_valid_generation_name(name).then(|| name.to_string())
+}
+
+fn active_index_dir_in(root: &Path) -> Option<PathBuf> {
+    let pointer = root.join(ACTIVE_GENERATION_FILE);
+    if pointer.exists() {
+        let gen_name = read_active_generation(root)?;
+        let candidate = root.join(gen_name);
+        return candidate.is_dir().then_some(candidate);
+    }
+    // 向后兼容旧版平铺在 search/ 根目录的 v3 索引，绝不触发多余重建。
+    if root.join(INDEX_READY_MARKER).is_file() {
+        return Some(root.to_path_buf());
+    }
+    None
+}
+
+pub fn current_active_dir() -> Option<PathBuf> {
+    active_index_dir_in(&index_dir())
+}
+
+fn next_generation_name() -> String {
+    static GENERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = GENERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{GENERATION_DIR_PREFIX}{ts_ms}-{seq}")
+}
+
+fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let mut from: Vec<u16> = tmp_path.as_os_str().encode_wide().collect();
+        from.push(0);
+        let mut to: Vec<u16> = target_path.as_os_str().encode_wide().collect();
+        to.push(0);
+        unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|err| io::Error::from_raw_os_error(err.code().0 & 0xFFFF))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(tmp_path, target_path)
+    }
+}
+
+fn write_active_generation(root: &Path, gen_name: &str) -> Result<(), String> {
+    static POINTER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    fs::create_dir_all(root).map_err(|err| err.to_string())?;
+    let seq = POINTER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = root.join(format!(
+        ".{ACTIVE_GENERATION_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let target_path = root.join(ACTIVE_GENERATION_FILE);
+    {
+        use io::Write;
+        let mut file = fs::File::create(&tmp_path).map_err(|err| err.to_string())?;
+        file.write_all(gen_name.as_bytes())
+            .map_err(|err| err.to_string())?;
+        let _ = file.sync_all();
+    }
+    let mut attempt = 0;
+    loop {
+        match atomic_replace_file(&tmp_path, &target_path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < DIRECTORY_IO_RETRY_DELAYS.len() && is_retryable_io_error(&err) =>
+            {
+                thread::sleep(DIRECTORY_IO_RETRY_DELAYS[attempt]);
+                attempt += 1;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.to_string());
+            }
+        }
+    }
+}
+
+fn cleanup_failed_generation_dir(gen_dir: &Path) {
+    if !gen_dir.exists() {
+        return;
+    }
+    if let Err(err) = fs::remove_dir_all(gen_dir) {
+        warn!(
+            "failed to clean aborted search generation {:?}: {err}",
+            gen_dir.file_name()
+        );
+    }
+}
+
+fn cleanup_inactive_generations(root: &Path, active_gen: &str) {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) => {
+            warn!("failed to scan search index directory for stale generations: {err}");
+            return;
+        }
+    };
+    let tmp_prefix = format!(".{ACTIVE_GENERATION_FILE}.tmp.");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ACTIVE_GENERATION_FILE
+            || name_str == active_gen
+            || name_str.starts_with(&tmp_prefix)
+        {
+            continue;
+        }
+        let entry_path = entry.path();
+        let result = if entry_path.is_dir() {
+            fs::remove_dir_all(&entry_path)
+        } else {
+            fs::remove_file(&entry_path)
+        };
+        if let Err(err) = result {
+            // Windows 上旧 SearchSession mmap 句柄或实时扫描可能暂时占用旧世代文件；
+            // 仅记一次 warn 并跳过，下次启动或后续重建时自动扫除，绝不阻塞新世代就绪。
+            warn!("deferring cleanup of inactive search index entry {name_str}: {err}");
+        }
+    }
+}
+
 pub fn is_ready() -> bool {
-    let path = index_dir();
+    let root = index_dir();
     let history_path = PathBuf::from(crate::history_storage_dir()).join("vpaste.db");
+    let active_path = active_index_dir_in(&root);
     let stale_runtime = {
         let mut runtime = RUNTIME.lock().unwrap_or_else(|err| err.into_inner());
-        if runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.path != path || runtime.history_path != history_path)
-        {
+        if runtime.as_ref().is_some_and(|runtime| {
+            runtime.root_path != root
+                || runtime.history_path != history_path
+                || active_path.as_deref() != Some(runtime.active_path.as_path())
+        }) {
             runtime.take()
         } else {
             None
@@ -146,11 +496,22 @@ pub fn is_ready() -> bool {
     };
     // 在锁外释放旧 runtime，避免 worker.join() 阻塞全局 RUNTIME 锁。
     drop(stale_runtime);
-    path.join(INDEX_READY_MARKER).is_file()
+    active_path.is_some_and(|dir| dir.join(INDEX_READY_MARKER).is_file())
 }
 
 pub fn invalidate() {
-    let _ = fs::remove_file(index_dir().join(INDEX_READY_MARKER));
+    let root = index_dir();
+    if let Some(active_dir) = active_index_dir_in(&root) {
+        let _ = fs::remove_file(active_dir.join(INDEX_READY_MARKER));
+    }
+    let _ = fs::remove_file(root.join(INDEX_READY_MARKER));
+}
+
+pub fn invalidate_if_active_dir(expected: &Path) {
+    let root = index_dir();
+    if active_index_dir_in(&root).as_deref() == Some(expected) {
+        let _ = fs::remove_file(expected.join(INDEX_READY_MARKER));
+    }
 }
 
 #[cfg(test)]
@@ -158,27 +519,82 @@ pub(crate) fn shutdown_runtime_for_tests() {
     RUNTIME.lock().unwrap().take();
 }
 
-fn get_or_create_index(path: &PathBuf) -> Result<Index, String> {
-    fs::create_dir_all(&path).map_err(|err| err.to_string())?;
-    let directory = MmapDirectory::open(&path).map_err(|err| err.to_string())?;
+#[cfg(test)]
+static TEST_REBUILD_EXECUTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_INJECT_COMMIT_FAILURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_rebuild_executions_for_tests() {
+    TEST_REBUILD_EXECUTIONS.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn rebuild_executions_for_tests() -> usize {
+    TEST_REBUILD_EXECUTIONS.load(Ordering::SeqCst)
+}
+
+fn get_or_create_index(path: &Path) -> Result<Index, String> {
+    fs::create_dir_all(path).map_err(|err| err.to_string())?;
+    let directory = RetryingMmapDirectory::open(path)?;
     let index = Index::open_or_create(directory, SCHEMA.clone()).map_err(|err| err.to_string())?;
     index.tokenizers().register("chars", CharTokenizer {});
     Ok(index)
 }
 
+fn spawn_runtime_for_dir(
+    root_path: PathBuf,
+    active_path: PathBuf,
+    history_path: PathBuf,
+    writer: IndexWriter<TantivyDocument>,
+    reader: IndexReader,
+) -> IndexRuntime {
+    let pending = Arc::new(PendingUpdates::default());
+    let (sender, receiver) = mpsc::channel();
+    let worker_pending = pending.clone();
+    let worker_reader = reader.clone();
+    let worker_path = active_path.clone();
+    let worker_history = history_path.clone();
+    let worker = thread::spawn(move || {
+        index_worker(
+            writer,
+            receiver,
+            worker_pending,
+            worker_reader,
+            worker_path,
+            worker_history,
+        );
+    });
+    IndexRuntime {
+        root_path,
+        active_path,
+        history_path,
+        reader,
+        pending,
+        sender: Some(sender),
+        worker: Some(worker),
+    }
+}
+
 fn with_runtime<T>(
     operation: impl FnOnce(&IndexRuntime) -> Result<T, String>,
 ) -> Result<T, String> {
-    let path = index_dir();
+    let root = index_dir();
     let history_path = PathBuf::from(crate::history_storage_dir()).join("vpaste.db");
+    let active_path = active_index_dir_in(&root).unwrap_or_else(|| root.clone());
     let stale_runtime = {
         let mut runtime = RUNTIME
             .lock()
             .map_err(|_| "search runtime lock is poisoned".to_string())?;
-        if runtime
-            .as_ref()
-            .is_some_and(|runtime| runtime.path != path || runtime.history_path != history_path)
-        {
+        if runtime.as_ref().is_some_and(|runtime| {
+            runtime.root_path != root
+                || runtime.active_path != active_path
+                || runtime.history_path != history_path
+                || runtime.sender.is_none()
+        }) {
             runtime.take()
         } else {
             None
@@ -186,39 +602,36 @@ fn with_runtime<T>(
     };
     drop(stale_runtime);
 
-    let mut runtime = RUNTIME
-        .lock()
-        .map_err(|_| "search runtime lock is poisoned".to_string())?;
-    if runtime.is_none() {
-        let index = get_or_create_index(&path)?;
-        let writer = index.writer(50_000_000).map_err(|err| err.to_string())?;
-        let reader = index.reader().map_err(|err| err.to_string())?;
-        let pending = Arc::new(PendingUpdates::default());
-        let (sender, receiver) = mpsc::channel();
-        let worker_pending = pending.clone();
-        let worker_reader = reader.clone();
-        let worker_path = path.clone();
-        let worker_history = history_path.clone();
-        let worker = thread::spawn(move || {
-            index_worker(
+    let mut cleaned_active_gen = None;
+    let result = {
+        let mut runtime = RUNTIME
+            .lock()
+            .map_err(|_| "search runtime lock is poisoned".to_string())?;
+        if runtime.is_none() {
+            let index = get_or_create_index(&active_path)?;
+            let writer = index
+                .writer_with_num_threads(INDEX_WRITER_NUM_THREADS, INDEX_WRITER_HEAP_BYTES)
+                .map_err(|err| err.to_string())?;
+            let reader = index.reader().map_err(|err| err.to_string())?;
+            if active_path != root {
+                if let Some(name) = active_path.file_name().and_then(|n| n.to_str()) {
+                    cleaned_active_gen = Some(name.to_string());
+                }
+            }
+            *runtime = Some(spawn_runtime_for_dir(
+                root.clone(),
+                active_path,
+                history_path,
                 writer,
-                receiver,
-                worker_pending,
-                worker_reader,
-                worker_path,
-                worker_history,
-            );
-        });
-        *runtime = Some(IndexRuntime {
-            path,
-            history_path,
-            reader,
-            pending,
-            sender: Some(sender),
-            worker: Some(worker),
-        });
+                reader,
+            ));
+        }
+        operation(runtime.as_ref().unwrap())
+    };
+    if let Some(active_gen) = cleaned_active_gen {
+        cleanup_inactive_generations(&root, &active_gen);
     }
-    operation(runtime.as_ref().unwrap())
+    result
 }
 
 fn queue_update(
@@ -361,114 +774,144 @@ pub fn rebuild(documents: Vec<(u64, u64, String, String)>) -> Result<(), String>
     rebuild_entries(entries)
 }
 
-fn clean_index_dir(path: &PathBuf) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    static STALE_SEQ: AtomicU64 = AtomicU64::new(1);
-    // 在 Windows NTFS 上直接 remove_dir_all 后立即重建同名目录易撞上 STATUS_DELETE_PENDING (os error 5)。
-    // 优先将旧目录移走至兄弟临时目录后再清理，确保新目录拥有全新目录项且不产生写入权限冲突。
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        let seq = STALE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stale = parent.join(format!(".{name}.stale.{}.{seq}", std::process::id()));
-        if fs::rename(path, &stale).is_ok() {
-            let _ = fs::remove_dir_all(&stale);
-            return Ok(());
-        }
-    }
-    let mut last_err = None;
-    for attempt in 0..3 {
-        let mut step_err = None;
-        match fs::read_dir(path) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    let entry_path = entry.path();
-                    let res = if entry_path.is_dir() {
-                        fs::remove_dir_all(&entry_path)
-                    } else {
-                        fs::remove_file(&entry_path)
-                    };
-                    if let Err(err) = res {
-                        step_err = Some(err);
-                    }
-                }
-            }
-            Err(err) => step_err = Some(err),
-        }
-        if step_err.is_none() {
-            return Ok(());
-        }
-        last_err = step_err;
-        if attempt < 2 {
-            thread::sleep(Duration::from_millis(15));
-        }
-    }
-    Err(last_err
-        .map(|err| err.to_string())
-        .unwrap_or_else(|| "failed to clean search index directory".to_string()))
-}
-
-fn reset_runtime_and_clean_corrupted_dir(
-    path: &PathBuf,
-    history_path: &PathBuf,
-    force_clean: bool,
+fn build_and_activate_generation(
+    root: &Path,
+    history_path: &Path,
+    documents: &[RebuildDocument],
 ) -> Result<(), String> {
-    let marker_missing = !path.join(INDEX_READY_MARKER).is_file();
-    let old_runtime = {
-        let mut runtime = RUNTIME.lock().unwrap_or_else(|err| err.into_inner());
-        let needs_reset = force_clean
-            || marker_missing
-            || runtime.as_ref().is_none_or(|r| {
-                r.path != *path || r.history_path != *history_path || r.sender.is_none()
-            });
-        if needs_reset {
-            runtime.take()
-        } else {
-            None
+    let gen_name = next_generation_name();
+    let gen_dir = root.join(&gen_name);
+
+    let built = (|| -> Result<(IndexWriter<TantivyDocument>, IndexReader), String> {
+        let index = get_or_create_index(&gen_dir)?;
+        let mut writer = index
+            .writer_with_num_threads(INDEX_WRITER_NUM_THREADS, INDEX_WRITER_HEAP_BYTES)
+            .map_err(|err| err.to_string())?;
+        let reader = index.reader().map_err(|err| err.to_string())?;
+
+        // 仅在写盘阶段持有 ENGINE_LOCK，全程绝不持有 RUNTIME 锁，避免重建期间阻塞 is_ready() 或剪贴板捕获。
+        let _engine_guard = ENGINE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        for entry in documents {
+            add_document(
+                &writer,
+                &SearchDocument {
+                    content: entry.content.clone(),
+                    hash: entry.hash.clone(),
+                    id: entry.id,
+                    time: entry.time,
+                    pinned: u64::from(entry.pinned),
+                    pinned_at: if entry.pinned { entry.pinned_at } else { 0 },
+                },
+            )?;
+        }
+        writer.commit().map_err(|err| err.to_string())?;
+        reader.reload().map_err(|err| err.to_string())?;
+        fs::write(gen_dir.join(INDEX_READY_MARKER), b"1").map_err(|err| err.to_string())?;
+        Ok((writer, reader))
+    })();
+
+    let (writer, reader) = match built {
+        Ok(pair) => pair,
+        Err(err) => {
+            cleanup_failed_generation_dir(&gen_dir);
+            return Err(err);
         }
     };
-    // 先在锁外彻底关闭旧 IndexRuntime（释放 mmap 与 writer 句柄），再清理损坏的索引目录。
-    drop(old_runtime);
 
-    if path.exists() && (force_clean || marker_missing || get_or_create_index(path).is_err()) {
-        clean_index_dir(path)?;
+    if let Err(err) = write_active_generation(root, &gen_name) {
+        drop(writer);
+        drop(reader);
+        cleanup_failed_generation_dir(&gen_dir);
+        return Err(err);
     }
+
+    let new_runtime = spawn_runtime_for_dir(
+        root.to_path_buf(),
+        gen_dir,
+        history_path.to_path_buf(),
+        writer,
+        reader,
+    );
+    let old_runtime = {
+        let mut runtime = RUNTIME.lock().unwrap_or_else(|err| err.into_inner());
+        runtime.replace(new_runtime)
+    };
+    // 在锁外关闭旧 runtime 并释放旧世代 mmap/writer 句柄，再尽力清理非活跃世代目录。
+    drop(old_runtime);
+    cleanup_inactive_generations(root, &gen_name);
     Ok(())
 }
 
-fn dispatch_rebuild_unlocked(documents: Vec<RebuildDocument>) -> Result<(), String> {
-    // 仅在投递 Rebuild 指令时短暂持有 RUNTIME 锁，立即释放后再等待 worker 回执，
-    // 避免重建期间用户复制触发 is_ready() 被锁阻塞导致 wait_for_capture() 超时。
-    let receiver = with_runtime(|runtime| {
-        let (sender, receiver) = mpsc::channel();
-        runtime
-            .sender
-            .as_ref()
-            .ok_or_else(|| "search worker channel closed".to_string())?
-            .send(IndexCommand::Rebuild(documents, sender))
-            .map_err(|err| err.to_string())?;
-        Ok(receiver)
-    })?;
-    receiver.recv().map_err(|err| err.to_string())?
-}
-
-pub fn rebuild_entries(documents: Vec<RebuildDocument>) -> Result<(), String> {
-    let _rebuild_guard = REBUILD_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    let path = index_dir();
+fn rebuild_entries_locked(
+    documents: Vec<RebuildDocument>,
+    invalidate_on_failure: bool,
+) -> Result<(), String> {
+    #[cfg(test)]
+    TEST_REBUILD_EXECUTIONS.fetch_add(1, Ordering::SeqCst);
+    let root = index_dir();
     let history_path = PathBuf::from(crate::history_storage_dir()).join("vpaste.db");
 
-    reset_runtime_and_clean_corrupted_dir(&path, &history_path, false)?;
-
-    match dispatch_rebuild_unlocked(documents.clone()) {
+    match build_and_activate_generation(&root, &history_path, &documents) {
         Ok(()) => Ok(()),
         Err(first_err) => {
             error!(
-                "clipboard search index rebuild failed ({first_err}); resetting runtime and retrying clean rebuild"
+                "clipboard search index rebuild failed ({first_err}); retrying clean generation rebuild"
             );
-            reset_runtime_and_clean_corrupted_dir(&path, &history_path, true)?;
-            dispatch_rebuild_unlocked(documents)
+            thread::sleep(CLEAN_REBUILD_RETRY_DELAY);
+            match build_and_activate_generation(&root, &history_path, &documents) {
+                Ok(()) => Ok(()),
+                Err(second_err) => {
+                    if invalidate_on_failure {
+                        invalidate();
+                    }
+                    error!("clipboard search index clean retry rebuild failed: {second_err}");
+                    Err(second_err)
+                }
+            }
         }
     }
+}
+
+/// 按需自愈重建（Double-Checked Locking + 取消检查）：
+/// 用于搜索路径发现 `!is_ready()` 时并发自愈，避免多个防抖查询排队重复推翻刚建好的索引。
+pub fn ensure_rebuilt_if_needed<F, C>(
+    load_documents: F,
+    is_current: C,
+) -> Result<EnsureReadyOutcome, String>
+where
+    F: FnOnce() -> Result<Vec<RebuildDocument>, String>,
+    C: Fn() -> bool,
+{
+    if !is_current() {
+        return Ok(EnsureReadyOutcome::Cancelled);
+    }
+    if is_ready() {
+        return Ok(EnsureReadyOutcome::AlreadyReady);
+    }
+
+    let _rebuild_guard = REBUILD_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+
+    // 拿到 REBUILD_LOCK 后第一时间复查取消状态与就绪状态。
+    if !is_current() {
+        return Ok(EnsureReadyOutcome::Cancelled);
+    }
+    if is_ready() {
+        return Ok(EnsureReadyOutcome::AlreadyReady);
+    }
+
+    let documents = load_documents()?;
+    if !is_current() {
+        return Ok(EnsureReadyOutcome::Cancelled);
+    }
+
+    rebuild_entries_locked(documents, false)?;
+    Ok(EnsureReadyOutcome::Rebuilt)
+}
+
+/// 显式强制全量重建（用于切换存储目录、备份导入、清库等场景，不受按需跳过影响）。
+pub fn rebuild_entries(documents: Vec<RebuildDocument>) -> Result<(), String> {
+    let _rebuild_guard = REBUILD_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    rebuild_entries_locked(documents, true)
 }
 
 fn add_document(
@@ -567,6 +1010,122 @@ fn document_from_stored(stored: &crate::clipboard::StoredItem) -> SearchDocument
     }
 }
 
+fn publish_incremental_batch(
+    writer: &mut IndexWriter<TantivyDocument>,
+    reader: &IndexReader,
+    history_path: &PathBuf,
+    pending: &Arc<PendingUpdates>,
+    batch: &[(String, PendingUpdate)],
+) -> Result<(), String> {
+    let _guard = ENGINE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let mut prepared = Vec::with_capacity(batch.len());
+    let mut retained = Vec::new();
+    for (hash, update) in batch {
+        if update.deleted {
+            prepared.push((hash.clone(), None));
+        } else if let Some(stored) = stored_document(history_path, hash)? {
+            let doc = document_from_stored(&stored);
+            prepared.push((hash.clone(), Some(doc)));
+            retained.push(stored);
+        } else {
+            prepared.push((hash.clone(), None));
+        }
+    }
+
+    // 增量提交遇瞬时 Windows PermissionDenied (Os code 5) 等可重试 I/O 错误时执行短指数退避重试，
+    // 并在每次重试前通过 rollback() 重置 writer 状态，仅全部重试耗尽时才向上报错失效标记。
+    let max_retries = INCREMENTAL_COMMIT_RETRY_DELAYS.len();
+    let mut attempt = 0;
+    loop {
+        let commit_result = (|| -> Result<(), String> {
+            for (hash, doc) in &prepared {
+                writer.delete_term(Term::from_field_text(*HASH_FIELD, hash));
+                if let Some(doc) = doc {
+                    add_document(writer, doc)?;
+                }
+            }
+            #[cfg(test)]
+            if TEST_INJECT_COMMIT_FAILURES
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected PermissionDenied (os error 5)",
+                )
+                .to_string());
+            }
+            writer.commit().map_err(|err| err.to_string())?;
+            Ok(())
+        })();
+
+        match commit_result {
+            Ok(()) => break,
+            Err(err) if attempt < max_retries && is_retryable_commit_error_message(&err) => {
+                warn!(
+                    "clipboard search index incremental commit hit retryable error (attempt {}/{}): {err}",
+                    attempt + 1,
+                    max_retries + 1
+                );
+                thread::sleep(INCREMENTAL_COMMIT_RETRY_DELAYS[attempt]);
+                if let Err(rollback_err) = writer.rollback() {
+                    error!("failed to rollback search index writer before retry: {rollback_err}");
+                    return Err(err);
+                }
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    reader.reload().map_err(|err| err.to_string())?;
+    if !retained.is_empty() {
+        let connection = rusqlite::Connection::open_with_flags(
+            history_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(|err| err.to_string())?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(|err| err.to_string())?;
+        for stored in retained {
+            if !batch
+                .iter()
+                .find(|(hash, _)| hash == &stored.hash)
+                .is_some_and(|(hash, update)| {
+                    pending
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get(hash)
+                        .is_some_and(|current| current.revision == update.revision)
+                })
+            {
+                continue;
+            }
+            // A capture may replace the row during commit; only acknowledge
+            // the durable version that was actually indexed, without holding
+            // the pending lock across a potentially busy SQLite write.
+            connection
+                .execute(
+                    "UPDATE clipboard SET search_index = 1 WHERE hash = ?1 AND time = ?2 AND content = ?3 AND preview_content = ?4 AND source = ?5 AND app_source = ?6 AND coalesce(pinned, 0) = ?7 AND coalesce(pinned_at, 0) = ?8",
+                    rusqlite::params![
+                        stored.hash,
+                        stored.time,
+                        stored.content,
+                        stored.preview_content,
+                        stored.source,
+                        stored.app_source,
+                        i64::from(stored.pinned),
+                        if stored.pinned { stored.pinned_at } else { 0 }
+                    ],
+                )
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn index_worker(
     mut writer: IndexWriter<TantivyDocument>,
     receiver: mpsc::Receiver<IndexCommand>,
@@ -575,34 +1134,7 @@ fn index_worker(
     path: PathBuf,
     history_path: PathBuf,
 ) {
-    while let Ok(command) = receiver.recv() {
-        if let IndexCommand::Rebuild(documents, reply) = command {
-            let result = (|| {
-                let _guard = ENGINE_LOCK.lock().unwrap();
-                writer
-                    .delete_all_documents()
-                    .map_err(|err| err.to_string())?;
-                for entry in documents {
-                    add_document(
-                        &writer,
-                        &SearchDocument {
-                            content: entry.content,
-                            hash: entry.hash,
-                            id: entry.id,
-                            time: entry.time,
-                            pinned: u64::from(entry.pinned),
-                            pinned_at: if entry.pinned { entry.pinned_at } else { 0 },
-                        },
-                    )?;
-                }
-                writer.commit().map_err(|err| err.to_string())?;
-                reader.reload().map_err(|err| err.to_string())?;
-                let _ = fs::remove_file(path.join(LEGACY_INDEX_READY_MARKER));
-                fs::write(path.join(INDEX_READY_MARKER), b"1").map_err(|err| err.to_string())
-            })();
-            let _ = reply.send(result);
-            continue;
-        }
+    while let Ok(IndexCommand::Update) = receiver.recv() {
         thread::sleep(INDEX_BATCH_DELAY);
         pending.wake_queued.store(false, Ordering::SeqCst);
         loop {
@@ -618,69 +1150,28 @@ fn index_worker(
                 break;
             }
             let started = Instant::now();
-            let result = (|| {
-                let _guard = ENGINE_LOCK.lock().unwrap();
-                let mut retained = Vec::new();
-                for (hash, update) in &batch {
-                    writer.delete_term(Term::from_field_text(*HASH_FIELD, hash));
-                    if !update.deleted {
-                        if let Some(stored) = stored_document(&history_path, hash)? {
-                            add_document(&writer, &document_from_stored(&stored))?;
-                            retained.push(stored);
-                        }
-                    }
-                }
-                writer.commit().map_err(|err| err.to_string())?;
-                reader.reload().map_err(|err| err.to_string())?;
-                if !retained.is_empty() {
-                    let connection = rusqlite::Connection::open_with_flags(
-                        &history_path,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-                    )
-                    .map_err(|err| err.to_string())?;
-                    connection
-                        .busy_timeout(Duration::from_secs(5))
-                        .map_err(|err| err.to_string())?;
-                    for stored in retained {
-                        if !batch
-                            .iter()
-                            .find(|(hash, _)| hash == &stored.hash)
-                            .is_some_and(|(hash, update)| {
-                                pending
-                                    .entries
-                                    .lock()
-                                    .unwrap()
-                                    .get(hash)
-                                    .is_some_and(|current| current.revision == update.revision)
-                            })
-                        {
-                            continue;
-                        }
-                        // A capture may replace the row during commit; only acknowledge
-                        // the durable version that was actually indexed, without holding
-                        // the pending lock across a potentially busy SQLite write.
-                        connection.execute(
-                            "UPDATE clipboard SET search_index = 1 WHERE hash = ?1 AND time = ?2 AND content = ?3 AND preview_content = ?4 AND source = ?5 AND app_source = ?6 AND coalesce(pinned, 0) = ?7 AND coalesce(pinned_at, 0) = ?8",
-                            rusqlite::params![
-                                stored.hash,
-                                stored.time,
-                                stored.content,
-                                stored.preview_content,
-                                stored.source,
-                                stored.app_source,
-                                i64::from(stored.pinned),
-                                if stored.pinned { stored.pinned_at } else { 0 }
-                            ],
-                        )
-                        .map_err(|err| err.to_string())?;
-                    }
-                }
-                Ok::<_, String>(())
-            })();
+            let result =
+                publish_incremental_batch(&mut writer, &reader, &history_path, &pending, &batch);
             if let Err(err) = result {
                 let _ = fs::remove_file(path.join(INDEX_READY_MARKER));
                 error!("failed to publish clipboard search index batch: {err}");
-                break;
+                // 重置内存中损坏的 runtime/writer，避免坏 writer 残留；先 detach 自身线程句柄防止自 join 死锁。
+                let detached = {
+                    let mut runtime = RUNTIME.lock().unwrap_or_else(|err| err.into_inner());
+                    if runtime
+                        .as_ref()
+                        .is_some_and(|r| r.active_path == path && r.history_path == history_path)
+                    {
+                        runtime.take().map(|mut r| {
+                            r.worker.take();
+                            r
+                        })
+                    } else {
+                        None
+                    }
+                };
+                drop(detached);
+                return;
             }
             let mut entries = pending.entries.lock().unwrap();
             for (hash, update) in &batch {
@@ -1555,7 +2046,11 @@ fn legacy_v2_search_index_rebuilds_to_v3_and_ranks_pinned_items_first() {
     ).unwrap();
     let matches = crate::clipboard::search("pin needle", 0, 0, 10, "__all").unwrap();
     assert_eq!(matches.list[0].hash, "pinned-newer-pin");
-    assert!(dir.join(INDEX_READY_MARKER).is_file());
+    assert!(is_ready());
+    assert!(current_active_dir()
+        .expect("v3 active generation directory should exist")
+        .join(INDEX_READY_MARKER)
+        .is_file());
     assert!(!dir.join(LEGACY_INDEX_READY_MARKER).exists());
 
     let page = search_page("pin needle", 0, 10).unwrap();
@@ -1651,12 +2146,9 @@ fn rebuild_self_heals_when_ready_marker_lost_or_worker_channel_corrupted() {
             let _ = worker.join();
         }
     }
-    // 破坏同目录 meta.json 模拟索引磁盘损坏。
-    fs::write(
-        index_dir().join("meta.json"),
-        b"{corrupted tantivy metadata",
-    )
-    .unwrap();
+    // 破坏当前活跃世代目录的 meta.json 模拟索引磁盘损坏。
+    let active_dir = current_active_dir().expect("active generation dir should exist");
+    fs::write(active_dir.join("meta.json"), b"{corrupted tantivy metadata").unwrap();
 
     // 再次触发重建应自动释放旧 runtime、清理损坏目录并自愈成功。
     rebuild(vec![(
@@ -1671,6 +2163,317 @@ fn rebuild_self_heals_when_ready_marker_lost_or_worker_channel_corrupted() {
         search_page("healed needle", 0, 10).unwrap().hashes,
         vec!["healed"]
     );
+    shutdown_runtime_for_tests();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+}
+
+#[test]
+fn generation_swap_rebuilds_while_old_files_are_locked_and_cleans_up_later() {
+    let _guard = crate::TEST_APP_DATA_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let temp_dir = tempfile::tempdir().unwrap();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+        Some(temp_dir.path().to_string_lossy().to_string());
+    shutdown_runtime_for_tests();
+
+    rebuild(vec![(
+        1,
+        10,
+        "alpha generation needle".to_string(),
+        "alpha".to_string(),
+    )])
+    .unwrap();
+    let root = index_dir();
+    let active_pointer = root.join("active-generation");
+    assert!(
+        active_pointer.is_file(),
+        "重建后应在根目录写入 active-generation 活跃世代指针"
+    );
+    let first_gen = fs::read_to_string(&active_pointer)
+        .unwrap()
+        .trim()
+        .to_string();
+    let first_gen_dir = root.join(&first_gen);
+    assert!(first_gen.starts_with("gen-"));
+    assert!(first_gen_dir.is_dir());
+
+    // 持有一个正在进行的只读 SearchSession，并额外独占锁住旧世代目录里的 meta.json，模拟 Windows 句柄占用。
+    let old_session = start_search("alpha").unwrap();
+    let locked_meta = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(first_gen_dir.join("meta.json"))
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            fs::File::open(first_gen_dir.join("meta.json")).unwrap()
+        }
+    };
+
+    invalidate();
+    assert!(!is_ready());
+    rebuild(vec![(
+        2,
+        20,
+        "beta generation needle".to_string(),
+        "beta".to_string(),
+    )])
+    .expect("旧世代文件句柄占用时，蓝绿新世代重建仍必须成功");
+
+    let second_gen = fs::read_to_string(&active_pointer)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_ne!(first_gen, second_gen, "重建应切到全新世代目录");
+    assert!(is_ready());
+    assert_eq!(
+        search_page("beta generation", 0, 10).unwrap().hashes,
+        vec!["beta"]
+    );
+    assert_eq!(
+        old_session.search_page(0, 10).unwrap().hashes,
+        vec!["alpha"]
+    );
+
+    // 释放旧会话与文件句柄后，重启 runtime 打开活跃世代时应自动扫除遗留旧世代目录。
+    drop(locked_meta);
+    drop(old_session);
+    shutdown_runtime_for_tests();
+    assert_eq!(
+        search_page("beta generation", 0, 10).unwrap().hashes,
+        vec!["beta"]
+    );
+    assert!(
+        !first_gen_dir.exists(),
+        "释放旧句柄后下次启动打开索引应自动扫除历史非活跃世代目录"
+    );
+
+    // 后续重建继续切换到全新世代并清理上一个非活跃世代。
+    let second_gen_dir = root.join(&second_gen);
+    rebuild(vec![(
+        3,
+        30,
+        "gamma generation needle".to_string(),
+        "gamma".to_string(),
+    )])
+    .unwrap();
+    assert!(
+        !second_gen_dir.exists(),
+        "后续重建应清理上一个非活跃世代目录"
+    );
+    assert_eq!(
+        search_page("gamma generation", 0, 10).unwrap().hashes,
+        vec!["gamma"]
+    );
+
+    shutdown_runtime_for_tests();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+}
+
+#[test]
+fn ensure_rebuilt_if_needed_skips_loader_when_already_ready_or_cancelled() {
+    use std::sync::atomic::AtomicUsize;
+
+    let _guard = crate::TEST_APP_DATA_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let temp_dir = tempfile::tempdir().unwrap();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+        Some(temp_dir.path().to_string_lossy().to_string());
+    shutdown_runtime_for_tests();
+    invalidate();
+
+    let loads = AtomicUsize::new(0);
+    let cancelled = ensure_rebuilt_if_needed(
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(cancelled, EnsureReadyOutcome::Cancelled);
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+
+    let rebuilt = ensure_rebuilt_if_needed(
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![RebuildDocument {
+                id: 1,
+                time: 10,
+                pinned: false,
+                pinned_at: 0,
+                content: "dcl single load needle".to_string(),
+                hash: "dcl-1".to_string(),
+            }])
+        },
+        || true,
+    )
+    .unwrap();
+    assert_eq!(rebuilt, EnsureReadyOutcome::Rebuilt);
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+    let already = ensure_rebuilt_if_needed(
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        },
+        || true,
+    )
+    .unwrap();
+    assert_eq!(already, EnsureReadyOutcome::AlreadyReady);
+    assert_eq!(
+        loads.load(Ordering::SeqCst),
+        1,
+        "索引已就绪时不应再次调用 load_documents"
+    );
+    assert_eq!(
+        search_page("dcl single load", 0, 10).unwrap().hashes,
+        vec!["dcl-1"]
+    );
+
+    shutdown_runtime_for_tests();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+}
+
+#[test]
+fn legacy_flat_v3_index_is_readable_without_rebuild_and_migrates_on_rebuild() {
+    let _guard = crate::TEST_APP_DATA_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let temp_dir = tempfile::tempdir().unwrap();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+        Some(temp_dir.path().to_string_lossy().to_string());
+    shutdown_runtime_for_tests();
+    reset_rebuild_executions_for_tests();
+
+    // 构造旧版平铺在 search/ 根目录的 v3 索引（无 active-generation 文件）。
+    let root = index_dir();
+    fs::create_dir_all(&root).unwrap();
+    {
+        let index = get_or_create_index(&root).unwrap();
+        let mut writer = index.writer_with_num_threads(1, 50_000_000).unwrap();
+        add_document(
+            &writer,
+            &SearchDocument {
+                content: "legacy flat index needle".to_string(),
+                hash: "legacy-flat".to_string(),
+                id: 1,
+                time: 100,
+                pinned: 0,
+                pinned_at: 0,
+            },
+        )
+        .unwrap();
+        writer.commit().unwrap();
+    }
+    fs::write(root.join(INDEX_READY_MARKER), b"1").unwrap();
+
+    assert!(is_ready(), "旧版平铺 v3 索引应直接判为就绪");
+    assert_eq!(
+        search_page("legacy flat", 0, 10).unwrap().hashes,
+        vec!["legacy-flat"]
+    );
+    assert_eq!(
+        rebuild_executions_for_tests(),
+        0,
+        "读取旧版平铺索引不应触发重建"
+    );
+
+    // 显式重建后应自动切换到世代目录结构，并清理根目录旧平铺标记。
+    rebuild(vec![(
+        2,
+        200,
+        "migrated generation needle".to_string(),
+        "migrated".to_string(),
+    )])
+    .unwrap();
+    let active_pointer = root.join("active-generation");
+    assert!(active_pointer.is_file());
+    let active_gen = fs::read_to_string(&active_pointer)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(active_gen.starts_with("gen-"));
+    assert!(root.join(&active_gen).join(INDEX_READY_MARKER).is_file());
+    assert!(!root.join(INDEX_READY_MARKER).exists());
+    assert_eq!(
+        search_page("migrated generation", 0, 10).unwrap().hashes,
+        vec!["migrated"]
+    );
+
+    shutdown_runtime_for_tests();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+}
+
+#[test]
+fn incremental_commit_retries_transient_permission_denied_and_fails_cleanly_after_exhaustion() {
+    let _guard = crate::TEST_APP_DATA_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let temp_dir = tempfile::tempdir().unwrap();
+    *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+        Some(temp_dir.path().to_string_lossy().to_string());
+    crate::config::save(crate::config::Config::default());
+    crate::clipboard::db::init();
+    shutdown_runtime_for_tests();
+    rebuild(Vec::new()).unwrap();
+
+    // 场景 1：注入 2 次瞬时 PermissionDenied，重试后应成功提交、不删除就绪标记且数据可搜。
+    TEST_INJECT_COMMIT_FAILURES.store(2, Ordering::SeqCst);
+    let hash_ok = crate::clipboard::capture_text_from_app(
+        "transient retry needle".to_string(),
+        "Browser",
+        "",
+        false,
+    )
+    .unwrap();
+    // 优雅关闭 runtime 以等待后台 worker 刷完本批提交。
+    shutdown_runtime_for_tests();
+    assert_eq!(TEST_INJECT_COMMIT_FAILURES.load(Ordering::SeqCst), 0);
+    assert!(
+        is_ready(),
+        "瞬时 PermissionDenied 退避重试成功后不应删除就绪标记"
+    );
+    assert_eq!(
+        search_page("transient retry", 0, 10).unwrap().hashes,
+        vec![hash_ok.clone()]
+    );
+    let indexed: u8 = crate::clipboard::db::db()
+        .query_row(
+            "SELECT search_index FROM clipboard WHERE hash = ?1",
+            [&hash_ok],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexed, 1);
+
+    // 场景 2：注入连续 10 次 PermissionDenied（超过重试上限），应失效标记并重置损坏的 runtime。
+    TEST_INJECT_COMMIT_FAILURES.store(10, Ordering::SeqCst);
+    let _hash_fail = crate::clipboard::capture_text_from_app(
+        "exhausted retry needle".to_string(),
+        "Browser",
+        "",
+        false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while is_ready() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    TEST_INJECT_COMMIT_FAILURES.store(0, Ordering::SeqCst);
+    assert!(!is_ready(), "重试全部耗尽后应删除就绪标记触发后续自愈");
+    assert!(
+        RUNTIME.lock().unwrap().is_none(),
+        "连续失败后应从内存重置损坏的 IndexRuntime/writer"
+    );
+
     shutdown_runtime_for_tests();
     *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
 }

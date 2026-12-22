@@ -117,13 +117,56 @@ fn bitfield_mask_size(header: BitmapInfoHeader) -> usize {
         return 0;
     }
 
-    // BITMAPV5HEADER embeds the masks in the header. Older headers store them
-    // between the header and pixel data.
-    if header.bi_size as usize >= BITMAPV5HEADER_SIZE {
+    // The 32-bit V2/V3/V4 headers already include RGB masks, as does V5.
+    if header.bi_size as usize >= BITMAPV5HEADER_SIZE
+        || (header.bi_bit_count == 32 && header.bi_size >= 52)
+    {
         0
     } else {
         12
     }
+}
+
+fn channel_masks(data: &[u8], header: BitmapInfoHeader) -> Result<Option<[u32; 4]>, String> {
+    if header.bi_compression != BI_BITFIELDS || header.bi_bit_count != 32 {
+        return Ok(None);
+    }
+    if !matches!(header.bi_size, 40 | 52 | 56 | 108 | 124) {
+        return Err("unsupported bitmap bitfield header".into());
+    }
+    let alpha = if header.bi_size >= 56 {
+        read_u32(data, 52)?
+    } else {
+        0
+    };
+    let masks = [
+        read_u32(data, 40)?,
+        read_u32(data, 44)?,
+        read_u32(data, 48)?,
+        alpha,
+    ];
+    let mut used = 0;
+    for (index, mask) in masks.into_iter().enumerate() {
+        if index == 3 && mask == 0 {
+            break;
+        }
+        // A valid channel occupies one contiguous, non-overlapping run of bits.
+        if mask == 0
+            || used & mask != 0
+            || mask.count_ones() + mask.trailing_zeros() + mask.leading_zeros() != 32
+        {
+            return Err("invalid bitmap channel masks".into());
+        }
+        used |= mask;
+    }
+    Ok(Some(masks))
+}
+
+fn channel(value: u32, mask: u32) -> u8 {
+    let shift = mask.trailing_zeros();
+    let max = (mask >> shift) as u64;
+    let raw = ((value & mask) >> shift) as u64;
+    ((raw * 255 + max / 2) / max) as u8
 }
 
 fn convert_bitmap_to_rgba_image(
@@ -145,6 +188,13 @@ fn convert_bitmap_to_rgba_image(
     if data.len() > byte_limit {
         return Err(crate::clipboard_budget::limit_error());
     }
+    let masks = channel_masks(data, header)?;
+    // Our restore DIB comes from convert_dynamic_image_to_dib and contains real
+    // BGRA even though its intermediate BI_RGB header has no alpha mask.
+    let preserve_alpha = masks.is_some_and(|m| m[3] != 0)
+        || (matches!(operation, crate::clipboard_budget::ImageOperation::Restore)
+            && header.bi_compression == BI_RGB);
+    let custom_masks = masks.filter(|m| !matches!(*m, [0xff0000, 0xff00, 0xff, 0 | 0xff000000]));
     let bytes_per_pixel = (header.bi_bit_count / 8) as usize;
     let row_bytes = width as usize * bytes_per_pixel;
     let stride = (row_bytes + 3) & !3;
@@ -177,17 +227,35 @@ fn convert_bitmap_to_rgba_image(
         for x in 0..width {
             let pixel_start = row_start + x as usize * bytes_per_pixel;
             let pixel = &data[pixel_start..pixel_start + bytes_per_pixel];
-            let alpha = if bytes_per_pixel == 4 { pixel[3] } else { 255 };
-
-            if alpha != 0 {
-                has_nonzero_alpha = true;
-            }
-
-            img.put_pixel(x, y, Rgba([pixel[2], pixel[1], pixel[0], alpha]));
+            let rgba = if let Some([r, g, b, a]) = custom_masks {
+                let value = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
+                let alpha = if a != 0 {
+                    channel(value, a)
+                } else if (r | g | b) & 0xff00_0000 == 0 {
+                    pixel[3]
+                } else {
+                    255
+                };
+                [
+                    channel(value, r),
+                    channel(value, g),
+                    channel(value, b),
+                    alpha,
+                ]
+            } else {
+                [
+                    pixel[2],
+                    pixel[1],
+                    pixel[0],
+                    pixel.get(3).copied().unwrap_or(255),
+                ]
+            };
+            has_nonzero_alpha |= rgba[3] != 0;
+            img.put_pixel(x, y, Rgba(rgba));
         }
     }
 
-    if bytes_per_pixel == 4 && !has_nonzero_alpha {
+    if bytes_per_pixel == 4 && !preserve_alpha && !has_nonzero_alpha {
         for pixel in img.pixels_mut() {
             pixel.0[3] = 255;
         }
@@ -375,6 +443,110 @@ fn convert_dynamic_image_to_dib(img: image::DynamicImage) -> Result<Vec<u8>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn v5_pixel(masks: [u32; 4], pixel: [u8; 4]) -> Vec<u8> {
+        let mut dib = vec![0; 124];
+        dib[..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        for (chunk, mask) in dib[40..56].chunks_exact_mut(4).zip(masks) {
+            chunk.copy_from_slice(&mask.to_le_bytes());
+        }
+        dib.extend(pixel);
+        dib
+    }
+
+    const BGRA: [u32; 4] = [0xff0000, 0xff00, 0xff, 0xff000000];
+
+    fn captured_pixel(dib: &[u8]) -> [u8; 4] {
+        let png = convert_bitmap_to_png(dib).unwrap();
+        image::load_from_memory(&png)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0
+    }
+
+    #[test]
+    fn explicit_zero_alpha_stays_transparent() {
+        let dib = v5_pixel(BGRA, [5, 10, 250, 0]);
+        assert_eq!(captured_pixel(&dib), [250, 10, 5, 0]);
+    }
+
+    #[test]
+    fn bitfields_select_color_channels() {
+        let masks = [0xff, 0xff00, 0xff0000, 0xff000000];
+        for alpha in [128, 255] {
+            let pixel = [250, 10, 5, alpha];
+            assert_eq!(captured_pixel(&v5_pixel(masks, pixel)), pixel);
+        }
+    }
+
+    #[test]
+    fn undeclared_zero_alpha_keeps_legacy_opaque_fallback() {
+        let mut masks = BGRA;
+        masks[3] = 0;
+        let dib = v5_pixel(masks, [5, 10, 250, 0]);
+        assert_eq!(captured_pixel(&dib), [250, 10, 5, 255]);
+        for alpha in [128, 255] {
+            assert_eq!(
+                captured_pixel(&v5_pixel(BGRA, [5, 10, 250, alpha])),
+                [250, 10, 5, alpha]
+            );
+        }
+    }
+
+    #[test]
+    fn transparent_png_restore_preserves_raw_alpha_and_round_trip() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        RgbaImage::from_pixel(1, 1, Rgba([250, 10, 5, 0]))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let dib = convert_image_bytes_to_dib(png.get_ref()).unwrap();
+        assert_eq!(&dib[40..], &[5, 10, 250, 0]);
+        assert_eq!(captured_pixel(&dib), [250, 10, 5, 255]);
+        let v5 = convert_bitmap_to_dibv5(&dib).unwrap();
+        assert_eq!(read_u32_at(&v5, 52), 0xff000000);
+        assert_eq!(&v5[124..], &[5, 10, 250, 0]);
+        assert_eq!(captured_pixel(&v5), [250, 10, 5, 0]);
+    }
+
+    #[test]
+    fn external_and_embedded_masks_use_the_correct_pixel_offset() {
+        let v5 = v5_pixel([0xff, 0xff00, 0xff0000, 0xff000000], [250, 10, 5, 0]);
+        for size in [40u32, 52, 56, 108] {
+            let mut dib = v5[..size.max(52) as usize].to_vec();
+            dib[..4].copy_from_slice(&size.to_le_bytes());
+            dib.extend_from_slice(&v5[124..]);
+            let alpha = if size < 56 { 255 } else { 0 };
+            assert_eq!(captured_pixel(&dib), [250, 10, 5, alpha]);
+        }
+    }
+
+    #[test]
+    fn packed_masks_scale_channels_and_respect_nonstandard_alpha() {
+        let dib = v5_pixel(
+            [0x3ff, 0xffc00, 0x3ff00000, 0xc0000000],
+            (0x800003ffu32).to_le_bytes(),
+        );
+        assert_eq!(captured_pixel(&dib), [255, 0, 0, 170]);
+    }
+
+    #[test]
+    fn malformed_masks_and_truncated_pixels_are_rejected() {
+        for (index, mask) in [(0, 0), (1, 0xff), (2, 0x55), (3, 0x00ff0000)] {
+            let mut masks = BGRA;
+            masks[index] = mask;
+            assert!(convert_bitmap_to_png(&v5_pixel(masks, [0; 4])).is_err());
+        }
+        let dib = v5_pixel(BGRA, [0; 4]);
+        for len in 0..dib.len() {
+            assert!(convert_bitmap_to_png(&dib[..len]).is_err());
+        }
+    }
 
     #[test]
     fn automatic_bitmap_rejects_dimensions_before_allocating_or_reading_pixels() {

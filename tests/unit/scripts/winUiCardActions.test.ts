@@ -176,4 +176,14 @@ describe("WinUI card action wiring", () => {
             "record_text_history", "export_image_item", "reveal_file_in_folder"])
             expect(core).toContain(`${helper}(`);
     });
+    it("preserves hit-testable Transparent background on unpinned card pin buttons", () => {
+        const panel = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
+        const start = panel.indexOf("void StylePinGlyph(");
+        const end = panel.indexOf("void UpdatePinButtonVisibility(", start);
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(end).toBeGreaterThan(start);
+        const stylePinGlyph = panel.slice(start, end);
+        expect(stylePinGlyph).not.toContain("pinButton.Background(nullptr)");
+        expect(stylePinGlyph).toContain("row.pinButton.ClearValue(Control::BackgroundProperty())");
+    });
 });

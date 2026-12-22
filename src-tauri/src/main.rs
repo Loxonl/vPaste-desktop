@@ -8946,7 +8946,7 @@ fn spawn_startup_search_index_maintenance() {
         .name("vpaste-search-init".to_string())
         .spawn(|| {
             if !search::engine::is_ready() {
-                if let Err(err) = rebuild_current_search_index() {
+                if let Err(err) = clipboard::ensure_search_index_ready(|| true) {
                     error!("Failed to initialize clipboard search index: {err}");
                     return;
                 }

@@ -1620,6 +1620,22 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
         }
         let query_current = !matches!(op.as_str(), "query" | "queryMore")
             || is_query_generation_current(query_generation);
+        if matches!(op.as_str(), "query" | "queryMore") {
+            if let Err(err) = &result {
+                // 正常防抖淘汰的旧查询取消不计作错误；仅记录真实错误或当前有效查询失败（严禁记录搜索词或剪贴板正文）。
+                let is_stale_cancel =
+                    !query_current && err == "Clipboard history query was cancelled";
+                if !is_stale_cancel {
+                    log::error!(
+                        "WinUI history {} failed: id={} current={} err={}",
+                        op,
+                        id,
+                        query_current,
+                        err
+                    );
+                }
+            }
+        }
         let history_changed = result
             .as_ref()
             .is_ok_and(|data| op == "delete" || (op == "undoDelete" && data["restored"] == true));

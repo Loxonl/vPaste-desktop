@@ -85,6 +85,9 @@ windows = { version = "0.56.0", features = ["Foundation", "Foundation_Collection
 
 [target."cfg(target_os = \"macos\")".dependencies]
 reqwest = { version = "0.12.24", features = ["native-tls-alpn"] }
+cs-contract = { path = "../labs/content-scripts/contract" }
+cs-core = { path = "../labs/content-scripts/core" }
+cs-engine = { path = "../labs/content-scripts/engine" }
 cocoa = "0.25"
 objc = "0.2.7"
 core-graphics = { version = "0.19.2", features = ["elcapitan"] }

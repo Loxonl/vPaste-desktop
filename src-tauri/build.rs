@@ -88,6 +88,7 @@ fn build_swift_macos() {
         "native-panel/NativePanelMedia.swift",
         "native-panel/NativePanelCards.swift",
         "native-panel/NativePanelContextMenu.swift",
+        "native-panel/NativeTextScripts.swift",
         "native-panel/NativePanelPreview.swift",
         "native-panel/NativePanelController.swift",
     ];

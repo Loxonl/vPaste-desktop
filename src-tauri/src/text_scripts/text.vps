@@ -1,0 +1,58 @@
+// @vpaste-script 1
+// @manifest {"id":"builtin.text","name":"Text","description":"Local text transformations","version":"1.0.0","sdk":"1.0","platforms":["macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[{"key":"action","label":"Action","type":"choice","required":true,"options":["trim","upper","lower","compact","encode","decode"],"default":"trim"}],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const input = ctx.input.text;
+  let text;
+  switch (ctx.settings.action) {
+    case "trim": text = input.trim(); break;
+    case "upper": text = input.toUpperCase(); break;
+    case "lower": text = input.toLowerCase(); break;
+    case "compact":
+      // Validate without reserializing numbers, duplicate keys or escapes.
+      JSON.parse(input);
+      text = input.replace(/"(?:[^"\\]|\\.)*"|[ \t\r\n]+/g, s => s[0] === '"' ? s : "");
+      break;
+    // The SDK realm has no URI globals. Encode a component as UTF-8 (RFC 3986).
+    case "encode": {
+      const out = [];
+      for (const ch of input) {
+        if (/^[A-Za-z0-9._~-]$/.test(ch)) { out.push(ch); continue; }
+        const n = ch.codePointAt(0);
+        const bytes = n < 128 ? [n] : n < 2048 ? [192 | n >> 6, 128 | n & 63]
+          : n < 65536 ? [224 | n >> 12, 128 | n >> 6 & 63, 128 | n & 63]
+          : [240 | n >> 18, 128 | n >> 12 & 63, 128 | n >> 6 & 63, 128 | n & 63];
+        for (const b of bytes) out.push("%" + b.toString(16).padStart(2, "0").toUpperCase());
+      }
+      text = out.join("");
+      break;
+    }
+    case "decode": {
+      let i = 0;
+      function byte() {
+        if (input[i] !== "%" || !/^[0-9a-f]{2}$/i.test(input.slice(i + 1, i + 3))) throw new URIError();
+        i += 3;
+        return Number("0x" + input.slice(i - 2, i));
+      }
+      const out = [];
+      while (i < input.length) {
+        if (input[i] !== "%") { out.push(input[i++]); continue; }
+        const b = byte();
+        if (b < 128) { out.push(String.fromCharCode(b)); continue; }
+        if (b < 194 || b > 244) throw new URIError();
+        const count = b < 224 ? 1 : b < 240 ? 2 : 3;
+        let n = b & (63 >> count);
+        for (let j = 0; j < count; j++) {
+          const next = byte();
+          if ((next & 192) !== 128) throw new URIError();
+          n = (n << 6) | (next & 63);
+        }
+        if ((count === 2 && n < 2048) || (count === 3 && n < 65536) || (n >= 55296 && n <= 57343)) throw new URIError();
+        out.push(String.fromCodePoint(n));
+      }
+      text = out.join("");
+      break;
+    }
+    default: throw new Error();
+  }
+  return { type: "text", text };
+}

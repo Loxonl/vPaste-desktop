@@ -1347,3 +1347,78 @@ clears.
 | S | The revision was prepared on Windows. All 9 review items were traced against the WebView reference, AppKit/SwiftUI toolbars, and shared Rust updater guard. |
 | U | Local Windows checks (`cargo fmt --check`, `cargo check --locked --all-targets`, `npm run check:styles`, and `tests/unit/scripts/nativePanelBuild.test.ts`) and GitHub Actions `Rust checks (macOS)` Swift 5 / macOS 11.0 deployment-target production build passed. A temporary `macos-15` CI XCTest run verified the revised native panel tests (updater confirmation/retry, search collapse transition, card fade/high-contrast border, and context-menu shortcut/highlight behavior) and exposed two fixture issues (`testUpdateControlInLegacyToolbarOccupiesOneSlotRightOfSettings` width clamping and `testEmptySearchWithoutCancelButtonStillLaysOutTheFieldEditor` non-editable replacement cell / non-key window), both now fixed; the temporary CI workflow modification and script were reverted to keep the repository's original CI configuration. |
 | A/M | Re-running the two fixed XCTest fixtures locally on macOS, live updater installation, App Store launch, macOS 11 runtime behavior, and macOS 26 Liquid Glass rendering, focus, and motion require a Mac. |
+
+## M1 built-in text scripts (macOS, opt-in)
+
+The process flag `VPASTE_M1_SCRIPTS=1` adds **Run script…** to Text, TextFile
+and Link cards. The existing paste and edit shortcuts keep their meanings.
+Search in English or Chinese, select with ↑/↓ and press Return to preview.
+Escape cancels an active job or closes the sheet. **Copy result** writes only
+on request. An isolated memory profile uses a named test pasteboard. An ordinary
+launch uses the system pasteboard and normal clipboard capture rules.
+
+The native bridge resolves the selected hash and loads plain text on a blocking
+thread. The app re-executes itself via `current_exe()` before Tauri starts, so
+the worker needs no separate bundle path, Vite or lab page. Input travels over
+stdin and output over stdout. Packages are embedded at build time. The host
+accepts no script source, path, network service or tool binding. Format 1 and
+SDK 1.0 use cs-contract, cs-engine QuickJS-NG and cs-core K4 validation.
+This private one-shot interface does not advertise lab wire compatibility.
+The worker has an empty environment apart from the gate, no SDK operations,
+128 KiB input, 512 KiB output, a 64 MiB JS heap, a one-second engine budget
+and a three-second host deadline. Closing or superseding a run drops its child.
+This is process separation for trusted built-ins, without an OS sandbox for
+untrusted code. No arbitrary imports or automatic write-back are supported.
+
+### Isolated regression
+
+Build the Debug binary from the repository root. Use only a fresh temporary
+profile. The following commands prepare the synthetic fixture and launch it.
+Keep this terminal open.
+
+```sh
+(cd src-tauri && cargo build --locked --bin vPaste)
+bin=./src-tauri/target/debug/vPaste
+p=$(mktemp -d /private/tmp/vpaste-memory-m1.XXXXXXXX) || exit 1
+printf 'vpaste-memory-v1\n' > "$p/.vpaste-memory-profile"
+"$bin" --dev-mode --memory-profile-dir "$p" --memory-profile-prepare || exit 1
+sed -i '' 's/"multilingual": "English"/"multilingual": "Chinese"/' "$p/config.json"
+sqlite3 "$p/vpaste.db" "UPDATE clipboard SET content='苹果'||char(10)||'香蕉'||char(10)||'苹果'||char(10)||'橙子'||char(10)||'香蕉', source='', pinned=1, pinned_at=2000000000 WHERE id=500 AND item_type='Text'; UPDATE clipboard SET preview_content=content WHERE id=500;"
+VPASTE_M1_SCRIPTS=1 "$bin" --dev-mode --main-ui=native --memory-profile-dir "$p" --native-panel-check &
+echo "PID $!  Profile $p"
+wait
+```
+
+Right-click the pinned fruit card and choose **运行脚本…**. With the search
+field focused, run `swift tests/macos-text-scripts.swift PID` from another
+terminal with Accessibility access. It checks the preview and explicit private
+copy. Verify that record 500 still contains the five original lines. Search
+for JSON and run it against the fruit text to check the invalid-input state.
+Clear search and run again to check recovery. To exercise cancellation, press
+Escape immediately after Return. Close the sheet and check the panel returns
+to its original frame.
+
+### Evidence (2026-12-22, Apple silicon, Debug)
+
+- **S** — Compared feature/3.0.0 at 36b1071 with main at 73b9c59 (14 commits
+  ahead of the common base) and feature/2.2.0 at f53e1bd. No merge. Relevant
+  differences include Mac pin controls and cursor bounds, rich-history dedup,
+  OCR packaging, WinUI focus and dismissal, and Windows DIB masks. The existing
+  WebView context menu and Rust plain-text lookup are the reference. Only the
+  Mac native menu opts in. The lab store, catalog, UI simulator, PDF simulator,
+  simulated services and local tools stay outside the desktop dependency tree.
+- **U** — Before the change, 636 desktop Rust tests passed and two were ignored.
+  Afterward 638 passed and two were ignored. Web unit baseline 1,037 passed,
+  six skipped. Public lab UI 279 passed with the private spec case excluded.
+  Full offline lab workspace 427 passed, 440 failed due to missing
+  `CS_DESIGN_DIR`, 26 ignored. SDK 4, service 9 and recovery 4 passed within
+  that run. The native menu XCTest sources were typechecked only.
+- **A** — One isolated pre-change launch took 1.06 s from process spawn to
+  the native show animation ending, sampled every 20 ms. RSS one second later
+  was 227,040 KiB. Synthetic right-click, menu selection, keyboard navigation,
+  search, preview, explicit named-pasteboard copy and unchanged original were
+  checked in the app. A forced worker exit, stopped worker and rapid Escape
+  showed failure, timeout and cancellation, followed by a successful retry.
+  The worker also ran from outside the repository working directory.
+- **X / M** — No Windows, signed bundle, physical keyboard, multi-display,
+  VoiceOver or real clipboard acceptance was performed.

@@ -80,6 +80,8 @@ mod native_drag_preview;
 mod native_drag_snapshot;
 #[cfg(target_os = "macos")]
 mod native_panel;
+#[cfg(target_os = "macos")]
+mod text_scripts;
 #[cfg(any(test, debug_assertions))]
 mod office_test_fixtures;
 mod panel_animation;
@@ -16307,6 +16309,10 @@ fn application_context() -> tauri::Context<tauri::Wry> {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if text_scripts::worker_requested() {
+        std::process::exit(text_scripts::worker());
+    }
     if std::env::args().any(|argument| argument == "--winui-build-info") {
         let info = serde_json::json!({
             "version": APP_VERSION,

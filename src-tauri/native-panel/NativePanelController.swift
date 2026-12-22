@@ -1012,6 +1012,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     for view in renderedViews.allObjects { view.releaseContent() }
     renderedViews.removeAllObjects()
     missingCards.removeAll()
+    scripts?.finish()
     bridge.close()
     media.changed = nil
     media.clear()
@@ -2662,6 +2663,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       changeFilter(0, revalidatePreview: revalidatePreview)
     }
   }
+  private var scripts: NativeTextScripts?
   private var menuRequest = 0
 
   // `point` is in the card view's flipped coordinates; nil opens it from the
@@ -2682,7 +2684,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     var chosen: PanelMenuAction?
     let handler = PanelMenuHandler { chosen = $0 }
     let menu = PanelContextMenu.menu(PanelContextMenu.options(card: card, tags: menuTags,
-      colors: menuColors?.options, chinese: chinese, queueActive: pasteQueue.active), handler: handler,
+      colors: menuColors?.options, chinese: chinese, queueActive: pasteQueue.active,
+      textScripts: config.textScripts == true), handler: handler,
       plainTextShortcut: config.plainTextShortcut, shortcutsEnabled: !(window.firstResponder is NSTextView))
     let scale = CGFloat(config.scale)
     let location = view.convert(point ?? NSPoint(x: 14 * scale, y: 40 * scale), to: nil)
@@ -2730,6 +2733,14 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     case .copyAndPaste:
       if !pasteQueue.active { perform("paste", hash: hash) }
     case .preview: previews.open(PanelPreviewItem(hash: hash, itemType: card.itemType))
+    case .runScript:
+      guard config.textScripts == true, PanelContextMenu.isTextLike(card.itemType) else { return }
+      scripts = NativeTextScripts(bridge: bridge, hash: hash, chinese: chinese,
+        isolated: config.isolatedScripts == true)
+      scripts?.show(on: window) { [weak self] in
+        self?.scripts = nil
+        if let self, !self.closed, !self.hiding { self.focus() }
+      }
     case .editText: menuRun("edit", ["hash": hash], success: nil, reload: false)
     case .viewImageText: menuRun("ocr", ["hash": hash], success: nil, reload: false)
     case .pin(let pinned):

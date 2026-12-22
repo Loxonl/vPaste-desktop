@@ -2,7 +2,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 enum PanelMenuAction: Equatable {
-  case copyAndPaste, pastePlainText
+  case copyAndPaste, pastePlainText, runScript
   case preview, editText, viewImageText, pin(Bool), favorite(Bool), createTag, retryTags
   case assignTag(PanelTag), removeAllTags, removeTag(PanelTag)
   case exportImage, openFolder, copyFolder, copyColor(String), delete
@@ -56,6 +56,7 @@ enum PanelContextMenu {
   private static let labels: [String: (String, String)] = [
     "copyAndPaste": ("Copy and paste", "复制并粘贴"),
     "preview": ("Preview", "预览"),
+    "runScript": ("Run script…", "运行脚本…"),
     "editText": ("Edit text", "编辑文本"),
     "imageText": ("Recognize text in image", "识别图片文字"),
     "pin": ("Pin", "置顶"),
@@ -208,7 +209,8 @@ enum PanelContextMenu {
   static func isEditableText(_ type: String) -> Bool { isTextLike(type) || type == "Color" }
 
   static func options(
-    card: PanelCard, tags: PanelMenuTags, colors: [PanelColorOption]?, chinese: Bool, queueActive: Bool = false
+    card: PanelCard, tags: PanelMenuTags, colors: [PanelColorOption]?, chinese: Bool,
+    queueActive: Bool = false, textScripts: Bool = false
   ) -> [PanelMenuOption] {
     func l(_ key: String) -> String { label(key, chinese: chinese) }
 
@@ -225,6 +227,10 @@ enum PanelContextMenu {
     var inspect = [PanelMenuOption(title: l("preview"), action: .preview, icon: .symbol("eye"))]
     if isEditableText(card.itemType) {
       inspect.append(PanelMenuOption(title: l("editText"), action: .editText, icon: .symbol("pencil")))
+    }
+    if textScripts && isTextLike(card.itemType) {
+      inspect.append(PanelMenuOption(title: l("runScript"), action: .runScript,
+        icon: .symbol("chevron.left.forwardslash.chevron.right")))
     }
     if card.itemType == "Image" {
       inspect.append(PanelMenuOption(title: l("imageText"), action: .viewImageText,

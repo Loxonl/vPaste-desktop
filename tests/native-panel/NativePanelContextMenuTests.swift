@@ -22,6 +22,18 @@ final class NativePanelContextMenuTests: XCTestCase {
     PanelContextMenu.options(card: card, tags: .loaded(tags), colors: colors, chinese: chinese)
   }
 
+  func testTextScriptsAreOptInAndPreserveAllExistingActions() {
+    for type in types {
+      let original = options(card(type))
+      let enabled = PanelContextMenu.options(card: card(type), tags: .loaded([]), colors: [],
+        chinese: false, textScripts: true)
+      XCTAssertFalse(original.contains { $0.action == .runScript })
+      XCTAssertEqual(enabled.filter { $0.action != .runScript }, original)
+      XCTAssertEqual(enabled.filter { $0.action == .runScript }.count,
+        ["Text", "TextFile", "Link"].contains(type) ? 1 : 0)
+    }
+  }
+
   func testOffersImageTextOnlyForImagesAfterPreview() {
     for type in types {
       let menu = options(card(type))

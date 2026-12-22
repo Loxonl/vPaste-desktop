@@ -1097,7 +1097,7 @@ pub(crate) fn history_filter_deadline(
         .min()
 }
 
-fn stored_history_item(hash: &str) -> Result<StoredItem, String> {
+pub(crate) fn stored_history_item(hash: &str) -> Result<StoredItem, String> {
     db().query_row(
         "select * from clipboard where hash = ?1",
         [hash],

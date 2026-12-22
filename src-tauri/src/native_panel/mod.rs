@@ -165,7 +165,11 @@ fn paste_only_survives_its_own_close() {
     assert!(!paste_session_closed(7, 10, false));
 }
 
+// Dropping the sender cancels a superseded run, including while its worker is starting.
+static SCRIPT: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
+
 fn dispose() {
+    SCRIPT.lock().unwrap_or_else(|e| e.into_inner()).take();
     *TAG_EDITOR_TARGET
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
@@ -441,6 +445,8 @@ fn present(
                 "sizePreview": preview,
                 "developerReconfigure": reconfigure && was_active,
                 "developerTools": crate::get_developer_mode(),
+                "textScripts": crate::text_scripts::enabled(),
+                "isolatedScripts": crate::memory_profile_active(),
                 "developerCompatibilityMaterial": compatibility_material,
                 "editorReturnHash": editor_return_hash,
                 "onboarding": onboarding,
@@ -743,6 +749,42 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
         return;
     };
     if !current(req.session) {
+        return;
+    }
+    if req.op == "script-cancel" || req.op == "script-run" {
+        if !crate::text_scripts::enabled() {
+            deliver(req.session, json!({"id":req.id,"error":"script.disabled"}));
+            return;
+        }
+        let mut active = SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+        if req.op == "script-cancel" {
+            active.take();
+            return;
+        }
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        *active = Some(cancel);
+        drop(active);
+        tauri::async_runtime::spawn(async move {
+            let result = blocking(move || {
+                let _pause = crate::auto_cleanup::pause();
+                let item = clipboard::stored_history_item(&req.hash)?;
+                if !matches!(item.item_type.as_str(), "Text" | "TextFile" | "Link") {
+                    return Err("script.invalid".into());
+                }
+                clipboard::plain_text_from_stored_item(&item)
+            })
+            .await;
+            let answer = match result {
+                Ok(text) if current(req.session) => {
+                    crate::text_scripts::run(&req.target, text, cancelled).await
+                }
+                _ => Err("script.missing"),
+            };
+            match answer {
+                Ok(text) => deliver(req.session, json!({"id":req.id,"data":text})),
+                Err(code) => deliver(req.session, json!({"id":req.id,"error":code})),
+            }
+        });
         return;
     }
     if req.op == "close" {

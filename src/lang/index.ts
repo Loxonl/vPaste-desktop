@@ -100,10 +100,20 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
     const [packs, setPacks] = useState<LanguagePack[]>(LANGUAGE_PACKS);
 
     useEffect(() => {
-        let changed = false;
+        let changes = 0;
         const unlistenLanguageChanged = bridge.listen<string>("language-changed", event => {
-            changed = true;
-            setLanguageCode(event.payload || DEFAULT_LANGUAGE);
+            const code = event.payload || DEFAULT_LANGUAGE;
+            const change = ++changes;
+            if (code !== "system") return setLanguageCode(code);
+            // The OS language may have changed since mount; native panels resolve it on every save.
+            bridge.invoke<string>("get_config", { skipAutostartRefresh: true })
+                .then(config => JSON.parse(config).system_language as string | undefined)
+                .catch(e => { error(`Failed to refresh system language: ${e}`); return undefined; })
+                .then(system => {
+                    if (change !== changes) return;
+                    if (system) setSystemLanguage(system);
+                    setLanguageCode(code);
+                });
         });
 
         bridge.invoke<ExternalLanguagePack[]>("list_language_packs")
@@ -128,7 +138,7 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
             .then(config => {
                 const parsed = JSON.parse(config);
                 setSystemLanguage(parsed.system_language || DEFAULT_LANGUAGE);
-                if (!changed) setLanguageCode(parsed.multilingual || DEFAULT_LANGUAGE);
+                if (!changes) setLanguageCode(parsed.multilingual || DEFAULT_LANGUAGE);
             })
             .catch(e => error(`Failed to load language config: ${e}`));
 

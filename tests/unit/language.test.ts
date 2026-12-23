@@ -50,7 +50,24 @@ describe("built-in languages", () => {
         act(() => change({ payload: "es" }));
         expect(result.current.t("settings.language")).toBe("Idioma");
         act(() => change({ payload: "system" }));
-        expect(result.current.languageCode).toBe("zh-Hant");
+        await waitFor(() => expect(result.current.languageCode).toBe("zh-Hant"));
+    });
+    it("re-reads the system language when follow system is chosen again", async () => {
+        let change!: (event: { payload: string }) => void;
+        const systems = ["ja", "es"];
+        const invoke = vi.fn(async (command: string) => command === "get_config"
+            ? JSON.stringify({ multilingual: "English", system_language: systems.shift() ?? "es" }) : []);
+        const bridge = {
+            invoke,
+            listen: async (_: string, handler: typeof change) => { change = handler; return vi.fn(); },
+        } as unknown as LanguageBridge;
+        const { result } = renderHook(() => useLanguage(bridge));
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_config"));
+        await waitFor(() => expect(result.current.languageCode).toBe("English"));
+        act(() => change({ payload: "system" }));
+        await waitFor(() => expect(result.current.languageCode).toBe("es"));
+        act(() => change({ payload: "pt" }));
+        expect(result.current.languageCode).toBe("pt");
     });
     it("checks the native labels and shared WebView keys", () => {
         const english = getLanguagePack("English").translations;

@@ -127,6 +127,8 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1C1C2321"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#E01864D2"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarDivider" Color="#241C2321"/>
+              <SolidColorBrush x:Key="VPaste.CategoryShortcutHintBackground" Color="#8CFFFFFF"/>
+              <SolidColorBrush x:Key="VPaste.CategoryShortcutHintBorderBrush" Color="#22000000"/>
             </ResourceDictionary>)";
     xaml += LR"(
             <ResourceDictionary x:Key="Dark">
@@ -145,6 +147,8 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="#1EFFFFFF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="#EB70A6FF"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarDivider" Color="#33FFFFFF"/>
+              <SolidColorBrush x:Key="VPaste.CategoryShortcutHintBackground" Color="#66222730"/>
+              <SolidColorBrush x:Key="VPaste.CategoryShortcutHintBorderBrush" Color="#28FFFFFF"/>
             </ResourceDictionary>)";
     xaml += LR"(
             <ResourceDictionary x:Key="HighContrast">
@@ -163,6 +167,8 @@ inline void InstallAppearanceResources() {
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarBadgeForeground" Color="{ThemeResource SystemColorButtonTextColor}"/>
               <SolidColorBrush x:Key="VPaste.DeveloperToolbarDivider" Color="{ThemeResource SystemColorButtonTextColor}"/>
+              <SolidColorBrush x:Key="VPaste.CategoryShortcutHintBackground" Color="{ThemeResource SystemColorButtonFaceColor}"/>
+              <SolidColorBrush x:Key="VPaste.CategoryShortcutHintBorderBrush" Color="{ThemeResource SystemColorButtonTextColor}"/>
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>)";
     xaml += LR"(
@@ -173,6 +179,27 @@ inline void InstallAppearanceResources() {
           <Style x:Key="VPaste.Secondary" TargetType="TextBlock">
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}"/>
+          </Style>
+          <Style x:Key="VPaste.CategoryShortcutHint" TargetType="Border">
+            <Setter Property="Width" Value="16"/>
+            <Setter Property="Height" Value="16"/>
+            <Setter Property="CornerRadius" Value="4"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Background" Value="{ThemeResource VPaste.CategoryShortcutHintBackground}"/>
+            <Setter Property="BorderBrush" Value="{ThemeResource VPaste.CategoryShortcutHintBorderBrush}"/>
+          </Style>
+          <Style x:Key="VPaste.CategoryShortcutHintText" TargetType="TextBlock" BasedOn="{StaticResource VPaste.Secondary}">
+            <Setter Property="FontSize" Value="10.5"/>
+            <Setter Property="FontWeight" Value="Normal"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+          </Style>
+          <Style x:Key="VPaste.TabDivider" TargetType="Border">
+            <Setter Property="Width" Value="1"/>
+            <Setter Property="Height" Value="16"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Background" Value="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+            <Setter Property="IsHitTestVisible" Value="False"/>
           </Style>
           <Style x:Key="VPaste.Caption" TargetType="TextBlock">
             <Setter Property="FontSize" Value="12"/>

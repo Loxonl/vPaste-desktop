@@ -306,7 +306,10 @@ struct Panel {
     winrt::Microsoft::UI::Xaml::Controls::Button searchLead{nullptr};
     bool searchPointerOver = false;
     winrt::Microsoft::UI::Xaml::Controls::StackPanel commands{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Grid tabArea{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::SelectorBar filter{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Border tabDivider{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Grid filterScrollHost{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::ScrollViewer filterScroll{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::StackPanel filterStrip{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Border filterFadeLeft{nullptr}, filterFadeRight{nullptr};
@@ -314,6 +317,8 @@ struct Panel {
     winrt::Microsoft::UI::Xaml::Controls::Border tabDropMarker{nullptr};
     std::unique_ptr<vpaste::winui::TabIndicator> tabIndicator;
     winrt::weak_ref<winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem> indicatorSelection;
+    bool indicatorInScroll = false;
+    bool indicatorCrossingToScroll = false;
     winrt::Microsoft::UI::Xaml::Controls::SelectorBar customTabs{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button addTag{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::ComboBox tagFilter{nullptr};
@@ -622,6 +627,7 @@ winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_searchTimer{nullptr};
 winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_feedbackTimer{nullptr};
 winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_loadingTimer{nullptr};
 winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_historyRemovalTimer{nullptr};
+winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer g_indicatorClipTimer{nullptr};
 
 bool IsHistorySearching();
 void SetLoadingIndicatorVisible(bool visible);
@@ -685,6 +691,7 @@ void PrepareTabTemplate(winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem co
         label.MaxWidth(vpaste::winui::TabMaxWidth - 20);
     }
     if (const auto icon = root.FindName(L"PART_IconVisual").try_as<ContentPresenter>()) {
+        icon.HorizontalAlignment(HorizontalAlignment::Center);
         icon.VerticalAlignment(VerticalAlignment::Center);
     }
     // A single shared underline owns selection across both native bars.
@@ -692,6 +699,31 @@ void PrepareTabTemplate(winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem co
         selectionVisual.Visibility(Visibility::Collapsed);
     }
     UpdateCategoryShortcutHints(g_altHints);
+}
+
+void PositionCategoryShortcutHint(
+    winrt::Microsoft::UI::Xaml::Controls::Grid const &root,
+    winrt::Microsoft::UI::Xaml::FrameworkElement const &icon,
+    winrt::Microsoft::UI::Xaml::Controls::Border const &hint) {
+    using namespace winrt::Microsoft::UI::Xaml::Media;
+    if (!root || !icon || !hint || !root.IsLoaded() || !icon.IsLoaded()) return;
+    const double iconW = icon.ActualWidth();
+    const double iconH = icon.ActualHeight();
+    if (iconW <= 0 || iconH <= 0) return;
+    const auto iconBounds = icon.TransformToVisual(root).TransformBounds(
+        {0, 0, static_cast<float>(iconW), static_cast<float>(iconH)});
+    // 使用 RenderTransform（TranslateTransform）而非 Margin 定位，确保对 Grid 的 Measure/Arrange 产生绝对 0 布局影响，
+    // 彻底避免按住 Alt 时挤压或上移 PART_TextVisual。
+    const auto rootPad = root.Padding();
+    const double tx = iconBounds.X - rootPad.Left + (iconBounds.Width - 16.0) / 2.0;
+    const double ty = iconBounds.Y - rootPad.Top + (iconBounds.Height - 16.0) / 2.0;
+    auto translate = hint.RenderTransform().try_as<TranslateTransform>();
+    if (!translate) {
+        translate = TranslateTransform();
+        hint.RenderTransform(translate);
+    }
+    if (std::abs(translate.X() - tx) > 0.25) translate.X(tx);
+    if (std::abs(translate.Y() - ty) > 0.25) translate.Y(ty);
 }
 
 void UpdateCategoryShortcutHints(bool visible) {
@@ -703,25 +735,48 @@ void UpdateCategoryShortcutHints(bool visible) {
         if (!tab.IsLoaded() || Media::VisualTreeHelper::GetChildrenCount(tab) == 0) continue;
         const auto root = Media::VisualTreeHelper::GetChild(tab, 0).try_as<Grid>();
         if (!root) continue;
+        const auto icon = root.FindName(L"PART_IconVisual").try_as<FrameworkElement>();
         Border hint{nullptr};
         for (auto const &child : root.Children())
             if (Automation::AutomationProperties::GetAutomationId(child) == L"category-shortcut-hint") hint = child.try_as<Border>();
         if (!hint) {
-            hint = Border(); vpaste::winui::ApplyStyle(hint, L"VPaste.Surface");
-            hint.CornerRadius(vpaste::winui::UniformRadius(4));
-            hint.Width(14); hint.Height(14);
-            hint.HorizontalAlignment(HorizontalAlignment::Right); hint.VerticalAlignment(VerticalAlignment::Center);
-            hint.Margin({0, 0, 5, 0}); hint.IsHitTestVisible(false);
-            TextBlock label; label.Text(index == 0 ? L"A" : L"F"); label.FontSize(9);
-            label.FontWeight(winrt::Windows::UI::Text::FontWeight{680});
-            label.HorizontalAlignment(HorizontalAlignment::Center);
-            label.VerticalAlignment(VerticalAlignment::Center);
-            hint.Child(label); Grid::SetColumnSpan(hint, 2); Grid::SetRowSpan(hint, 2);
+            hint = Border();
+            vpaste::winui::ApplyStyle(hint, L"VPaste.CategoryShortcutHint");
+            hint.HorizontalAlignment(HorizontalAlignment::Left);
+            hint.VerticalAlignment(VerticalAlignment::Top);
+            hint.Margin(Thickness{0});
+            hint.RenderTransform(Media::TranslateTransform{});
+            hint.IsHitTestVisible(false);
+            TextBlock label;
+            label.Text(index == 0 ? L"A" : L"F");
+            vpaste::winui::ApplyStyle(label, L"VPaste.CategoryShortcutHintText");
+            hint.Child(label);
+            Grid::SetRow(hint, 0);
+            Grid::SetColumn(hint, 0);
+            Grid::SetRowSpan(hint, 1);
+            Grid::SetColumnSpan(hint, std::max<std::int32_t>(1, static_cast<std::int32_t>(root.ColumnDefinitions().Size())));
             Automation::AutomationProperties::SetAutomationId(hint, L"category-shortcut-hint");
             Automation::AutomationProperties::SetAccessibilityView(hint, Automation::Peers::AccessibilityView::Raw);
             root.Children().Append(hint);
+            if (icon) {
+                auto weakRoot = winrt::make_weak(root);
+                auto weakIcon = winrt::make_weak(icon);
+                auto weakHint = winrt::make_weak(hint);
+                root.LayoutUpdated([weakRoot, weakIcon, weakHint](auto const &, auto const &) {
+                    RunSafeXamlCallback("category_shortcut_hint_reposition", [&] {
+                        const auto liveHint = weakHint.get();
+                        if (!liveHint || liveHint.Visibility() != Visibility::Visible) return;
+                        PositionCategoryShortcutHint(weakRoot.get(), weakIcon.get(), liveHint);
+                    });
+                });
+            }
         }
+        // M1 原地替换：按住 Alt 时图标淡隐占位、弱徽章通过零布局影响的 TranslateTransform 精确重合于 PART_IconVisual 中心。
         hint.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
+        if (icon) {
+            icon.Opacity(visible ? 0.0 : 1.0);
+            if (visible) PositionCategoryShortcutHint(root, icon, hint);
+        }
     }
 }
 
@@ -741,10 +796,10 @@ void UpdateFilterLabels() {
                 vpaste::winui::TypeGlyph(FilterValue(static_cast<int>(index)));
             tab.Icon(vpaste::winui::Glyph(glyph));
             tab.FontSize(vpaste::winui::TabFontSize);
-            tab.MinWidth(78);
+            tab.MinWidth(58);
             tab.MinHeight(kHeaderHeight);
             tab.MaxWidth(vpaste::winui::TabMaxWidth);
-            tab.Padding(winrt::Microsoft::UI::Xaml::Thickness{10, 0, index < 2 ? 23.0 : 10.0, 0});
+            tab.Padding(winrt::Microsoft::UI::Xaml::Thickness{10, 0, 10, 0});
             tab.Background(winrt::Microsoft::UI::Xaml::Media::SolidColorBrush{winrt::Windows::UI::Color{0, 0, 0, 0}});
             tab.HorizontalContentAlignment(HorizontalAlignment::Center);
             tab.VerticalContentAlignment(VerticalAlignment::Center);
@@ -2372,10 +2427,41 @@ struct TabStripLayout : winrt::Microsoft::UI::Xaml::Controls::NonVirtualizingLay
     }
 };
 
+void UpdateTabDividerVisibility() {
+    using namespace winrt::Microsoft::UI::Xaml;
+    const bool hasDynamic = !g_dynamicIds.empty();
+    if (g_panel.tabDivider) {
+        g_panel.tabDivider.Visibility(hasDynamic ? Visibility::Visible : Visibility::Collapsed);
+    }
+    if (g_panel.filterScrollHost) {
+        // 无自定义标签时折叠竖线，通过 8 DIP 左间距保持「收藏」与「+」按钮的常规节奏。
+        g_panel.filterScrollHost.Margin(Thickness{hasDynamic ? 0.0 : 8.0, 0, 0, 0});
+    }
+}
+
+void UpdateTabIndicatorClip(bool restrictToScrollViewport) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    if (!g_panel.tabIndicatorHost || !g_panel.tabIndicatorHost.IsLoaded()) return;
+    const float hostWidth = static_cast<float>(g_panel.tabIndicatorHost.ActualWidth());
+    if (hostWidth <= 0) return;
+    Media::RectangleGeometry clip;
+    if (restrictToScrollViewport && g_panel.filterScrollHost && g_panel.filterScrollHost.IsLoaded()) {
+        const auto scrollBounds = g_panel.filterScrollHost.TransformToVisual(g_panel.tabIndicatorHost).TransformBounds(
+            {0, 0, static_cast<float>(g_panel.filterScrollHost.ActualWidth()), static_cast<float>(kHeaderHeight)});
+        const float left = std::clamp(scrollBounds.X, 0.0f, hostWidth);
+        const float width = std::max(0.0f, std::min(hostWidth - left, scrollBounds.Width));
+        clip.Rect({left, 0, width, static_cast<float>(kHeaderHeight)});
+    } else {
+        clip.Rect({0, 0, hostWidth, static_cast<float>(kHeaderHeight)});
+    }
+    g_panel.tabIndicatorHost.Clip(clip);
+}
+
 void BringSelectedTabIntoView(winrt::Microsoft::UI::Xaml::Controls::SelectorBar const &bar) {
     if (!bar || !bar.SelectedItem() || bar.SelectedItem().Visibility() != winrt::Microsoft::UI::Xaml::Visibility::Visible) return;
     // Feedback must not wait behind an already-queued history response/layout.
     SyncTabIndicator();
+    if (bar == g_panel.filter) return;
     bar.DispatcherQueue().TryEnqueue([weakBar = winrt::make_weak(bar), weakTab = winrt::make_weak(bar.SelectedItem())] {
         const auto currentBar = weakBar.get(); const auto tab = weakTab.get();
         if (!currentBar || !tab || !currentBar.IsLoaded() || currentBar.SelectedItem() != tab) return;
@@ -2402,6 +2488,7 @@ void SyncTabIndicator() {
     using namespace winrt::Microsoft::UI::Xaml;
     if (!g_panel.tabIndicator || !g_panel.tabIndicatorHost.IsLoaded() || g_updatingTagFilter || g_updatingLanguage) return;
     auto selected = g_panel.customTabs.SelectedItem();
+    const bool inScroll = static_cast<bool>(selected);
     if (!selected) selected = g_panel.filter.SelectedItem();
     if (!selected || !selected.IsLoaded() || selected.Visibility() != Visibility::Visible) {
         g_panel.tabIndicator->Hide(); return;
@@ -2410,10 +2497,25 @@ void SyncTabIndicator() {
         {0, 0, static_cast<float>(selected.ActualWidth()), static_cast<float>(selected.ActualHeight())});
     if (bounds.Width <= 0) return;
     const auto color = g_panel.tabIndicatorHost.BorderBrush().as<Media::SolidColorBrush>().Color();
-    g_panel.tabIndicator->Move(bounds, color, g_panel.indicatorSelection.get() != selected,
-        vpaste::winui::NativeAnimationsEnabled() && !vpaste::winui::HighContrastEnabled(),
-        static_cast<float>(g_panel.filterScroll.HorizontalOffset()));
+    const bool selectionChanged = g_panel.indicatorSelection.get() != selected;
+    const bool animate = vpaste::winui::NativeAnimationsEnabled() && !vpaste::winui::HighContrastEnabled();
+    const bool crossingToScroll = selectionChanged && animate && inScroll && !g_panel.indicatorInScroll && g_panel.indicatorSelection.get();
+    if (crossingToScroll) {
+        g_panel.indicatorCrossingToScroll = true;
+        if (g_indicatorClipTimer) {
+            g_indicatorClipTimer.Stop();
+            g_indicatorClipTimer.Start();
+        }
+    } else if (!inScroll || (selectionChanged && !crossingToScroll)) {
+        g_panel.indicatorCrossingToScroll = false;
+        if (g_indicatorClipTimer) g_indicatorClipTimer.Stop();
+    }
+    UpdateTabIndicatorClip(inScroll && !g_panel.indicatorCrossingToScroll);
+    const float scrollOffset = inScroll && g_panel.filterScroll
+        ? static_cast<float>(g_panel.filterScroll.HorizontalOffset()) : 0.0f;
+    g_panel.tabIndicator->Move(bounds, color, selectionChanged, animate, scrollOffset);
     g_panel.indicatorSelection = winrt::make_weak(selected);
+    g_panel.indicatorInScroll = inScroll;
 }
 
 void StyleDynamicTab(winrt::Microsoft::UI::Xaml::Controls::SelectorBarItem const &tab, winrt::hstring const &name) {
@@ -2650,6 +2752,7 @@ void RebuildDynamicTabs() {
     while (g_panel.customTabs.Items().Size() > destination) g_panel.customTabs.Items().RemoveAtEnd();
     g_panel.customTabs.SelectedItem(DynamicTab(!g_selectedFilterId.empty() ? g_selectedFilterId : RecordTabId(g_selectedTagId)));
     g_panel.customTabs.Visibility(g_dynamicIds.empty() ? Visibility::Collapsed : Visibility::Visible);
+    UpdateTabDividerVisibility();
     g_updatingTagFilter = updating;
     BringSelectedTabIntoView(g_panel.customTabs);
     UpdateFilterEdgeFades();
@@ -6956,10 +7059,27 @@ HRESULT CreatePanel() noexcept {
         g_panel.filter.Resources().Insert(winrt::box_value(L"SelectorBarItemIconScale"), winrt::box_value(1.0));
         g_panel.filter.Resources().Insert(winrt::box_value(L"SelectorBarItemSpacing"), winrt::box_value(5.0));
         g_panel.filter.Resources().Insert(winrt::box_value(L"SelectorBarItemPillFill"), SolidColorBrush{winrt::Windows::UI::Color{0, 0, 0, 0}});
+        // 方案 1b：左侧固定「所有 / 收藏」，中间 1×16 细竖分割线（无自定义标签自动折叠），右侧自定义标签独立横向滚动。
+        g_panel.tabArea = Grid();
+        g_panel.tabArea.Height(kHeaderHeight);
+        for (int column = 0; column < 3; ++column) {
+            ColumnDefinition definition;
+            definition.Width(GridLength{1, column == 2 ? GridUnitType::Star : GridUnitType::Auto});
+            g_panel.tabArea.ColumnDefinitions().Append(definition);
+        }
+        Grid::SetColumn(g_panel.filter, 0);
+        g_panel.tabArea.Children().Append(g_panel.filter);
+        g_panel.tabDivider = Border();
+        vpaste::winui::ApplyStyle(g_panel.tabDivider, L"VPaste.TabDivider");
+        g_panel.tabDivider.Margin(Thickness{8, 0, 8, 0});
+        g_panel.tabDivider.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(g_panel.tabDivider, L"filter-tab-divider");
+        Automation::AutomationProperties::SetAccessibilityView(g_panel.tabDivider, Automation::Peers::AccessibilityView::Raw);
+        Grid::SetColumn(g_panel.tabDivider, 1);
+        g_panel.tabArea.Children().Append(g_panel.tabDivider);
         g_panel.filterStrip = StackPanel();
         g_panel.filterStrip.Orientation(Orientation::Horizontal);
         g_panel.filterStrip.Spacing(8);
-        g_panel.filterStrip.Children().Append(g_panel.filter);
         g_panel.customTabs = SelectorBar();
         g_panel.customTabs.Height(kHeaderHeight);
         g_panel.customTabs.Padding(Thickness{0});
@@ -7058,9 +7178,10 @@ HRESULT CreatePanel() noexcept {
         g_panel.filterScroll.AllowDrop(true);
         g_panel.filterScroll.DragOver(previewTabDrag);
         g_panel.filterScroll.Drop(dropTab);
-        Grid::SetColumn(g_panel.filterScroll, 1);
-        header.Children().Append(g_panel.filterScroll);
-        // 左右边缘渐隐遮罩：叠加于标签栏滚动容器边缘，不拦截点击命中，高对比度模式自动隐藏。
+        g_panel.filterScrollHost = Grid();
+        g_panel.filterScrollHost.Height(kHeaderHeight);
+        g_panel.filterScrollHost.Children().Append(g_panel.filterScroll);
+        // 左右边缘渐隐遮罩：叠加于自定义标签滚动容器边缘，不覆盖左侧固定区，高对比度模式自动隐藏。
         g_panel.filterFadeLeft = Border();
         g_panel.filterFadeLeft.Width(20);
         g_panel.filterFadeLeft.Height(kHeaderHeight);
@@ -7070,8 +7191,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.filterFadeLeft.Visibility(Visibility::Collapsed);
         Automation::AutomationProperties::SetAutomationId(g_panel.filterFadeLeft, L"filter-edge-fade-left");
         Automation::AutomationProperties::SetAccessibilityView(g_panel.filterFadeLeft, Automation::Peers::AccessibilityView::Raw);
-        Grid::SetColumn(g_panel.filterFadeLeft, 1);
-        header.Children().Append(g_panel.filterFadeLeft);
+        g_panel.filterScrollHost.Children().Append(g_panel.filterFadeLeft);
         g_panel.filterFadeRight = Border();
         g_panel.filterFadeRight.Width(20);
         g_panel.filterFadeRight.Height(kHeaderHeight);
@@ -7081,13 +7201,14 @@ HRESULT CreatePanel() noexcept {
         g_panel.filterFadeRight.Visibility(Visibility::Collapsed);
         Automation::AutomationProperties::SetAutomationId(g_panel.filterFadeRight, L"filter-edge-fade-right");
         Automation::AutomationProperties::SetAccessibilityView(g_panel.filterFadeRight, Automation::Peers::AccessibilityView::Raw);
-        Grid::SetColumn(g_panel.filterFadeRight, 1);
-        header.Children().Append(g_panel.filterFadeRight);
+        g_panel.filterScrollHost.Children().Append(g_panel.filterFadeRight);
+        Grid::SetColumn(g_panel.filterScrollHost, 2);
+        g_panel.tabArea.Children().Append(g_panel.filterScrollHost);
         g_panel.tabIndicatorHost = Markup::XamlReader::Load(LR"(<Border
             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" IsHitTestVisible="False"/>)").as<Border>();
-        Grid::SetColumn(g_panel.tabIndicatorHost, 1);
-        header.Children().Append(g_panel.tabIndicatorHost);
+        Grid::SetColumnSpan(g_panel.tabIndicatorHost, 3);
+        g_panel.tabArea.Children().Append(g_panel.tabIndicatorHost);
         g_panel.tabIndicator = std::make_unique<vpaste::winui::TabIndicator>(g_panel.tabIndicatorHost);
         g_panel.tabDropMarker = Border();
         g_panel.tabDropMarker.Width(2); g_panel.tabDropMarker.Height(24);
@@ -7095,15 +7216,16 @@ HRESULT CreatePanel() noexcept {
         g_panel.tabDropMarker.VerticalAlignment(VerticalAlignment::Center);
         g_panel.tabDropMarker.Background(g_panel.tabIndicatorHost.BorderBrush());
         g_panel.tabDropMarker.IsHitTestVisible(false); g_panel.tabDropMarker.Visibility(Visibility::Collapsed);
-        Grid::SetColumn(g_panel.tabDropMarker, 1); header.Children().Append(g_panel.tabDropMarker);
+        g_panel.filterScrollHost.Children().Append(g_panel.tabDropMarker);
+        Grid::SetColumn(g_panel.tabArea, 1);
+        header.Children().Append(g_panel.tabArea);
+        UpdateTabDividerVisibility();
         // 按左到右视觉列序追加命令区，避免失焦回落优先击中右上角工具栏按钮。
         header.Children().Append(g_panel.commands);
         g_panel.tabIndicatorHost.SizeChanged([](auto const &, auto const &) {
             RunSafeXamlCallback("tab_indicator_host_size_changed", [] {
                 if (!g_panel.tabIndicatorHost) return;
-                Media::RectangleGeometry clip;
-                clip.Rect({0, 0, static_cast<float>(g_panel.tabIndicatorHost.ActualWidth()), static_cast<float>(kHeaderHeight)});
-                g_panel.tabIndicatorHost.Clip(clip);
+                UpdateTabIndicatorClip(g_panel.indicatorInScroll && !g_panel.indicatorCrossingToScroll);
                 SyncTabIndicator();
             });
         });
@@ -7114,6 +7236,10 @@ HRESULT CreatePanel() noexcept {
         });
         g_panel.filterScroll.ViewChanged([](auto const &, auto const &) {
             RunSafeXamlCallback("filter_scroll_view_changed", [] {
+                if (g_panel.indicatorCrossingToScroll) {
+                    g_panel.indicatorCrossingToScroll = false;
+                    if (g_indicatorClipTimer) g_indicatorClipTimer.Stop();
+                }
                 SyncTabIndicator();
                 UpdateFilterEdgeFades();
             });
@@ -7575,6 +7701,13 @@ HRESULT CreatePanel() noexcept {
         g_historyRemovalTimer.Tick([](auto const &, auto const &) {
             RequestHistory(true, true);
         });
+        g_indicatorClipTimer = g_dispatcher.DispatcherQueue().CreateTimer();
+        g_indicatorClipTimer.IsRepeating(false);
+        g_indicatorClipTimer.Interval(std::chrono::milliseconds(460));
+        g_indicatorClipTimer.Tick([](auto const &, auto const &) {
+            g_panel.indicatorCrossingToScroll = false;
+            UpdateTabIndicatorClip(g_panel.indicatorInScroll);
+        });
 
         g_panel.queueView = std::make_unique<vpaste::winui::QueueView>(
             [](const std::wstring &operation, const std::wstring &hash,
@@ -7890,13 +8023,19 @@ void RunUiThread() noexcept {
     g_searchComposing = false;
     g_panel.searchButton = nullptr;
     g_panel.commands = nullptr;
+    g_panel.tabArea = nullptr;
     g_panel.filter = nullptr;
+    g_panel.tabDivider = nullptr;
+    g_panel.filterScrollHost = nullptr;
     g_panel.filterScroll = nullptr;
     g_panel.filterStrip = nullptr;
     g_panel.filterFadeLeft = nullptr;
     g_panel.filterFadeRight = nullptr;
     g_panel.tabIndicatorHost = nullptr;
     g_panel.tabDropMarker = nullptr; g_tabDrop = {}; g_renderedDynamicTabs = L"";
+    g_panel.indicatorInScroll = false;
+    g_panel.indicatorCrossingToScroll = false;
+    if (g_indicatorClipTimer) { g_indicatorClipTimer.Stop(); g_indicatorClipTimer = nullptr; }
     g_panel.customTabs = nullptr;
     g_panel.addTag = nullptr;
     g_panel.tagFilter = nullptr;
@@ -12082,34 +12221,141 @@ winrt::Windows::Foundation::IAsyncAction CheckDesktopFollowup(std::uint32_t &sta
         const auto tab = g_panel.filter.Items().GetAt(index);
         co_await AwaitNativeLoaded(tab);
         PrepareTabTemplate(tab);
+        const auto pad = tab.Padding();
+        winrt::check_hresult(withinDip(tab.MinWidth(), 58) &&
+            withinDip(pad.Left, 10) && withinDip(pad.Right, 10) ? S_OK : E_FAIL);
     }
+    const auto expectedHintStyle = Application::Current().Resources()
+        .Lookup(winrt::box_value(L"VPaste.CategoryShortcutHintText")).as<Style>();
+    const auto indicatorColor = g_panel.tabIndicatorHost.BorderBrush().as<Media::SolidColorBrush>().Color();
     for (bool english : {false, true}) {
         WindowProc(g_panel.window, kSetLanguage, english, 0);
         ShowAltHints(false); layout();
         const auto firstWidth = g_panel.filter.Items().GetAt(0).ActualWidth();
         const auto secondWidth = g_panel.filter.Items().GetAt(1).ActualWidth();
-        ShowAltHints(true); layout();
+        std::array<winrt::Windows::Foundation::Rect, 2> textBefore{};
+        std::array<winrt::Windows::Foundation::Rect, 2> iconBefore{};
+        std::array<double, 2> tabHeightBefore{};
         for (std::uint32_t index = 0; index < 2; ++index) {
             const auto tab = g_panel.filter.Items().GetAt(index);
             const auto templateRoot = Media::VisualTreeHelper::GetChild(tab, 0).as<Grid>();
+            const auto icon = templateRoot.FindName(L"PART_IconVisual").as<FrameworkElement>();
+            const auto labelText = templateRoot.FindName(L"PART_TextVisual").as<TextBlock>();
+            textBefore[index] = bounds(labelText, tab);
+            iconBefore[index] = bounds(icon, tab);
+            tabHeightBefore[index] = tab.ActualHeight();
+            winrt::check_hresult(std::abs(icon.Opacity() - 1.0) <= 0.01 ? S_OK : E_FAIL);
+        }
+        g_panel.filter.SelectedItem(g_panel.filter.Items().GetAt(0));
+        VisualStateManager::GoToState(g_panel.filter.Items().GetAt(0), L"SelectedNormal", false);
+        ShowAltHints(true); layout(); g_panel.root.UpdateLayout();
+        for (std::uint32_t index = 0; index < 2; ++index) {
+            const auto tab = g_panel.filter.Items().GetAt(index);
+            const auto templateRoot = Media::VisualTreeHelper::GetChild(tab, 0).as<Grid>();
+            const auto iconElement = templateRoot.FindName(L"PART_IconVisual").as<FrameworkElement>();
+            const auto iconRect = bounds(iconElement, tab);
+            const auto labelText = templateRoot.FindName(L"PART_TextVisual").as<TextBlock>();
+            const auto label = bounds(labelText, tab);
             bool found = false;
             for (auto const &child : templateRoot.Children()) {
                 if (Automation::AutomationProperties::GetAutomationId(child) != L"category-shortcut-hint") continue;
                 const auto hint = child.as<Border>();
+                const auto hintText = hint.Child().as<TextBlock>();
                 const auto badge = bounds(hint, tab);
-                const auto label = bounds(templateRoot.FindName(L"PART_TextVisual").as<TextBlock>(), tab);
-                std::fprintf(stderr, "WinUI Alt badge: en=%d tab=%u inset=%.1f rect=%.1fx%.1f labelRight=%.1f badgeX=%.1f\n",
-                    english, index, tab.ActualWidth() - badge.X - badge.Width, badge.Width, badge.Height, label.X + label.Width, badge.X);
+                const auto hintColor = hintText.Foreground().as<Media::SolidColorBrush>().Color();
+                const auto labelColor = labelText.Foreground().as<Media::SolidColorBrush>().Color();
+                const double beforeCenterY = textBefore[index].Y + textBefore[index].Height / 2.0;
+                const double afterCenterY = label.Y + label.Height / 2.0;
+                std::fprintf(stderr,
+                    "WinUI Alt badge(M1): en=%d tab=%u tabH=%.1f->%.1f textY=%.1f->%.1f textH=%.1f->%.1f centerY=%.1f->%.1f (mid=%.1f) iconY=%.1f->%.1f badge=(%.1f,%.1f %.1fx%.1f) rows=%u cols=%u weight=%u\n",
+                    english, index, tabHeightBefore[index], tab.ActualHeight(),
+                    textBefore[index].Y, label.Y, textBefore[index].Height, label.Height,
+                    beforeCenterY, afterCenterY, tab.ActualHeight() / 2.0,
+                    iconBefore[index].Y, iconRect.Y,
+                    badge.X, badge.Y, badge.Width, badge.Height,
+                    templateRoot.RowDefinitions().Size(), templateRoot.ColumnDefinitions().Size(),
+                    hintText.FontWeight().Weight);
+                const bool neutralColor = hintText.Style() == expectedHintStyle &&
+                    hintColor != indicatorColor &&
+                    (index != 0 || hintColor != labelColor);
+                const bool textStable = std::abs(label.Y - textBefore[index].Y) <= 0.5 &&
+                    std::abs(afterCenterY - beforeCenterY) <= 0.5 &&
+                    std::abs(label.Height - textBefore[index].Height) <= 0.5 &&
+                    std::abs(afterCenterY - tab.ActualHeight() / 2.0) <= 1.5 &&
+                    std::abs(tab.ActualHeight() - kHeaderHeight) <= 0.5;
                 winrt::check_hresult(hint.Visibility() == Visibility::Visible && !hint.IsHitTestVisible() &&
-                    withinDip(tab.ActualWidth(), index == 0 ? firstWidth : secondWidth) && withinDip(badge.Width, 14) && withinDip(badge.Height, 14) &&
-                    withinDip(badge.Y + badge.Height / 2, tab.ActualHeight() / 2) && withinDip(tab.ActualWidth() - badge.X - badge.Width, 5) &&
-                    label.X + label.Width <= badge.X + 1.0 ? S_OK : E_FAIL);
+                    std::abs(iconElement.Opacity()) <= 0.01 &&
+                    withinDip(tab.ActualWidth(), index == 0 ? firstWidth : secondWidth) &&
+                    withinDip(badge.Width, 16) && withinDip(badge.Height, 16) &&
+                    std::abs((badge.X + badge.Width / 2.0) - (iconRect.X + iconRect.Width / 2.0)) <= 0.5 &&
+                    std::abs((badge.Y + badge.Height / 2.0) - (iconRect.Y + iconRect.Height / 2.0)) <= 0.5 &&
+                    badge.X + badge.Width <= label.X + 1.0 &&
+                    hintText.FontWeight().Weight == 400 &&
+                    neutralColor && textStable ? S_OK : E_FAIL);
                 found = true;
                 break;
             }
             winrt::check_hresult(found ? S_OK : E_FAIL);
         }
-        ShowAltHints(false);
+        ShowAltHints(false); layout();
+        for (std::uint32_t index = 0; index < 2; ++index) {
+            const auto tab = g_panel.filter.Items().GetAt(index);
+            const auto templateRoot = Media::VisualTreeHelper::GetChild(tab, 0).as<Grid>();
+            const auto icon = templateRoot.FindName(L"PART_IconVisual").as<FrameworkElement>();
+            winrt::check_hresult(std::abs(icon.Opacity() - 1.0) <= 0.01 ? S_OK : E_FAIL);
+        }
+    }
+    {
+        // 验证方案 1b：无自定义标签隐藏竖线、有自定义标签显示 1×16 竖线、固定区置顶且下划线同步与裁剪准确。
+        const auto savedFilters = g_customFilters;
+        const auto savedTagIds = g_tagIds;
+        const auto savedTagNames = g_tagNames;
+        ApplyFilters(winrt::Windows::Data::Json::JsonArray{});
+        g_tagIds.clear(); g_tagNames.clear(); RebuildDynamicTabs(); layout();
+        winrt::check_hresult(g_panel.tabDivider.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        winrt::Windows::Data::Json::JsonArray many;
+        for (int i = 0; i < 8; ++i) {
+            winrt::Windows::Data::Json::JsonObject item;
+            item.Insert(L"id", winrt::Windows::Data::Json::JsonValue::CreateStringValue(L"pin-test-" + std::to_wstring(i)));
+            item.Insert(L"name", winrt::Windows::Data::Json::JsonValue::CreateStringValue(L"Category " + std::to_wstring(i)));
+            item.Insert(L"filter", winrt::Windows::Data::Json::JsonObject{});
+            many.Append(item);
+        }
+        ApplyFilters(many); layout();
+        co_await NextNativeFrame(); layout();
+        winrt::check_hresult(g_panel.tabDivider.Visibility() == Visibility::Visible &&
+            withinDip(g_panel.tabDivider.ActualWidth(), 1) &&
+            withinDip(g_panel.tabDivider.ActualHeight(), 16) ? S_OK : E_FAIL);
+        g_panel.customTabs.SelectedItem(nullptr);
+        g_panel.filter.SelectedItem(g_panel.filter.Items().GetAt(0));
+        SyncTabIndicator();
+        const auto fixedBefore = bounds(g_panel.filter.Items().GetAt(0), g_panel.tabArea);
+        const auto indicatorBefore = g_panel.tabIndicator->Target();
+        if (g_panel.filterScroll.ScrollableWidth() > 20) {
+            g_panel.filterScroll.ChangeView(winrt::box_value(24.0).as<winrt::Windows::Foundation::IReference<double>>(), nullptr, nullptr, true);
+            co_await NextNativeFrame(); layout();
+            const auto fixedAfter = bounds(g_panel.filter.Items().GetAt(0), g_panel.tabArea);
+            const auto indicatorAfter = g_panel.tabIndicator->Target();
+            winrt::check_hresult(withinDip(fixedBefore.X, fixedAfter.X) &&
+                withinDip(indicatorBefore.X, indicatorAfter.X) &&
+                withinDip(indicatorBefore.Width, indicatorAfter.Width) ? S_OK : E_FAIL);
+            // 选中自定义标签并滚动时，下划线裁剪区左缘必须锁定在 filterScrollHost 左缘，防止窜入固定区。
+            g_panel.filter.SelectedItem(nullptr);
+            g_panel.customTabs.SelectedItem(g_panel.customTabs.Items().GetAt(0));
+            g_panel.indicatorCrossingToScroll = false;
+            SyncTabIndicator();
+            co_await NextNativeFrame();
+            const auto scrollHostBounds = bounds(g_panel.filterScrollHost, g_panel.tabIndicatorHost);
+            const auto clip = g_panel.tabIndicatorHost.Clip().try_as<Media::RectangleGeometry>();
+            winrt::check_hresult(clip && withinDip(clip.Rect().X, scrollHostBounds.X) ? S_OK : E_FAIL);
+            g_panel.filterScroll.ChangeView(winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(), nullptr, nullptr, true);
+        }
+        g_customFilters = savedFilters;
+        g_tagIds = savedTagIds;
+        g_tagNames = savedTagNames;
+        g_panel.customTabs.SelectedItem(nullptr);
+        g_panel.filter.SelectedItem(g_panel.filter.Items().GetAt(0));
+        RebuildDynamicTabs(); layout();
     }
     stage = 262;
     layout();
@@ -16179,12 +16425,12 @@ winrt::fire_and_forget RunNativeShellRegression(
             UpdateSearchWidth();
             co_await NextNativeFrame(); co_await NextNativeFrame();
             g_panel.root.UpdateLayout();
-            std::vector<SelectorBarItem> tabs{g_panel.filter.Items().GetAt(0), g_panel.filter.Items().GetAt(1)};
-            for (auto const &tab : g_panel.customTabs.Items()) tabs.push_back(tab);
-            float previousRight = 0;
-            bool first = true;
-            for (auto const &tab : tabs) {
-                const auto label = FindHistoryChild<TextBlock>(tab);
+            std::vector<SelectorBarItem> fixedTabs{g_panel.filter.Items().GetAt(0), g_panel.filter.Items().GetAt(1)};
+            std::vector<SelectorBarItem> dynamicTabs;
+            for (auto const &tab : g_panel.customTabs.Items()) dynamicTabs.push_back(tab);
+            const auto checkTabVisual = [&](SelectorBarItem const &tab) {
+                const auto tabRoot = Media::VisualTreeHelper::GetChild(tab, 0).as<Grid>();
+                const auto label = tabRoot.FindName(L"PART_TextVisual").as<TextBlock>();
                 winrt::check_hresult(label && label.ActualHeight() > 0 ? S_OK : E_FAIL);
                 const auto labelBounds = label.TransformToVisual(tab).TransformBounds(
                     {0, 0, static_cast<float>(label.ActualWidth()), static_cast<float>(label.ActualHeight())});
@@ -16192,23 +16438,39 @@ winrt::fire_and_forget RunNativeShellRegression(
                 if (error > 1.5) std::fprintf(stderr, "WinUI tab centering: height=%.1f labelY=%.1f labelH=%.1f error=%.1f\n",
                     tab.ActualHeight(), labelBounds.Y, labelBounds.Height, error);
                 winrt::check_hresult(std::abs(tab.ActualHeight() - kHeaderHeight) <= 0.5 && error <= 1.5 &&
-                    label.TextWrapping() == TextWrapping::NoWrap ? S_OK : E_FAIL);
+                    label.TextWrapping() == TextWrapping::NoWrap &&
+                    tab.ActualWidth() <= vpaste::winui::TabMaxWidth + 0.5 ? S_OK : E_FAIL);
+            };
+            float previousRight = 0;
+            bool first = true;
+            for (auto const &tab : fixedTabs) {
+                checkTabVisual(tab);
+                const auto bounds = tab.TransformToVisual(g_panel.filter).TransformBounds(
+                    {0, 0, static_cast<float>(tab.ActualWidth()), static_cast<float>(tab.ActualHeight())});
+                winrt::check_hresult((first || std::abs(bounds.X - previousRight - 8) <= 0.5) ? S_OK : E_FAIL);
+                previousRight = bounds.X + bounds.Width; first = false;
+            }
+            winrt::check_hresult(g_panel.tabDivider.Visibility() == (dynamicTabs.empty() ? Visibility::Collapsed : Visibility::Visible) ? S_OK : E_FAIL);
+            previousRight = 0;
+            first = true;
+            for (auto const &tab : dynamicTabs) {
+                checkTabVisual(tab);
                 const auto bounds = tab.TransformToVisual(g_panel.filterStrip).TransformBounds(
                     {0, 0, static_cast<float>(tab.ActualWidth()), static_cast<float>(tab.ActualHeight())});
                 if (!first && std::abs(bounds.X - previousRight - 8) > 0.5)
                     std::fprintf(stderr, "WinUI tab gap: previousRight=%.1f nextX=%.1f\n", previousRight, bounds.X);
-                winrt::check_hresult((first || std::abs(bounds.X - previousRight - 8) <= 0.5) &&
-                    tab.ActualWidth() <= vpaste::winui::TabMaxWidth + 0.5 ? S_OK : E_FAIL);
+                winrt::check_hresult((first || std::abs(bounds.X - previousRight - 8) <= 0.5) ? S_OK : E_FAIL);
                 previousRight = bounds.X + bounds.Width; first = false;
             }
             const auto addPosition = g_panel.addTag.TransformToVisual(g_panel.filterStrip).TransformPoint({0, 0});
             stage = 1602;
             winrt::check_hresult(std::abs(addPosition.X - previousRight - 8) <= 0.5 ? S_OK : E_FAIL);
-            g_panel.customTabs.SelectedItem(tabs.back());
+            const auto &lastTab = dynamicTabs.back();
+            g_panel.customTabs.SelectedItem(lastTab);
             BringSelectedTabIntoView(g_panel.customTabs);
             co_await NextNativeFrame(); co_await NextNativeFrame();
-            const auto selectedBounds = tabs.back().TransformToVisual(g_panel.filterScroll).TransformBounds(
-                {0, 0, static_cast<float>(tabs.back().ActualWidth()), static_cast<float>(kHeaderHeight)});
+            const auto selectedBounds = lastTab.TransformToVisual(g_panel.filterScroll).TransformBounds(
+                {0, 0, static_cast<float>(lastTab.ActualWidth()), static_cast<float>(kHeaderHeight)});
             stage = 1603;
             if (selectedBounds.X < -0.5 || selectedBounds.X + selectedBounds.Width > g_panel.filterScroll.ViewportWidth() + 0.5)
                 std::fprintf(stderr, "WinUI selected tab viewport: english=%d theme=%d width=%.0f bounds=%.1f,%.1f viewport=%.1f offset=%.1f max=%.1f\n",
@@ -16216,12 +16478,12 @@ winrt::fire_and_forget RunNativeShellRegression(
                     g_panel.filterScroll.ViewportWidth(), g_panel.filterScroll.HorizontalOffset(), g_panel.filterScroll.ScrollableWidth());
             winrt::check_hresult(selectedBounds.X >= -0.5 &&
                 selectedBounds.X + selectedBounds.Width <= g_panel.filterScroll.ViewportWidth() + 0.5 ? S_OK : E_FAIL);
-            const auto root = Media::VisualTreeHelper::GetChild(tabs.back(), 0).as<Grid>();
+            const auto root = Media::VisualTreeHelper::GetChild(lastTab, 0).as<Grid>();
             stage = 1604;
             winrt::check_hresult(root.FindName(L"PART_SelectionVisual").as<UIElement>().Visibility() == Visibility::Collapsed &&
                 g_panel.tabIndicator->Target().Height == kHeaderHeight ? S_OK : E_FAIL);
             const auto selectedLabel = root.FindName(L"PART_TextVisual").as<TextBlock>();
-            VisualStateManager::GoToState(tabs.back(), L"SelectedNormal", false);
+            VisualStateManager::GoToState(lastTab, L"SelectedNormal", false);
             co_await NextNativeFrame();
             const auto selectedColor = selectedLabel.Foreground().as<Media::SolidColorBrush>().Color();
             const auto indicatorColor = g_panel.tabIndicatorHost.BorderBrush().as<Media::SolidColorBrush>().Color();

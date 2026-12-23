@@ -118,9 +118,10 @@
   --ui-clipboard-tab-hover-surface: rgba(255, 255, 255, 0.30);
   --ui-clipboard-tab-active-text: #2466d8;
   --ui-clipboard-tab-fixed-text: var(--ui-clipboard-tab-text);
-  --ui-clipboard-tab-hint-text: rgba(44, 52, 49, 0.66);
-  --ui-clipboard-tab-hint-surface: rgba(255, 255, 255, 0.72);
-  --ui-clipboard-tab-hint-shadow: inset 0 0 0 1px rgba(40, 45, 43, 0.10);
+  --ui-clipboard-tab-divider: rgba(42, 50, 48, 0.14);
+  --ui-clipboard-tab-hint-text: rgba(44, 52, 49, 0.62);
+  --ui-clipboard-tab-hint-surface: rgba(255, 255, 255, 0.56);
+  --ui-clipboard-tab-hint-shadow: inset 0 0 0 1px rgba(40, 45, 43, 0.12);
   --ui-clipboard-tab-icon-file: #4f82d9;
   --ui-clipboard-tab-icon-favorite: #76716b;
   --ui-clipboard-tab-icon-record: #2d7ed2;
@@ -536,6 +537,10 @@
   --ui-clipboard-tab-hover-surface: rgba(255, 255, 255, 0.07);
   --ui-clipboard-tab-active-text: #8ab7ff;
   --ui-clipboard-tab-fixed-text: rgba(247, 249, 252, 0.78);
+  --ui-clipboard-tab-divider: rgba(255, 255, 255, 0.14);
+  --ui-clipboard-tab-hint-text: rgba(221, 226, 235, 0.72);
+  --ui-clipboard-tab-hint-surface: rgba(34, 39, 48, 0.44);
+  --ui-clipboard-tab-hint-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
   --ui-clipboard-tab-add-text: rgba(221, 226, 235, 0.68);
   --ui-clipboard-tab-add-hover-text: #ffffff;
   --ui-clipboard-tab-add-hover-surface: linear-gradient(180deg, rgba(70, 78, 91, 0.92), rgba(45, 52, 62, 0.72));

@@ -294,7 +294,8 @@ final class NativePanelToolbarTests: XCTestCase {
       if !liquidGlass {
         XCTAssertEqual((backdrop.subviews.first as? NSVisualEffectView)?.material, .hudWindow)
         XCTAssertEqual((queueBar.subviews.first as? NSVisualEffectView)?.material, .popover)
-        XCTAssertTrue(control.buttons.allSatisfy { $0.superview === control && !$0.isBordered })
+        XCTAssertTrue(control.buttons.allSatisfy { $0.isDescendant(of: control) && !$0.isBordered })
+        XCTAssertNotNil(control.tabDivider)
       }
       #if VPASTE_LIQUID_GLASS_SDK
         if #available(macOS 26.0, *) {
@@ -616,10 +617,13 @@ final class NativePanelToolbarTests: XCTestCase {
     control.update()
     XCTAssertEqual(underline.frame.midX, control.tabFrames[1].midX)
     XCTAssertTrue(control.underline === underline)
+    XCTAssertNil(control.tabDivider, "Without dynamic tabs, no trailing divider should appear")
     state.setTabs([PanelTab(id: "new", name: "New", label: "Text", record: false)])
     control.update()
     XCTAssertEqual(underline.frame.midX, control.tabFrames[1].midX)
     XCTAssertNil(underline.animation(forKey: PanelTabUnderline.motionKey))
+    XCTAssertNotNil(control.tabDivider, "Dynamic tabs must show the 1x16 divider after Favorites")
+    XCTAssertEqual(control.tabDivider?.frame.size, NSSize(width: 1, height: 16))
   }
 
   func testUnderlineFrontLeadsInBothDirectionsAndReduceMotionSnaps() throws {
@@ -869,13 +873,14 @@ final class NativePanelToolbarTests: XCTestCase {
 
   func testLegacyFilterWidthsUseWebViewFontAndPaddingAtEveryPanelSize() {
     for scale: CGFloat in [0.8, 0.9, 1] {
-      let all = PanelFilterChoice(title: "All", emoji: "", symbol: "square.grid.3x3.fill")
-      XCTAssertEqual(all.width(scale: scale), 78 * scale, accuracy: 0.01)
-      let favorite = PanelFilterChoice(title: "Favorites", emoji: "", symbol: "star")
       let font = PanelToolbarTypography.tabFont(scale: scale, selected: false)
+      let all = PanelFilterChoice(title: "All", emoji: "", symbol: "square.grid.3x3.fill")
+      let allText = (all.title as NSString).size(withAttributes: [.font: font]).width
+      XCTAssertEqual(all.width(scale: scale), max(58 * scale, allText + 42 * scale), accuracy: 0.01)
+      let favorite = PanelFilterChoice(title: "Favorites", emoji: "", symbol: "star")
       let text = (favorite.title as NSString).size(withAttributes: [.font: font]).width
-      // Fixed tabs: 17px icon + 5px gap + 10px left / 23px right padding.
-      XCTAssertEqual(favorite.width(scale: scale), text + 55 * scale, accuracy: 0.01)
+      // Fixed tabs: 17px icon + 5px gap + symmetric 10px left / 10px right padding.
+      XCTAssertEqual(favorite.width(scale: scale), max(58 * scale, text + 42 * scale), accuracy: 0.01)
       let image = PanelFilterChoice(title: "图片", emoji: "🖼️", symbol: "")
       let label = ("🖼️ 图片" as NSString).size(withAttributes: [.font: font]).width
       XCTAssertEqual(image.width(scale: scale), max(58 * scale, label + 20 * scale), accuracy: 0.01)

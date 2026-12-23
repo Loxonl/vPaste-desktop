@@ -92,6 +92,37 @@ describe("clipboard header", () => {
         expect(screen.getByText("F")).toHaveAttribute("data-motion-preset", "shortcutHint");
     });
 
+    it("renders the vertical divider only when dynamic tabs exist and replaces fixed icons in place on Alt", () => {
+        const baseProps = {
+            activeTab: "all",
+            draggingTabId: "",
+            tutorialActive: false,
+            addButtonRef: createRef<HTMLButtonElement>(),
+            t,
+            onSelectTab: vi.fn(),
+            onBlockedNavigation: vi.fn(),
+            onEditTab: vi.fn(),
+            onOpenContextMenu: vi.fn(),
+            onDragStart: vi.fn(),
+            onDragEnd: vi.fn(),
+            onDrop: vi.fn(),
+            onAdd: vi.fn(),
+        };
+
+        const { container, rerender } = render(
+            <ClipboardTabBar {...baseProps} dynamicTabs={[]} altHintsVisible={false} />,
+        );
+        expect(container.querySelector('[class*="header-tabs-divider"]')).toBeNull();
+        expect(container.querySelector('[class*="is-hint-hidden"]')).toBeNull();
+        expect(screen.queryByText("A")).not.toBeInTheDocument();
+
+        rerender(<ClipboardTabBar {...baseProps} dynamicTabs={dynamicTabs} altHintsVisible />);
+        expect(container.querySelector('[class*="header-tabs-divider"]')).not.toBeNull();
+        expect(container.querySelectorAll('[class*="is-hint-hidden"]')).toHaveLength(2);
+        expect(screen.getByText("A")).toBeInTheDocument();
+        expect(screen.getByText("F")).toBeInTheDocument();
+    });
+
     it("blocks tab navigation and hides mutable actions during the tutorial", async () => {
         const user = userEvent.setup();
         const onBlockedNavigation = vi.fn();

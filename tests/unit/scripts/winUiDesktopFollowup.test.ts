@@ -6,16 +6,30 @@ const panel = readFileSync(native + "WinUiPanel.cpp", "utf8");
 const appActions = readFileSync(native + "WinUiAppActions.cpp", "utf8");
 const reference = readFileSync("src/clipboard/Clipboard.module.css", "utf8");
 
-it("centers the A/F hint with the shipping bounds and reserved tab padding", () => {
+it("uses symmetric fixed-tab padding, M1 in-place muted A/F hints, and a 1x16 pinned divider", () => {
+    const appearance = readFileSync(native + "WinUiAppearance.h", "utf8");
     const rule = reference.match(/\.alt-tab-hint\s*\{([^}]+)\}/)?.[1];
-    expect(rule).toContain("right: 5px");
-    expect(rule).toContain("width: 14px");
-    expect(reference).toContain("padding-right: 23px");
+    expect(rule).toContain("width: 16px");
+    expect(rule).toContain("height: 16px");
+    expect(rule).toContain("font-weight: 400");
+    expect(reference).not.toContain("padding-right: 23px");
+    expect(reference).toContain(".header-tabs-divider");
+    expect(appearance).toContain('x:Key="VPaste.CategoryShortcutHint"');
+    expect(appearance).toContain('x:Key="VPaste.CategoryShortcutHintText" TargetType="TextBlock" BasedOn="{StaticResource VPaste.Secondary}"');
+    expect(appearance).toContain('<Setter Property="FontWeight" Value="Normal"/>');
+    expect(appearance).toContain('x:Key="VPaste.TabDivider"');
     const hints = panel.slice(panel.indexOf("void UpdateCategoryShortcutHints("), panel.indexOf("void UpdateFilterLabels("));
-    expect(hints).toContain("hint.VerticalAlignment(VerticalAlignment::Center)");
-    expect(hints).toContain("hint.Margin({0, 0, 5, 0})");
-    expect(hints).toContain("hint.Width(14); hint.Height(14)");
-    expect(panel).toContain("index < 2 ? 23.0 : 10.0");
+    expect(hints).toContain('ApplyStyle(hint, L"VPaste.CategoryShortcutHint")');
+    expect(hints).toContain('ApplyStyle(label, L"VPaste.CategoryShortcutHintText")');
+    expect(hints).toContain("icon.Opacity(visible ? 0.0 : 1.0)");
+    expect(hints).toContain("PositionCategoryShortcutHint(root, icon, hint)");
+    expect(panel).toContain("TranslateTransform");
+    const filterLabels = panel.slice(panel.indexOf("void UpdateFilterLabels("), panel.indexOf("bool RebuildTagFilter("));
+    expect(filterLabels).toContain("tab.MinWidth(58);");
+    expect(filterLabels).toContain("Thickness{10, 0, 10, 0}");
+    expect(panel).toContain('AutomationProperties::SetAutomationId(g_panel.tabDivider, L"filter-tab-divider")');
+    expect(panel).toContain("g_panel.tabArea.Children().Append(g_panel.filter)");
+    expect(panel).toContain("g_panel.tabArea.Children().Append(g_panel.tabDivider)");
 });
 
 it("uses one live WinUI editor for search text rather than a deferred suggestion wrapper", () => {

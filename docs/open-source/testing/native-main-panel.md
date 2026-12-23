@@ -190,7 +190,9 @@ it does not load the frontend's complete SVG icon registry.
 
 The always-visible diagnostic footer is replaced by an expandable bar under the
 info button. It remains available, and action/error feedback opens it when
-needed. The normal browsing layout therefore has the same card height as the
+needed. Feedback closes again after 2.5 s, matching the WebView toast; an error
+stays until it is cleared. The diagnostics text appears only after the info
+button opens the bar. The normal browsing layout therefore has the same card height as the
 main interface. Loading/no-results states remain visible with diagnostics closed.
 No new viewport animation is introduced; existing native show/hide and Reduce
 Motion behavior continue to own the window content movement.

@@ -13,9 +13,11 @@ pub fn default_language() -> String {
 
 /// Returns the first supported language in preference order.
 ///
-/// Matching uses the primary language subtag (`zh-Hans-CN`, `zh_TW.UTF-8`,
-/// `en-US` ...). Unsupported entries are skipped so that, for example,
+/// Matching uses the primary language subtag (`ja-JP`, `pt_BR.UTF-8` ...).
+/// Chinese honors an explicit `Hant`/`Hans` script first, then treats TW/HK/MO
+/// regions as Traditional. Unsupported entries are skipped so that, for example,
 /// `["fr-FR", "zh-Hans-CN"]` selects Chinese rather than English.
+/// Keep in sync with `localeCode` in `src/lang/index.ts`.
 pub fn language_for_locales<I, S>(locales: I) -> Option<&'static str>
 where
     I: IntoIterator<Item = S>,

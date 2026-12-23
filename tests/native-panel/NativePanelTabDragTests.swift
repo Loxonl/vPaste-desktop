@@ -156,7 +156,7 @@ final class NativePanelTabDragTests: XCTestCase {
   }
   func testSwiftUIStateReleasesTheDragSurfaceExactlyOnce() throws {
     guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     var releases = 0
     state.releaseTabDrag = { releases += 1 }
     state.close()

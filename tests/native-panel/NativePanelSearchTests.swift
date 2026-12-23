@@ -302,8 +302,7 @@ final class NativePanelSearchTests: XCTestCase {
   func testFavoriteMenuKeepsTheCapturedHashAndIntentAfterHistoryReorders() throws {
     try withPanel(hashes: ["A", "B"]) { controller, _, _ in
       let b = try panelDecode(PanelCard.self, card("B"))
-      let option = try XCTUnwrap(PanelContextMenu.options(card: b, tags: .loading, colors: nil,
-        chinese: false).first { $0.action == .favorite(true) })
+      let option = try XCTUnwrap(PanelContextMenu.options(card: b, tags: .loading, colors: nil).first { $0.action == .favorite(true) })
       controller.bridge.receive(["session": 42, "event": "history-dirty"])
       let sync = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "history-sync" })
       let checkpoint = try XCTUnwrap(sync["checkpoint"] as? [String: Any])
@@ -325,7 +324,7 @@ final class NativePanelSearchTests: XCTestCase {
   func testCopyAndPasteMenuUsesTheOriginalFormatOfTheCapturedCard() throws {
     try withPanel(hashes: ["A", "B"]) { controller, _, _ in
       let b = try panelDecode(PanelCard.self, card("B"))
-      let options = PanelContextMenu.options(card: b, tags: .loading, colors: nil, chinese: false)
+      let options = PanelContextMenu.options(card: b, tags: .loading, colors: nil)
       controller.performMenu(try XCTUnwrap(options.first { $0.title == "Copy and paste" }?.action), card: b)
       let request = try XCTUnwrap(actions.last)
       XCTAssertEqual(request["op"] as? String, "paste")

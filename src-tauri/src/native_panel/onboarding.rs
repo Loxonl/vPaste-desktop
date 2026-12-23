@@ -23,7 +23,6 @@ struct Filter {
     id: &'static str,
     item_type: &'static str,
     emoji: &'static str,
-    zh: &'static str,
     en: &'static str,
 }
 
@@ -34,35 +33,30 @@ const FILTERS: [Filter; 5] = [
         id: "text",
         item_type: "Text",
         emoji: "📝",
-        zh: "文本",
         en: "Text",
     },
     Filter {
         id: "image",
         item_type: "Image",
         emoji: "🖼️",
-        zh: "图片",
         en: "Image",
     },
     Filter {
         id: "link",
         item_type: "Link",
         emoji: "🔗",
-        zh: "链接",
         en: "Link",
     },
     Filter {
         id: "file",
         item_type: "File",
         emoji: "📁",
-        zh: "文件",
         en: "File",
     },
     Filter {
         id: "color",
         item_type: "Color",
         emoji: "🎨",
-        zh: "颜色",
         en: "Color",
     },
 ];
@@ -72,16 +66,19 @@ impl Filter {
         format!("tutorial-filter-{}", self.id)
     }
 
-    fn name(&self, english: bool) -> String {
-        format!("{} {}", self.emoji, if english { self.en } else { self.zh })
+    fn name(&self, language: &'static str) -> String {
+        let label = crate::language::labels(language)[self.en]
+            .as_str()
+            .unwrap_or(self.en);
+        format!("{} {}", self.emoji, label)
     }
 
-    fn apply(&self, tabs: &mut Vec<Value>, enabled: bool, english: bool) {
+    fn apply(&self, tabs: &mut Vec<Value>, enabled: bool, language: &'static str) {
         let id = self.tab_id();
         match (enabled, tabs.iter().any(|tab| tab["id"] == id)) {
             (true, false) => tabs.push(json!({
                 "id": id,
-                "name": self.name(english),
+                "name": self.name(language),
                 "filter": {
                     "itemType": self.item_type,
                     "appSource": "",
@@ -95,10 +92,6 @@ impl Filter {
             _ => {}
         }
     }
-}
-
-fn is_english(language: &str) -> bool {
-    !(language.eq_ignore_ascii_case("chinese") || language.to_ascii_lowercase().starts_with("zh"))
 }
 
 fn shortcut_from_config(config: &crate::config::Config) -> String {
@@ -122,22 +115,22 @@ fn initial_tabs(
     mut tabs: Vec<Value>,
     first_run: bool,
     already_saved: bool,
-    english: bool,
+    language: &'static str,
 ) -> (Vec<Value>, bool) {
     let initialize = first_run && !already_saved && tabs.is_empty();
     if initialize {
         for filter in FILTERS.iter().filter(|filter| filter.id != "color") {
-            filter.apply(&mut tabs, true, english);
+            filter.apply(&mut tabs, true, language);
         }
     }
     (tabs, initialize)
 }
 
-fn update_tutorial_tab_names(tabs: &mut [Value], english: bool) -> bool {
+fn update_tutorial_tab_names(tabs: &mut [Value], language: &'static str) -> bool {
     let mut changed = false;
     for tab in tabs.iter_mut() {
         if let Some(filter) = FILTERS.iter().find(|f| tab["id"] == f.tab_id()) {
-            let expected = filter.name(english);
+            let expected = filter.name(language);
             if tab["name"].as_str() != Some(expected.as_str()) {
                 tab["name"] = json!(expected);
                 changed = true;
@@ -180,7 +173,7 @@ struct Session {
     #[serde(skip)]
     preview: bool,
     #[serde(skip)]
-    english: bool,
+    language: &'static str,
 }
 
 impl Session {
@@ -262,12 +255,12 @@ fn build_production_session(
     config: &crate::config::Config,
 ) -> Result<(Session, Option<Vec<Value>>), String> {
     let _store = STORE_ACCESS.lock().unwrap_or_else(|err| err.into_inner());
-    let english = is_english(&config.multilingual);
+    let language = crate::language::native_code(&config.multilingual);
     let (tabs, initialized) = initial_tabs(
         read_tabs()?,
         !config.onboarding_completed,
         crate::custom_tabs_path().exists(),
-        english,
+        language,
     );
     if initialized {
         crate::save_custom_tabs(json!(tabs))?;
@@ -283,7 +276,7 @@ fn build_production_session(
         assets,
         tabs: Some(panel_tabs),
         preview: false,
-        english,
+        language,
     };
     Ok((session, initialized.then_some(tabs)))
 }
@@ -291,14 +284,14 @@ fn build_production_session(
 fn toggle_production_filter(
     index: usize,
     enabled: bool,
-    english: bool,
+    language: &'static str,
 ) -> Result<(Vec<Value>, [bool; 5], Vec<super::PanelTab>), String> {
     let filter = FILTERS
         .get(index)
         .ok_or_else(|| "Unsupported tutorial action".to_string())?;
     let _store = STORE_ACCESS.lock().unwrap_or_else(|err| err.into_inner());
     let mut tabs = read_tabs()?;
-    filter.apply(&mut tabs, enabled, english);
+    filter.apply(&mut tabs, enabled, language);
     crate::save_custom_tabs(json!(tabs))?;
     let flags = filter_flags(&tabs);
     let panel_tabs = load_panel_tabs(&tabs);
@@ -346,7 +339,7 @@ fn install_preview_session(
         assets,
         tabs: None,
         preview: true,
-        english: is_english(language),
+        language: crate::language::native_code(language),
     });
     sync_runtime_flags(true, false);
     Ok(())
@@ -444,7 +437,7 @@ fn apply_config_refresh(
     language_changed: bool,
     saved: &crate::config::Config,
 ) -> Option<(bool, Option<Vec<Value>>)> {
-    let english = is_english(&saved.multilingual);
+    let language = crate::language::native_code(&saved.multilingual);
     let shortcut = shortcut_from_config(saved);
     if !is_production() {
         return None;
@@ -452,7 +445,7 @@ fn apply_config_refresh(
     let updated_tabs = if language_changed {
         let _store = STORE_ACCESS.lock().unwrap_or_else(|err| err.into_inner());
         read_tabs().ok().map(|mut tabs| {
-            let changed = update_tutorial_tab_names(&mut tabs, english);
+            let changed = update_tutorial_tab_names(&mut tabs, language);
             let persisted = changed && crate::save_custom_tabs(json!(tabs)).is_ok();
             let flags = filter_flags(&tabs);
             let panel_tabs = load_panel_tabs(&tabs);
@@ -464,7 +457,7 @@ fn apply_config_refresh(
 
     let mut active = SESSION.lock().unwrap_or_else(|err| err.into_inner());
     let state = active.as_mut().filter(|state| !state.preview)?;
-    state.english = english;
+    state.language = language;
     state.shortcut = shortcut;
     let emitted = if let Some((flags, panel_tabs, persisted_tabs)) = updated_tabs {
         state.filters = flags;
@@ -586,7 +579,7 @@ pub(super) async fn handle(app: AppHandle, request: &super::Request) -> Result<V
                 state.revision += 1;
                 return Ok(encode(state.clone()));
             }
-            (state.id, state.english)
+            (state.id, state.language)
         };
 
         let (saved_tabs, flags, panel_tabs) =
@@ -656,7 +649,7 @@ mod tests {
             assets: BTreeMap::new(),
             tabs: None,
             preview: true,
-            english: false,
+            language: "Chinese",
         }
     }
 
@@ -727,7 +720,9 @@ mod tests {
 
     #[test]
     fn first_run_defaults_match_shipping_and_do_not_replace_saved_empty_filters() {
-        let (tabs, initialize) = initial_tabs(vec![], true, false, true);
+        let (localized, _) = initial_tabs(vec![], true, false, "ja");
+        assert_eq!(localized[0]["name"], "📝 テキスト");
+        let (tabs, initialize) = initial_tabs(vec![], true, false, "English");
         assert!(initialize);
         let ids: Vec<_> = tabs.iter().map(|tab| tab["id"].as_str().unwrap()).collect();
         assert_eq!(
@@ -740,8 +735,8 @@ mod tests {
             ]
         );
         assert_eq!(filter_flags(&tabs), [true, true, true, true, false]);
-        assert!(initial_tabs(vec![], true, true, true).0.is_empty());
-        assert!(initial_tabs(vec![], false, false, true).0.is_empty());
+        assert!(initial_tabs(vec![], true, true, "English").0.is_empty());
+        assert!(initial_tabs(vec![], false, false, "English").0.is_empty());
     }
 
     #[cfg(debug_assertions)]
@@ -846,7 +841,7 @@ mod tests {
             .collect();
         assert_eq!(tab_ids, ["user-custom-1", "tutorial-filter-text"]);
 
-        let (saved, flags, panel_tabs) = toggle_production_filter(4, true, false).unwrap();
+        let (saved, flags, panel_tabs) = toggle_production_filter(4, true, "Chinese").unwrap();
         assert_eq!(flags, [true, false, false, false, true]);
         assert_eq!(saved.len(), 3);
         assert_eq!(saved[0]["id"], "user-custom-1");
@@ -862,7 +857,7 @@ mod tests {
         );
 
         // Removing a tutorial filter must leave user custom tabs intact.
-        let (saved_after, flags_after, _) = toggle_production_filter(0, false, false).unwrap();
+        let (saved_after, flags_after, _) = toggle_production_filter(0, false, "Chinese").unwrap();
         assert_eq!(flags_after, [false, false, false, false, true]);
         assert_eq!(
             saved_after

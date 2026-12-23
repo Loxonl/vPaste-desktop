@@ -94,20 +94,20 @@ final class PanelToolbar: NSView {
     NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: 0.5).fill()
   }
 
-  func configure(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+  func configure(scale: CGFloat, search: NSSearchField, developerTools: Bool = true,
     compatibilityMaterial: Bool = false) {
     guard content == nil else { return }
     usesLiquidGlass = PanelToolbarMaterial.liquidGlass && !compatibilityMaterial
     let view: NSView & PanelToolbarContent
     if #available(macOS 12.0, *) {
-      let host = PanelSwiftUIToolbarHost(scale: scale, chinese: chinese, search: search,
+      let host = PanelSwiftUIToolbarHost(scale: scale, search: search,
         developerTools: developerTools, compatibilityMaterial: compatibilityMaterial)
       host.onPasteQueuePress = { [weak self] in self?.onPasteQueuePress?($0) }
       view = host
       rendererName = "SwiftUI"
     } else {
       let fallback = PanelLegacyToolbar()
-      fallback.configure(scale: scale, chinese: chinese, search: search,
+      fallback.configure(scale: scale, search: search,
         developerTools: developerTools, compatibilityMaterial: compatibilityMaterial)
       view = fallback
       rendererName = "AppKit fallback"
@@ -364,7 +364,6 @@ final class PanelToolbarState: ObservableObject {
   @Published private(set) var navigationLocked = false
   @Published private(set) var searchOpen = false
   let scale: CGFloat
-  let chinese: Bool
   let searchCapsule: PanelSearchCapsule
   var search: NSSearchField { searchCapsule.search }
   @Published private(set) var searchGlass = false
@@ -389,17 +388,16 @@ final class PanelToolbarState: ObservableObject {
   var onDiagnostics: (() -> Void)?
   var onDeveloper: ((String) -> Void)?
 
-  init(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+  init(scale: CGFloat, search: NSSearchField, developerTools: Bool = true,
     compatibilityMaterial: Bool = false) {
     self.scale = scale
-    self.chinese = chinese
     searchCapsule = PanelSearchCapsule(search: search, scale: scale)
     liquidGlass = PanelToolbarMaterial.liquidGlass && !compatibilityMaterial
-    developer = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools,
+    developer = PanelDeveloperTools(scale: scale, enabled: developerTools,
       compatibilityMaterial: compatibilityMaterial)
     fixedChoices = [
-      ("All", "全部", "", "square.grid.3x3.fill"), ("Favorites", "收藏", "", "star"),
-    ].map { PanelFilterChoice(title: chinese ? $0.1 : $0.0, emoji: $0.2, symbol: $0.3) }
+      ("All", "", "square.grid.3x3.fill"), ("Favorites", "", "star"),
+    ].map { PanelFilterChoice(title: PanelLanguage.text($0.0), emoji: $0.1, symbol: $0.2) }
     choices = fixedChoices
     developer.onAction = { [weak self] action in
       guard let self, !self.closed else { return }
@@ -412,7 +410,6 @@ final class PanelToolbarState: ObservableObject {
     search.isHidden = true
     setSearchMaterial(.system, liquidGlass: liquidGlass)
   }
-  func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
   var interactive: Bool { !closed && !navigationLocked && draggingTabID.isEmpty }
   func dragging(_ id: String?) {
     guard !closed else { return }
@@ -512,9 +509,9 @@ class PanelToolbarHostingView<Content: View>: NSHostingView<Content> {
 final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, PanelToolbarContent {
   private let state: PanelToolbarState
   private var focusRequest = 0
-  init(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+  init(scale: CGFloat, search: NSSearchField, developerTools: Bool = true,
     compatibilityMaterial: Bool = false) {
-    state = PanelToolbarState(scale: scale, chinese: chinese, search: search,
+    state = PanelToolbarState(scale: scale, search: search,
       developerTools: developerTools, compatibilityMaterial: compatibilityMaterial)
     super.init(rootView: PanelToolbarView(state: state, tools: state.developer))
     rootView.onSearch = { [weak self] in self?.beginSearch() }
@@ -626,7 +623,7 @@ struct PanelToolbarView: View {
     let searchOpacity = min(1, max(0, Double(progress)))
     return ZStack(alignment: .topLeading) {
       if progress < 0.99 {
-        icon("magnifyingglass", state.local("Search (⌘F)", "搜索 (⌘F)")) { onSearch?() }
+        icon("magnifyingglass", PanelLanguage.text("Search (⌘F)")) { onSearch?() }
           .disabled(state.navigationLocked)
           .opacity(max(0, 1 - searchOpacity * 2))
           .allowsHitTesting(!state.searchOpen && progress <= 0.01)
@@ -653,7 +650,7 @@ struct PanelToolbarView: View {
         .allowsHitTesting(!state.navigationLocked)
         .frame(width: viewportWidth, height: size.height)
         .position(x: left + viewportWidth / 2, y: size.height / 2)
-      icon("plus", state.local("Add tab", "添加标签"), systemGlass: true) { state.addTab() }
+      icon("plus", PanelLanguage.text("Add tab"), systemGlass: true) { state.addTab() }
         .disabled(!state.interactive)
         .position(x: left + viewportWidth + 22 * s, y: size.height / 2)
       if tools.enabled {
@@ -663,21 +660,21 @@ struct PanelToolbarView: View {
           .position(x: developerX, y: size.height / 2)
       }
       if state.historyUndoAvailable {
-        icon("arrow.uturn.backward", state.local("Undo history deletion", "撤销删除历史记录")) {
+        icon("arrow.uturn.backward", PanelLanguage.text("Undo history deletion")) {
           state.onUndoHistory?()
         }
         .disabled(!state.historyUndoEnabled || state.navigationLocked)
         .position(x: undoX, y: size.height / 2)
       }
       icon(PanelToolbarIcon.queueSymbol(active: state.queueActive), state.queueActive
-        ? state.local("Close paste queue", "关闭粘贴队列")
-        : state.local("Open paste queue", "开启粘贴队列"), active: state.queueActive,
+        ? PanelLanguage.text("Close paste queue")
+        : PanelLanguage.text("Open paste queue"), active: state.queueActive,
         onPress: { state.onPasteQueuePress?($0) }) { state.onPasteQueue?() }
         .position(x: queueX, y: size.height / 2)
-      icon("gearshape", state.local("Settings", "设置")) { state.onSettings?() }
+      icon("gearshape", PanelLanguage.text("Settings")) { state.onSettings?() }
         .position(x: settingsX, y: size.height / 2)
       if let update = state.updateAction {
-        icon(PanelToolbarIcon.updateSymbol, update.title(chinese: state.chinese), active: true) {
+        icon(PanelToolbarIcon.updateSymbol, update.title, active: true) {
           state.onUpdate?(update)
         }
         .disabled(!state.updateEnabled || state.navigationLocked)
@@ -932,7 +929,7 @@ final class PanelFilterControl: NSView {
     super.init(frame: .zero)
     setAccessibilityElement(true)
     setAccessibilityRole(.radioGroup)
-    setAccessibilityLabel(state.local("History filters", "历史记录筛选"))
+    setAccessibilityLabel(PanelLanguage.text("History filters"))
     update()
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

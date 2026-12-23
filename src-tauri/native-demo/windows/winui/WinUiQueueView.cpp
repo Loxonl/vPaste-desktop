@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
 #include "WinUiIconMotion.h"
@@ -155,7 +156,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     std::vector<QueueItem> orderBeforePointerDrop;
     struct RowVisual {
         QueueItem item;
-        bool english;
+        unsigned language;
         Border surface{nullptr};
         Border nextBadge{nullptr}, nextRail{nullptr};
         TextBlock type{nullptr};
@@ -168,7 +169,6 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     bool testRebuildRows = false;
     std::optional<bool> testAnimations;
 #endif
-    bool english = false;
     bool busy = false;
     bool suspended = false;
     bool serverBusy = false;
@@ -204,9 +204,6 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     std::uint64_t lastRevision = 0;
     bool hasRevision = false;
 
-    winrt::hstring Text(const wchar_t *chinese, const wchar_t *englishText) const {
-        return english ? winrt::hstring{englishText} : winrt::hstring{chinese};
-    }
 
     bool IsDark() const {
         if (theme == ElementTheme::Dark) return true;
@@ -497,16 +494,15 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     }
 
     void LocalizeConfirmation() {
-        const auto label = Text(L"清空队列", L"Clear queue");
-        if (clearConfirmText) clearConfirmText.Text(Text(L"确定清空队列？", L"Clear every item?"));
+        const auto label = Text(L"Clear queue");
+        if (clearConfirmText) clearConfirmText.Text(Text(L"Clear every item?"));
         if (clearConfirmAction) clearConfirmAction.Content(winrt::box_value(label));
-        if (clearCancelAction) clearCancelAction.Content(winrt::box_value(Text(L"保留", L"Keep")));
+        if (clearCancelAction) clearCancelAction.Content(winrt::box_value(Text(L"Keep")));
         if (!confirmation) return;
         confirmation.Title(winrt::box_value(label));
-        confirmation.Content(winrt::box_value(Text(L"清空全部待粘贴项目？队列模式会保持激活。",
-            L"Clear every queued item? Queue mode will remain active.")));
+        confirmation.Content(winrt::box_value(Text(L"Clear every queued item? Queue mode will remain active.")));
         confirmation.PrimaryButtonText(label);
-        confirmation.CloseButtonText(Text(L"保留", L"Keep"));
+        confirmation.CloseButtonText(Text(L"Keep"));
     }
 
     bool Confirming() const { return confirmingClear; }
@@ -597,7 +593,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         pendingRequest = request(operation, hash, hashes, removalUndo);
         if (!pendingRequest) {
             busy = serverBusy;
-            SetError(std::wstring{Text(L"操作未能发送，请重试", L"Could not send this action; try again")});
+            SetError(std::wstring{Text(L"Could not send this action; try again")});
             return;
         }
         if (previewDrop) {
@@ -874,8 +870,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
 
     void SetNext(RowVisual const &visual, bool next) const {
         visual.nextRail.Visibility(next ? Visibility::Visible : Visibility::Collapsed);
-        const auto label = Text(L"下一项", L"Next");
-        visual.type.Text(next ? label : TypeLabel(visual.item.itemType, english));
+        const auto label = Text(L"Next item", L"Next");
+        visual.type.Text(next ? label : TypeLabel(visual.item.itemType));
         Automation::AutomationProperties::SetAutomationId(visual.type, next ? L"queue-next" : L"");
         Automation::AutomationProperties::SetHelpText(visual.paste, next ? label : winrt::hstring{});
         // 仅队首“下一项”胶囊保留左右内边距，普通行清零左右内边距以与主标题严格左对齐。
@@ -932,7 +928,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             const auto item = items[index];
             if (const auto found = rowVisuals.find(item.hash); found != rowVisuals.end()) {
                 auto visual = found->second;
-                if (visual.english == english && visual.item.itemType == item.itemType && visual.item.previewText == item.previewText &&
+                if (visual.language == languageRevision && visual.item.itemType == item.itemType && visual.item.previewText == item.previewText &&
                     visual.item.imagePath == item.imagePath && visual.item.imageSource == item.imageSource &&
                     visual.item.appSource == item.appSource) {
                     SetNext(visual, index == 0);
@@ -954,7 +950,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             StackPanel details;
             details.Orientation(Orientation::Vertical);
             details.Spacing(2);
-            TextBlock type = MakeText(TypeLabel(item.itemType, english), 10.5);
+            TextBlock type = MakeText(TypeLabel(item.itemType), 10.5);
             type.FontSize(10.5); type.TextWrapping(TextWrapping::NoWrap); type.MaxLines(1);
             Border nextBadge;
             nextBadge.HorizontalAlignment(HorizontalAlignment::Left);
@@ -963,7 +959,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             nextBadge.Child(type);
             TextBlock preview = MakeText(
                 item.itemType == L"Image" || item.previewText.empty()
-                    ? TypeLabel(item.itemType, english) : item.previewText, 13);
+                    ? TypeLabel(item.itemType) : item.previewText, 13);
             ApplyStyle(preview, L"VPaste.Body");
             preview.FontSize(12.5);
             preview.MaxLines(1);
@@ -984,7 +980,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             paste.Padding(Thickness{0});
             paste.IsEnabled(!busy);
             Automation::AutomationProperties::SetAutomationId(paste, L"queue-paste");
-            Automation::AutomationProperties::SetName(paste, Text(L"粘贴：", L"Paste: ") + preview.Text());
+            Automation::AutomationProperties::SetName(paste, Text(L"Paste: ") + preview.Text());
             paste.Click([weak, hash = item.hash](auto const &, auto const &) {
                 if (auto self = weak.lock(); self && !self->suppressDragPaste && self->draggingHash.empty()) self->Send(L"queuePaste", hash);
             });
@@ -1016,7 +1012,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
                 if (auto self = weak.lock(); self && self->openItemMenu == sender) self->openItemMenu = nullptr;
             });
             MenuFlyoutItem up;
-            up.Text(Text(L"上移", L"Move up"));
+            up.Text(Text(L"Move up"));
             up.Icon(upIcon);
             up.IsEnabled(!busy && index > 0);
             up.Click([weak, hash = item.hash](auto const &, auto const &) {
@@ -1028,7 +1024,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             downIcon.Glyph(L"\uE70D");
             downIcon.FontSize(16);
             MenuFlyoutItem down;
-            down.Text(Text(L"下移", L"Move down"));
+            down.Text(Text(L"Move down"));
             down.Icon(downIcon);
             down.IsEnabled(!busy && index + 1 < items.size());
             down.Click([weak, hash = item.hash](auto const &, auto const &) {
@@ -1038,7 +1034,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             BindMenuOpeningFocus(rowMenu, menuInput);
             paste.ContextFlyout(rowMenu);
 
-            Button remove = NamedIconButton(SymbolIcon{Symbol::Remove}, Text(L"从队列移除", L"Remove from queue"));
+            Button remove = NamedIconButton(SymbolIcon{Symbol::Remove}, Text(L"Remove from queue"));
             BindIconMotion(remove);
             remove.IsEnabled(!busy);
             Automation::AutomationProperties::SetAutomationId(remove, L"queue-remove");
@@ -1086,13 +1082,12 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             Grid::SetColumn(details, 1); itemContent.Children().Append(identity); itemContent.Children().Append(details);
             position.Children().Append(QueueGrip());
             Button handle; ApplyStyle(handle, L"VPaste.IconButton");
-            NameIconButton(handle, Text(L"拖动调整顺序", L"Drag to reorder"));
+            NameIconButton(handle, Text(L"Drag to reorder"));
             handle.Content(position); handle.Width(34); handle.Height(48); handle.Padding(Thickness{0});
             handle.IsEnabled(!busy && !Confirming());
             handle.ContextFlyout(rowMenu);
             Automation::AutomationProperties::SetAutomationId(handle, L"queue-handle");
-            Automation::AutomationProperties::SetHelpText(handle, Text(L"拖动排序，或使用上下方向键及更多菜单",
-                L"Drag to reorder, or use the Up/Down keys or item menu"));
+            Automation::AutomationProperties::SetHelpText(handle, Text(L"Drag to reorder, or use the Up/Down keys or item menu"));
             handle.PreviewKeyDown([weak, hash = item.hash](auto const &, auto const &args) {
                 if ((GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000)) return;
                 if (args.Key() != winrt::Windows::System::VirtualKey::Up && args.Key() != winrt::Windows::System::VirtualKey::Down) return;
@@ -1153,7 +1148,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
                     self->SetRowActionsVisible(remove, false);
             });
             desired.push_back(container);
-            RowVisual visual{item, english, container, nextBadge, nextRail, type, paste, remove, handle, up, down};
+            RowVisual visual{item, languageRevision, container, nextBadge, nextRail, type, paste, remove, handle, up, down};
             SetNext(visual, index == 0);
             nextRows.emplace(item.hash, std::move(visual));
             if (!initial && !rowVisuals.contains(item.hash) && !suspended) {
@@ -1291,24 +1286,23 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     }
 
     void ApplyLanguage() {
-        title.Text(Text(L"粘贴队列", L"Paste Queue"));
-        NameIconButton(undoRemoval, Text(L"恢复到队列", L"Restore to queue"));
-        NameIconButton(reverse, Text(L"反转顺序", L"Reverse order"));
-        NameIconButton(clear, Text(L"清空队列", L"Clear queue"));
-        undoLabel.Text(Text(L"恢复到队列", L"Restore to queue"));
+        title.Text(Text(L"Paste Queue"));
+        NameIconButton(undoRemoval, Text(L"Restore to queue"));
+        NameIconButton(reverse, Text(L"Reverse order"));
+        NameIconButton(clear, Text(L"Clear queue"));
+        undoLabel.Text(Text(L"Restore to queue"));
         Automation::AutomationProperties::SetName(undo, undoLabel.Text());
-        undoMessage.Text(Text(L"已从队列粘贴", L"Pasted from queue"));
-        retryFailed.Content(winrt::box_value(Text(L"重试", L"Retry")));
-        removeFailed.Content(winrt::box_value(Text(L"删除", L"Delete")));
-        Automation::AutomationProperties::SetName(removeFailed, Text(L"删除失败项", L"Delete failed item"));
-        NameIconButton(closeButton, Text(L"退出粘贴队列", L"Exit Paste Queue"));
+        undoMessage.Text(Text(L"Pasted from queue"));
+        retryFailed.Content(winrt::box_value(Text(L"Retry")));
+        removeFailed.Content(winrt::box_value(Text(L"Delete")));
+        Automation::AutomationProperties::SetName(removeFailed, Text(L"Delete failed item"));
+        NameIconButton(closeButton, Text(L"Exit Paste Queue"));
         LocalizeConfirmation();
         const auto emptyTitle = emptyState.Children().GetAt(1).try_as<TextBlock>();
         const auto emptyDescription = emptyState.Children().GetAt(2).try_as<TextBlock>();
-        if (emptyTitle) emptyTitle.Text(Text(L"队列为空", L"Queue is empty"));
+        if (emptyTitle) emptyTitle.Text(Text(L"Queue is empty"));
         if (emptyDescription) {
-            emptyDescription.Text(Text(L"复制新内容后，按 Ctrl + V 从队列粘贴。",
-                                       L"Copy new content, then press Ctrl + V to paste from the queue."));
+            emptyDescription.Text(Text(L"Copy new content, then press Ctrl + V to paste from the queue."));
         }
         RenderItems();
     }
@@ -1363,9 +1357,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
         retryFailed.IsEnabled(recoverable); removeFailed.IsEnabled(recoverable);
     }
 
-    void SetLanguage(bool useEnglish) {
+    void RefreshLanguage() {
         FinishDrag();
-        english = useEnglish;
         ApplyLanguage();
         ApplyTheme();
     }
@@ -1412,8 +1405,8 @@ void QueueView::SetError(const std::wstring &message) {
     if (m_impl) m_impl->SetError(message);
 }
 
-void QueueView::SetLanguage(bool english) {
-    if (m_impl) m_impl->SetLanguage(english);
+void QueueView::RefreshLanguage() {
+    if (m_impl) m_impl->RefreshLanguage();
 }
 
 void QueueView::SetTheme(ElementTheme theme) {
@@ -1464,6 +1457,8 @@ void QueueView::TestMovePointerReorder(double y) { if (m_impl) m_impl->MovePoint
 void QueueView::TestEndPointerReorder(bool commit) { if (m_impl) m_impl->EndPointerReorder(commit); }
 
 winrt::Windows::Foundation::IAsyncAction TestQueuePointerReorderControls(FrameworkElement fixture, std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     stage = 258;
     std::vector<JsonObject> requests;
     QueueView queue{[&](auto const &operation, auto const &, auto const &hashes, auto) {
@@ -1580,6 +1575,8 @@ winrt::Windows::Foundation::IAsyncAction TestQueuePointerReorderControls(Framewo
 }
 
 winrt::Windows::Foundation::IAsyncAction TestQueueConsolidationControls(FrameworkElement fixture, std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     std::vector<JsonObject> requests;
     QueueView queue{[&](auto const &operation, auto const &hash, auto const &hashes, auto removalUndo) {
         JsonObject value;
@@ -1591,7 +1588,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueConsolidationControls(Framewor
         value.Insert(L"hashes", order); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
     }, [] {}};
-    queue.SetLanguage(true);
+    UseLanguage(true); queue.RefreshLanguage();
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto rows = root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
     const auto feedback = root.Children().GetAt(3).as<InfoBar>();
@@ -1698,6 +1695,8 @@ winrt::Windows::Foundation::IAsyncAction TestQueueConsolidationControls(Framewor
 }
 
 winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(FrameworkElement fixture, std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     stage = 260;
     std::vector<JsonObject> requests;
     QueueView queue{[&](auto const &op, auto const &hash, auto const &, auto) {
@@ -1705,7 +1704,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(Framew
         value.Insert(L"hash", JsonValue::CreateStringValue(hash)); requests.push_back(value);
         return static_cast<std::uint64_t>(requests.size());
     }, [] {}};
-    queue.SetLanguage(true);
+    UseLanguage(true); queue.RefreshLanguage();
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto feedback = root.Children().GetAt(3).as<InfoBar>();
     const auto actions = feedback.Content().as<StackPanel>();
@@ -1764,6 +1763,8 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFailureRecoveryControls(Framew
 }
 
 winrt::Windows::Foundation::IAsyncAction TestQueueRowContinuityControls(FrameworkElement fixture, std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     stage = 261;
     QueueView queue{[](auto const &, auto const &, auto const &, auto) { return std::uint64_t{1}; }, [] {}};
     const auto state = queue.m_impl;
@@ -1828,6 +1829,8 @@ winrt::Windows::Foundation::IAsyncAction TestQueueRowContinuityControls(Framewor
 }
 
 winrt::Windows::Foundation::IAsyncAction TestQueueUndoExpiryControls(FrameworkElement fixture, std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     std::size_t sent = 0;
     QueueView queue{[&](auto const &, auto const &, auto const &, auto) { return ++sent; }, [] {}};
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
@@ -1871,6 +1874,8 @@ winrt::Windows::Foundation::IAsyncAction TestQueueUndoExpiryControls(FrameworkEl
 }
 
 winrt::Windows::Foundation::IAsyncAction TestQueueFocusContinuityControls(FrameworkElement fixture, std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     QueueView queue{[](auto const &, auto const &, auto const &, auto) { return std::uint64_t{1}; }, [] {}};
     const auto root = queue.Root().as<Grid>(); fixture.as<Border>().Child(root);
     const auto rows = root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
@@ -1890,7 +1895,7 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFocusContinuityControls(Framew
         winrt::check_hresult(control(1, 1).Focus(FocusState::Keyboard) ? S_OK : E_FAIL);
         refresh(2, LR"([{"hash":"capture"},{"hash":"a"},{"hash":"b"},{"hash":"c"}])"); co_await NextNativeFrame();
         winrt::check_hresult(Input::FocusManager::GetFocusedElement(root.XamlRoot()) == control(2, 1) ? S_OK : E_FAIL);
-        queue.SetLanguage(true); co_await NextNativeFrame();
+        UseLanguage(true); queue.RefreshLanguage(); co_await NextNativeFrame();
         winrt::check_hresult(Input::FocusManager::GetFocusedElement(root.XamlRoot()) == control(2, 1) ? S_OK : E_FAIL);
         refresh(3, LR"([{"hash":"capture"},{"hash":"a"},{"hash":"c"}])"); co_await NextNativeFrame();
         winrt::check_hresult(Input::FocusManager::GetFocusedElement(root.XamlRoot()) == control(2, 1) ? S_OK : E_FAIL);
@@ -1923,6 +1928,8 @@ winrt::Windows::Foundation::IAsyncAction TestQueueFocusContinuityControls(Framew
 
 winrt::Windows::Foundation::IAsyncAction TestBatch2QueueControls(
     FrameworkElement fixture, std::vector<std::string> &failures) {
+    const LanguageScope language;
+    UseLanguage(false);
     std::vector<JsonObject> requests;
     QueueView queue{[&](auto const &operation, auto const &, auto const &hashes, auto) {
         JsonObject value; value.Insert(L"op", JsonValue::CreateStringValue(operation));

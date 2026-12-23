@@ -26,6 +26,7 @@ export interface ConfigData {
     startup: boolean;
     display_tray_icon: boolean;
     multilingual: string;
+    system_language?: string;
     theme_mode: ThemeMode;
     storage_history: number;
     auto_cleanup: AutoCleanupPolicy;

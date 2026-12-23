@@ -17,18 +17,18 @@ public:
     RecordTagEditor &operator=(const RecordTagEditor &) = delete;
 
     void Show(winrt::Microsoft::UI::Xaml::FrameworkElement anchor, std::int64_t tagId,
-              const std::wstring &name, const std::wstring &hash, bool english,
+              const std::wstring &name, const std::wstring &hash,
               winrt::Microsoft::UI::Xaml::ElementTheme theme,
               winrt::Microsoft::UI::Xaml::FrameworkElement owner = nullptr,
               std::function<void()> closed = {});
     void Receive(winrt::Windows::Data::Json::JsonObject const &response);
     void Hide();
     bool IsOpen() const;
-    void SetLanguage(bool english);
+    void RefreshLanguage();
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
 #ifdef _DEBUG
     winrt::Microsoft::UI::Xaml::FrameworkElement TestLoad(std::int64_t tagId,
-        const std::wstring &name, const std::wstring &hash, bool english);
+        const std::wstring &name, const std::wstring &hash);
     void TestSave();
     winrt::hstring TestName() const;
     void TestName(winrt::hstring const &name);

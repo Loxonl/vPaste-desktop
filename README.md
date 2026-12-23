@@ -94,7 +94,7 @@ The deletion key is fixed and only acts in the panel, outside text editing and d
 
 ### Interface settings
 
-- **Appearance and language:** follow the system theme or choose light or dark mode; switch between English and Simplified Chinese.
+- **Appearance and language:** follow the system theme or choose light or dark mode; choose the system language or 简体中文, English, 繁體中文, 日本語, Español or Português.
 - **Panel layout and behavior:** adjust the three-step panel height slider with live preview, configure startup/tray/background options, view the in-app release changelog under **Settings → About → Changelog**, and optionally remember your search, selected tab, and scroll position when reopening the panel.
 
 ### Local storage and privacy
@@ -180,7 +180,7 @@ Bug reports, focused fixes, documentation improvements, and translations are wel
 
 - **Report a bug or suggest a feature:** open an [issue](https://github.com/Loxonl/vPaste-desktop/issues). Include your app version, OS, and steps to reproduce; use sample clipboard content.
 - **Submit a change:** read [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md).
-- **Help with translations:** see the [language pack guide](docs/open-source/language-packs.md).
+- **Help with translations:** edit a pack in `src/lang/locales/`, run `npm run check:languages` and follow the [translation PR and UI checks](docs/open-source/language-packs.md).
 - **Report a security issue:** follow [SECURITY.md](SECURITY.md). Keep sensitive details out of public issues.
 
 ## License

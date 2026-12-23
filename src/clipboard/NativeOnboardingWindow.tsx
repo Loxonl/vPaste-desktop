@@ -6,7 +6,7 @@ import Button from "@mui/material/Button";
 import CircularProgress from "@mui/material/CircularProgress";
 import appIcon from "../../src-tauri/icons/source/vpaste-app-icon-1024.png";
 import { notifyAuxiliaryWindowReady } from "../auxiliaryWindowReady";
-import { getLanguagePack, translateWithPack, useLanguage } from "../lang";
+import { getLanguagePack, resolvedLanguage, translateWithPack, useLanguage } from "../lang";
 import { formatShortcutLabel } from "../shortcutDisplay";
 import { loadAndApplyTheme } from "../theme";
 import type { ConfigData } from "../config/settingsTypes";
@@ -52,7 +52,7 @@ export default function NativeOnboardingWindow() {
             const config = JSON.parse(rawConfig) as ConfigData;
             const { stored, tabs: previous } = configuredTutorialTabs(value);
             const initial = initializeTutorialFilterTabs(previous, config.onboarding_completed === false,
-                key => translateWithPack(getLanguagePack(config.multilingual), key));
+                key => translateWithPack(getLanguagePack(resolvedLanguage(config.multilingual, config.system_language)), key));
             if (initial !== previous || (!stored.length && previous.length)) {
                 saveCustomTabs(initial);
                 await invoke("save_custom_tabs", { tabs: initial });

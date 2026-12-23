@@ -25,7 +25,7 @@ winrt::Microsoft::UI::Xaml::Controls::Grid FileTypePresentation(
 void ClearSharedFileIcons() noexcept;
 winrt::Windows::Foundation::Size NaturalImageBounds(double width, double height, double frameWidth, double frameHeight);
 std::wstring MediaCaption(winrt::Windows::Data::Json::JsonObject const &media,
-    winrt::hstring const &dimensions, bool english, bool includeFormat);
+    winrt::hstring const &dimensions, bool includeFormat);
 #ifdef _DEBUG
 winrt::Windows::Foundation::IAsyncAction TestCardContentControls(
     winrt::Microsoft::UI::Xaml::FrameworkElement fixture, std::uint32_t &stage,

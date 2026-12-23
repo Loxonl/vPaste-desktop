@@ -166,7 +166,10 @@ pub(super) async fn open_tool(app: AppHandle, argument: &str) -> Result<Value, S
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|_| "UI Lab needs Vite: run npm run dev in the experimental checkout, then retry / 请先在实验工作区运行 npm run dev，再打开样板间".to_string())?;
+                .map_err(|_| {
+                    "UI Lab needs Vite: run npm run dev in the experimental checkout, then retry"
+                        .to_string()
+                })?;
             crate::open_url_in_browser(url)?;
         }
     }
@@ -203,7 +206,7 @@ fn validate_install(state: &Value, version: &str) -> Result<(), String> {
         || state["source"] != "direct"
         || state["availableVersion"].as_str() != Some(version)
     {
-        return Err("Update changed; reopen the confirmation / 更新状态已变化，请重新确认".into());
+        return Err("Update changed; reopen the confirmation".into());
     }
     Ok(())
 }

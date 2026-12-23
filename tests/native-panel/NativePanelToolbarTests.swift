@@ -6,8 +6,8 @@ import XCTest
 
 @MainActor
 final class NativePanelToolbarTests: XCTestCase {
-  func testDeveloperToolsKeepMacTutorialAndExistingDiagnostics() {
-    let tools = PanelDeveloperTools(scale: 1, chinese: false)
+  func testDeveloperToolsKeepMacTutorialAndExistingDiagnostics() throws {
+    let tools = PanelDeveloperTools(scale: 1)
     XCTAssertEqual(Set(tools.actions.map { $0.id }), Set([
       "tutorial-mac", "language", "theme", "test-room", "memory",
       "native-panel", "ui-lab", "refresh", "diagnostics", "compatibility-material",
@@ -22,18 +22,18 @@ final class NativePanelToolbarTests: XCTestCase {
     tools.releaseContent()
     tools.perform("test-room")
     XCTAssertEqual(received, ["memory", "compatibility-material"], "Closing the panel releases action callbacks")
-    let hiddenTools = PanelDeveloperTools(scale: 1, chinese: false, enabled: false)
+    let hiddenTools = PanelDeveloperTools(scale: 1, enabled: false)
     hiddenTools.onAction = { _ in XCTFail("Ordinary mode must reject the DEV action") }
     hiddenTools.perform("compatibility-material")
     XCTAssertEqual(hiddenTools.width(toolbarWidth: 1440, searching: false), 0)
-    let selectedTools = PanelDeveloperTools(scale: 1, chinese: true, compatibilityMaterial: true)
+    let selectedTools = try withLanguage("Chinese") { PanelDeveloperTools(scale: 1, compatibilityMaterial: true) }
     XCTAssertEqual(selectedTools.actions.first { $0.id == "compatibility-material" }?.title, "强制使用兼容材质")
     XCTAssertTrue(selectedTools.isActive("compatibility-material", infoVisible: false))
     XCTAssertFalse(tools.isActive("compatibility-material", infoVisible: false))
   }
 
   func testDeveloperToolsCollapseAndOverflowLeaveSpaceForSearchAndTabs() {
-    let tools = PanelDeveloperTools(scale: 1, chinese: false)
+    let tools = PanelDeveloperTools(scale: 1)
     tools.expanded = true
     XCTAssertEqual(tools.width(toolbarWidth: 1440, searching: true), PanelDeveloperTools.fullWidth)
     XCTAssertEqual(tools.width(toolbarWidth: 720, searching: true), PanelDeveloperTools.menuWidth)
@@ -49,7 +49,7 @@ final class NativePanelToolbarTests: XCTestCase {
   }
 
   func testMaterialToggleIsInlineBetweenThemeAndTestRoomAtExistingWidths() throws {
-    let tools = PanelDeveloperTools(scale: 1, chinese: false)
+    let tools = PanelDeveloperTools(scale: 1)
     tools.expanded = true
     let view = PanelDeveloperToolbar(tools: tools)
     let material = "Force compatibility material"
@@ -76,7 +76,7 @@ final class NativePanelToolbarTests: XCTestCase {
       toggle.performClick(nil)
       XCTAssertEqual(received, "compatibility-material")
     }
-    let activeTools = PanelDeveloperTools(scale: 1, chinese: false, compatibilityMaterial: true)
+    let activeTools = PanelDeveloperTools(scale: 1, compatibilityMaterial: true)
     let activeView = PanelDeveloperToolbar(tools: activeTools)
     activeView.frame = NSRect(x: 0, y: 0, width: PanelDeveloperTools.fullWidth, height: 32)
     activeView.layoutSubtreeIfNeeded()
@@ -179,7 +179,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   func testNativeToolbarChoosesTheAvailableRenderer() {
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     if #available(macOS 12.0, *) {
       XCTAssertEqual(toolbar.rendererName, "SwiftUI")
     } else {
@@ -192,7 +192,7 @@ final class NativePanelToolbarTests: XCTestCase {
   func testFiltersUseNativeToggleButtonsOnOneSharedGlassSurface() throws {
     guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     toolbar.setTabs([
       PanelTab(id: "text", name: "📝 Text", label: "Text", record: false),
       PanelTab(id: "record:9", name: "Home", label: "record", record: true),
@@ -239,7 +239,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testNativeAccessibilityExposesOneRadioPerCategory() throws {
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     state.setTabs([PanelTab(id: "a", name: "📝 Text", label: "Text", record: false)])
     let control = PanelFilterControl(state: state)
     let window = NSWindow(contentRect: control.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -272,11 +272,11 @@ final class NativePanelToolbarTests: XCTestCase {
     for compatibility in [false, true, false] {
       let liquidGlass = PanelToolbarMaterial.liquidGlass && !compatibility
       let backdrop = PanelBackdrop(scale: 1, liquidGlass: liquidGlass, readDisplayOptions: { normalOptions })
-      let queueBar = PanelPasteQueueBar(scale: 1, chinese: false, liquidGlass: liquidGlass)
+      let queueBar = PanelPasteQueueBar(scale: 1, liquidGlass: liquidGlass)
       queueBar.reducedTransparency = false
       let search = NSSearchField()
       let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48))
-      toolbar.configure(scale: 1, chinese: false, search: search,
+      toolbar.configure(scale: 1, search: search,
         developerTools: true, compatibilityMaterial: compatibility)
       defer { toolbar.releaseContent() }
       backdrop.installToolbar(toolbar)
@@ -478,7 +478,8 @@ final class NativePanelToolbarTests: XCTestCase {
     let width: CGFloat = 560
     let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: width, height: 48))
     let search = NSSearchField()
-    toolbar.configure(scale: 1, chinese: true, search: search)
+    try useLanguage("Chinese")
+    toolbar.configure(scale: 1, search: search)
     toolbar.setHistoryUndoAvailable(true)
     toolbar.layoutSubtreeIfNeeded()
     let buttons = toolbar.subviews.compactMap { $0 as? PanelIconButton }
@@ -536,7 +537,7 @@ final class NativePanelToolbarTests: XCTestCase {
     window.isOpaque = false
     window.backgroundColor = .clear
     window.contentView = toolbar
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     defer { toolbar.releaseContent(); window.contentView = nil }
     toolbar.layoutSubtreeIfNeeded()
     let bitmap = try XCTUnwrap(toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds))
@@ -551,7 +552,7 @@ final class NativePanelToolbarTests: XCTestCase {
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1240, height: 48))
     let window = NSWindow(contentRect: toolbar.frame, styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = toolbar
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     toolbar.setTabs((1...12).map {
       PanelTab(id: "\($0)", name: "📌 Long category \($0)", label: "Text", record: false)
     })
@@ -604,7 +605,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testCompatibilitySelectionUsesOneUnderlineAndSnapsAfterTabsAreRebuilt() {
-    let state = PanelToolbarState(scale: 0.8, chinese: false, search: NSSearchField(), compatibilityMaterial: true)
+    let state = PanelToolbarState(scale: 0.8, search: NSSearchField(), compatibilityMaterial: true)
     let control = PanelFilterControl(state: state)
     XCTAssertFalse(control.buttons[0].isBordered)
     XCTAssertNil(control.glassSelection)
@@ -694,7 +695,7 @@ final class NativePanelToolbarTests: XCTestCase {
     backdrop.frame = NSRect(x: 0, y: 0, width: 900, height: 300)
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 252, width: 900, height: 48))
     let search = NSSearchField()
-    toolbar.configure(scale: 1, chinese: false, search: search)
+    toolbar.configure(scale: 1, search: search)
     backdrop.installToolbar(toolbar)
     let window = NSWindow(contentRect: backdrop.frame, styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = backdrop
@@ -793,7 +794,7 @@ final class NativePanelToolbarTests: XCTestCase {
   func testLegacyQueueButtonExposesDifferentOpenAndClosedClipboardSymbols() throws {
     _ = NSApplication.shared
     let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 900, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField(), developerTools: false)
+    toolbar.configure(scale: 1, search: NSSearchField(), developerTools: false)
     toolbar.layoutSubtreeIfNeeded()
     defer { toolbar.releaseContent() }
     let queue = try XCTUnwrap(descendants(of: toolbar).compactMap { $0 as? PanelIconButton }
@@ -813,7 +814,7 @@ final class NativePanelToolbarTests: XCTestCase {
     for scale: CGFloat in [0.8, 0.9, 1] {
       let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48 * scale))
       let search = PanelSearchField()
-      toolbar.configure(scale: scale, chinese: false, search: search, developerTools: false)
+      toolbar.configure(scale: scale, search: search, developerTools: false)
       toolbar.layoutSubtreeIfNeeded()
       let buttons = descendants(of: toolbar).compactMap { $0 as? PanelIconButton }
       let shortcut = try XCTUnwrap(buttons.first { $0.toolTip?.hasPrefix("Search") == true })
@@ -852,7 +853,7 @@ final class NativePanelToolbarTests: XCTestCase {
     let window = NSWindow(contentRect: toolbar.frame, styleMask: .borderless, backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
     window.contentView = toolbar
-    toolbar.configure(scale: 1, chinese: false, search: PanelSearchField(), developerTools: false)
+    toolbar.configure(scale: 1, search: PanelSearchField(), developerTools: false)
     window.orderFrontRegardless()
     defer { toolbar.releaseContent(); window.close() }
     let shortcut = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? PanelIconButton }
@@ -889,7 +890,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testNativeHoverDoesNotSelectOrRequestHistory() throws {
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     let control = PanelFilterControl(state: state)
     defer { control.releaseContent(); state.close() }
     var calls: [Int] = []
@@ -908,7 +909,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testNativeSelectionAndDynamicRefreshUseOneIdentityAndCallback() {
-    let state = PanelToolbarState(scale: 1, chinese: true, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     let a = PanelTab(id: "a", name: "🧪 A very long filter 标签", label: "a-query", record: false)
     let b = PanelTab(id: "record:2", name: "📌 收藏项目", label: "b-query", record: true)
     state.setTabs([a, b])
@@ -939,7 +940,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testNativeLockDragAndCloseBlockActionsAndReleaseCallbacks() {
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     state.setTabs([PanelTab(id: "custom", name: "📝 中文", label: "filter", record: false)])
     let control = PanelFilterControl(state: state)
     var actions = 0
@@ -975,7 +976,7 @@ final class NativePanelToolbarTests: XCTestCase {
   @available(macOS 12.0, *)
   func testNativeTabBoundsDriveHitTestingDragAndScrollAtEveryScale() throws {
     for scale: CGFloat in [0.8, 0.9, 1] {
-      let state = PanelToolbarState(scale: scale, chinese: false, search: NSSearchField())
+      let state = PanelToolbarState(scale: scale, search: NSSearchField())
       state.setTabs([
         PanelTab(id: "a", name: "🧪 Long 中文 filter that uses native sizing", label: "Text", record: false),
         PanelTab(id: "record:2", name: "📌 Home", label: "record", record: true),
@@ -1026,7 +1027,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testNativeContextClicksKeepSelectionAndUseTheCurrentTabIdentity() throws {
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     let a = PanelTab(id: "a", name: "📝 Text", label: "text", record: false)
     let b = PanelTab(id: "record:9", name: "Home", label: "record", record: true)
     state.setTabs([a, b])
@@ -1066,11 +1067,12 @@ final class NativePanelToolbarTests: XCTestCase {
   func testTabViewportFitsNativeTabsUntilTheAddButtonReachesItsLimit() throws {
     _ = NSApplication.shared
     for scale: CGFloat in [0.8, 0.9, 1] {
-      for chinese in [false, true] {
+      for language in ["English", "Chinese"] {
+        try useLanguage(language)
         let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1920, height: 48 * scale))
         let window = NSWindow(contentRect: toolbar.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.contentView = toolbar
-        toolbar.configure(scale: scale, chinese: chinese, search: NSSearchField())
+        toolbar.configure(scale: scale, search: NSSearchField())
         defer { toolbar.releaseContent(); window.contentView = nil }
         func settle(searchTransition: Bool = false) {
           toolbar.layoutSubtreeIfNeeded()
@@ -1122,7 +1124,7 @@ final class NativePanelToolbarTests: XCTestCase {
   @available(macOS 12.0, *)
   func testSearchResizeKeepsTheLastNativeTabVisible() throws {
     for scale: CGFloat in [0.8, 0.9, 1] {
-      let state = PanelToolbarState(scale: scale, chinese: false, search: NSSearchField())
+      let state = PanelToolbarState(scale: scale, search: NSSearchField())
       state.setTabs((0..<22).map {
         PanelTab(id: "overflow-\($0)", name: "🧪 Overflow \($0) 中文", label: "Text", record: false)
       })
@@ -1204,7 +1206,7 @@ final class NativePanelToolbarTests: XCTestCase {
       let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48 * scale))
       let window = NSWindow(contentRect: toolbar.bounds, styleMask: .borderless, backing: .buffered, defer: false)
       window.contentView = toolbar
-      toolbar.configure(scale: scale, chinese: false, search: search, developerTools: false)
+      toolbar.configure(scale: scale, search: search, developerTools: false)
       defer { toolbar.releaseContent(); window.contentView = nil }
       toolbar.layoutSubtreeIfNeeded()
       XCTAssertTrue(search.isHiddenOrHasHiddenAncestor)
@@ -1225,7 +1227,7 @@ final class NativePanelToolbarTests: XCTestCase {
     _ = NSApplication.shared
     let search = NSSearchField()
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: search)
+    toolbar.configure(scale: 1, search: search)
     defer { toolbar.releaseContent() }
     toolbar.layoutSubtreeIfNeeded()
     let content = try XCTUnwrap(toolbar.subviews.first)
@@ -1288,7 +1290,7 @@ final class NativePanelToolbarTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testFiltersKeepTheirMappingAndStopAfterClose() {
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     var received: [Int] = []
     state.onFilter = { received.append($0) }
     // All and Favorites are fixed; the remaining tabs come from the user's data.
@@ -1306,7 +1308,7 @@ final class NativePanelToolbarTests: XCTestCase {
   @available(macOS 12.0, *)
   func testNonemptySearchDoesNotCollapseAndCloseCancelsActions() {
     let search = NSSearchField()
-    let state = PanelToolbarState(scale: 1, chinese: true, search: search)
+    let state = PanelToolbarState(scale: 1, search: search)
     state.beginSearch()
     XCTAssertTrue(state.searchOpen)
     search.stringValue = "中文搜索"

@@ -52,7 +52,6 @@ final class PanelOnboardingModel: ObservableObject {
   @Published var successfulIDs: Set<String> = []
   @Published var busy = false
   @Published var message = ""
-  let chinese: Bool
   let scale: CGFloat
   let images: [String: NSImage]
   var onAction: ((String, [String: Any]) -> Void)?
@@ -61,14 +60,13 @@ final class PanelOnboardingModel: ObservableObject {
   private var closed = false
   private var reduced = false
   var scheduledCount: Int { work.count }
-  init(state: PanelOnboardingState, chinese: Bool, scale: CGFloat) {
-    self.state = state; self.chinese = chinese; self.scale = scale
+  init(state: PanelOnboardingState, scale: CGFloat) {
+    self.state = state; self.scale = scale
     images = state.assets.compactMapValues { NSImage(contentsOfFile: $0) }
   }
-  func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
   func filterTitle(_ index: Int) -> String {
-    [local("📝 Text", "📝 文本"), local("🖼️ Image", "🖼️ 图片"), local("🔗 Link", "🔗 链接"),
-      local("📁 File", "📁 文件"), local("🎨 Color", "🎨 颜色")][index]
+    [PanelLanguage.text("📝 Text"), PanelLanguage.text("🖼️ Image"), PanelLanguage.text("🔗 Link"),
+      PanelLanguage.text("📁 File"), PanelLanguage.text("🎨 Color")][index]
   }
   var toolbarTabs: [PanelTab] {
     if let tabs = state.tabs { return tabs }
@@ -209,8 +207,8 @@ final class PanelOnboardingHost: NSHostingView<PanelOnboardingView> {
   override var acceptsFirstResponder: Bool { false }
   override var canBecomeKeyView: Bool { false }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-  init(state: PanelOnboardingState, chinese: Bool, scale: CGFloat) {
-    model = PanelOnboardingModel(state: state, chinese: chinese, scale: scale)
+  init(state: PanelOnboardingState, scale: CGFloat) {
+    model = PanelOnboardingModel(state: state, scale: scale)
     super.init(rootView: PanelOnboardingView(model: model))
   }
   required init(rootView: PanelOnboardingView) { fatalError("Use the configured initializer") }
@@ -293,10 +291,10 @@ struct PanelOnboardingView: View {
       art("logo").frame(width: 118 * s, height: 118 * s)
         .opacity(model.copyEntered ? 1 : 0).offset(y: model.copyEntered ? 0 : distance)
       VStack(alignment: .leading, spacing: 12 * s) {
-        Text(model.local("Welcome to vPaste", "欢迎使用 vPaste"))
+        Text(PanelLanguage.text("Welcome to vPaste"))
           .font(.system(size: 42 * s, weight: .bold))
           .opacity(model.items[0] ? 1 : 0).offset(y: model.items[0] ? 0 : distance)
-        Text(model.local("Your clipboard, always one shortcut away", "剪贴捷径，一键即达"))
+        Text(PanelLanguage.text("Your clipboard, always one shortcut away"))
           .font(.system(size: 18 * s)).foregroundColor(.secondary)
           .opacity(model.items[1] ? 1 : 0).offset(y: model.items[1] ? 0 : distance)
         Capsule().fill(accent).frame(width: 86 * s, height: 4 * s)
@@ -316,27 +314,27 @@ struct PanelOnboardingView: View {
       Text(title).font(.system(size: 20 * s, weight: .bold)).fixedSize(horizontal: false, vertical: true)
       Text(description).font(.system(size: 13 * s)).foregroundColor(.secondary)
         .fixedSize(horizontal: false, vertical: true)
-      if model.state.step > 1 { button(model.local("Back", "上一步"), primary: false) { model.perform("back") } }
+      if model.state.step > 1 { button(PanelLanguage.text("Back"), primary: false) { model.perform("back") } }
     }
     .opacity(model.copyEntered ? 1 : 0)
     .offset(x: model.copyEntered ? 0 : -CGFloat(model.state.motion.distance.subtle) * s)
   }
   private var title: String {
     switch model.state.step {
-    case 1: return model.local("Enable the essentials", "开启必要能力")
-    case 2: return model.local("Add filters", "添加筛选标签")
-    default: return model.local("Keep the shortcut close", "记住默认快捷键")
+    case 1: return PanelLanguage.text("Enable the essentials")
+    case 2: return PanelLanguage.text("Add filters")
+    default: return PanelLanguage.text("Keep the shortcut close")
     }
   }
   private var description: String {
     switch model.state.step {
-    case 1: return model.local("Enable these now for the best experience, or continue and finish them later in Settings", "建议现在开启这些能力；也可以先继续，之后在设置里补充")
-    case 2: return model.local("Quickly find copied content by type", "按类型快速查找复制内容")
-    default: return model.local("Press once to summon vPaste, then again to tuck it away", "按一次呼出窗口，再按一次收起")
+    case 1: return PanelLanguage.text("Enable these now for the best experience, or continue and finish them later in Settings")
+    case 2: return PanelLanguage.text("Quickly find copied content by type")
+    default: return PanelLanguage.text("Press once to summon vPaste, then again to tuck it away")
     }
   }
   private var navigation: some View {
-    button(model.state.step == 3 ? model.local("Finish", "完成") : model.local("Continue", "下一步"), primary: true) {
+    button(model.state.step == 3 ? PanelLanguage.text("Finish") : PanelLanguage.text("Continue"), primary: true) {
       model.perform(model.state.step == 3 ? "finish" : "next")
     }
     .opacity(model.copyEntered ? 1 : 0)
@@ -370,7 +368,7 @@ struct PanelOnboardingView: View {
         art("shortcut").frame(maxWidth: .infinity, maxHeight: 180 * s)
           .offset(x: model.entered ? 0 : -distance)
         VStack(spacing: 8 * s) {
-          Text(model.local("Default shortcut", "默认快捷键")).font(.system(size: 12 * s, weight: .semibold)).foregroundColor(.secondary)
+          Text(PanelLanguage.text("Default shortcut")).font(.system(size: 12 * s, weight: .semibold)).foregroundColor(.secondary)
           Text(model.shortcut).font(.system(size: 42 * s, weight: .bold)).minimumScaleFactor(0.45).lineLimit(1)
         }
         .padding(20 * s).frame(maxWidth: .infinity)
@@ -391,19 +389,19 @@ struct PanelOnboardingView: View {
       .background(RoundedRectangle(cornerRadius: 12 * s).fill(fill))
       .overlay(VStack { HStack { Spacer();
         ZStack {
-          Text(model.local("Not yet", "待开启")).opacity(done ? 0 : 1)
-          Text("✓ " + model.local("Enabled", "已开启")).opacity(done ? 1 : 0)
+          Text(PanelLanguage.text("Not yet")).opacity(done ? 0 : 1)
+          Text("✓ " + PanelLanguage.text("Enabled")).opacity(done ? 1 : 0)
         }
           .font(.system(size: 11 * s, weight: .semibold)).padding(6 * s)
           .background(Capsule().fill(fill)).overlay(Capsule().stroke(done ? accent.opacity(0.5) : border))
           .overlay(Capsule().stroke(accent).opacity(model.successfulIDs.contains(id) ? model.successFlash : 0))
           .scaleEffect(model.successfulIDs.contains(id) ? model.successScale : 1)
       }; Spacer() }.padding(7 * s))
-      Text(id == "background" ? model.local("Run in background", "后台运行授权") : model.local("Auto-paste permission", "自动粘贴权限"))
+      Text(id == "background" ? PanelLanguage.text("Run in background") : PanelLanguage.text("Auto-paste permission"))
         .font(.system(size: 14 * s, weight: .bold))
-      Text(id == "background" ? model.local("Keep monitoring after the window closes", "允许 vPaste 在窗口关闭后继续监听剪贴板") : model.local("Paste into the app you're using", "允许 vPaste 粘贴到当前应用"))
+      Text(id == "background" ? PanelLanguage.text("Keep monitoring after the window closes") : PanelLanguage.text("Paste into the app you're using"))
         .font(.system(size: 12 * s)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-      if !done { button(id == "background" ? model.local("Enable ↗", "开启 ↗") : model.local("Open settings ↗", "打开设置 ↗"), primary: true, height: 34) {
+      if !done { button(id == "background" ? PanelLanguage.text("Enable ↗") : PanelLanguage.text("Open settings ↗"), primary: true, height: 34) {
         model.perform("permission", ["kind": id])
       } }
     }

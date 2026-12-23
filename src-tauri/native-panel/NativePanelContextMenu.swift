@@ -53,36 +53,35 @@ struct PanelColorOption: Decodable, Equatable {
 }
 
 enum PanelContextMenu {
-  private static let labels: [String: (String, String)] = [
-    "copyAndPaste": ("Copy and paste", "复制并粘贴"),
-    "preview": ("Preview", "预览"),
-    "editText": ("Edit text", "编辑文本"),
-    "imageText": ("Recognize text in image", "识别图片文字"),
-    "pin": ("Pin", "置顶"),
-    "unpin": ("Unpin", "取消置顶"),
-    "addFavorite": ("Add favorite", "收藏"),
-    "removeFavorite": ("Remove favorite", "取消收藏"),
-    "tags": ("Tags", "标签"),
-    "createRecord": ("Create and assign tag…", "新建并添加标签…"),
-    "tagsLoading": ("Loading tags… Reopen the menu.", "正在加载标签，请重新打开菜单。"),
-    "tagsFailed": ("Tags unavailable", "标签暂不可用"),
-    "retryTags": ("Retry loading tags", "重试加载标签"),
-    "tagsEmpty": ("No record tags", "没有记录标签"),
-    "allAssigned": ("All tags are assigned", "已添加全部标签"),
-    "removeAllTags": ("Remove all assigned tags", "移除全部标签"),
-    "exportImage": ("Export image…", "导出图片…"),
-    "openFolder": ("Open containing folder", "打开所在目录"),
-    "copyFolder": ("Copy containing folder", "复制所在目录"),
-    "convertColor": ("Copy color as", "复制颜色格式"),
-    "colorLoading": ("Loading color formats… Reopen the menu.", "正在加载颜色格式，请重新打开菜单。"),
-    "colorUnsupported": ("This color format cannot be converted yet", "当前颜色格式暂不支持转换"),
-    "pastePlainText": ("Paste as plain text", "粘贴为纯文本"),
-    "deleteRecord": ("Delete record", "删除记录"),
+  private static let labels: [String: String] = [
+    "copyAndPaste": "Copy and paste",
+    "preview": "Preview",
+    "editText": "Edit text",
+    "imageText": "Recognize text in image",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "addFavorite": "Add favorite",
+    "removeFavorite": "Remove favorite",
+    "tags": "Tags",
+    "createRecord": "Create and assign tag…",
+    "tagsLoading": "Loading tags… Reopen the menu.",
+    "tagsFailed": "Tags unavailable",
+    "retryTags": "Retry loading tags",
+    "tagsEmpty": "No record tags",
+    "allAssigned": "All tags are assigned",
+    "removeAllTags": "Remove all assigned tags",
+    "exportImage": "Export image…",
+    "openFolder": "Open containing folder",
+    "copyFolder": "Copy containing folder",
+    "convertColor": "Copy color as",
+    "colorLoading": "Loading color formats… Reopen the menu.",
+    "colorUnsupported": "This color format cannot be converted yet",
+    "pastePlainText": "Paste as plain text",
+    "deleteRecord": "Delete record",
   ]
 
-  static func label(_ key: String, chinese: Bool) -> String {
-    guard let pair = labels[key] else { return key }
-    return chinese ? pair.1 : pair.0
+  static func label(_ key: String) -> String {
+    labels[key].map { PanelLanguage.text($0) } ?? key
   }
 
   static func editorAnchor(mouse: NSPoint, primaryHeight: CGFloat) -> [CGFloat] {
@@ -157,12 +156,13 @@ enum PanelContextMenu {
   }
 
   @MainActor
-  static func tabKindMenu(chinese: Bool, handler: PanelTabKindHandler) -> NSMenu {
+  static func tabKindMenu(handler: PanelTabKindHandler) -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
-    let choices = chinese
-      ? [("筛选型标签", "按筛选条件自动归类"), ("记录型标签", "手动添加到粘贴项")]
-      : [("Filter Tag", "Auto-grouped by filters"), ("Record Tag", "Manually added to items")]
+    let choices = [
+      (PanelLanguage.text("Filter Tag"), PanelLanguage.text("Auto-grouped by filters")),
+      (PanelLanguage.text("Record Tag"), PanelLanguage.text("Manually added to items")),
+    ]
     for (index, choice) in choices.enumerated() {
       let item = NSMenuItem(title: choice.0, action: #selector(PanelTabKindHandler.select(_:)), keyEquivalent: "")
       if #available(macOS 14.4, *) {
@@ -185,10 +185,10 @@ enum PanelContextMenu {
   }
 
   @MainActor
-  static func tabMenu(chinese: Bool, handler: PanelTabMenuHandler) -> NSMenu {
+  static func tabMenu(handler: PanelTabMenuHandler) -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
-    let titles = chinese ? ["编辑标签", "删除"] : ["Edit Tab", "Delete"]
+    let titles = [PanelLanguage.text("Edit Tab"), PanelLanguage.text("Delete")]
     for (index, title) in titles.enumerated() {
       let item = NSMenuItem(title: title, action: #selector(PanelTabMenuHandler.select(_:)), keyEquivalent: "")
       item.target = handler
@@ -208,43 +208,41 @@ enum PanelContextMenu {
   static func isEditableText(_ type: String) -> Bool { isTextLike(type) || type == "Color" }
 
   static func options(
-    card: PanelCard, tags: PanelMenuTags, colors: [PanelColorOption]?, chinese: Bool, queueActive: Bool = false
+    card: PanelCard, tags: PanelMenuTags, colors: [PanelColorOption]?, queueActive: Bool = false
   ) -> [PanelMenuOption] {
-    func l(_ key: String) -> String { label(key, chinese: chinese) }
-
     var paste: [PanelMenuOption] = []
     if !queueActive {
-      paste.append(PanelMenuOption(title: l("copyAndPaste"), action: .copyAndPaste,
+      paste.append(PanelMenuOption(title: label("copyAndPaste"), action: .copyAndPaste,
         icon: .symbol("doc.on.clipboard")))
     }
     if isTextLike(card.itemType) {
-      paste.append(PanelMenuOption(title: l("pastePlainText"), action: .pastePlainText,
+      paste.append(PanelMenuOption(title: label("pastePlainText"), action: .pastePlainText,
         icon: .symbol("doc.plaintext"), enabled: !queueActive))
     }
 
-    var inspect = [PanelMenuOption(title: l("preview"), action: .preview, icon: .symbol("eye"))]
+    var inspect = [PanelMenuOption(title: label("preview"), action: .preview, icon: .symbol("eye"))]
     if isEditableText(card.itemType) {
-      inspect.append(PanelMenuOption(title: l("editText"), action: .editText, icon: .symbol("pencil")))
+      inspect.append(PanelMenuOption(title: label("editText"), action: .editText, icon: .symbol("pencil")))
     }
     if card.itemType == "Image" {
-      inspect.append(PanelMenuOption(title: l("imageText"), action: .viewImageText,
+      inspect.append(PanelMenuOption(title: label("imageText"), action: .viewImageText,
         icon: .symbol("text.viewfinder", fallback: "doc.text.viewfinder")))
     }
 
     var organize = [
-      PanelMenuOption(title: l(card.isPinned ? "unpin" : "pin"),
+      PanelMenuOption(title: label(card.isPinned ? "unpin" : "pin"),
         action: .pin(!card.isPinned), icon: .symbol(card.isPinned ? "pin.slash" : "pin", fallback: "pin")),
-      PanelMenuOption(title: l(card.favorite ? "removeFavorite" : "addFavorite"),
+      PanelMenuOption(title: label(card.favorite ? "removeFavorite" : "addFavorite"),
         action: .favorite(!card.favorite), icon: .symbol(card.favorite ? "star.slash" : "star")),
     ]
 
     let tagOptions: [PanelMenuOption]
     switch tags {
     case .loading:
-      tagOptions = [PanelMenuOption(title: l("tagsLoading"))]
+      tagOptions = [PanelMenuOption(title: label("tagsLoading"))]
     case .failed:
-      tagOptions = [PanelMenuOption(title: l("tagsFailed")),
-        PanelMenuOption(title: l("retryTags"), action: .retryTags, icon: .symbol("arrow.clockwise"))]
+      tagOptions = [PanelMenuOption(title: label("tagsFailed")),
+        PanelMenuOption(title: label("retryTags"), action: .retryTags, icon: .symbol("arrow.clockwise"))]
     case .loaded(let available):
       let assigned = Set(card.tags.map(\.id))
       let assignments = available.map { tag in
@@ -252,25 +250,25 @@ enum PanelContextMenu {
         return PanelMenuOption(title: tag.name, action: checked ? .removeTag(tag) : .assignTag(tag),
           icon: .symbol("tag"), checked: checked)
       }
-      var children = [PanelMenuOption(title: l("createRecord"), action: .createTag,
+      var children = [PanelMenuOption(title: label("createRecord"), action: .createTag,
         icon: .symbol("plus.circle"))] + assignments
-      if assignments.isEmpty { children.append(PanelMenuOption(title: l("tagsEmpty"))) }
-      else if assignments.allSatisfy(\.checked) { children.append(PanelMenuOption(title: l("allAssigned"))) }
+      if assignments.isEmpty { children.append(PanelMenuOption(title: label("tagsEmpty"))) }
+      else if assignments.allSatisfy(\.checked) { children.append(PanelMenuOption(title: label("allAssigned"))) }
       if assignments.contains(where: \.checked) {
-        children += [.separator, PanelMenuOption(title: l("removeAllTags"), action: .removeAllTags,
+        children += [.separator, PanelMenuOption(title: label("removeAllTags"), action: .removeAllTags,
           icon: .symbol("tag.slash", fallback: "xmark.circle"), danger: true)]
       }
       tagOptions = children
     }
-    organize.append(PanelMenuOption(title: l("tags"), children: tagOptions, icon: .symbol("tag")))
+    organize.append(PanelMenuOption(title: label("tags"), children: tagOptions, icon: .symbol("tag")))
     if card.exportImage {
-      organize.append(PanelMenuOption(title: l("exportImage"), action: .exportImage,
+      organize.append(PanelMenuOption(title: label("exportImage"), action: .exportImage,
         icon: .symbol("square.and.arrow.up")))
     }
     if card.itemType == "File" {
-      organize.append(PanelMenuOption(title: l("copyFolder"), action: .copyFolder,
+      organize.append(PanelMenuOption(title: label("copyFolder"), action: .copyFolder,
         icon: .symbol("folder.badge.plus", fallback: "doc.on.doc")))
-      organize.append(PanelMenuOption(title: l("openFolder"), action: .openFolder, icon: .symbol("folder")))
+      organize.append(PanelMenuOption(title: label("openFolder"), action: .openFolder, icon: .symbol("folder")))
     }
     if card.itemType == "Color" {
       // The shared converter always returns canonical #RRGGBB[AA]. Use its RGB
@@ -281,11 +279,11 @@ enum PanelContextMenu {
         PanelMenuOption(title: "\($0.format) \($0.value)", action: .copyColor($0.value),
           icon: swatch.map { .swatch($0) })
       } ?? []
-      organize.append(PanelMenuOption(title: l("convertColor"), children: entries.isEmpty
-        ? [PanelMenuOption(title: l(colors == nil ? "colorLoading" : "colorUnsupported"))]
+      organize.append(PanelMenuOption(title: label("convertColor"), children: entries.isEmpty
+        ? [PanelMenuOption(title: label(colors == nil ? "colorLoading" : "colorUnsupported"))]
         : entries, icon: .symbol("paintpalette")))
     }
-    let remove = [PanelMenuOption(title: l("deleteRecord"), action: .delete,
+    let remove = [PanelMenuOption(title: label("deleteRecord"), action: .delete,
       icon: .symbol("trash"), danger: true)]
     return Array([paste, inspect, organize, remove].filter { !$0.isEmpty }.joined(separator: [.separator]))
   }

@@ -5,5 +5,6 @@ export type LanguagePack = {
     name: string;
     nativeName: string;
     translations: Record<string, string>;
+    native?: Record<string, string>;
 };
 

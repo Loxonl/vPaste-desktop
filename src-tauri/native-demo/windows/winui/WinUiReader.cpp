@@ -1,3 +1,4 @@
+#include "WinUiLanguage.h"
 #include "WinUiReader.h"
 #include "WinUiResourceProbe.h"
 #include "WinUiAppearance.h"
@@ -182,7 +183,7 @@ struct ReaderImagePane {
     TextBlock zoomLabel;
     double naturalWidth = 0, naturalHeight = 0;
     std::optional<double> zoom;
-    bool pointerInside = false, focusInside = false, contrast = false, english = false;
+    bool pointerInside = false, focusInside = false, contrast = false;
     XamlRoot::Changed_revoker rootChanged;
 
     double PixelScale() const { return root.XamlRoot() ? root.XamlRoot().RasterizationScale() : 1.0; }
@@ -205,21 +206,20 @@ struct ReaderImagePane {
         }
     }
 
-    void Localize(bool useEnglish) {
-        english = useEnglish;
-        NameIconButton(zoomOut, english ? L"Zoom out" : L"缩小");
-        NameIconButton(zoomIn, english ? L"Zoom in" : L"放大");
-        if (ocr) NameIconButton(ocr, english ? L"Recognize text" : L"文字识别");
-        if (error) error.Message(english ? L"Copy failed. Try again." : L"复制失败，请重试");
+    void Localize() {
+        NameIconButton(zoomOut, Text(L"Zoom out"));
+        NameIconButton(zoomIn, Text(L"Zoom in"));
+        if (ocr) NameIconButton(ocr, Text(L"Recognize text"));
+        if (error) error.Message(Text(L"Copy failed. Try again."));
         UpdateZoomLabel();
     }
 
     void UpdateZoomLabel() const {
         const auto label = zoom ? winrt::to_hstring(static_cast<int>(std::lround(*zoom * 100))) + L"%"
-            : winrt::hstring{english ? L"Fit" : L"适应"};
+            : Text(L"Fit");
         zoomLabel.Text(label);
-        NameIconButton(zoomReset, zoom ? english ? L"Fit to window" : L"适应窗口"
-            : english ? L"Actual size (100%)" : L"实际大小（100%）");
+        NameIconButton(zoomReset, zoom ? Text(L"Fit to window")
+            : Text(L"Actual size (100%)"));
     }
 
     void SetZoom(std::optional<double> next) {
@@ -354,7 +354,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     std::jthread movement;
     std::atomic<bool> framePosted{false};
     std::uint64_t latest = 0, committed = 0;
-    bool english = false, takesFocus = false, retired = false, hover = false, placing = false, activating = false;
+    bool takesFocus = false, retired = false, hover = false, placing = false, activating = false;
     ElementTheme theme = ElementTheme::Default;
     RECT target{}, from{}, pendingTarget{};
     std::array<double, 4> easing{}, pendingEasing{};
@@ -424,7 +424,6 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         CleanupBuiltWindow();
     }
 
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
     std::uint64_t Send(wchar_t const *op, winrt::hstring const &text = {}) {
         return request ? request(op, latest, text) : 0;
     }
@@ -582,7 +581,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             Automation::AutomationProperties::SetAutomationId(pin, L"reader-pin");
             BindReaderPinMotion(pin, pinGlyph);
             formTitle = ReaderText(L"", 16);
-            windowClose = AuxiliaryClose(Text(L"关闭", L"Close"));
+            windowClose = AuxiliaryClose(Text(L"Close"));
             windowClose.Content(ReaderGlyph(L"\uE8BB"));
             BindIconMotion(windowClose);
             StackPanel commands; commands.Orientation(Orientation::Horizontal);
@@ -705,17 +704,17 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (ConfigureIslandAcrylic(source, window, material, acrylicBackdrop))
             root.Background(SolidColorBrush{winrt::Windows::UI::Colors::Transparent()});
         else root.ClearValue(Controls::Panel::BackgroundProperty());
-        const auto title = editorWindow ? Text(L"编辑文本", L"Edit text")
-            : form ? Text(L"查看图片文字", L"View image text") : Text(L"预览", L"Preview");
+        const auto title = editorWindow ? Text(L"Edit text")
+            : form ? Text(L"View image text") : Text(L"Preview");
         SetWindowTextW(window, (L"vPaste — " + title).c_str());
         formTitle.Text(title);
         captionIcon.Visibility(form ? Visibility::Visible : Visibility::Collapsed);
-        NameIconButton(windowClose, Text(L"关闭", L"Close"));
-        Automation::AutomationProperties::SetName(contentFocus, form ? title : Text(L"预览内容", L"Preview content"));
+        NameIconButton(windowClose, Text(L"Close"));
+        Automation::AutomationProperties::SetName(contentFocus, form ? title : Text(L"Preview content"));
         Automation::AutomationProperties::SetHelpText(contentFocus, displayedImage
-            ? Text(L"按 F6 转到图片工具", L"Press F6 for image tools") : winrt::hstring{});
+            ? Text(L"Press F6 for image tools") : winrt::hstring{});
         if (displayedImage) {
-            displayedImage->Localize(english);
+            displayedImage->Localize();
             displayedImage->SetTheme(dark != FALSE, contrast, AnimationsEnabled());
         }
         // The window owns the material. A form's fields and groups provide
@@ -727,17 +726,17 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (isForm) body.Style(nullptr);
         else if (!body.Style()) ApplyStyle(body, L"VPaste.AuxiliaryReadingSurface");
         if (form) {
-            const auto fieldLabel = editorWindow ? Text(L"文字内容", L"Text content") : Text(L"识别结果", L"Recognized text");
+            const auto fieldLabel = editorWindow ? Text(L"Text content") : Text(L"Recognized text");
             form->resultTitle.Text(fieldLabel);
             Automation::AutomationProperties::SetName(form->field, fieldLabel);
-            if (editorWindow) form->primary.Content(winrt::box_value(Text(L"保存", L"Save")));
-            if (form->retry) form->retry.Content(winrt::box_value(Text(L"重新识别", L"Recognize again")));
-            if (editorWindow) form->cancel.Content(winrt::box_value(Text(L"取消", L"Cancel")));
+            if (editorWindow) form->primary.Content(winrt::box_value(Text(L"Save")));
+            if (form->retry) form->retry.Content(winrt::box_value(Text(L"Recognize again")));
+            if (editorWindow) form->cancel.Content(winrt::box_value(Text(L"Cancel")));
             if (form->image) {
-                form->imageTitle.Text(Text(L"原始图片", L"Original image"));
-                Automation::AutomationProperties::SetName(form->image, Text(L"图片", L"Image"));
-                form->imageMessage.Text(form->imageMissing ? Message(L"image_missing") : Text(L"图片", L"Image"));
-                form->copyError.Message(Text(L"复制失败，请重试", L"Copy failed. Try again."));
+                form->imageTitle.Text(Text(L"Original image"));
+                Automation::AutomationProperties::SetName(form->image, Text(L"Image"));
+                form->imageMessage.Text(form->imageMissing ? Message(L"image_missing") : Text(L"Image"));
+                form->copyError.Message(Text(L"Copy failed. Try again."));
             }
             ApplyFormStatus();
         }
@@ -780,8 +779,8 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             pin.ClearValue(Control::ForegroundProperty());
             pin.Background(transparent);
         }
-        const auto label = editorWindow ? (pinned ? Text(L"取消置顶", L"Unpin editor") : Text(L"置顶编辑器", L"Pin editor"))
-            : pinned ? Text(L"取消固定", L"Unpin preview") : Text(L"固定预览", L"Pin preview");
+        const auto label = editorWindow ? (pinned ? Text(L"Unpin editor") : Text(L"Pin editor"))
+            : pinned ? Text(L"Unpin preview") : Text(L"Pin preview");
         Automation::AutomationProperties::SetName(pin, label);
         ToolTipService::SetToolTip(pin, winrt::box_value(label));
     }
@@ -992,7 +991,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (generation != latest || committed == generation) return;
         if (pending) { std::uint32_t index = 0; if (body.Children().IndexOf(pending, index)) body.Children().RemoveAt(index); }
         pendingImage.reset();
-        pending = ReaderText(Text(L"暂时无法预览此内容", L"This content cannot be previewed"));
+        pending = ReaderText(Text(L"This content cannot be previewed"));
         Commit(generation);
     }
 
@@ -1044,25 +1043,24 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
 
     winrt::hstring Message(winrt::hstring const &key) const {
         if (editorWindow) {
-            if (key == L"editor.missing") return Text(L"原记录已被删除或清理，修改尚未保存。", L"The original record was deleted or cleaned up. Your changes have not been saved.");
-            if (key == L"editor.changed") return Text(L"原记录在编辑期间发生变化，请保留修改内容并重新打开。", L"The original record changed while editing. Keep your draft and reopen the record.");
-            if (key == L"editor.duplicate") return Text(L"相同内容已存在，请调整后再保存。", L"Identical content already exists. Adjust your draft before saving.");
-            if (key == L"editor.blank") return Text(L"内容不能为空。", L"Content cannot be empty.");
-            if (key == L"editor.tooLarge") return Text(L"内容超过可保存的大小。", L"The content exceeds the supported size.");
-            if (key == L"editor.unsupported") return Text(L"该条目不支持文字编辑。", L"This item does not support text editing.");
-            if (key == L"editor.richUnavailable") return Text(L"富文本读取不完整，无法编辑。原记录未修改。", L"Rich text could not be fully loaded for editing. The original record is unchanged.");
-            return Text(L"操作失败：", L"Operation failed: ") + key;
+            if (key == L"editor.missing") return Text(L"The original record was deleted or cleaned up. Your changes have not been saved.");
+            if (key == L"editor.changed") return Text(L"The original record changed while editing. Keep your draft and reopen the record.");
+            if (key == L"editor.duplicate") return Text(L"Identical content already exists. Adjust your draft before saving.");
+            if (key == L"editor.blank") return Text(L"Content cannot be empty.");
+            if (key == L"editor.tooLarge") return Text(L"The content exceeds the supported size.");
+            if (key == L"editor.unsupported") return Text(L"This item does not support text editing.");
+            if (key == L"editor.richUnavailable") return Text(L"Rich text could not be fully loaded for editing. The original record is unchanged.");
+            return Text(L"Operation failed: ") + key;
         }
-        if (key == L"recognizing") return Text(L"正在识别文字…", L"Recognizing text…");
-        if (key == L"empty") return Text(L"未识别到文字", L"No text found");
-        if (key == L"image_missing") return Text(L"图片记录已删除或不可用", L"This image was deleted or is unavailable");
-        if (key == L"language_unavailable") return Text(L"系统未安装可用的 OCR 语言，请在系统语言设置中安装文字识别功能",
-            L"No OCR language is installed. Add text recognition in your system language settings.");
-        if (key == L"unsupported") return Text(L"当前系统不支持图片文字识别", L"Image text recognition is unavailable on this system");
-        if (key == L"resource_limit") return Text(L"图片超过识别大小限制", L"This image exceeds the recognition size limit");
-        if (key == L"model_unavailable") return Text(L"请在设置中重新下载识别模型", L"Download the OCR model again in Settings.");
-        if (key == L"timeout") return Text(L"识别超时", L"Recognition timed out");
-        return Text(L"识别失败", L"Recognition failed");
+        if (key == L"recognizing") return Text(L"Recognizing text…");
+        if (key == L"empty") return Text(L"No text found");
+        if (key == L"image_missing") return Text(L"This image was deleted or is unavailable");
+        if (key == L"language_unavailable") return Text(L"No OCR language is installed. Add text recognition in your system language settings.");
+        if (key == L"unsupported") return Text(L"Image text recognition is unavailable on this system");
+        if (key == L"resource_limit") return Text(L"This image exceeds the recognition size limit");
+        if (key == L"model_unavailable") return Text(L"Download the OCR model again in Settings.");
+        if (key == L"timeout") return Text(L"Recognition timed out");
+        return Text(L"Recognition failed");
     }
 
     void ApplyFormStatus() const {
@@ -1094,14 +1092,14 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     }
 
     void UpdateCopyLabel() const {
-        const auto copied = Text(L"已复制", L"Copied");
+        const auto copied = Text(L"Copied");
         if (form && !editorWindow) {
-            const auto label = copyConfirmed ? copied : Text(L"复制全部", L"Copy all");
+            const auto label = copyConfirmed ? copied : Text(L"Copy all");
             form->copyContent.Set(form->primary, label, copyConfirmed);
         } else if (displayedImage && displayedImage->copy) {
-            const auto label = copyConfirmed ? copied : Text(L"复制", L"Copy");
+            const auto label = copyConfirmed ? copied : Text(L"Copy");
             displayedImage->copyContent.Set(displayedImage->copy, label, copyConfirmed);
-            NameIconButton(displayedImage->copy, copyConfirmed ? copied : Text(L"复制图片", L"Copy image"));
+            NameIconButton(displayedImage->copy, copyConfirmed ? copied : Text(L"Copy image"));
         }
     }
 
@@ -1197,9 +1195,9 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
     }
 
     void ConfirmDiscard(std::function<void()> discardAction) {
-        form->discard = MakeConfirmationDialog(root, Text(L"放弃修改？", L"Discard changes?"),
-            Text(L"尚未保存的修改将丢失。", L"Your unsaved changes will be lost."),
-            Text(L"放弃修改", L"Discard changes"), Text(L"继续编辑", L"Keep editing"));
+        form->discard = MakeConfirmationDialog(root, Text(L"Discard changes?"),
+            Text(L"Your unsaved changes will be lost."),
+            Text(L"Discard changes"), Text(L"Keep editing"));
         WaitForDiscard(weak_from_this(), form->discard, std::move(discardAction));
     }
 
@@ -1421,7 +1419,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             form->field.Visibility(Visibility::Collapsed);
             form->statusKey = L"recognizing";
             form->retry = Button();
-            form->retry.Content(winrt::box_value(Text(L"重新识别", L"Recognize again")));
+            form->retry.Content(winrt::box_value(Text(L"Recognize again")));
             Automation::AutomationProperties::SetAutomationId(form->retry, L"reader-retry-ocr");
             form->retry.Click([weak = weak_from_this(), generation](auto const &, auto const &) {
                 if (auto self = weak.lock(); self && self->latest == generation && self->committed == generation && self->form &&
@@ -1675,7 +1673,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             auto icon = FileTypePresentation(file, root.ActualTheme() == ElementTheme::Dark, FilePresentationVariant::Preview);
             icon.HorizontalAlignment(HorizontalAlignment::Center); icon.Margin(Thickness{0, 0, 0, 18});
             info.Children().Append(icon);
-            auto name = ReaderText(caption.empty() ? Text(L"文件", L"File") : caption, 18);
+            auto name = ReaderText(caption.empty() ? Text(L"File") : caption, 18);
             name.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold()); name.LineHeight(24);
             name.TextAlignment(TextAlignment::Center); info.Children().Append(name);
             auto path = ReaderText(file.GetNamedString(L"path"), 12); ApplyStyle(path, L"VPaste.Secondary");
@@ -1683,13 +1681,13 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             info.Children().Append(path);
             if (data.GetNamedBoolean(L"batch", false)) {
                 const auto count = static_cast<unsigned>(data.GetNamedNumber(L"count", 1));
-                auto note = ReaderText(english ? winrt::to_hstring(count) + L" files. Batch preview is not supported yet"
-                    : L"共 " + winrt::to_hstring(count) + L" 个文件，暂不支持批量文件预览", 13);
+                auto note = ReaderText(winrt::hstring{FormatLabel(
+                    L"{count} files. Batch preview is not supported yet", L"{count}", std::to_wstring(count))}, 13);
                 ApplyStyle(note, L"VPaste.Secondary"); note.TextAlignment(TextAlignment::Center);
                 note.Margin(Thickness{0, 14, 0, 0}); info.Children().Append(note);
             }
             if (data.GetNamedBoolean(L"missing", false)) {
-                auto warning = ReaderText(Text(L"源文件不存在或已移动", L"Source file is missing or moved"), 13);
+                auto warning = ReaderText(Text(L"Source file is missing or moved"), 13);
                 ApplyStyle(warning, L"VPaste.WarningText"); warning.TextAlignment(TextAlignment::Center);
                 warning.Margin(Thickness{0, 14, 0, 0}); info.Children().Append(warning);
             }
@@ -1701,11 +1699,11 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             // outer window geometry or reducing the image/file canvas.
             textContent.Padding(Thickness{24, 22, 24, 22});
             const auto value = data.GetNamedString(L"text", L"");
-            auto text = ReaderText(value.empty() ? Text(L"没有可预览的文本", L"No text to preview") : value);
+            auto text = ReaderText(value.empty() ? Text(L"No text to preview") : value);
             text.IsTextSelectionEnabled(true);
             textContent.Children().Append(text);
             if (data.GetNamedBoolean(L"truncated", false))
-                textContent.Children().Append(ReaderText(Text(L"仅显示部分内容，复制和粘贴保留完整文本。", L"Partial preview; copy and paste keep the full text."), 12));
+                textContent.Children().Append(ReaderText(Text(L"Partial preview; copy and paste keep the full text."), 12));
             ScrollViewer scroll; scroll.Content(textContent);
             scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
             scroll.HorizontalScrollMode(ScrollMode::Disabled); content.Children().Append(scroll);
@@ -1741,8 +1739,8 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
 Reader::Reader(Request request, HWND owner, bool editor) : impl_(std::make_shared<Impl>(std::move(request), owner, editor)) {}
 Reader::~Reader() = default;
 void Reader::Receive(JsonObject const &response) { impl_->Receive(response); }
-void Reader::SetAppearance(bool english, ElementTheme theme) {
-    impl_->english = english; impl_->theme = theme; impl_->ApplyAppearance();
+void Reader::SetAppearance(ElementTheme theme) {
+    impl_->theme = theme; impl_->ApplyAppearance();
 }
 std::uint64_t Reader::Generation() const noexcept { return impl_->committed; }
 bool Reader::IsOcrActive() const noexcept { return impl_ && !impl_->editorWindow && !impl_->retired && impl_->form.has_value(); }
@@ -1788,6 +1786,8 @@ FrameworkElement Reader::TestDiscardDialog() const {
 }
 
 winrt::Windows::Foundation::IAsyncAction TestBatch2ReaderControls(std::vector<std::string> &failures) {
+    const LanguageScope language;
+    UseLanguage(false);
     // 验证图片解码宽度的防放大与 D3D 16384px 安全限制。
     if (ComputeBoundedDecodePixelWidth(32, 32, 600) > 32) {
         failures.push_back("reader_upscaled_small_icon");
@@ -1828,7 +1828,7 @@ winrt::Windows::Foundation::IAsyncAction TestBatch2ReaderControls(std::vector<st
             Automation::Peers::ButtonAutomationPeer(button).GetPattern(Automation::Peers::PatternInterface::Invoke)
                 .as<Automation::Provider::IInvokeProvider>().Invoke();
         };
-        reader.SetAppearance(true, ElementTheme::Light);
+        UseLanguage(true); reader.SetAppearance(ElementTheme::Light);
         co_await NextNativeFrame(); state->root.UpdateLayout();
         const auto toolbar = pane->tools.TransformToVisual(pane->root).TransformPoint({0, 0});
         if (toolbar.Y < pane->viewport.ActualHeight() || pane->tools.ActualHeight() < 32 ||
@@ -1868,14 +1868,14 @@ winrt::Windows::Foundation::IAsyncAction TestBatch2ReaderControls(std::vector<st
     }
 
     // 验证 SetAppearance(Dark <-> Light) 后无需等待下一个布局帧就能同步刷新 DWM 暗色标题栏标志。
-    reader.SetAppearance(false, ElementTheme::Dark);
+    UseLanguage(false); reader.SetAppearance(ElementTheme::Dark);
     co_await NextNativeFrame();
-    reader.SetAppearance(false, ElementTheme::Light);
+    reader.SetAppearance(ElementTheme::Light);
     BOOL lightModeDarkAttr = TRUE;
     if (!state->window || FAILED(DwmGetWindowAttribute(state->window, DWMWA_USE_IMMERSIVE_DARK_MODE, &lightModeDarkAttr, sizeof(lightModeDarkAttr))) || lightModeDarkAttr) {
         failures.push_back("reader_theme_dwm_sync_stale_to_light");
     }
-    reader.SetAppearance(false, ElementTheme::Dark);
+    reader.SetAppearance(ElementTheme::Dark);
     BOOL darkAttr = FALSE;
     if (!state->window || FAILED(DwmGetWindowAttribute(state->window, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(darkAttr))) || !darkAttr) {
         failures.push_back("reader_theme_dwm_sync_stale");
@@ -1914,6 +1914,8 @@ winrt::Windows::Foundation::IAsyncAction TestBatch2ReaderControls(std::vector<st
 }
 
 winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     using namespace Automation;
     std::vector<std::pair<std::wstring, std::uint64_t>> events;
     winrt::hstring sentText;
@@ -1997,7 +1999,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     };
     const auto pinGlyph = state->pin.Content().as<FontIcon>();
     const auto closeGlyph = state->windowClose.Content().as<FontIcon>();
-    winrt::check_hresult(state->root.Children().Size() == 2 && state->formTitle.Text() == state->Text(L"预览", L"Preview") &&
+    winrt::check_hresult(state->root.Children().Size() == 2 && state->formTitle.Text() == Text(L"Preview") &&
         state->windowClose.Visibility() == Visibility::Visible && state->windowClose.IsEnabled() &&
         state->windowClose.ActualWidth() == CompactActionSize && state->windowClose.ActualHeight() == CompactActionSize &&
         closeGlyph.Glyph() == L"\uE8BB" && state->body.Background() &&
@@ -2052,9 +2054,9 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeReaderClose", 3} ? S_OK : E_FAIL);
 
     stage = 119;
-    reader.SetAppearance(true, ElementTheme::Dark); co_await NextNativeFrame();
+    UseLanguage(true); reader.SetAppearance(ElementTheme::Dark); co_await NextNativeFrame();
     const auto dark = state->root.Background().as<SolidColorBrush>().Color();
-    reader.SetAppearance(false, ElementTheme::Light); co_await NextNativeFrame();
+    UseLanguage(false); reader.SetAppearance(ElementTheme::Light); co_await NextNativeFrame();
     const auto light = state->root.Background().as<SolidColorBrush>().Color();
     DWORD systemBackdrop{};
     const bool contrast = HighContrastEnabled();
@@ -2119,7 +2121,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
         fileInfo.Children().GetAt(4).as<TextBlock>().Text() == L"源文件不存在或已移动" ? S_OK : E_FAIL);
     stage = 1201;
     const auto awaitFileTheme = [&](ElementTheme theme, wchar_t const *icon) -> winrt::Windows::Foundation::IAsyncAction {
-        reader.SetAppearance(false, theme);
+        reader.SetAppearance(theme);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         const auto ready = [&] {
             return fileIcon.IsLoaded() && fileIcon.ActualTheme() == theme &&
@@ -2196,7 +2198,7 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     // A large image needs repeated tiles, not a centered 256-DIP patch. Verify
     // pixels across tile boundaries, separately from the image's own alpha.
     for (const auto appearance : {ElementTheme::Light, ElementTheme::Dark}) {
-        reader.SetAppearance(false, appearance);
+        reader.SetAppearance(appearance);
         auto matte = ReaderTransparencyMatte(); matte.Width(560); matte.Height(96);
         state->body.Children().Append(matte);
         for (int frame = 0; frame < 6; ++frame) co_await NextNativeFrame();
@@ -2438,11 +2440,11 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     winrt::check_hresult(captionMovesWithoutModalTracking(state) ? S_OK : E_FAIL);
     if (formArtifacts) {
         const auto previous = state->theme;
-        reader.SetAppearance(state->english, ElementTheme::Light);
+        reader.SetAppearance(ElementTheme::Light);
         co_await CaptureNativeView(state->root, formArtifacts, L"ocr-light.png");
-        reader.SetAppearance(state->english, ElementTheme::Dark);
+        reader.SetAppearance(ElementTheme::Dark);
         co_await CaptureNativeView(state->root, formArtifacts, L"ocr-dark.png");
-        reader.SetAppearance(state->english, previous);
+        reader.SetAppearance(previous);
     }
     stage = 12452;
     field.Text(L"改过的文本");
@@ -2533,9 +2535,9 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
             edit->form->primary.MinHeight() == AuxiliaryActionHeight &&
             edit->form->primary.ActualWidth() > 0 ? S_OK : E_FAIL);
         if (formArtifacts) {
-            editor.SetAppearance(false, ElementTheme::Light);
+            editor.SetAppearance(ElementTheme::Light);
             co_await CaptureNativeView(edit->root, formArtifacts, L"edit-light.png");
-            editor.SetAppearance(false, ElementTheme::Dark);
+            editor.SetAppearance(ElementTheme::Dark);
             co_await CaptureNativeView(edit->root, formArtifacts, L"edit-dark.png");
         }
         winrt::check_hresult(editor.Generation() == 12 && edit->window != handle &&

@@ -27,7 +27,7 @@ describe("native card content feedback", () => {
             expect(read("src-tauri/build.rs").includes(file)).toBe(true);
         }
         const panel = read(`${directory}WinUiPanel.cpp`);
-        expect(panel.includes('L"重试预览"')).toBe(true);
+        expect(panel.includes('Text(L"Retry preview")')).toBe(true);
         expect(panel.includes("RequestCardDetails(")).toBe(true);
     });
     it("excludes child actions from both card paste gestures", () => {

@@ -298,6 +298,7 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed={TAG_MANAGER_SOURCE}");
     println!("cargo:rerun-if-changed={TAG_MANAGER_HEADER}");
     println!("cargo:rerun-if-changed={APPEARANCE_HEADER}");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiLanguage.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiBackdrop.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMaterialRecipe.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMenuFocus.h");
@@ -354,6 +355,8 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiNameEmoji.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiNameEmoji.rc");
     println!("cargo:rerun-if-changed=../src/clipboard/name-prefix-emojis.json");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiLanguage.rc");
+    println!("cargo:rerun-if-changed=../src/lang/nativeChinese.json");
     println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-env-changed=NUGET_PACKAGES");
     println!("cargo:rerun-if-env-changed=VPASTE_WINDOWS_SDK_VERSION");

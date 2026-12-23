@@ -220,10 +220,18 @@ fn tray_language_follows_preview_settings_and_reloaded_config() {
     config::replace_test_cache(None);
     assert_eq!(show_main(), "Fixture history");
 
-    for (language, expected) in [("Chinese", "显示主面板"), ("English", "Show Main Panel")] {
+    for (language, expected) in [
+        ("Chinese", "显示主面板"),
+        ("zh-Hant", "顯示主面板"),
+        ("ja", "メインパネルを表示"),
+        ("es", "Mostrar panel principal"),
+        ("pt", "Mostrar painel principal"),
+        ("English", "Show Main Panel"),
+    ] {
         let mut settings = config::get();
         settings.multilingual = language.into();
         crate::persist_settings_config(settings).unwrap();
+        config::replace_test_cache(None);
         assert_eq!(show_main(), expected);
     }
     let mut settings = config::get();

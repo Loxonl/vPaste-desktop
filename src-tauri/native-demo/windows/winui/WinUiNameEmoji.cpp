@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiAppearance.h"
 
@@ -19,15 +20,8 @@ using namespace winrt::Microsoft::UI::Xaml::Controls;
 
 const std::vector<std::wstring> &NameEmojiOptions() {
     static const auto options = [] {
-        const auto module = GetModuleHandleW(L"VPasteWinUiPanel.dll");
-        const auto resource = FindResourceW(module, L"VPASTE_NAME_PREFIX_EMOJIS", RT_RCDATA);
-        winrt::check_bool(resource != nullptr);
-        const auto loaded = LoadResource(module, resource);
-        winrt::check_bool(loaded != nullptr);
-        const auto bytes = static_cast<const char *>(LockResource(loaded));
-        winrt::check_bool(bytes != nullptr);
         const auto json = winrt::Windows::Data::Json::JsonArray::Parse(
-            winrt::to_hstring(std::string_view{bytes, SizeofResource(module, resource)}));
+            winrt::to_hstring(ResourceBytes(L"VPASTE_NAME_PREFIX_EMOJIS")));
         std::vector<std::wstring> values;
         for (const auto &value : json) values.emplace_back(value.GetString());
         return values;
@@ -69,7 +63,6 @@ bool TryApplyNameEmoji(const TextBox &target, const std::wstring &emoji) {
 }
 
 namespace {
-bool English(const Button &button) { return winrt::unbox_value<bool>(button.Tag()); }
 void UpdateTrigger(const Button &button, const TextBox &target) {
     const auto selected = SelectedNameEmoji(std::wstring{target.Text()});
     if (selected.empty()) button.Content(Glyph(L"\uE76E"));
@@ -78,29 +71,27 @@ void UpdateTrigger(const Button &button, const TextBox &target) {
         text.Text(selected); text.FontSize(16); text.FontFamily(Media::FontFamily{L"Segoe UI Emoji"});
         button.Content(text);
     }
-    NameIconButton(button, winrt::hstring{English(button) ? L"Choose name emoji" : L"选择名称表情"} +
+    NameIconButton(button, Text(L"Choose name emoji") +
         (selected.empty() ? winrt::hstring{} : winrt::hstring{L" "} + selected));
 }
 }
 
-void SetNameEmojiLanguage(const Button &button, bool english) {
-    button.Tag(winrt::box_value(english));
+void RefreshNameEmojiLanguage(const Button &button) {
     const auto emoji = button.Content().try_as<TextBlock>();
-    NameIconButton(button, winrt::hstring{english ? L"Choose name emoji" : L"选择名称表情"} +
+    NameIconButton(button, Text(L"Choose name emoji") +
         (emoji ? winrt::hstring{L" "} + emoji.Text() : winrt::hstring{}));
     if (const auto flyout = button.Flyout().try_as<Flyout>()) {
         const auto root = flyout.Content().as<Grid>();
-        Automation::AutomationProperties::SetName(root.Children().GetAt(0), english ? L"Name emoji" : L"名称表情");
+        Automation::AutomationProperties::SetName(root.Children().GetAt(0), Text(L"Name emoji"));
     }
 }
 
-Button NameEmojiButton(const TextBox &target, bool english) {
-    Button button = NamedIconButton(Glyph(L"\uE76E"), english ? L"Choose name emoji" : L"选择名称表情");
+Button NameEmojiButton(const TextBox &target) {
+    Button button = NamedIconButton(Glyph(L"\uE76E"), Text(L"Choose name emoji"));
     ApplyStyle(button, L"VPaste.RoundToolbarButton");
     button.Width(32); button.Height(32);
     button.CornerRadius(UniformRadius(8));
     button.VerticalAlignment(VerticalAlignment::Bottom);
-    button.Tag(winrt::box_value(english));
     constexpr double ScrollbarGutter = 20;
     Grid root; root.Width(224 + ScrollbarGutter); root.RowSpacing(0);
     for (int i = 0; i < 2; ++i) { RowDefinition row; row.Height(GridLength{1, GridUnitType::Auto}); root.RowDefinitions().Append(row); }
@@ -133,7 +124,7 @@ Button NameEmojiButton(const TextBox &target, bool english) {
     flyout.ShouldConstrainToRootBounds(false);
     flyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
     flyout.Content(root); button.Flyout(flyout);
-    SetNameEmojiLanguage(button, english);
+    RefreshNameEmojiLanguage(button);
     UpdateTrigger(button, target);
     const auto weakTarget = winrt::make_weak(target);
     const auto weakButton = winrt::make_weak(button);
@@ -142,15 +133,14 @@ Button NameEmojiButton(const TextBox &target, bool english) {
     const auto weakError = winrt::make_weak(error);
     const auto weakRoot = winrt::make_weak(root);
     auto applied = std::make_shared<bool>(false);
-    const auto choose = [weakTarget, weakButton, weakFlyout, weakGrid, weakError, applied](const std::wstring &emoji) {
+    const auto choose = [weakTarget, weakFlyout, weakGrid, weakError, applied](const std::wstring &emoji) {
         const auto input = weakTarget.get(); const auto popup = weakFlyout.get();
         if (!input || !input.IsLoaded() || !input.IsEnabled()) { if (popup) popup.Hide(); return; }
         if (TryApplyNameEmoji(input, emoji)) {
             *applied = true; if (popup) popup.Hide();
         } else if (const auto message = weakError.get()) {
-            const auto owner = weakButton.get();
-            message.Text(winrt::hstring{owner && English(owner) ? L"The name would be too long (maximum " : L"名称将超出长度限制（最多 "} +
-                winrt::to_hstring(input.MaxLength()) + (owner && English(owner) ? L" characters)." : L" 个字符）。"));
+            message.Text(Text(L"The name would be too long (maximum ") +
+                winrt::to_hstring(input.MaxLength()) + Text(L" characters)."));
             message.Visibility(Visibility::Visible);
             if (const auto options = weakGrid.get()) {
                 const auto selected = SelectedNameEmoji(std::wstring{input.Text()});
@@ -166,7 +156,7 @@ Button NameEmojiButton(const TextBox &target, bool english) {
         if (const auto content = weakRoot.get()) content.RequestedTheme(input.ActualTheme());
         if (const auto message = weakError.get()) message.Visibility(Visibility::Collapsed);
         const auto selected = SelectedNameEmoji(std::wstring{input.Text()});
-        Automation::AutomationProperties::SetName(options, English(owner) ? L"Name emoji" : L"名称表情");
+        Automation::AutomationProperties::SetName(options, Text(L"Name emoji"));
         options.SelectedItem(selected.empty() ? nullptr : winrt::box_value(selected));
         if (!selected.empty()) options.ScrollIntoView(options.SelectedItem());
     });

@@ -231,8 +231,8 @@ final class PanelFavoriteBadge: NSView {
 final class PanelPinBadge: NSView {
   let pin = NSButton()
   private var pinned = false
-  func configure(pinned: Bool, chinese: Bool) {
-    let label = pinned ? (chinese ? "取消置顶" : "Unpin") : (chinese ? "置顶" : "Pin")
+  func configure(pinned: Bool) {
+    let label = PanelLanguage.text(pinned ? "Unpin" : "Pin")
     pin.toolTip = label
     pin.setAccessibilityLabel(label)
     if self.pinned != pinned {

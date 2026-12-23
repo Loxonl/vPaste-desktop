@@ -14,6 +14,7 @@ vi.mock("../../../src/theme", () => ({ loadAndApplyTheme: bridge.theme }));
 vi.mock("../../../src/lang", () => ({
     useLanguage: () => ({ t: (key: string) => key, setLanguageCode: () => undefined }),
     getLanguagePack: () => ({}), translateWithPack: (_: unknown, key: string) => key,
+    resolvedLanguage: (language?: string, systemLanguage?: string) => language === "system" ? systemLanguage : language,
 }));
 vi.mock("../../../src/clipboard/TutorialOverlay", () => ({
     default: (props: { filters: TutorialFilterTab[]; onToggleFilter: (id: string, enabled: boolean) => void;

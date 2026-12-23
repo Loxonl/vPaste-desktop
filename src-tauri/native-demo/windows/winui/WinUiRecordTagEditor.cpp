@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiRecordTagEditor.h"
 #include "WinUiAppearance.h"
 #include "WinUiIconMotion.h"
@@ -47,21 +48,20 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
     std::int64_t tagId = 0;
     std::wstring originalName, hash, operation;
     std::uint64_t pending = 0;
-    bool english = false, active = false, busy = false, createdForItem = false;
+    bool active = false, busy = false, createdForItem = false;
 
     Impl(Request send, Saved onSaved) : request(std::move(send)), saved(std::move(onSaved)) {}
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
     void Language() {
         title.Text(tagId && !createdForItem
-            ? Text(L"编辑记录标签", L"Edit Record Tag") : Text(L"添加记录标签", L"Add Record Tag"));
-        guidance.Text(hash.empty() ? Text(L"用于整理和筛选剪贴项。", L"Organize and filter clipboard items.")
-            : Text(L"保存后添加到这条剪贴项。", L"Assign to this clipboard item after saving."));
-        name.PlaceholderText(Text(L"标签名称", L"Tag name"));
-        Automation::AutomationProperties::SetName(name, Text(L"标签名称", L"Tag name"));
-        SetNameEmojiLanguage(emoji, english);
-        save.Content(winrt::box_value(createdForItem ? Text(L"重试添加", L"Retry assignment") : Text(L"保存", L"Save")));
-        cancel.Content(winrt::box_value(Text(L"取消", L"Cancel")));
-        NameIconButton(close, Text(L"关闭", L"Close"));
+            ? Text(L"Edit Record Tag") : Text(L"Add Record Tag"));
+        guidance.Text(hash.empty() ? Text(L"Organize and filter clipboard items.")
+            : Text(L"Assign to this clipboard item after saving."));
+        name.PlaceholderText(Text(L"Tag name"));
+        Automation::AutomationProperties::SetName(name, Text(L"Tag name"));
+        RefreshNameEmojiLanguage(emoji);
+        save.Content(winrt::box_value(createdForItem ? Text(L"Retry assignment") : Text(L"Save")));
+        cancel.Content(winrt::box_value(Text(L"Cancel")));
+        NameIconButton(close, Text(L"Close"));
     }
     void Enabled() {
         name.IsEnabled(!busy && !createdForItem);
@@ -73,8 +73,7 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
         error.Message(message); error.IsOpen(!message.empty());
     }
     void SaveError(winrt::hstring const &message) {
-        Error((createdForItem ? Text(L"标签已创建，但添加失败。重试不会重复创建。\n",
-            L"Tag created, but assignment failed. Retry will not create another tag.\n") : winrt::hstring{}) + message);
+        Error((createdForItem ? Text(L"Tag created, but assignment failed. Retry will not create another tag.\n") : winrt::hstring{}) + message);
     }
     void Send(wchar_t const *op) {
         if (!active || busy || !root.IsLoaded() || !request) return;
@@ -89,7 +88,7 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
             pending = request(op, payload);
             if (!pending) {
                 busy = false; Enabled();
-                SaveError(Text(L"保存请求未发送，请重试", L"Could not send the save request. Try again."));
+                SaveError(Text(L"Could not send the save request. Try again."));
             }
         } catch (winrt::hresult_error const &failure) {
             busy = false; pending = 0; Enabled(); SaveError(failure.message());
@@ -99,9 +98,9 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
         if (!active || busy) return;
         if (createdForItem) { Send(L"recordTagAssign"); return; }
         const std::wstring value{name.Text()};
-        if (value.find_first_not_of(L" \t\r\n") == value.npos) name.Text(Text(L"新标签", L"New tag"));
+        if (value.find_first_not_of(L" \t\r\n") == value.npos) name.Text(Text(L"New tag"));
         else if (value.size() > 20 && value != originalName) {
-            Error(Text(L"请输入 1–20 个字符的标签名称", L"Use a tag name of 1–20 characters"));
+            Error(Text(L"Use a tag name of 1–20 characters"));
             name.Focus(FocusState::Programmatic); return;
         }
         Send(tagId ? L"recordTagRename" : L"recordTagCreate");
@@ -110,12 +109,12 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
         active = false; pending = 0; busy = false;
         CloseEditorFlyout(std::exchange(flyout, nullptr), std::exchange(returnFocus, {}));
     }
-    void Build(std::int64_t id, std::wstring const &text, std::wstring const &itemHash, bool useEnglish) {
-        tagId = id; originalName = text; hash = itemHash; english = useEnglish;
+    void Build(std::int64_t id, std::wstring const &text, std::wstring const &itemHash) {
+        tagId = id; originalName = text; hash = itemHash;
         pending = 0; busy = false; createdForItem = false; active = true;
         root = StackPanel{}; root.Width(300); root.Spacing(AuxiliaryGap);
         title = Label(L"", true);
-        close = AuxiliaryClose(Text(L"关闭", L"Close"));
+        close = AuxiliaryClose(Text(L"Close"));
         BindIconMotion(close);
         auto caption = AuxiliaryCaption(title, close, Glyph(L"\uE8EC"));
         caption.Padding(Thickness{0, 0, 0, AuxiliaryGap});
@@ -129,7 +128,7 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
         // Legacy tags can be longer than the current editor limit. Display them
         // intact; never truncate a saved name merely by opening the editor.
         name.MaxLength(static_cast<int>(std::max<std::size_t>(20, text.size()))); name.Text(text);
-        emoji = NameEmojiButton(name, english);
+        emoji = NameEmojiButton(name);
         BindIconMotion(emoji);
         nameRow.Children().Append(emoji);
         Grid::SetColumn(name, 1); nameRow.Children().Append(name); form.Children().Append(nameRow);
@@ -165,10 +164,10 @@ RecordTagEditor::~RecordTagEditor() {
     catch (winrt::hresult_error const &failure) { OutputDebugStringW(failure.message().c_str()); }
 }
 void RecordTagEditor::Show(FrameworkElement anchor, std::int64_t id, std::wstring const &name,
-    std::wstring const &hash, bool english, ElementTheme theme,
+    std::wstring const &hash, ElementTheme theme,
     FrameworkElement owner, std::function<void()> closed) {
     if (m_impl->busy) return;
-    Hide(); m_impl->Build(id, name, hash, english); m_impl->root.RequestedTheme(theme);
+    Hide(); m_impl->Build(id, name, hash); m_impl->root.RequestedTheme(theme);
     m_impl->returnFocus = std::move(closed);
     m_impl->flyout = Flyout{};
     m_impl->flyout.ShouldConstrainToRootBounds(false);
@@ -223,11 +222,11 @@ void RecordTagEditor::Receive(JsonObject const &response) {
 }
 void RecordTagEditor::Hide() { if (m_impl) m_impl->Hide(); }
 bool RecordTagEditor::IsOpen() const { return m_impl && m_impl->active; }
-void RecordTagEditor::SetLanguage(bool english) { if (m_impl->root) { m_impl->english = english; m_impl->Language(); } }
+void RecordTagEditor::RefreshLanguage() { if (m_impl->root) m_impl->Language(); }
 void RecordTagEditor::SetTheme(ElementTheme theme) { if (m_impl->root) m_impl->root.RequestedTheme(theme); }
 #ifdef _DEBUG
-FrameworkElement RecordTagEditor::TestLoad(std::int64_t id, std::wstring const &name, std::wstring const &hash, bool english) {
-    Hide(); m_impl->Build(id, name, hash, english); return m_impl->root;
+FrameworkElement RecordTagEditor::TestLoad(std::int64_t id, std::wstring const &name, std::wstring const &hash) {
+    Hide(); m_impl->Build(id, name, hash); return m_impl->root;
 }
 void RecordTagEditor::TestSave() { m_impl->Save(); }
 winrt::hstring RecordTagEditor::TestName() const { return m_impl->name.Text(); }
@@ -238,6 +237,7 @@ FrameworkElement RecordTagEditor::TestRoot() const { return m_impl->root; }
 // or the user's tag store. The caller owns this fixture on its XAML apartment.
 winrt::Windows::Foundation::IAsyncAction TestRecordTagEditorControls(FrameworkElement host, std::uint32_t &stage) {
     const auto fixture = host.as<Border>();
+    const LanguageScope language;
     std::vector<JsonObject> requests;
     std::vector<std::pair<std::wstring, std::int64_t>> saved;
     RecordTagEditor editor{
@@ -249,7 +249,8 @@ winrt::Windows::Foundation::IAsyncAction TestRecordTagEditorControls(FrameworkEl
         [&](std::wstring const &op, std::int64_t id, std::wstring const &) { saved.emplace_back(op, id); }};
     StackPanel root{nullptr};
     const auto mount = [&](std::int64_t id, std::wstring const &name, std::wstring const &hash, bool english = true) {
-        root = editor.TestLoad(id, name, hash, english).as<StackPanel>(); fixture.Child(root);
+        UseLanguage(english);
+        root = editor.TestLoad(id, name, hash).as<StackPanel>(); fixture.Child(root);
     };
     const auto input = [&] { return root.Children().GetAt(1).as<Border>().Child().as<StackPanel>().Children().GetAt(0).as<Grid>().Children().GetAt(1).as<TextBox>(); };
     const auto actions = [&] { return root.Children().GetAt(3).as<Border>().Child().as<StackPanel>(); };
@@ -319,7 +320,8 @@ winrt::Windows::Foundation::IAsyncAction TestRecordTagEditorControls(FrameworkEl
     const auto rename = requests.back();
     winrt::check_hresult(rename.GetNamedString(L"op") == L"recordTagRename" && rename.GetNamedNumber(L"tagId") == 9 ? S_OK : E_FAIL);
     reply(rename, JsonObject{}, L"Synthetic rename failure");
-    editor.SetLanguage(false); editor.SetTheme(ElementTheme::Dark); editor.SetLanguage(true);
+    UseLanguage(false); editor.RefreshLanguage(); editor.SetTheme(ElementTheme::Dark);
+    UseLanguage(true); editor.RefreshLanguage();
     winrt::check_hresult(input().Text() == L"Edited name" && error().IsOpen() &&
         root.RequestedTheme() == ElementTheme::Dark &&
         root.Children().GetAt(0).as<Grid>().Children().GetAt(1).as<TextBlock>().Text() == L"Edit Record Tag" ? S_OK : E_FAIL);
@@ -353,7 +355,8 @@ winrt::Windows::Foundation::IAsyncAction TestRecordTagEditorControls(FrameworkEl
     if (artifactLength > 0 && artifactLength < MAX_PATH) {
         const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(artifactPath);
         for (const bool dark : {false, true}) {
-            root = editor.TestLoad(9, dark ? L"📌 Work" : L"📌 工作", L"sample-card", dark).as<StackPanel>();
+            UseLanguage(dark);
+            root = editor.TestLoad(9, dark ? L"📌 Work" : L"📌 工作", L"sample-card").as<StackPanel>();
             editor.SetTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
             Border plate;
             plate.Width(324);

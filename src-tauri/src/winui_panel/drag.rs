@@ -100,7 +100,7 @@ fn from_item(item: Item, html: String, full_text: Option<String>) -> Result<Valu
         .len()
         > MAX_DRAG_JSON_BYTES
     {
-        return Err("Content exceeds the native drag limit; use Copy instead / 内容超出原生拖拽限制，请改用复制".into());
+        return Err("Content exceeds the native drag limit; use Copy instead".into());
     }
     Ok(value)
 }

@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiCardContent.h"
 #include "WinUiAppearance.h"
 #include <winrt/Microsoft.UI.Text.h>
@@ -212,7 +213,7 @@ winrt::Windows::Foundation::Size NaturalImageBounds(double width, double height,
 }
 
 std::wstring MediaCaption(winrt::Windows::Data::Json::JsonObject const &media,
-    winrt::hstring const &dimensions, bool english, bool includeFormat) {
+    winrt::hstring const &dimensions, bool includeFormat) {
     std::wstring caption{dimensions};
     const auto append = [&](std::wstring const &part) {
         if (part.empty()) return;
@@ -229,9 +230,9 @@ std::wstring MediaCaption(winrt::Windows::Data::Json::JsonObject const &media,
         label << std::fixed << std::setprecision(bytes >= 10 || unit == 0 ? 0 : 1) << bytes << L" " << units[unit];
         append(label.str());
     }
-    if (media.GetNamedBoolean(L"previewLimited", false)) append(english ? L"Reduced preview" : L"轻量预览");
+    if (media.GetNamedBoolean(L"previewLimited", false)) append(Localized(L"Reduced preview"));
     else if (media.GetNamedBoolean(L"isGif", false) && media.GetNamedBoolean(L"animationLimited", false))
-        append(english ? L"Still preview" : L"静态预览");
+        append(Localized(L"Still preview"));
     return caption;
 }
 #ifdef _DEBUG
@@ -253,8 +254,13 @@ winrt::Windows::Foundation::IAsyncAction TestCardContentControls(
     winrt::check_hresult(tiny.Width == 24 && tiny.Height == 16 && natural.Width == 100 &&
         std::isinf(NaturalImageBounds(400, 300, 200, 120).Width) && std::isinf(NaturalImageBounds(0, 0, 200, 120).Height) ? S_OK : E_FAIL);
     const auto media = JsonObject::Parse(LR"({"format":"PNG","sourceBytes":4096,"previewLimited":true})");
-    winrt::check_hresult(MediaCaption(media, L"24 × 16", true, true) == L"24 × 16 · PNG · 4.0 KB · Reduced preview" &&
-        MediaCaption(media, L"24 × 16", false, false) == L"24 × 16 · 4.0 KB · 轻量预览" ? S_OK : E_FAIL);
+    {
+        const LanguageScope language;
+        UseLanguage(true);
+        winrt::check_hresult(MediaCaption(media, L"24 × 16", true) == L"24 × 16 · PNG · 4.0 KB · Reduced preview" ? S_OK : E_FAIL);
+        UseLanguage(false);
+        winrt::check_hresult(MediaCaption(media, L"24 × 16", false) == L"24 × 16 · 4.0 KB · 轻量预览" ? S_OK : E_FAIL);
+    }
 
     stage = 70;
     const auto fixture = host.as<Border>();

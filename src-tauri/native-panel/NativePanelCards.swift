@@ -227,7 +227,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   func showPin(_ pinned: Bool, animated: Bool) {
     card?.pinned = pinned
-    pinMark.configure(pinned: pinned, chinese: chinese)
+    pinMark.configure(pinned: pinned)
     updatePinVisibility()
     pinMark.layer?.removeAnimation(forKey: "pin")
     if animated && !reduceMotion {
@@ -256,20 +256,16 @@ final class PanelCardView: NSView, NSDraggingSource {
   private var richDark = false
   private var tracking: NSTrackingArea?
   private var hoverTimer: Timer?
-  private static let englishAge = ageFormatter("en_US")
-  private static let chineseAge = ageFormatter("zh_CN")
-  private static func ageFormatter(_ locale: String) -> RelativeDateTimeFormatter {
+  private static let ageFormatter: RelativeDateTimeFormatter = {
     let formatter = RelativeDateTimeFormatter()
-    formatter.locale = Locale(identifier: locale)
     formatter.unitsStyle = .abbreviated
     return formatter
-  }
+  }()
   private let gif = PanelGIF()
   private var down: (event: NSEvent, grab: NSPoint)?
   private var dragging = false
   private var tint = NSColor.systemGreen
   private var scale: CGFloat = 1
-  private var chinese = false
   private var query = ""
   private var linkAutoPreview = true
   private(set) var card: PanelCard?
@@ -724,7 +720,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   func configure(
     _ card: PanelCard?, placeholder: String, media: PanelMedia, scale: CGFloat,
-    chinese: Bool, query: String, selected: Bool, linkAutoPreview: Bool = true
+    query: String, selected: Bool, linkAutoPreview: Bool = true
   ) {
     stopHoverScroll()
     let previous = self.card?.hash
@@ -735,7 +731,6 @@ final class PanelCardView: NSView, NSDraggingSource {
       queueCheck.image = PanelSymbol.image("checkmark.circle.fill", pointSize: 24 * scale)
     }
     self.scale = scale
-    self.chinese = chinese
     self.media = media
     self.query = query
     self.linkAutoPreview = linkAutoPreview
@@ -791,21 +786,16 @@ final class PanelCardView: NSView, NSDraggingSource {
       return
     }
     let visualType = card.itemType == "File" && !card.assetPath.isEmpty ? "Image" : card.itemType
-    let names = [
-      "Text": "文本", "TextFile": "文本", "Image": "图片", "File": "文件", "Link": "链接", "Color": "颜色",
-    ]
-    title.stringValue =
-      (chinese
-        ? names[visualType] ?? visualType
-        : (visualType == "TextFile" ? "Text" : visualType))
-    formatTag.stringValue = !card.rich.isEmpty ? "Rich" : card.isGif ? "GIF" : ""
+    title.stringValue = PanelLanguage.text(visualType == "TextFile" ? "Text" : visualType)
+    formatTag.stringValue = !card.rich.isEmpty ? PanelLanguage.text("Rich") : card.isGif ? "GIF" : ""
     formatTag.isHidden = formatTag.stringValue.isEmpty
-    pinMark.configure(pinned: card.isPinned, chinese: chinese)
+    pinMark.configure(pinned: card.isPinned)
     updatePinVisibility()
     favoriteMark.isHidden = !card.favorite
     let date = Date(
       timeIntervalSince1970: Double(card.time) / (card.time > 100_000_000_000 ? 1000 : 1))
-    relativeAge = (chinese ? Self.chineseAge : Self.englishAge)
+    Self.ageFormatter.locale = PanelLanguage.locale
+    relativeAge = Self.ageFormatter
       .localizedString(for: date, relativeTo: Date())
     age.stringValue = relativeAge
     let defaults: [String: UInt32] = [
@@ -892,7 +882,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     icon.imageScaling = card.remote ? .scaleProportionallyDown : .scaleProportionallyUpOrDown
     icon.image = card.remote ? PanelSymbol.image("laptopcomputer.and.iphone",
       fallback: "laptopcomputer", pointSize: 72 * scale) : nil
-    icon.image?.accessibilityDescription = "Remote clipboard"
+    icon.image?.accessibilityDescription = PanelLanguage.text("Remote clipboard")
     if !card.sourceIcon.isEmpty {
       media.load(card.sourceIcon, pixels: 96) { [weak self] value in
         guard self?.card?.hash == hash else { return }

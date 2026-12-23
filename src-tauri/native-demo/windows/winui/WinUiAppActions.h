@@ -26,7 +26,7 @@ public:
     winrt::Microsoft::UI::Xaml::Controls::Button UpdateButton() const;
     bool Receive(winrt::Windows::Data::Json::JsonObject const &response);
     bool ModalOpen() const;
-    void SetLanguage(bool english);
+    void RefreshLanguage();
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
     void SetCompact(bool compact);
     void Deactivate();

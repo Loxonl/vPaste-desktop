@@ -63,7 +63,6 @@ fn snapshot(app: &AppHandle) -> Value {
     json!({
         "paused": crate::get_clipboard_history_paused(),
         "updateReady": crate::app_updater::get_update_state(app.clone()).tray_restart_ready(),
-        "english": config.multilingual.to_ascii_lowercase().starts_with("en"),
         "theme": config.theme_mode,
         "textScale": crate::ui_text_scale::current(),
         "mainShortcut": format_tray_shortcut(config.shortcut_keys.main_window.as_deref()),

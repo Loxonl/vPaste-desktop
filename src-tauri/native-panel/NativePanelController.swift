@@ -288,8 +288,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       guard let self, !self.closed, !self.hiding else { return }
       self.previewRequestId = nil
       if case .failure(let error) = result {
-        let message = self.local("Could not preview this item. \(error.localizedDescription)",
-          "无法预览此项。\(error.localizedDescription)")
+        let message = PanelLanguage.text("Could not preview this item. {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         self.previewError = message
         self.showMessage(message)
       }
@@ -356,19 +355,19 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var lastViewport = ""
   private var busyAction = false
   private var lastDiagnostic = ""
-  private var chinese: Bool { config.chinese }
   private let compatibilityMaterial: Bool
-  private func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
 
   init(callbacks: VPastePanelCallbacks, config: PanelConfiguration) {
     self.config = config
+    PanelLanguage.labels = config.labels ?? [:]
+    PanelLanguage.code = config.language
     #if VPASTE_NATIVE_DEBUG
       compatibilityMaterial = config.developerTools == true && config.developerCompatibilityMaterial == true
     #else
       compatibilityMaterial = false
     #endif
     let liquidGlass = PanelToolbarMaterial.liquidGlass && !compatibilityMaterial
-    queueBar = PanelPasteQueueBar(scale: config.scale, chinese: config.chinese, liquidGlass: liquidGlass)
+    queueBar = PanelPasteQueueBar(scale: config.scale, liquidGlass: liquidGlass)
     backdrop = PanelBackdrop(scale: config.scale, onboarding: config.onboarding != nil, liquidGlass: liquidGlass)
     bridge = PanelBridge(callbacks, session: config.session)
     let screen =
@@ -495,7 +494,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     backdrop.wantsLayer = true
     backdrop.autoresizingMask = [.width, .height]
     root.addSubview(backdrop)
-    toolbar.configure(scale: config.scale, chinese: chinese, search: search,
+    toolbar.configure(scale: config.scale, search: search,
       developerTools: config.developerTools == true, compatibilityMaterial: compatibilityMaterial)
     toolbar.translatesAutoresizingMaskIntoConstraints = false
     // Keep control glass outside the window material while sharing its slide surface.
@@ -508,7 +507,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         view.updateDisplayOptions(increasedContrast: options.increasedContrast, reduceMotion: reduceMotion)
       }
     }
-    search.placeholderString = local("Search clipboard history", "搜索剪贴板历史")
+    search.placeholderString = PanelLanguage.text("Search clipboard history")
     search.delegate = self
     search.sendsSearchStringImmediately = true
     search.setAccessibilityLabel(search.placeholderString)
@@ -553,8 +552,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       self.previews.clear()
       self.bridge.send("paste-queue-toggle") { [weak self] result in
         guard let self, !self.closed, case .failure(let error) = result else { return }
-        self.showMessage(self.local("Action failed: \(error.localizedDescription)",
-          "操作失败：\(error.localizedDescription)"))
+        self.showMessage(PanelLanguage.text("Action failed: {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription))
       }
     }
     toolbar.onSettings = { [weak self] in self?.bridge.send("settings") }
@@ -643,8 +641,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       } else if name == "tabs-changed" {
         if let error = value["assignmentError"] as? String {
           self.pendingTabSelection = nil
-          let message = self.local("Tag created, but assignment failed. Add it from the original card’s Tags menu. (\(error))",
-            "标签已创建，但赋值失败。请在原卡片的「标签」菜单中添加。（\(error)）")
+          let message = PanelLanguage.text("Tag created, but assignment failed. Add it from the original card’s Tags menu. ({error})").replacingOccurrences(of: "{error}", with: error)
           self.tagActionError = message
           self.showMessage(message)
         } else if let id = value["activeId"] as? String {
@@ -687,7 +684,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     refreshQueueSelectionUI()
   }
   private func installOnboarding(_ state: PanelOnboardingState) {
-    let intro = PanelOnboardingHost(state: state, chinese: chinese, scale: config.scale)
+    let intro = PanelOnboardingHost(state: state, scale: config.scale)
     onboarding = intro
     intro.translatesAutoresizingMaskIntoConstraints = false
     surface.addSubview(intro)
@@ -701,7 +698,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     toolbar.setNavigationLocked(true)
     refreshOnboardingTabs()
     let blocked: () -> Void = { [weak intro] in
-      intro?.model.message = intro?.model.local("Please finish the tutorial first", "请先完成向导内容") ?? ""
+      intro?.model.message = PanelLanguage.text("Please finish the tutorial first")
     }
     toolbar.onFilter = { _ in blocked() }; toolbar.onAddTab = blocked
     toolbar.onTabContextMenu = { _, _ in blocked() }
@@ -803,11 +800,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let revision = updateRevision
     let alert = NSAlert()
     alert.alertStyle = .informational
-    alert.messageText = local("Update and restart", "更新并重启")
-    alert.informativeText = local("An update is ready. Install it and restart vPaste now?",
-      "已准备好更新，是否立即安装并重启 vPaste？")
-    alert.addButton(withTitle: local("Update and restart", "立即更新并重启"))
-    alert.addButton(withTitle: local("Cancel", "取消")).keyEquivalent = "\u{1b}"
+    alert.messageText = PanelLanguage.text("Update and restart")
+    alert.informativeText = PanelLanguage.text("An update is ready. Install it and restart vPaste now?")
+    alert.addButton(withTitle: PanelLanguage.text("Update and restart now", english: "Update and restart"))
+    alert.addButton(withTitle: PanelLanguage.text("Cancel")).keyEquivalent = "\u{1b}"
     alert.beginSheetModal(for: window) { [weak self] response in
       guard let self, !self.closed, !self.hiding, self.window.isVisible else { return }
       if response == .alertFirstButtonReturn, self.updateAction == .restart,
@@ -829,8 +825,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         if case .failure(let error) = result {
           self.requestedUpdateRevision = nil
           if !self.hiding {
-            self.showMessage(self.local("Action failed: \(error.localizedDescription)",
-              "操作失败：\(error.localizedDescription)"))
+            self.showMessage(PanelLanguage.text("Action failed: {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription))
           }
         } else if action == .appStore {
           self.requestedUpdateRevision = nil
@@ -1178,18 +1173,18 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
   }
   private func showQueryLoading() {
-    let title = local("Loading history…", "正在加载历史记录…")
-    let detail = count > 0 ? local("Previous results are unavailable while searching", "正在查询，暂不可操作旧结果") : ""
+    let title = PanelLanguage.text("Loading history…")
+    let detail = count > 0 ? PanelLanguage.text("Previous results are unavailable while searching") : ""
     emptyState.show(title: title, detail: detail, loading: true)
     footer.stringValue = title
   }
   private func queryFailed(_ message: String) {
     abandonQuery()
     readyQuery = nil
-    let title = local("Could not load history", "无法加载历史记录")
+    let title = PanelLanguage.text("Could not load history")
     footer.stringValue = title
     emptyState.show(title: title, detail: message, symbol: .failure,
-      actionTitle: local("Retry", "重试")) { [weak self] in
+      actionTitle: PanelLanguage.text("Retry")) { [weak self] in
       self?.reload()
     }
   }
@@ -1278,14 +1273,14 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
     guard sentId != nil else {
       if revalidatePreview { previews.clear() }
-      queryFailed(local("The search request could not be sent.", "无法发送查询请求。"))
+      queryFailed(PanelLanguage.text("The search request could not be sent."))
       return
     }
     guard generation == epoch, loadingQuery == query else { return }
     let timeout = DispatchWorkItem { [weak self] in
       guard let self, self.generation == epoch, self.loadingQuery == query, !self.hiding else { return }
       if revalidatePreview { self.previews.clear() }
-      self.queryFailed(self.local("The history request timed out.", "查询历史记录超时。"))
+      self.queryFailed(PanelLanguage.text("The history request timed out."))
     }
     queryTimeout = timeout
     DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: timeout)
@@ -1642,14 +1637,14 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private func showResultState() {
     guard count == 0 else { emptyState.hide(); return }
     if currentQuery.keywords.isEmpty && activeTabId == "all" {
-      emptyState.show(title: local("No clipboard history yet", "还没有剪贴板历史"),
-        detail: local("Copy something in another app to get started.", "到另一个应用复制内容，即可开始。"))
+      emptyState.show(title: PanelLanguage.text("No clipboard history yet"),
+        detail: PanelLanguage.text("Copy something in another app to get started."))
       return
     }
-    emptyState.show(title: local("No matching history", "没有匹配的历史记录"),
-      detail: local("Try another search or filter.", "试试其他关键词或筛选条件。"),
+    emptyState.show(title: PanelLanguage.text("No matching history"),
+      detail: PanelLanguage.text("Try another search or filter."),
       symbol: currentQuery.keywords.isEmpty && activeTabId == "favorite" ? .favorites : .search,
-      actionTitle: local("Clear search and filters", "清除搜索与筛选")) { [weak self] in
+      actionTitle: PanelLanguage.text("Clear search and filters")) { [weak self] in
         guard let self else { return }
         self.searchEditor?.string = ""
         self.search.stringValue = ""
@@ -1691,8 +1686,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let view = item.cardView
     renderedViews.add(view)
     view.configure(
-      card, placeholder: local("Loading…", "加载中…"), media: media, scale: config.scale,
-      chinese: chinese, query: search.stringValue, selected: pasteQueue.active
+      card, placeholder: PanelLanguage.text("Loading…"), media: media, scale: config.scale,
+      query: search.stringValue, selected: pasteQueue.active
         ? entry.map { pasteQueue.selectedHashes.contains($0.hash) } ?? false : index == selected,
       linkAutoPreview: config.isLinkAutoPreviewEnabled)
     view.setQuickHint(showingQuickHints ? index : nil)
@@ -1746,7 +1741,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
           completion(value)
         } else {
           self.finishDragging()
-          self.showMessage(self.local("Drag could not start", "无法开始拖拽"))
+          self.showMessage(PanelLanguage.text("Drag could not start"))
         }
       }
     }
@@ -1893,7 +1888,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         }
         // A vanished record must not cause an endless payload-request loop.
         if response.cards.isEmpty && requested.contains(where: { wanted.contains($0) }) {
-          self.showMessage(self.local("History changed. Refresh to reload.", "记录已变化，请刷新。"))
+          self.showMessage(PanelLanguage.text("History changed. Refresh to reload."))
         } else {
           self.scheduleViewport()
         }
@@ -1919,18 +1914,17 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       return
     }
     if count == 0 {
-      footer.stringValue = local("No matching history", "没有匹配的历史记录")
+      footer.stringValue = PanelLanguage.text("No matching history")
       return
     }
     footer.stringValue =
-      local("Native preview · ", "原生预览 · ") + "\(count)\(hasMore ? "+" : "") · "
-      + local("resident cards: ", "驻留卡片：") + "\(cards.count) · "
-      + local("decoded images: ", "解码图片：")
+      PanelLanguage.text("Native preview · ") + "\(count)\(hasMore ? "+" : "") · "
+      + PanelLanguage.text("resident cards: ") + "\(cards.count) · "
+      + PanelLanguage.text("decoded images: ")
       + String(format: "%.1f MiB", Double(media.decodedBytes) / 1_048_576)
       + (pasteQueue.active
-        ? local(" · Enter select · Space preview · Esc close", " · Enter 勾选 · 空格预览 · Esc 关闭")
-        : local(" · Enter paste · ⌘C copy · Space preview · Esc close",
-          " · Enter 粘贴 · ⌘C 复制 · 空格预览 · Esc 关闭"))
+        ? PanelLanguage.text(" · Enter select · Space preview · Esc close")
+        : PanelLanguage.text(" · Enter paste · ⌘C copy · Space preview · Esc close"))
   }
   private func clearPreviewFeedback() {
     if let previewRequestId { bridge.abandon(previewRequestId) }
@@ -2129,12 +2123,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
           self.applyPasteQueueState(value)
           return
         }
-        self.showMessage(self.local("Copied to clipboard", "已复制到剪贴板"))
+        self.showMessage(PanelLanguage.text("Copied to clipboard"))
       }
     }) == nil {
       busyAction = false
       updateHistoryRemovalUndoUI()
-      showMessage(local("Could not send the clipboard action.", "无法发送剪贴板操作。"))
+      showMessage(PanelLanguage.text("Could not send the clipboard action."))
     }
   }
 
@@ -2357,7 +2351,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       removalQueue.removeFirst()
       removalPendingUndo = false
       removalNeedsReconcile = true
-      let message = local("Could not send the action.", "无法发送操作。")
+      let message = PanelLanguage.text("Could not send the action.")
       historyActionError = message
       showMessage(message)
     }
@@ -2382,8 +2376,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       removalPendingUndo = false
       removalNeedsReconcile = true
       if pointerRemovalState?.hash == target.hash { pointerRemovalState = nil }
-      let message = local("Action failed: \(error.localizedDescription)",
-        "操作失败：\(error.localizedDescription)")
+      let message = PanelLanguage.text("Action failed: {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
       historyActionError = message
       showMessage(message)
     case .success(let data):
@@ -2456,8 +2449,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       self.removalStateAfter = self.bridge.lastRequestId
       switch result {
       case .failure(let error):
-        let message = self.local("Action failed: \(error.localizedDescription)",
-          "操作失败：\(error.localizedDescription)")
+        let message = PanelLanguage.text("Action failed: {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         self.historyActionError = message
         self.showMessage(message)
         self.updateHistoryRemovalUndoUI()
@@ -2480,7 +2472,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     if sent != nil {
       updateHistoryRemovalUndoUI()
     } else {
-      let message = local("Could not send the action.", "无法发送操作。")
+      let message = PanelLanguage.text("Could not send the action.")
       historyActionError = message
       showMessage(message)
       updateHistoryRemovalUndoUI()
@@ -2509,7 +2501,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let handler = PanelTabKindHandler { [weak self] record in
       self?.openTabEditor(record: record, anchor: mouse)
     }
-    let menu = PanelContextMenu.tabKindMenu(chinese: chinese, handler: handler)
+    let menu = PanelContextMenu.tabKindMenu(handler: handler)
     // Associate the menu with the elevated panel, as the card context menu does.
     guard let event = NSEvent.mouseEvent(with: .rightMouseDown,
       location: window.convertPoint(fromScreen: mouse), modifierFlags: [],
@@ -2536,7 +2528,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         let data = try panelDecode(PanelTabEditorData.self, result.get())
         guard self.canOpenTabEditor else { return }
         self.previews.clear()
-        let editor = PanelTabEditor(data: data, chinese: self.chinese, onSave: { [weak self] draft in
+        let editor = PanelTabEditor(data: data, onSave: { [weak self] draft in
           self?.saveTabEditor(target: target, draft: draft, generation: generation)
         }, onCancel: { [weak self] in
           guard let self, self.tabEditorGeneration == generation else { return }
@@ -2551,8 +2543,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.tabEditor = editor
         editor.show(parent: self.window, anchor: anchor)
       } catch {
-        self.showMessage(self.local("Could not open tab editor: \(error.localizedDescription)",
-          "无法打开标签编辑器：\(error.localizedDescription)"))
+        self.showMessage(PanelLanguage.text("Could not open tab editor: {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription))
       }
     }
   }
@@ -2574,7 +2565,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.requestHistorySync()
         if shouldRefocus { self.focus() }
         if saved?["orderWarning"] as? Bool == true {
-          self.showMessage(self.local("Tab saved, but its order could not be saved.", "标签已保存，但无法保存顺序。"))
+          self.showMessage(PanelLanguage.text("Tab saved, but its order could not be saved."))
         }
       }
     }
@@ -2599,7 +2590,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       case .delete: self.confirmDeleteTab(tab)
       }
     }
-    let menu = PanelContextMenu.tabMenu(chinese: chinese, handler: handler)
+    let menu = PanelContextMenu.tabMenu(handler: handler)
     guard let event = NSEvent.mouseEvent(with: .rightMouseDown,
       location: window.convertPoint(fromScreen: mouse), modifierFlags: [],
       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
@@ -2611,14 +2602,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     guard !busyAction, window.attachedSheet == nil else { return }
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = local("Delete Tab", "删除标签")
+    alert.messageText = PanelLanguage.text("Delete Tab")
     alert.informativeText = tab.record
-      ? local("Remove tag “\(tab.name)” from all records? History records will be kept.",
-        "从全部记录中删除标签「\(tab.name)」？历史记录保留。")
-      : local("Delete “\(tab.name)”? History records will be kept.",
-        "删除「\(tab.name)」？历史记录会保留。")
-    alert.addButton(withTitle: local("Delete", "删除"))
-    alert.addButton(withTitle: local("Cancel", "取消"))
+      ? PanelLanguage.text("Remove tag “{name}” from all records? History records will be kept.").replacingOccurrences(of: "{name}", with: tab.name)
+      : PanelLanguage.text("Delete “{name}”? History records will be kept.").replacingOccurrences(of: "{name}", with: tab.name)
+    alert.addButton(withTitle: PanelLanguage.text("Delete"))
+    alert.addButton(withTitle: PanelLanguage.text("Cancel"))
     alert.buttons.first?.hasDestructiveAction = true
     alert.beginSheetModal(for: window) { [weak self] response in
       guard let self, !self.closed, !self.hiding else { return }
@@ -2685,7 +2674,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     var chosen: PanelMenuAction?
     let handler = PanelMenuHandler { chosen = $0 }
     let menu = PanelContextMenu.menu(PanelContextMenu.options(card: card, tags: menuTags,
-      colors: menuColors?.options, chinese: chinese, queueActive: pasteQueue.active), handler: handler,
+      colors: menuColors?.options, queueActive: pasteQueue.active), handler: handler,
       plainTextShortcut: config.plainTextShortcut, shortcutsEnabled: !(window.firstResponder is NSTextView))
     let scale = CGFloat(config.scale)
     let location = view.convert(point ?? NSPoint(x: 14 * scale, y: 40 * scale), to: nil)
@@ -2751,13 +2740,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         success: nil, reload: false)
     case .assignTag(let tag):
       menuRun("tag-assign", ["hash": hash, "tagId": tag.id],
-        success: local("Added tag \(tag.name)", "已添加标签 \(tag.name)"), reloadAfterFailure: true)
+        success: PanelLanguage.text("Added tag {name}").replacingOccurrences(of: "{name}", with: tag.name), reloadAfterFailure: true)
     case .removeTag(let tag):
       menuRun("tag-remove", ["hash": hash, "tagIds": [tag.id]],
-        success: local("Removed tag \(tag.name)", "已移除标签 \(tag.name)"), reloadAfterFailure: true)
+        success: PanelLanguage.text("Removed tag {name}").replacingOccurrences(of: "{name}", with: tag.name), reloadAfterFailure: true)
     case .removeAllTags:
       menuRun("tag-remove", ["hash": hash, "tagIds": card.tags.map(\.id)],
-        success: local("Removed all record tags", "已移除全部记录标签"), reloadAfterFailure: true)
+        success: PanelLanguage.text("Removed all record tags"), reloadAfterFailure: true)
     case .exportImage:
       PanelMenuSheets.chooseExportTarget(window: window) { [weak self] url in
         guard let self, self.hasCurrentResults, self.containsRecord(hash) else { return }
@@ -2769,9 +2758,9 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       menuRun("open-folder", ["hash": hash], success: nil, reload: false)
     case .copyFolder:
       menuRun("copy-folder", ["hash": hash],
-        success: local("Containing folder copied", "所在路径已复制"))
+        success: PanelLanguage.text("Containing folder copied"))
     case .copyColor(let value):
-      menuRun("copy-text", ["text": value], success: local("Copied \(value)", "已复制 \(value)"))
+      menuRun("copy-text", ["text": value], success: PanelLanguage.text("Copied {value}").replacingOccurrences(of: "{value}", with: value))
     }
   }
 
@@ -2788,7 +2777,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let previous = view?.card?.isPinned
     view?.showPin(pinned, animated: true)
     menuRun("pin", ["hash": hash, "pinned": pinned],
-      success: local(pinned ? "Pinned" : "Unpinned", pinned ? "已置顶" : "已取消置顶"),
+      success: PanelLanguage.text(pinned ? "Pinned" : "Unpinned"),
       failed: { [weak view] in
         if let previous, view?.card?.hash == hash { view?.showPin(previous, animated: false) }
       }, completed: { [weak self] in
@@ -2817,15 +2806,14 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       case .failure(let error):
         if op == "edit", !self.hiding, self.window.attachedSheet == nil {
           let alert = NSAlert()
-          alert.messageText = self.local("Could not open the text editor", "无法打开文本编辑器")
+          alert.messageText = PanelLanguage.text("Could not open the text editor")
           alert.informativeText = error.localizedDescription
-          alert.addButton(withTitle: self.local("OK", "确定"))
+          alert.addButton(withTitle: PanelLanguage.text("OK"))
           alert.beginSheetModal(for: self.window)
           failed?()
           return
         }
-        let message = self.local("Action failed: \(error.localizedDescription)",
-          "操作失败：\(error.localizedDescription)")
+        let message = PanelLanguage.text("Action failed: {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         if reloadAfterFailure, self.hasCurrentResults {
           self.reload()
           self.tagActionError = message
@@ -2840,7 +2828,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }) == nil {
       busyAction = false
       updateHistoryRemovalUndoUI()
-      showMessage(local("Could not send the action.", "无法发送操作。"))
+      showMessage(PanelLanguage.text("Could not send the action."))
       failed?()
     }
   }

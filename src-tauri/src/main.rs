@@ -65,6 +65,7 @@ mod history_store;
 mod history_views;
 mod image_ocr;
 mod image_preview;
+mod language;
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
 mod mac_app_store;
 #[cfg(target_os = "macos")]
@@ -9981,7 +9982,9 @@ fn get_config(app: tauri::AppHandle, skip_autostart_refresh: Option<bool>) -> St
             error!("Failed to refresh stored autostart status: {}", err);
         }
     }
-    serde_json::to_string(&config::get()).unwrap()
+    let mut payload = serde_json::to_value(config::get()).unwrap();
+    payload["system_language"] = serde_json::Value::String(config::default_language());
+    payload.to_string()
 }
 
 fn refresh_stored_autostart_from_system(app: &tauri::AppHandle) -> Result<bool, String> {
@@ -11165,6 +11168,8 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     #[cfg(target_os = "macos")]
     if native_panel::onboarding::active() {
         native_panel::onboarding::refresh_from_config(&app, &previous_config, &saved_config);
+    } else if previous_config.multilingual != saved_config.multilingual {
+        native_panel::refresh_language(&app, &saved_config);
     }
     let _ = app.emit("language-changed", &saved_config.multilingual);
     let _ = app.emit("theme-changed", next_theme_mode);
@@ -16069,17 +16074,18 @@ fn winui_explicit_startup_error_message(error: &str) -> String {
 
 #[cfg(any(all(target_os = "windows", feature = "winui"), test))]
 fn winui_fallback_notification_copy(language: &str) -> (&'static str, &'static str) {
-    if language.eq_ignore_ascii_case("Chinese") || language.to_ascii_lowercase().starts_with("zh") {
-        (
-            "vPaste 已切换至 WebView 模式",
-            "未检测到兼容的 Windows App Runtime 2.6.5 (x64)，已自动回退到 WebView 界面继续运行。安装 Windows App Runtime 2.6.5 (x64) 后重启即可使用原生界面。",
-        )
-    } else {
-        (
-            "vPaste switched to WebView mode",
-            "Compatible Windows App Runtime 2.6.5 (x64) is unavailable, so vPaste fell back to WebView mode. Install Windows App Runtime 2.6.5 (x64) and restart to use the native UI.",
-        )
+    let language = config::resolve_language(language);
+    let labels = language::labels(&language);
+    if let (Some(title), Some(body)) = (
+        labels["WebView mode"].as_str(),
+        labels["WebView fallback"].as_str(),
+    ) {
+        return (title, body);
     }
+    (
+        "vPaste switched to WebView mode",
+        "Compatible Windows App Runtime 2.6.5 (x64) is unavailable, so vPaste fell back to WebView mode. Install Windows App Runtime 2.6.5 (x64) and restart to use the native UI.",
+    )
 }
 
 /// 单份应用运行日志的大小上限（2 MiB），避免沿用 tauri-plugin-log 默认 40 KB 频繁清空历史日志。
@@ -16412,6 +16418,12 @@ mod winui_default_startup_tests {
         assert!(saved.contains("HRESULT 0x80040010"));
         assert!(saved.contains("--main-ui=webview"));
 
+        for language in ["zh-TW", "ja-JP", "pt-BR", "es-ES"] {
+            let (title, body) = winui_fallback_notification_copy(language);
+            assert!(title.contains("WebView"));
+            assert!(body.contains("Windows App Runtime 2.6.5 (x64)"));
+            assert_ne!(title, winui_fallback_notification_copy("English").0);
+        }
         let (zh_title, zh_body) = winui_fallback_notification_copy("Chinese");
         assert!(zh_title.contains("WebView"));
         assert!(zh_body.contains("Windows App Runtime 2.6.5 (x64)"));

@@ -55,7 +55,7 @@ struct PanelTabEditorData: Decodable {
 
   enum Validation: Error { case emptyName, invalidName, invalidAmount }
 
-  func payload(name draftName: String, filter draft: Filter?, chinese: Bool) throws -> [String: Any] {
+  func payload(name draftName: String, filter draft: Filter?) throws -> [String: Any] {
     let name = draftName.trimmed
     if name.contains("\0") || (name.identifier != self.name.trimmed.identifier && name.utf16.count > 20) {
       throw Validation.invalidName
@@ -77,7 +77,7 @@ struct PanelTabEditorData: Decodable {
     }
     let cleaned = Filter(itemType: filter.itemType, appSources: Self.unique(filter.appSources),
       favorite: filter.favorite, relativeAmount: savedAmount, relativeUnit: filter.relativeUnit)
-    let labels = PanelTabEditorLabels(chinese: chinese)
+    let labels = PanelTabEditorLabels()
     return ["name": name.isEmpty ? labels.fallbackName(cleaned) : name, "filter": cleaned.fields]
   }
 }
@@ -88,21 +88,20 @@ private extension String {
 }
 
 private struct PanelTabEditorLabels {
-  let chinese: Bool
-  func text(_ english: String, _ chinese: String) -> String { self.chinese ? chinese : english }
-  var any: String { text("Any", "不限") }
-  var add: String { text("Add Tab", "添加标签") }
-  var recent: String { text("Recent", "最近") }
+  func text(_ english: String) -> String { PanelLanguage.text(english) }
+  var any: String { text("Any") }
+  var add: String { text("Add Tab") }
+  var recent: String { text("Recent") }
   var types: [(String, String)] {
-    [("", any), ("Text", text("Text", "文本")), ("Image", text("Image", "图片")),
-      ("File", text("File", "文件")), ("Link", text("Link", "链接")), ("Color", text("Color", "颜色"))]
+    [("", any), ("Text", text("Text")), ("Image", text("Image")),
+      ("File", text("File")), ("Link", text("Link")), ("Color", text("Color"))]
   }
   var favorites: [(String, String)] {
-    [("any", any), ("yes", text("Favorites only", "仅收藏")), ("no", text("Not favorite", "未收藏"))]
+    [("any", any), ("yes", text("Favorites only")), ("no", text("Not favorite"))]
   }
   var units: [(String, String)] {
-    [("minute", text("Minutes", "分钟")), ("hour", text("Hours", "小时")), ("day", text("Days", "天")),
-      ("week", text("Weeks", "周")), ("month", text("Months", "月"))]
+    [("minute", text("Minutes")), ("hour", text("Hours")), ("day", text("Days")),
+      ("week", text("Weeks")), ("month", text("Months"))]
   }
   func sourceName(_ source: String) -> String {
     source.lowercased().hasSuffix(".exe") ? String(source.dropLast(4)) : source
@@ -110,7 +109,7 @@ private struct PanelTabEditorLabels {
   func sourceSummary(_ sources: [String]) -> String {
     if sources.isEmpty { return any }
     if sources.count == 1 { return sourceName(sources[0]) }
-    return text("\(sources.count) apps selected", "已选择 \(sources.count) 个应用")
+    return text("{count} apps selected").replacingOccurrences(of: "{count}", with: String(sources.count))
   }
   func fallbackName(_ filter: PanelTabEditorData.Filter) -> String {
     if !filter.appSources.isEmpty { return sourceSummary(filter.appSources) }
@@ -118,16 +117,16 @@ private struct PanelTabEditorLabels {
     if let favorite = favorites.dropFirst().first(where: { $0.0 == filter.favorite }) { return favorite.1 }
     if !filter.relativeAmount.isEmpty {
       let unit = units.first { $0.0 == filter.relativeUnit }?.1 ?? filter.relativeUnit
-      return text("\(recent) \(filter.relativeAmount) \(unit)", "\(recent)\(filter.relativeAmount)\(unit)")
+      return PanelLanguage.code == "Chinese" ? "\(recent)\(filter.relativeAmount)\(unit)" : "\(recent) \(filter.relativeAmount) \(unit)"
     }
     return add
   }
   func title(kind: PanelTabEditorData.Kind, new: Bool) -> String {
     switch (kind, new) {
     case (.filter, true): return add
-    case (.filter, false): return text("Edit Tab", "编辑标签")
-    case (.record, true): return text("Add Record Tag", "添加记录型标签")
-    case (.record, false): return text("Edit Record Tag", "编辑记录型标签")
+    case (.filter, false): return text("Edit Tab")
+    case (.record, true): return text("Add Record Tag")
+    case (.record, false): return text("Edit Record Tag")
     }
   }
 }
@@ -223,10 +222,10 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
   var onKeyChange: ((Bool) -> Void)?
   private var busy = false
 
-  init(data: PanelTabEditorData, chinese: Bool, onSave: @escaping ([String: Any]) -> Void,
+  init(data: PanelTabEditorData, onSave: @escaping ([String: Any]) -> Void,
     onCancel: @escaping () -> Void) {
     self.data = data
-    self.labels = PanelTabEditorLabels(chinese: chinese)
+    self.labels = PanelTabEditorLabels()
     self.onSave = onSave
     self.onCancel = onCancel
     self.selectedSources = PanelTabEditorData.unique(data.initialFilter.appSources)
@@ -321,7 +320,7 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
   func reportError(_ text: String) {
     guard active else { return }
     setBusy(false)
-    setStatus(text.isEmpty ? labels.text("Couldn’t save the tag. Try again.", "无法保存标签，请重试。") : text, error: true)
+    setStatus(text.isEmpty ? labels.text("Couldn’t save the tag. Try again.") : text, error: true)
   }
 
   private func fitForm(in available: NSSize) {
@@ -345,7 +344,7 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
     form.orientation = .vertical
     form.alignment = .leading
     form.spacing = 9
-    let nameTitle = labels.text("Name", "名称")
+    let nameTitle = labels.text("Name")
     setupField(name, value: originalNameBody, label: nameTitle)
     configureEmoji()
     let nameRow = labeled(nameTitle, stack([emoji, name], spacing: 8))
@@ -357,8 +356,7 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
         row.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
       }
     } else {
-      let hint = NSTextField(wrappingLabelWithString: labels.text(
-        "After creating the tag, right-click a record to add it.", "创建后，右键记录即可添加此标签。"))
+      let hint = NSTextField(wrappingLabelWithString: labels.text("After creating the tag, right-click a record to add it."))
       hint.textColor = .secondaryLabelColor
       form.addArrangedSubview(hint)
       hint.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
@@ -411,8 +409,8 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
     divider.boxType = .separator
     form.addArrangedSubview(divider)
     divider.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
-    setupButton(cancel, title: labels.text("Cancel", "取消"), action: #selector(cancelDraft))
-    setupButton(save, title: labels.text("Save", "保存"), action: #selector(submit))
+    setupButton(cancel, title: labels.text("Cancel"), action: #selector(cancelDraft))
+    setupButton(save, title: labels.text("Save"), action: #selector(submit))
     save.bezelColor = .controlAccentColor
     let actions = stack([cancel, save], spacing: 8)
     let footer = NSView()
@@ -427,7 +425,7 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
   }
 
   private func configureEmoji() {
-    let title = labels.text("Emoji prefix", "表情前缀")
+    let title = labels.text("Emoji prefix")
     setupButton(emoji, title: "", action: #selector(openEmojiPicker))
     emoji.widthAnchor.constraint(equalToConstant: 44).isActive = true
     emoji.setAccessibilityLabel(title)
@@ -440,15 +438,15 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
 
   private func filterRows() -> [NSView] {
     let filter = data.initialFilter
-    let typeTitle = labels.text("Type", "类型")
-    let favoriteTitle = labels.text("Favorite State", "收藏状态")
-    let unitTitle = labels.text("Unit", "单位")
+    let typeTitle = labels.text("Type")
+    let favoriteTitle = labels.text("Favorite State")
+    let unitTitle = labels.text("Unit")
     populate(type, choices: labels.types, current: filter.itemType, label: typeTitle)
     populate(favorite, choices: labels.favorites, current: filter.favorite, label: favoriteTitle)
     populate(unit, choices: labels.units, current: filter.relativeUnit, label: unitTitle)
     setupField(amount, value: filter.relativeAmount, label: labels.recent)
     amount.placeholderString = labels.any
-    let title = labels.text("Source app", "来源应用")
+    let title = labels.text("Source app")
     setupButton(sourceButton, title: "", action: #selector(openSourcePicker))
     sourceButton.alignment = .left
     sourceButton.lineBreakMode = .byTruncatingTail
@@ -535,7 +533,7 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
 
   private func updateEmojiButton() {
     emoji.title = prefix.isEmpty ? "＋" : prefix
-    emoji.setAccessibilityValue(prefix.isEmpty ? labels.text("No emoji", "不使用图标") : prefix)
+    emoji.setAccessibilityValue(prefix.isEmpty ? labels.text("No emoji") : prefix)
   }
 
   @objc private func openEmojiPicker() {
@@ -544,7 +542,7 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
     guard (panel.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return }
     sourcePopover.close()
     let picker = PanelEmojiPicker(emojis: data.emojiChoices, selected: data.selectedEmoji(in: nameWithPrefix()),
-      chinese: labels.chinese, choose: { [weak self] in self?.chooseEmoji($0) },
+      choose: { [weak self] in self?.chooseEmoji($0) },
       dismiss: { [weak self] in self?.emojiPopover.close() })
     emojiPopover.contentViewController = picker
     emojiPopover.show(relativeTo: emoji.bounds, of: emoji, preferredEdge: emoji.isFlipped ? .minY : .maxY)
@@ -575,7 +573,7 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
         recent: recent.contains(source.identifier), iconPath: sourceIconPaths[source.identifier] ?? "")
     }
     let picker = PanelSourcePicker(options: options, selected: selectedSources, iconMedia: sourceIconMedia,
-      unavailable: data.sourcesUnavailable == true, chinese: labels.chinese, onChange: { [weak self] selected in
+      unavailable: data.sourcesUnavailable == true, onChange: { [weak self] selected in
         self?.selectedSources = selected
         self?.updateSources()
       }, onDismiss: { [weak self] in self?.sourcePopover.close() })
@@ -621,20 +619,20 @@ final class PanelTabEditor: NSObject, NSTextFieldDelegate {
       favorite: value(favorite, fallback: initial.favorite), relativeAmount: liveValue(amount),
       relativeUnit: value(unit, fallback: initial.relativeUnit))
     do {
-      let payload = try data.payload(name: nameWithPrefix(), filter: draft, chinese: labels.chinese)
+      let payload = try data.payload(name: nameWithPrefix(), filter: draft)
       panel.makeFirstResponder(nil)
       setBusy(true)
-      setStatus(labels.text("Saving…", "正在保存…"), error: false)
+      setStatus(labels.text("Saving…"), error: false)
       onSave(payload)
     } catch PanelTabEditorData.Validation.invalidAmount {
       panel.makeFirstResponder(amount)
-      setStatus(labels.text("Enter a positive whole number for the time range.", "时间范围请输入正整数。"), error: true)
+      setStatus(labels.text("Enter a positive whole number for the time range."), error: true)
     } catch PanelTabEditorData.Validation.emptyName {
       panel.makeFirstResponder(name)
-      setStatus(labels.text("Enter a tag name.", "请输入标签名称。"), error: true)
+      setStatus(labels.text("Enter a tag name."), error: true)
     } catch {
       panel.makeFirstResponder(name)
-      setStatus(labels.text("Enter a name of at most 20 UTF-16 units.", "名称最多可含 20 个 UTF-16 代码单元。"), error: true)
+      setStatus(labels.text("Enter a name of at most 20 UTF-16 units."), error: true)
     }
   }
 

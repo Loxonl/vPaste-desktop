@@ -63,7 +63,6 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
   private let options: [Option]
   private let iconMedia: PanelMedia
   private let unavailable: Bool
-  private let chinese: Bool
   private let onChange: ([String]) -> Void
   private let onDismiss: () -> Void
   private var selected: [String]
@@ -74,13 +73,12 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
   private let empty = NSTextField(labelWithString: "")
   private var rows: [(Option, Choice)] = []
 
-  init(options: [Option], selected: [String], iconMedia: PanelMedia, unavailable: Bool, chinese: Bool,
+  init(options: [Option], selected: [String], iconMedia: PanelMedia, unavailable: Bool,
     onChange: @escaping ([String]) -> Void, onDismiss: @escaping () -> Void) {
     self.options = options
     self.iconMedia = iconMedia
     self.selected = selected
     self.unavailable = unavailable
-    self.chinese = chinese
     self.onChange = onChange
     self.onDismiss = onDismiss
     super.init(nibName: nil, bundle: nil)
@@ -92,7 +90,7 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
     let root = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: listHeight + 78))
     view = root
     search.frame = NSRect(x: 12, y: listHeight + 42, width: 276, height: 24)
-    let searchLabel = local("Find source apps", "搜索来源应用")
+    let searchLabel = PanelLanguage.text("Find source apps")
     search.placeholderString = searchLabel
     search.setAccessibilityLabel(searchLabel)
     search.delegate = self
@@ -100,7 +98,7 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
 
     any.frame = NSRect(x: 13, y: listHeight + 14, width: 274, height: 23)
     any.setButtonType(.switch)
-    any.title = local("Any app", "不限应用")
+    any.title = PanelLanguage.text("Any app")
     any.target = self
     any.action = #selector(clearSelection)
     root.addSubview(any)
@@ -171,7 +169,7 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
   private func makeRow(_ option: Option, index: Int) -> Choice {
     let button = Choice(frame: NSRect(x: 1, y: CGFloat(index) * 27 + 1, width: 263, height: 25))
     button.setButtonType(.switch)
-    let title = option.recent ? option.name : local("\(option.name) (Not recent)", "\(option.name)（非近期）")
+    let title = option.recent ? option.name : PanelLanguage.text("{name} (Not recent)").replacingOccurrences(of: "{name}", with: option.name)
     button.title = title
     button.lineBreakMode = .byTruncatingTail
     button.toolTip = title
@@ -188,9 +186,9 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
     return button
   }
   private func emptyMessage(searching: Bool) -> String {
-    if searching { return local("No matching apps", "没有匹配的应用") }
-    return unavailable ? local("Recent apps couldn’t be loaded", "无法加载近期应用")
-      : local("No recent source apps", "没有近期来源应用")
+    if searching { return PanelLanguage.text("No matching apps") }
+    return unavailable ? PanelLanguage.text("Recent apps couldn’t be loaded")
+      : PanelLanguage.text("No recent source apps")
   }
   private func updateChecks() {
     any.state = selected.isEmpty ? .on : .off
@@ -211,7 +209,6 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
     updateChecks()
     onChange(selected)
   }
-  private func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
 
   private final class FlippedView: NSView { override var isFlipped: Bool { true } }
   private final class Choice: NSButton {

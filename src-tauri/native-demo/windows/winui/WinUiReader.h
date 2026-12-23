@@ -20,7 +20,7 @@ public:
     explicit Reader(Request request, HWND owner = nullptr, bool editor = false);
     ~Reader();
     void Receive(winrt::Windows::Data::Json::JsonObject const &response);
-    void SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme);
+    void SetAppearance(winrt::Microsoft::UI::Xaml::ElementTheme theme);
     std::uint64_t Generation() const noexcept;
     bool IsOcrActive() const noexcept;
     bool HasOcrDraft() const;

@@ -1,7 +1,4 @@
-//! Chooses the default `multilingual` value for a freshly created config.
-//!
-//! Only used when no saved language exists; a user's saved choice is never
-//! overridden by this module.
+//! Resolve system preferences for new configs and explicit follow-system mode.
 
 pub const CHINESE: &str = "Chinese";
 pub const ENGLISH: &str = "English";
@@ -16,24 +13,32 @@ pub fn default_language() -> String {
 
 /// Returns the first supported language in preference order.
 ///
-/// Matching uses the primary language subtag (`zh-Hans-CN`, `zh_TW.UTF-8`,
-/// `en-US` ...). Unsupported entries are skipped so that, for example,
+/// Matching uses the primary language subtag (`ja-JP`, `pt_BR.UTF-8` ...).
+/// Chinese honors an explicit `Hant`/`Hans` script first, then treats TW/HK/MO
+/// regions as Traditional. Unsupported entries are skipped so that, for example,
 /// `["fr-FR", "zh-Hans-CN"]` selects Chinese rather than English.
+/// Keep in sync with `localeCode` in `src/lang/index.ts`.
 pub fn language_for_locales<I, S>(locales: I) -> Option<&'static str>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     locales.into_iter().find_map(|locale| {
-        let primary = locale
-            .as_ref()
-            .trim()
-            .split(['-', '_', '.', '@'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match primary.as_str() {
-            "zh" => Some(CHINESE),
+        let locale = locale.as_ref().trim().to_ascii_lowercase();
+        let mut parts = locale.split(['.', '@']).next()?.split(['-', '_']);
+        match parts.next()? {
+            "zh" => {
+                let region = parts.clone().any(|part| matches!(part, "tw" | "hk" | "mo"));
+                let script = parts.find(|part| matches!(*part, "hant" | "hans"));
+                Some(if script == Some("hant") || (script.is_none() && region) {
+                    "zh-Hant"
+                } else {
+                    CHINESE
+                })
+            }
+            "ja" => Some("ja"),
+            "es" => Some("es"),
+            "pt" => Some("pt"),
             "en" => Some(ENGLISH),
             _ => None,
         }
@@ -96,14 +101,43 @@ fn mac_preferred_languages() -> Vec<String> {
 
 #[cfg(target_os = "windows")]
 fn preferred_locales() -> Vec<String> {
-    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+    use windows::core::PWSTR;
+    use windows::Win32::Globalization::{
+        GetUserDefaultLocaleName, GetUserPreferredUILanguages, MUI_LANGUAGE_NAME,
+    };
 
+    let (mut count, mut size) = (0_u32, 0_u32);
+    let mut ui = Vec::new();
+    // SAFETY: the first call only reports the size; the second writes at most `size` u16s.
+    if unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, PWSTR::null(), &mut size)
+    }
+    .is_ok()
+    {
+        ui.resize(size as usize, 0);
+        let buffer = PWSTR(ui.as_mut_ptr());
+        if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer, &mut size) }
+            .is_err()
+        {
+            ui.clear();
+        }
+    }
     let mut buffer = [0_u16; 85];
     let len = unsafe { GetUserDefaultLocaleName(&mut buffer) };
-    if len <= 1 {
-        return Vec::new();
-    }
-    vec![String::from_utf16_lossy(&buffer[..(len as usize - 1)])]
+    let format = (len > 1).then(|| String::from_utf16_lossy(&buffer[..(len as usize - 1)]));
+    windows_locales(&ui, format)
+}
+
+/// Windows display languages (a double-NUL list) first, then the regional format
+/// as the previous, still reliable fallback.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_locales(ui: &[u16], format: Option<String>) -> Vec<String> {
+    String::from_utf16_lossy(ui)
+        .split('\0')
+        .filter(|language| !language.is_empty())
+        .map(str::to_owned)
+        .chain(format)
+        .collect()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -113,7 +147,22 @@ fn preferred_locales() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_env_locale, language_for_locales};
+    use super::{first_env_locale, language_for_locales, windows_locales, CHINESE};
+
+    #[test]
+    fn windows_prefers_display_languages_over_regional_format() {
+        let ui: Vec<u16> = "ja-JP\0fr-FR\0\0".encode_utf16().collect();
+        let locales = windows_locales(&ui, Some("en-US".into()));
+        assert_eq!(locales, ["ja-JP", "fr-FR", "en-US"]);
+        assert_eq!(language_for_locales(&locales), Some("ja"));
+        // Unsupported display languages still fall back to the regional format.
+        let ui: Vec<u16> = "fr-FR\0\0".encode_utf16().collect();
+        assert_eq!(
+            language_for_locales(windows_locales(&ui, Some("zh-TW".into()))),
+            Some("zh-Hant")
+        );
+        assert_eq!(windows_locales(&[], None), Vec::<String>::new());
+    }
 
     #[test]
     fn follows_first_supported_preferred_language() {
@@ -125,12 +174,16 @@ mod tests {
             language_for_locales(["en-US", "zh-Hans-CN"]),
             Some("English")
         );
-        assert_eq!(language_for_locales(["zh_TW.UTF-8"]), Some("Chinese"));
+        assert_eq!(language_for_locales(["zh-Hans-HK"]), Some(CHINESE));
+        assert_eq!(language_for_locales(["zh-MO"]), Some("zh-Hant"));
+        assert_eq!(language_for_locales(["fr", "pt_BR"]), Some("pt"));
+        assert_eq!(language_for_locales(["es-MX"]), Some("es"));
+        assert_eq!(language_for_locales(["zh_TW.UTF-8"]), Some("zh-Hant"));
         assert_eq!(
             language_for_locales(["fr-FR", "zh-Hant-TW", "en"]),
-            Some("Chinese")
+            Some("zh-Hant")
         );
-        assert_eq!(language_for_locales(["ja-JP", "en-JP"]), Some("English"));
+        assert_eq!(language_for_locales(["ja-JP", "en-JP"]), Some("ja"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiTagManager.h"
 #include "WinUiAppearance.h"
 #include "WinUiCardArtwork.h"
@@ -211,14 +212,10 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
     ContentDialog confirmation{nullptr};
     std::wstring pendingOperation;
     winrt::hstring error;
-    bool english = false;
     bool busy = false;
     bool showError = false;
     ElementTheme theme = ElementTheme::Default;
 
-    winrt::hstring Text(const wchar_t *chinese, const wchar_t *englishText) const {
-        return english ? winrt::hstring{englishText} : winrt::hstring{chinese};
-    }
 
     bool IsDark() const {
         if (theme == ElementTheme::Dark) return true;
@@ -250,12 +247,12 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         header.ColumnDefinitions().GetAt(2).Width(GridLength{1, GridUnitType::Auto});
         header.ColumnSpacing(8);
         header.MinHeight(40);
-        title = MakeText(Text(L"管理标签", L"Manage tags"), 14, true);
+        title = MakeText(Text(L"Manage tags"), 14, true);
         ApplyStyle(title, L"VPaste.AuxiliaryTitle");
         Grid::SetColumn(title, 1);
         header.Children().Append(title);
         closeButton = NamedIconButton(MakeAnimatedIcon(AnimatedVisuals::AnimatedBackVisualSource{}, Symbol::Back),
-            Text(L"返回剪贴板", L"Back to clipboard"));
+            Text(L"Back to clipboard"));
         BindAnimatedIcon(closeButton, AnimatedIconHover::Scale);
         auto weak = weak_from_this();
         closeButton.Click([weak](auto const &, auto const &) {
@@ -286,10 +283,10 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         addName.MaxLength(20);
         addName.MinHeight(32);
         addName.FontSize(13);
-        addName.PlaceholderText(Text(L"输入标签名称", L"Enter a tag name"));
+        addName.PlaceholderText(Text(L"Enter a tag name"));
         addName.VerticalAlignment(VerticalAlignment::Center);
         addName.HorizontalAlignment(HorizontalAlignment::Stretch);
-        Automation::AutomationProperties::SetName(addName, Text(L"新标签名称", L"New tag name"));
+        Automation::AutomationProperties::SetName(addName, Text(L"New tag name"));
         addName.TextChanged([weak](auto const &sender, auto const &) {
             if (auto self = weak.lock()) {
                 self->add.IsEnabled(!self->busy && !sender.as<TextBox>().Text().empty());
@@ -302,16 +299,16 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 args.Handled(true);
             }
         });
-        addEmoji = NameEmojiButton(addName, english);
+        addEmoji = NameEmojiButton(addName);
         BindIconMotion(addEmoji);
         addRow.Children().Append(addEmoji);
         Grid::SetColumn(addName, 1);
         addRow.Children().Append(addName);
-        add = MakeButton(Text(L"添加", L"Add"), 68);
+        add = MakeButton(Text(L"Add"), 68);
         add.VerticalAlignment(VerticalAlignment::Bottom);
         add.Style(Application::Current().Resources().Lookup(winrt::box_value(L"AccentButtonStyle")).as<Style>());
         add.IsEnabled(false);
-        Automation::AutomationProperties::SetName(add, Text(L"添加标签", L"Add tag"));
+        Automation::AutomationProperties::SetName(add, Text(L"Add tag"));
         add.Click([weak](auto const &, auto const &) {
             if (auto self = weak.lock()) self->CreateTag();
         });
@@ -342,14 +339,14 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         root.Children().Append(feedback);
 
         guidance = MakeText(
-            Text(L"在剪贴项的操作菜单中添加标签，再从主面板按标签筛选。", L"Assign tags in an item's menu, then filter by tag in the main panel."),
+            Text(L"Assign tags in an item's menu, then filter by tag in the main panel."),
             12);
         guidance.Margin(Thickness{0, 4, 0, 0});
         guidance.TextWrapping(TextWrapping::Wrap);
         Grid::SetRow(guidance, 4);
         root.Children().Append(guidance);
-        emptyState = EmptyState(L"\uE8EC", Text(L"还没有标签", L"No tags yet"),
-            Text(L"创建一个标签，让常用内容更容易找到。", L"Create a tag to keep frequently used items easy to find."));
+        emptyState = EmptyState(L"\uE8EC", Text(L"No tags yet"),
+            Text(L"Create a tag to keep frequently used items easy to find."));
         Grid::SetRow(emptyState, 2);
         root.Children().Append(emptyState);
 
@@ -367,12 +364,12 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         busy = true;
         showError = false;
         error = L"";
-        status.Text(Text(L"正在处理…", L"Working…"));
+        status.Text(Text(L"Working…"));
         UpdateEnabled();
         RenderTags();
         try {
             if (!request(operation, id, name))
-                SetError(std::wstring{Text(L"操作未能发送，请重试", L"Could not send this action; try again")});
+                SetError(std::wstring{Text(L"Could not send this action; try again")});
         } catch (winrt::hresult_error const &failure) {
             SetError(std::wstring{failure.message()});
         }
@@ -408,12 +405,10 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
 
     void LocalizeConfirmation() {
         if (!confirmation) return;
-        confirmation.Title(winrt::box_value(Text(L"删除标签？", L"Delete tag?")));
-        confirmation.Content(winrt::box_value(winrt::hstring{deletingName} + Text(
-            L"\n不会删除剪贴板内容，但该标签会从所有剪贴项中移除。",
-            L"\nClipboard content is kept; this tag is removed from all items.")));
-        confirmation.PrimaryButtonText(Text(L"删除", L"Delete"));
-        confirmation.CloseButtonText(Text(L"取消", L"Cancel"));
+        confirmation.Title(winrt::box_value(Text(L"Delete tag?")));
+        confirmation.Content(winrt::box_value(winrt::hstring{deletingName} + Text(L"\nClipboard content is kept; this tag is removed from all items.")));
+        confirmation.PrimaryButtonText(Text(L"Delete"));
+        confirmation.CloseButtonText(Text(L"Cancel"));
     }
 
     winrt::fire_and_forget ConfirmDelete(std::int64_t id, std::wstring name) {
@@ -486,7 +481,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 editName.MinHeight(32);
                 editName.FontSize(13);
                 editName.IsEnabled(!busy);
-                Automation::AutomationProperties::SetName(editName, Text(L"编辑标签名称", L"Edit tag name"));
+                Automation::AutomationProperties::SetName(editName, Text(L"Edit tag name"));
                 editName.TextChanged([weak](auto const &sender, auto const &) {
                     if (auto self = weak.lock()) {
                         self->editingName = std::wstring{sender.as<TextBox>().Text()};
@@ -512,13 +507,13 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                     }
                 });
                 editingBox = editName;
-                const auto editEmoji = NameEmojiButton(editName, english);
+                const auto editEmoji = NameEmojiButton(editName);
                 BindIconMotion(editEmoji);
                 details.Children().Append(editEmoji);
                 Grid::SetColumn(editName, 1);
                 details.Children().Append(editName);
                 Button save = NamedIconButton(MakeAnimatedIcon(winrt::make<TagSaveVisualSource>(), Symbol::Accept),
-                    Text(L"保存标签名称", L"Save tag name"));
+                    Text(L"Save tag name"));
                 BindAnimatedIcon(save, AnimatedIconHover::Scale);
                 save.IsEnabled(!busy);
                 save.Click([weak, id = tag.id](auto const &, auto const &) {
@@ -526,7 +521,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 });
                 Grid::SetColumn(save, 2);
                 details.Children().Append(save);
-                Button cancel = NamedIconButton(HeaderIcon(DismissArtwork), Text(L"取消重命名", L"Cancel rename"));
+                Button cancel = NamedIconButton(HeaderIcon(DismissArtwork), Text(L"Cancel rename"));
                 BindIconMotion(cancel);
                 cancel.IsEnabled(!busy);
                 cancel.Click([weak](auto const &, auto const &) {
@@ -547,7 +542,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                 actions.Orientation(Orientation::Horizontal);
                 actions.Spacing(6);
                 actions.VerticalAlignment(VerticalAlignment::Center);
-                Button rename = NamedIconButton(TagRowIcon(CardArtwork::Edit), Text(L"重命名标签", L"Rename tag"));
+                Button rename = NamedIconButton(TagRowIcon(CardArtwork::Edit), Text(L"Rename tag"));
                 BindIconMotion(rename);
                 rename.IsEnabled(!busy);
                 rename.Click([weak, id = tag.id, currentName = tag.name](auto const &, auto const &) {
@@ -565,7 +560,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
                     }
                 });
                 actions.Children().Append(rename);
-                Button remove = NamedIconButton(TagRowIcon(CardArtwork::Delete), Text(L"删除标签", L"Delete tag"));
+                Button remove = NamedIconButton(TagRowIcon(CardArtwork::Delete), Text(L"Delete tag"));
                 SetDeleteHoverBrush(remove);
                 BindIconMotion(remove);
                 remove.IsEnabled(!busy);
@@ -590,25 +585,23 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
 
         emptyState.Visibility(tags.empty() ? Visibility::Visible : Visibility::Collapsed);
         list.Visibility(tags.empty() ? Visibility::Collapsed : Visibility::Visible);
-        count.Text(winrt::hstring{std::to_wstring(tags.size())} + Text(L" 个标签", L" tags"));
+        count.Text(winrt::hstring{std::to_wstring(tags.size())} + Text(L" tags"));
         ApplyTheme();
     }
 
     void ApplyLanguage() {
-        title.Text(Text(L"管理标签", L"Manage tags"));
-        NameIconButton(closeButton, Text(L"返回剪贴板", L"Back to clipboard"));
+        title.Text(Text(L"Manage tags"));
+        NameIconButton(closeButton, Text(L"Back to clipboard"));
         LocalizeConfirmation();
-        addName.PlaceholderText(Text(L"输入标签名称", L"Enter a tag name"));
-        SetNameEmojiLanguage(addEmoji, english);
-        Automation::AutomationProperties::SetName(addName, Text(L"新标签名称", L"New tag name"));
-        add.Content(winrt::box_value(Text(L"添加", L"Add")));
-        guidance.Text(Text(L"在剪贴项的操作菜单中添加标签，再从主面板按标签筛选。",
-                            L"Assign tags in an item's menu, then filter by tag in the main panel."));
-        emptyState.Children().GetAt(1).as<TextBlock>().Text(Text(L"还没有标签", L"No tags yet"));
-        emptyState.Children().GetAt(2).as<TextBlock>().Text(Text(L"创建一个标签，让常用内容更容易找到。",
-            L"Create a tag to keep frequently used items easy to find."));
+        addName.PlaceholderText(Text(L"Enter a tag name"));
+        RefreshNameEmojiLanguage(addEmoji);
+        Automation::AutomationProperties::SetName(addName, Text(L"New tag name"));
+        add.Content(winrt::box_value(Text(L"Add")));
+        guidance.Text(Text(L"Assign tags in an item's menu, then filter by tag in the main panel."));
+        emptyState.Children().GetAt(1).as<TextBlock>().Text(Text(L"No tags yet"));
+        emptyState.Children().GetAt(2).as<TextBlock>().Text(Text(L"Create a tag to keep frequently used items easy to find."));
         if (!showError) {
-            status.Text(busy ? Text(L"正在处理…", L"Working…") : Text(L"", L""));
+            status.Text(busy ? Text(L"Working…") : winrt::hstring{});
         }
         RenderTags();
     }
@@ -633,7 +626,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         }
         busy = false;
         showError = false;
-        status.Text(Text(L"", L""));
+        status.Text(Text(L""));
         std::optional<std::int64_t> changedRow;
         const bool removed = pendingOperation == L"tagsDelete";
         if (pendingOperation == L"tagsCreate") {
@@ -678,8 +671,7 @@ struct TagManager::Impl : std::enable_shared_from_this<TagManager::Impl> {
         RenderTags();
     }
 
-    void SetLanguage(bool useEnglish) {
-        english = useEnglish;
+    void RefreshLanguage() {
         ApplyLanguage();
         ApplyTheme();
     }
@@ -716,8 +708,8 @@ void TagManager::SetError(const std::wstring &message) {
     if (m_impl) m_impl->SetError(message);
 }
 
-void TagManager::SetLanguage(bool english) {
-    if (m_impl) m_impl->SetLanguage(english);
+void TagManager::RefreshLanguage() {
+    if (m_impl) m_impl->RefreshLanguage();
 }
 
 void TagManager::SetTheme(ElementTheme theme) {
@@ -727,12 +719,13 @@ void TagManager::SetTheme(ElementTheme theme) {
 #ifdef _DEBUG
 winrt::Windows::Foundation::IAsyncAction TestTagManagerRowPolish(FrameworkElement host, std::uint32_t &stage) {
     const auto fixture = host.as<Border>();
+    const LanguageScope language;
     std::wstring operation;
     TagManager manager([&](auto const &op, auto, auto const &) {
         operation = op;
         return std::uint64_t{1};
     }, [] {});
-    manager.SetLanguage(true);
+    UseLanguage(true); manager.RefreshLanguage();
     manager.SetTheme(ElementTheme::Light);
     manager.SetTags(JsonArray::Parse(LR"([{"id":1,"name":"Documents"}])"));
     const auto root = manager.Root().as<Grid>();
@@ -784,7 +777,7 @@ winrt::Windows::Foundation::IAsyncAction TestTagManagerRowPolish(FrameworkElemen
     invoke(cancel); co_await NextNativeFrame();
     winrt::check_hresult(Input::FocusManager::GetFocusedElement(root.XamlRoot()) == rowAction(0) &&
         rows.Children().GetAt(0).as<Border>().Resources().HasKey(motionKey) == TagRowAnimationsEnabled() ? S_OK : E_FAIL);
-    manager.SetLanguage(false); co_await NextNativeFrame();
+    UseLanguage(false); manager.RefreshLanguage(); co_await NextNativeFrame();
     winrt::check_hresult(Automation::AutomationProperties::GetName(rowAction(0)) == L"重命名标签" ? S_OK : E_FAIL);
     stage = 3913;
     const auto addRow = root.Children().GetAt(1).as<Grid>();
@@ -816,7 +809,7 @@ winrt::Windows::Foundation::IAsyncAction TestTagManagerRowPolish(FrameworkElemen
         for (const bool dark : {false, true}) {
             plate.RequestedTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
             plate.Background(SolidColorBrush{dark ? Color{255, 32, 32, 32} : Color{255, 243, 243, 243}});
-            manager.SetLanguage(dark);
+            UseLanguage(dark); manager.RefreshLanguage();
             manager.SetTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
             co_await CaptureNativeView(plate, folder, dark ? L"tag-manager-dark.png" : L"tag-manager-light.png");
             invoke(rowAction(0)); co_await NextNativeFrame();

@@ -552,13 +552,14 @@ fn check_hresult(operation: &str, result: i32) -> Result<(), String> {
 pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
     MAIN_THREAD_ID.store(current_thread_id(), std::sync::atomic::Ordering::Release);
     let language = crate::config::get().multilingual;
-    let english = language.to_ascii_lowercase().starts_with("en");
+    let english = crate::config::resolve_language(&language) != "Chinese";
     let single_click_paste =
         crate::config::get().mouse_paste_mode == crate::config::MousePasteMode::Single;
     let diagnostics_log_path =
         crate::winui_diagnostics_log_path(std::path::Path::new(&crate::get_app_data_dir()));
     if let Err(error) =
         initialize_native_with_diagnostics(english, single_click_paste, Some(&diagnostics_log_path))
+            .and_then(|()| apply_language())
             .and_then(|()| apply_behavior())
             .and_then(|()| apply_transparency())
             .and_then(|()| layout::before_show(&app))
@@ -676,12 +677,9 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         if let Err(error) = apply_language() {
             log::debug!("WinUI language update deferred: {error}");
         }
-        let english = crate::config::get()
-            .multilingual
-            .to_ascii_lowercase()
-            .starts_with("en");
         if let Some(app) = APP.get() {
-            onboarding::refresh_language(app, english);
+            let language = crate::language::native_code(&crate::config::get().multilingual);
+            onboarding::refresh_language(app, language);
             tray::refresh(app);
         }
     });
@@ -1243,10 +1241,25 @@ pub(crate) fn apply_transparency() -> Result<(), String> {
 fn apply_language() -> Result<(), String> {
     let config = crate::config::get();
     let (language, _) = app_actions::appearance(config.multilingual, config.theme_mode);
-    let english = language.to_ascii_lowercase().starts_with("en");
     let panel = api()?;
-    // SAFETY: the DLL synchronously applies the language on the WinUI UI thread.
-    check_hresult("language update", unsafe { (panel.set_language)(english) })
+    let language = crate::config::resolve_language(&language);
+    if let Some(english) = bilingual_flag(&language) {
+        // SAFETY: the DLL synchronously applies the language on the WinUI UI thread.
+        check_hresult("language update", unsafe { (panel.set_language)(english) })?;
+    }
+    send_response(
+        0,
+        "languageLabels",
+        Ok(json!({"labels": crate::language::labels(&language)})),
+    );
+    Ok(())
+}
+
+// English/Chinese keep the synchronous switch. A pack skips it: changed labels
+// refresh the DLL once, so it never shows a stale pack or English first.
+fn bilingual_flag(language: &str) -> Option<bool> {
+    (language == "Chinese" || crate::language::labels(language).is_null())
+        .then_some(language != "Chinese")
 }
 
 fn apply_click_mode() -> Result<(), String> {
@@ -1557,7 +1570,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                     )
                     .await
                 } else {
-                    Err("Invalid quick-input key / 无效的快速粘贴按键".into())
+                    Err("Invalid quick-input key".into())
                 }
             }
             "imageText" => ocr::open(app.clone(), request.hash, preview_request.unwrap()).await,
@@ -1833,7 +1846,7 @@ fn pack_history_query_page(
 
 fn query_page_size(requested: usize) -> Result<usize, String> {
     if requested > 10_000 {
-        return Err("History window is too large; reopen without position retention / 已加载范围过大，请关闭位置保留后重新打开".into());
+        return Err("History window is too large; reopen without position retention".into());
     }
     Ok(requested.max(36))
 }
@@ -2163,10 +2176,7 @@ async fn query_card(
                 if let Some(info) = info {
                     file_presentation = file_icons::presentation(
                         &info,
-                        crate::config::get()
-                            .multilingual
-                            .to_ascii_lowercase()
-                            .starts_with("en"),
+                        crate::language::native_code(&crate::config::get().multilingual),
                     );
                     file_count = info.paths.len();
                     file_format = info.extension.to_uppercase();
@@ -2320,7 +2330,7 @@ async fn run_history_action(
     let _action = ClipboardActionGuard::acquire()?;
     let info = crate::history_item_action_info(hash.clone()).await?;
     if plain_text && !["Text", "TextFile", "Link"].contains(&info.item_type.as_str()) {
-        return Err("This record is not text / 此记录不能作为纯文本操作".into());
+        return Err("This record is not text".into());
     }
     if let Some(path) = info.missing_paths.first() {
         return Err(format!("Source file is missing: {path}"));
@@ -2431,6 +2441,15 @@ fn bounded_card_display_text(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pack_languages_refresh_once_through_labels() {
+        for code in ["zh-Hant", "ja", "es", "pt"] {
+            assert_eq!(super::bilingual_flag(code), None, "{code}");
+        }
+        assert_eq!(super::bilingual_flag("English"), Some(true));
+        assert_eq!(super::bilingual_flag("Chinese"), Some(false));
+    }
+
     #[test]
     fn history_summary_keeps_record_identity_when_editing_changes_its_hash() {
         let summary = |hash: &str| {
@@ -2715,7 +2734,7 @@ mod tests {
                     preview_path: String::new(), contains_directories: mixed,
                     image_width: None, image_height: None,
                 };
-                super::file_icons::presentation(&info, true)
+                super::file_icons::presentation(&info, "English")
             });
             let fixtures = serde_json::to_vec(&fixtures).map_err(|error| error.to_string())?;
             // SAFETY: Debug-only ABI copies fixture bytes before returning.

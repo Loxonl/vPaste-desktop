@@ -237,6 +237,21 @@ pub(crate) fn show_default(app: AppHandle) -> Result<(), String> {
     )
 }
 
+pub(crate) fn refresh_language(app: &AppHandle, config: &crate::config::Config) {
+    if ACTIVE.load(Ordering::Acquire) {
+        if let Err(err) = present(
+            app.clone(),
+            config.multilingual.clone(),
+            config.theme_mode.clone(),
+            false,
+            true,
+            None,
+        ) {
+            log::warn!("Failed to refresh panel language: {err}");
+        }
+    }
+}
+
 pub(crate) fn open_onboarding(app: AppHandle) -> Result<(), String> {
     crate::panel_size::cancel(&app);
     let created = onboarding::open(&app)?;
@@ -330,6 +345,7 @@ fn present(
     } else {
         developer::appearance(language, theme)
     };
+    let language = crate::config::resolve_language(&language);
     APP.get_or_init(|| app.clone());
     history::watch(&app);
     app.clone()
@@ -445,6 +461,7 @@ fn present(
                 "editorReturnHash": editor_return_hash,
                 "onboarding": onboarding,
                 "language": language,
+                "labels": crate::language::labels(&language),
                 "theme": theme,
                 "scale": scale,
                 "mousePasteMode": config.mouse_paste_mode,

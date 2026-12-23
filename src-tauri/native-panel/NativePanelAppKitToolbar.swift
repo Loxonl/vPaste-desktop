@@ -397,7 +397,6 @@ final class PanelLegacyToolbar: NSView {
   private var search: NSSearchField? { searchCapsule?.search }
   private var animateSearchLayout = false
   private var scale: CGFloat = 1
-  private var chinese = false
   private var searchOpen = false
   private var searchTransition = 0
   private var navigationLocked = false
@@ -405,13 +404,11 @@ final class PanelLegacyToolbar: NSView {
   override init(frame: NSRect) { super.init(frame: frame) }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  func configure(scale: CGFloat, chinese: Bool, search: NSSearchField, developerTools: Bool = true,
+  func configure(scale: CGFloat, search: NSSearchField, developerTools: Bool = true,
     compatibilityMaterial: Bool = false) {
     guard !built else { return }
     built = true
     self.scale = scale
-    self.chinese = chinese
-    func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
     func icon(_ symbol: String, _ label: String, _ action: Selector, in host: NSView? = nil)
       -> PanelIconButton
     {
@@ -422,7 +419,7 @@ final class PanelLegacyToolbar: NSView {
       (host ?? self).addSubview(button)
       return button
     }
-    searchButton = icon("magnifyingglass", local("Search (⌘F)", "搜索 (⌘F)"), #selector(beginSearch))
+    searchButton = icon("magnifyingglass", PanelLanguage.text("Search (⌘F)"), #selector(beginSearch))
     searchCapsule = PanelSearchCapsule(search: search, scale: scale)
     search.isHidden = true
     searchCapsule.alphaValue = 0
@@ -454,17 +451,17 @@ final class PanelLegacyToolbar: NSView {
     tabScroll.hasVerticalScroller = false
     tabScroll.horizontalScrollElasticity = .none
     tabScroll.verticalScrollElasticity = .none
-    tabScroll.setAccessibilityLabel(local("History filters", "历史记录筛选"))
+    tabScroll.setAccessibilityLabel(PanelLanguage.text("History filters"))
     addSubview(tabScroll)
-    addTab(local("All", "全部"), symbol: "grid")
-    addTab(local("Favorites", "收藏"), symbol: "star")
+    addTab(PanelLanguage.text("All"), symbol: "grid")
+    addTab(PanelLanguage.text("Favorites"), symbol: "star")
     addButton.scale = scale
     addButton.target = self
     addButton.action = #selector(requestAddTab)
-    addButton.toolTip = local("Add tab", "添加标签")
+    addButton.toolTip = PanelLanguage.text("Add tab")
     addButton.setAccessibilityLabel(addButton.toolTip)
     tabStrip.addSubview(addButton)
-    tools = PanelDeveloperTools(scale: scale, chinese: chinese, enabled: developerTools,
+    tools = PanelDeveloperTools(scale: scale, enabled: developerTools,
       compatibilityMaterial: compatibilityMaterial)
     developer = PanelDeveloperToolbar(tools: tools)
     tools.onAction = { [weak self] action in
@@ -476,11 +473,11 @@ final class PanelLegacyToolbar: NSView {
     }
     tools.onExpansionChanged = { [weak self] in self?.needsLayout = true }
     if developerTools { addSubview(developer) }
-    undoButton = icon("arrow.uturn.backward", local("Undo history deletion", "撤销删除历史记录"),
+    undoButton = icon("arrow.uturn.backward", PanelLanguage.text("Undo history deletion"),
       #selector(undoHistory))
     undoButton.isHidden = true
-    queueButton = icon(PanelToolbarIcon.queueSymbol(active: false), local("Open paste queue", "开启粘贴队列"), #selector(toggleQueue))
-    settingsButton = icon("gearshape", local("Settings", "设置"), #selector(settings))
+    queueButton = icon(PanelToolbarIcon.queueSymbol(active: false), PanelLanguage.text("Open paste queue"), #selector(toggleQueue))
+    settingsButton = icon("gearshape", PanelLanguage.text("Settings"), #selector(settings))
     updateButton = icon(PanelToolbarIcon.updateSymbol, "", #selector(requestUpdate))
     updateButton.isHidden = true
     updateButton.active = true
@@ -715,8 +712,8 @@ final class PanelLegacyToolbar: NSView {
     queueButton?.active = active
     queueButton?.symbol = PanelToolbarIcon.queueSymbol(active: active)
     let label = active
-      ? (chinese ? "关闭粘贴队列" : "Close paste queue")
-      : (chinese ? "开启粘贴队列" : "Open paste queue")
+      ? (PanelLanguage.text("Close paste queue"))
+      : (PanelLanguage.text("Open paste queue"))
     queueButton?.toolTip = label
     queueButton?.setAccessibilityLabel(label)
   }
@@ -750,7 +747,7 @@ final class PanelLegacyToolbar: NSView {
     updateAction = action
     updateEnabled = enabled
     updateButton.isEnabled = enabled && !navigationLocked
-    let label = action?.title(chinese: chinese)
+    let label = action?.title
     updateButton.toolTip = label
     updateButton.setAccessibilityLabel(label)
   }

@@ -454,7 +454,7 @@ final class NativePanelHistoryTests: XCTestCase {
     _ = NSApplication.shared
     let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 800, height: 48))
     let search = PanelSearchField()
-    toolbar.configure(scale: 1, chinese: false, search: search, developerTools: false)
+    toolbar.configure(scale: 1, search: search, developerTools: false)
     var clicks = 0
     toolbar.onUndoHistory = { clicks += 1 }
     let undo = try XCTUnwrap(allHistoryViews(toolbar).compactMap { $0 as? PanelIconButton }.first {
@@ -771,7 +771,7 @@ final class NativePanelHistoryTests: XCTestCase {
     ])
     let card = try JSONDecoder().decode(PanelCard.self, from: data)
     cardView.configure(
-      card, placeholder: "", media: PanelMedia(), scale: 1, chinese: false, query: "",
+      card, placeholder: "", media: PanelMedia(), scale: 1, query: "",
       selected: false)
     scroll.layoutSubtreeIfNeeded()
 

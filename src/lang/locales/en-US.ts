@@ -2,8 +2,8 @@ import type { LanguagePack } from "../types";
 
 const enUS: LanguagePack = {
     code: "English",
-    name: "English (US)",
-    nativeName: "English (US)",
+    name: "English",
+    nativeName: "English",
     translations: {
         "memory.title": "Memory monitor",
         "memory.monitoring": "Background sampling",
@@ -74,6 +74,8 @@ const enUS: LanguagePack = {
         "time.daysAgo": "{count}d ago",
         "time.monthsAgo": "{count}mo ago",
         "time.yearsAgo": "{count}y ago",
+        "time.monthAgo": "1mo ago",
+        "time.yearAgo": "1y ago",
 
         "clipboard.favorite": "Favorite",
         "clipboard.dragging": "Dragging",
@@ -123,6 +125,7 @@ const enUS: LanguagePack = {
         "pasteQueue.addSelected": "Add {count} items",
         "pasteQueue.cancelSelection": "Cancel selection",
         "clipboard.previewFailed": "Preview failed: {error}",
+        "clipboard.previewItemFailed": "Could not preview this item. {error}",
         "clipboard.previewUnsupported": "Preview is not supported for this type",
         "clipboard.favoriteAdded": "Added to favorites",
         "clipboard.favoriteRemoved": "Removed from favorites",
@@ -247,6 +250,7 @@ const enUS: LanguagePack = {
         "tabs.cancel": "Cancel",
         "tabs.deleteConfirmTitle": "Delete Tab",
         "tabs.deleteConfirmDesc": "Delete “{name}”? History records will be kept.",
+        "tabs.editorOpenFailed": "Could not open tab editor: {error}",
 
         "tags.manage": "Manage Record Tags",
         "tags.createRecord": "Create Record Tag",
@@ -356,6 +360,7 @@ const enUS: LanguagePack = {
         "settings.startupPortable": "After moving the app folder, run vPaste once to update the startup path.",
         "settings.trayIcon": "Show tray icon",
         "settings.language": "Language",
+        "settings.language.system": "Follow system",
         "settings.themeMode": "Theme mode",
         "settings.theme.system": "Follow system",
         "settings.theme.light": "Light mode",

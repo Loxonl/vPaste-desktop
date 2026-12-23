@@ -66,7 +66,7 @@ public:
     void SetState(winrt::Windows::Data::Json::JsonObject const &state, bool preserveFeedback = false);
     bool Receive(winrt::Windows::Data::Json::JsonObject const &response);
     void SetError(const std::wstring &message);
-    void SetLanguage(bool english);
+    void RefreshLanguage();
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
     void RefreshAppearance();
     void AddItems(const std::vector<std::wstring> &hashes);

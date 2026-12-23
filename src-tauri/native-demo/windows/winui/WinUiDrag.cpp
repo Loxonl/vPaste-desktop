@@ -135,7 +135,7 @@ struct CardDragSource::Impl : std::enable_shared_from_this<CardDragSource::Impl>
             if (active->deferral) {
                 if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) self->Reset();
                 else if (std::chrono::steady_clock::now() - active->started >= std::chrono::seconds(10))
-                    self->Reset(false, L"Drag preparation timed out / 拖拽准备超时");
+                    self->Reset(false, Localized(L"Drag preparation timed out"));
                 return;
             }
             // deferral 完成后的兜底越界轮询：绝不可因左键抬起调用 Cancel()/Reset()，

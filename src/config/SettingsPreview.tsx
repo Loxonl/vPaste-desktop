@@ -1,4 +1,5 @@
 import * as React from "react";
+import { getLanguagePack } from "../lang";
 import Config from "./Config";
 import type { SettingsBridge } from "./SettingsBridge";
 import { DEFAULT_CONFIG } from "./settingsTypes";
@@ -14,7 +15,7 @@ function readPreviewConfig() {
 
     return {
         ...DEFAULT_CONFIG,
-        multilingual: language === "en-US" ? "English" : "Chinese",
+        multilingual: getLanguagePack(language || "Chinese").code,
         theme_mode: theme === "dark" ? "dark" as const : "light" as const,
         ignored_app_sources: privacyOverflow
             ? ["Code.exe", "chrome.exe", "msedge.exe", "firefox.exe"]
@@ -173,7 +174,7 @@ function createPreviewBridge(): SettingsBridge {
                 result = null;
                 break;
             case "open_changelog_window":
-                window.open(`/changelog?scenario=history&lang=${config.multilingual === "Chinese" ? "zh" : "en"}`, "_blank", "noopener");
+                window.open(`/changelog?scenario=history&lang=${["Chinese", "zh-Hant"].includes(config.multilingual) ? "zh" : "en"}`, "_blank", "noopener");
                 result = null;
                 break;
             default:

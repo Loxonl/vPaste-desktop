@@ -27,13 +27,13 @@ fn image_source(item: &Item) -> Option<String> {
 
 fn color_value(item: &Item, format: &str) -> Result<String, String> {
     if item.item_type != ItemType::Color {
-        return Err("Not a color record / 不是颜色记录".into());
+        return Err("Not a color record".into());
     }
     crate::clipboard::color::color_variants(&item.content)
         .into_iter()
         .find(|variant| variant.format == format)
         .map(|variant| variant.value)
-        .ok_or_else(|| "Invalid color format / 无效的颜色格式".into())
+        .ok_or_else(|| "Invalid color format".into())
 }
 
 pub(super) fn metadata(item: &Item) -> Value {
@@ -44,21 +44,20 @@ pub(super) fn metadata(item: &Item) -> Value {
 }
 
 fn checked_image_source(item: &Item) -> Result<String, String> {
-    let source = image_source(item).ok_or("Not a single image / 不是单张图片")?;
+    let source = image_source(item).ok_or("Not a single image")?;
     if !std::path::Path::new(&source).is_file() {
-        return Err("Source image is missing / 原图片文件已不存在".into());
+        return Err("Source image is missing".into());
     }
     Ok(source)
 }
 
 fn clear_tags(hash: String) -> Result<Value, String> {
     // The lightweight copy/paste projection deliberately omits tags.
-    let item = crate::clipboard::try_get_by_hash(&hash)
-        .ok_or("Clipboard item was not found / 剪贴项已不存在")?;
+    let item = crate::clipboard::try_get_by_hash(&hash).ok_or("Clipboard item was not found")?;
     for tag in item.tags {
         crate::clipboard::remove_tag(&hash, tag.id)?;
     }
-    Ok(json!({"message":"Tags removed / 已移除全部标签"}))
+    Ok(json!({"message":"Tags removed"}))
 }
 
 pub(super) async fn dispatch(
@@ -79,7 +78,7 @@ pub(super) async fn dispatch(
                     return Err("Not a file record".into());
                 }
                 crate::open_containing_folder(item.content)?;
-                Ok(json!({"message":"Folder opened / 已打开所在目录"}))
+                Ok(json!({"message":"Folder opened"}))
             }
             "copyFolder" | "copyColor" => {
                 let _action = super::ClipboardActionGuard::acquire()?;
@@ -93,7 +92,7 @@ pub(super) async fn dispatch(
                 };
                 crate::copy(app, text.clone(), "Text".into(), None)?;
                 crate::record_text_history(text);
-                Ok(json!({"message":"Copied / 已复制"}))
+                Ok(json!({"message":"Copied"}))
             }
             "exportPrepare" => {
                 checked_image_source(&item)?;
@@ -114,13 +113,13 @@ pub(super) async fn dispatch(
                 if !destination.is_absolute()
                     || !["png", "jpg", "jpeg", "webp", "bmp"].contains(&extension.as_str())
                 {
-                    return Err("Choose PNG, JPEG, WebP or BMP / 请选择受支持的图片格式".into());
+                    return Err("Choose PNG, JPEG, WebP or BMP".into());
                 }
                 crate::export_image_item(source, argument.clone())?;
                 let reveal_error = crate::reveal_file_in_folder(argument).err();
                 let hide_error = super::hide_on_ui_thread().err();
                 let warning = reveal_error.or(hide_error);
-                Ok(json!({"message":"Image exported / 图片已导出", "warning":warning}))
+                Ok(json!({"message":"Image exported", "warning":warning}))
             }
             _ => Err("Unknown card action".into()),
         }

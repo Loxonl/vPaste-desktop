@@ -66,7 +66,7 @@ final class NativePanelPasteQueueTests: XCTestCase {
   }
 
   func testQueueFooterShowsCountDisablesDuplicateSubmissionAndReleasesAction() throws {
-    let bar = PanelPasteQueueBar(scale: 0.8, chinese: false)
+    let bar = PanelPasteQueueBar(scale: 0.8)
     var calls = 0
     bar.onAdd = { calls += 1 }
     bar.update(count: 2, busy: false)
@@ -84,10 +84,11 @@ final class NativePanelPasteQueueTests: XCTestCase {
   }
 
   func testQueueFooterFitsNativeControlsAsCountsAndPanelScaleChange() throws {
-    for chinese in [false, true] {
+    for language in ["English", "Chinese"] {
+      try useLanguage(language)
       for scale: CGFloat in [0.8, 0.9, 1] {
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 720, height: 120))
-        let bar = PanelPasteQueueBar(scale: scale, chinese: chinese)
+        let bar = PanelPasteQueueBar(scale: scale)
         bar.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(bar)
         NSLayoutConstraint.activate([
@@ -123,7 +124,7 @@ final class NativePanelPasteQueueTests: XCTestCase {
   }
 
   func testQueueFooterSwitchesMaterialWithoutReplacingControls() throws {
-    let bar = PanelPasteQueueBar(scale: 1, chinese: false)
+    let bar = PanelPasteQueueBar(scale: 1)
     bar.reducedTransparency = false
     bar.frame = NSRect(x: 0, y: 0, width: 320, height: bar.intrinsicContentSize.height)
     bar.update(count: 1, busy: false)
@@ -172,7 +173,7 @@ final class NativePanelPasteQueueTests: XCTestCase {
 
   func testNarrowQueueFooterKeepsCountAndAddButtonFullyVisible() throws {
     for scale: CGFloat in [0.8, 0.9, 1] {
-      let bar = PanelPasteQueueBar(scale: scale, chinese: false)
+      let bar = PanelPasteQueueBar(scale: scale)
       bar.frame = NSRect(x: 0, y: 0, width: 228, height: bar.intrinsicContentSize.height)
       bar.reducedTransparency = true
       for count in [0, 1, 100] {
@@ -230,7 +231,7 @@ final class NativePanelPasteQueueTests: XCTestCase {
 
   func testToolbarForwardsQueueActionAndReleasesItOnClose() throws {
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 1080, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     let content = try XCTUnwrap(toolbar.subviews.first as? PanelToolbarContent)
     var calls = 0
     toolbar.onPasteQueue = { calls += 1 }
@@ -245,7 +246,7 @@ final class NativePanelPasteQueueTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testSwiftUIQueueIndicatorDoesNotChangeSelectionAndReleasesAction() {
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     state.selected = 1
     var calls = 0
     state.onPasteQueue = { calls += 1 }
@@ -261,7 +262,7 @@ final class NativePanelPasteQueueTests: XCTestCase {
   func testAppKitQueueButtonTracksStateAndDoesNotOverlapSettings() throws {
     for scale: CGFloat in [0.8, 0.9, 1] {
       let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 1080, height: 48 * scale))
-      toolbar.configure(scale: scale, chinese: false, search: NSSearchField())
+      toolbar.configure(scale: scale, search: NSSearchField())
       toolbar.layoutSubtreeIfNeeded()
       let queue = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? PanelIconButton }
         .first { $0.accessibilityLabel() == "Open paste queue" })
@@ -605,8 +606,9 @@ final class NativePasteQueueWindowTests: XCTestCase {
     var actions: [[String: Any]] = []
     let queue = NativePasteQueueWindow { actions.append($0) }
     defer { queue.hide() }
+    let table = String(decoding: try JSONSerialization.data(withJSONObject: nativeLabels("Chinese")), as: UTF8.self)
     let snapshot = try JSONDecoder().decode(NativePasteQueueSnapshot.self, from: Data("""
-      {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"Chinese",
+      {"active":true,"busy":false,"capacity":100,"epoch":2,"revision":5,"language":"Chinese","labels":\(table),
        "theme":"dark","items":[{"hash":"a","kind":"Text","title":"Synthetic A"}]}
       """.utf8))
     queue.apply(snapshot)
@@ -676,7 +678,7 @@ final class NativePasteQueueWindowTests: XCTestCase {
 
   func testDeveloperCompatibilityMaterialTogglesQueueSurfaceAndBarWithoutDroppingState() throws {
     _ = NSApplication.shared
-    let bar = PanelPasteQueueBar(scale: 1, chinese: false, liquidGlass: false)
+    let bar = PanelPasteQueueBar(scale: 1, liquidGlass: false)
     bar.frame = NSRect(x: 0, y: 0, width: 320, height: 48)
     bar.reducedTransparency = false
     bar.layoutSubtreeIfNeeded()

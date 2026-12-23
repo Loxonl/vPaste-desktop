@@ -66,6 +66,7 @@ pub(crate) fn publish(app: &AppHandle, state: &PasteQueueState) {
     let compatibility_material = super::developer::compatibility_material();
     #[cfg(not(debug_assertions))]
     let compatibility_material = false;
+    let language = crate::config::resolve_language(&config.multilingual);
     let payload = json!({
         "active": state.active,
         "busy": state.busy,
@@ -76,7 +77,8 @@ pub(crate) fn publish(app: &AppHandle, state: &PasteQueueState) {
         "error": state.error,
         "undoExpiresAt": state.undo_expires_at,
         "removalUndo": state.removal_undo,
-        "language": config.multilingual,
+        "language": language,
+        "labels": crate::language::labels(&language),
         "theme": config.theme_mode,
         "developerCompatibilityMaterial": compatibility_material,
     });

@@ -138,14 +138,21 @@ fn menu(
 ) -> Menu {
     use tauri_plugin_global_shortcut::Modifiers;
 
+    let resolved = if packs.iter().any(|pack| pack.code == language) {
+        language.to_owned()
+    } else {
+        crate::config::resolve_language(language)
+    };
+    let language = resolved.as_str();
     let language = if matches!(language, "Chinese" | "English")
+        || !crate::language::labels(language).is_null()
         || packs.iter().any(|pack| pack.code == language)
     {
         language
     } else {
         default_language
     };
-    let translate = |key, english: &str, chinese: &str| {
+    let translate = |key, english: &str| {
         packs
             .iter()
             .rev()
@@ -157,22 +164,19 @@ fn menu(
                     .filter(|text| !text.is_empty())
                     .unwrap_or(english)
             })
-            .unwrap_or(if language == "Chinese" {
-                chinese
-            } else {
-                english
-            })
+            .or_else(|| crate::language::labels(language)[english].as_str())
+            .unwrap_or(english)
             .to_owned()
     };
     let (pause_title, label) = if paused {
         (
-            translate("tray.resumeHistory", "Resume Recording", "恢复记录"),
-            translate("tray.historyPausedShort", "Paused", "已暂停"),
+            translate("tray.resumeHistory", "Resume Recording"),
+            translate("tray.historyPausedShort", "Paused"),
         )
     } else {
         (
-            translate("tray.pauseHistory", "Pause Recording", "暂停记录"),
-            translate("tray.historyRecordingShort", "On", "记录中"),
+            translate("tray.pauseHistory", "Pause Recording"),
+            translate("tray.historyRecordingShort", "On"),
         )
     };
     // 与 WinUI 3 托盘分组保持双端一致：存在待安装更新时，更新项位于分隔线下方、「退出」正上方。
@@ -203,34 +207,30 @@ fn menu(
     );
     row(
         Action::ShowMain,
-        translate("tray.showMain", "Show Main Panel", "显示主面板"),
+        translate("tray.showMain", "Show Main Panel"),
         None,
     );
     row(
         Action::Settings,
-        translate("tray.settings", "Settings", "设置"),
+        translate("tray.settings", "Settings"),
         None,
     );
     match update {
         Some(Action::Restart) => row(
             Action::Restart,
-            translate("tray.updateRestart", "Update and restart", "更新并重启"),
+            translate("tray.updateRestart", "Update and restart"),
             None,
         ),
         Some(Action::AppStore) => row(
             Action::AppStore,
-            translate(
-                "tray.updateOpenAppStore",
-                "Update in App Store",
-                "前往 App Store 更新",
-            ),
+            translate("tray.updateOpenAppStore", "Update in App Store"),
             None,
         ),
         _ => {}
     }
-    row(Action::Quit, translate("tray.quit", "Quit", "退出"), None);
+    row(Action::Quit, translate("tray.quit", "Quit"), None);
     Menu {
-        title: translate("tray.menu", "vPaste menu", "vPaste 菜单"),
+        title: translate("tray.menu", "vPaste menu"),
         rows,
     }
 }

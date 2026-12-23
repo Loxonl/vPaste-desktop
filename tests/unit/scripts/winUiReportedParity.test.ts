@@ -3,20 +3,24 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import en from "../../../src/lang/locales/en-US";
 import zh from "../../../src/lang/locales/zh-CN";
+import chinese from "../../../src/lang/nativeChinese.json";
 
 const native = (name: string) => readFileSync(resolve("src-tauri/native-demo/windows/winui", name), "utf8");
 const panel = native("WinUiPanel.cpp");
+const nativeChinese: Record<string, string> = chinese;
 
 describe("reported native desktop parity", () => {
     it("uses the same two creation labels as the shipping WebView", () => {
         for (const key of ["tabs.filterTag", "tabs.recordTag"] as const) {
-            expect(panel).toContain(`Text(L"${zh.translations[key]}", L"${en.translations[key]}")`);
+            expect(panel).toContain(`Text(L"${en.translations[key]}")`);
+            expect(nativeChinese[en.translations[key]]).toBe(zh.translations[key]);
         }
     });
     it("uses the shipping record-tag editor titles", () => {
         const editor = native("WinUiRecordTagEditor.cpp");
         for (const key of ["tabs.addRecordTag", "tabs.editRecordTag"] as const) {
-            expect(editor).toContain(`Text(L"${zh.translations[key]}", L"${en.translations[key]}")`);
+            expect(editor).toContain(`Text(L"${en.translations[key]}")`);
+            expect(nativeChinese[en.translations[key]]).toBe(zh.translations[key]);
         }
     });
     it("replaces the search trigger inside one slot instead of keeping a duplicate icon", () => {

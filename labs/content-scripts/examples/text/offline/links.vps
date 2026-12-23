@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.links","name":"链接地址","description":"提取简单 Markdown 行内链接，不含图片或嵌套括号","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: Array.from(s.matchAll(/(?<!!)\[[^\]\r\n]*\]\(([^()\s]+)\)/g), m => m[1]).join("\n") };
+}

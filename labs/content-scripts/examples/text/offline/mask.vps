@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.mask","name":"邮箱遮盖","description":"遮盖常见 ASCII 邮箱用户名，不能用于完整脱敏","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.replace(/(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, "***@$1") };
+}

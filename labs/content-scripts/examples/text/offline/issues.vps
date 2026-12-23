@@ -1,0 +1,7 @@
+// @vpaste-script 1
+// @manifest {"id":"local.issues","name":"工单编号","description":"提取大写英文项目代号加连字符和数字的工单号，按首次出现顺序去重","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  const seen = Object.create(null);
+  return { type: "text", text: (s.match(/\b[A-Z]+-[0-9]+\b/g) || []).filter(x => { if (seen["k" + x]) return false; seen["k" + x] = true; return true; }).join("\n") };
+}

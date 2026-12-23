@@ -1,0 +1,7 @@
+// @vpaste-script 1
+// @manifest {"id":"local.numbers","name":"行号","description":"给非空行连续编号，保留末尾换行","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  let i = 0;
+  return { type: "text", text: s.replace(/^(?!$)/gm, () => String(++i) + ". ") };
+}

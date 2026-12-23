@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.uncomment","name":"去行注释","description":"移除缩进后的一对斜线及可选空格","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.replace(/^([ \t]*)\/\/ ?/gm, "$1") };
+}

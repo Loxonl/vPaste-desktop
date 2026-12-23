@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.points","name":"码点检查","description":"按 Unicode 码点输出十六进制编号，保留组合符","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: Array.from(s, c => "U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")).join(" ") };
+}

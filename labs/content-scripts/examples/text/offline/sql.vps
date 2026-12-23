@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.sql","name":"SQL 字符串","description":"按标准 SQL 单引号规则包裹单个值，仅用于展示","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: "'" + s.replace(/'/g, "''") + "'" };
+}

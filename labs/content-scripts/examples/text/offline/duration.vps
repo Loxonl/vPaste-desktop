@@ -1,0 +1,7 @@
+// @vpaste-script 1
+// @manifest {"id":"local.duration","name":"时长换算","description":"九位以内非负整秒转时分秒，其他输入显示错误","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  const n = Number(s);
+  return { type: "text", text: /^[0-9]{1,9}$/.test(s) ? [Math.floor(n / 3600), Math.floor(n / 60) % 60, n % 60].map(v => String(v).padStart(2, "0")).join(":") : "秒数无效" };
+}

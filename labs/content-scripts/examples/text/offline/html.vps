@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.html","name":"HTML 转义","description":"转义文本节点中的与号及尖括号","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") };
+}

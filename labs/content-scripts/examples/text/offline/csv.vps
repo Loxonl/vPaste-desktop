@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.csv","name":"表格转 CSV","description":"将无引号转义的 TSV 转成每格带引号的 CSV，双写引号，统一为 LF","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s ? s.split(/\r\n?|\n/).map(x => x.split("\t").map(v => '"' + v.replace(/"/g, '""') + '"').join(",")).join("\n") : "" };
+}

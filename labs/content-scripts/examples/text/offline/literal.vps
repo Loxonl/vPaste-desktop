@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.literal","name":"JSON 字符串","description":"将文本编码为单个带引号的 JSON 字符串","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: JSON.stringify(s) };
+}

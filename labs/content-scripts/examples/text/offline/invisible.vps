@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.invisible","name":"标注空白","description":"标注零宽空格、非断行空格和制表符，保留连接符","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.replace(/\u200b/g, "[ZWSP]").replace(/\u00a0/g, "[NBSP]").replace(/\t/g, "[TAB]") };
+}

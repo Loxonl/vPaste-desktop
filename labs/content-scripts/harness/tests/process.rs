@@ -295,3 +295,18 @@ fn repeated_runs_each_get_their_own_child_and_release_it() {
         assert!(stat.is_empty() || !stat.contains(&format!(" {} ", std::process::id())), "child {p} still present: {stat}");
     }
 }
+
+#[test]
+fn heap_refusal_cannot_deliver_or_poison_the_next_executor() {
+    let pkg = looping().replace("for (;;) {}", r#"
+  try { return { type: "text", text: "x".repeat(96 * 1024 * 1024) }; }
+  catch (e) { return { type: "text", text: "unexpected" }; }"#);
+    let failed = child(&pkg, &Case::new("caught-cap", "synthetic"), None);
+    assert_eq!(failed.o.error.map(|e| e.code.as_str()), Some("LIMIT_EXCEEDED"));
+    assert_eq!((failed.o.delivery, failed.o.clipboard.text.as_str()), ("none", "old"));
+    assert!(boundary::real_child_problems(&failed.ev).is_empty(), "{:?}", failed.ev);
+
+    let next = child(&trim(), &Case::new("after-cap", "  clean  "), None);
+    assert!(boundary::real_child_problems(&next.ev).is_empty(), "{:?}", next.ev);
+    assert_eq!((next.o.end.as_str(), next.o.clipboard.text.as_str()), ("OK", "clean"));
+}

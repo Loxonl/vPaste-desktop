@@ -686,8 +686,10 @@ impl Library {
         // The binding names the old unit, the new unit and the catalog revision the user saw;
         // a later revision is fine only if the entry and its statuses are unchanged.
         let fresh = self.offer_for(&i, &e, &c);
-        if fresh.diff.added != offer.diff.added || fresh.diff.removed != offer.diff.removed || fresh.diff.output != offer.diff.output
-            || fresh.diff.platforms != offer.diff.platforms || fresh.diff.dependencies != offer.diff.dependencies { return Err(Why::ConfirmStale); }
+        // A later catalog revision alone is harmless. Recheck every displayed change,
+        // including settings saved after the confirmation screen was opened.
+        let confirmed = Diff { binding: fresh.diff.binding.clone(), ..offer.diff.clone() };
+        if fresh.diff != confirmed { return Err(Why::ConfirmStale); }
         self.write_package(&pkg.digest, &pkg.canonical);
         if fault == Fault::AfterPackageWrite { return Err(Why::Interrupted); }
         let before = self.installs.clone();

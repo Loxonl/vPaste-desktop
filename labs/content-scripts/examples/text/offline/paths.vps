@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.paths","name":"路径文件名","description":"逐行取路径末段，兼容两种斜线","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.replace(/^.*[\\/]/gm, "") };
+}

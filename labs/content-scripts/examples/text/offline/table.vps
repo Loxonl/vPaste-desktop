@@ -1,0 +1,8 @@
+// @vpaste-script 1
+// @manifest {"id":"local.table","name":"表格转置","description":"转置小型 TSV，缺格补空，超过一万格显示提示","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  const rows = s.split(/\r\n?|\n/).map(x => x.split("\t"));
+  const width = rows.reduce((n, r) => Math.max(n, r.length), 0);
+  return { type: "text", text: width * rows.length > 10000 ? "表格过大" : Array.from({length: width}, (_, i) => rows.map(r => r[i] ?? "").join("\t")).join("\n") };
+}

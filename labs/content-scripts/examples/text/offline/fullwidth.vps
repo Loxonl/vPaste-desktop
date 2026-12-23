@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.fullwidth","name":"全角转半角","description":"只转换全角 ASCII 图形字符和全角空格","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.replace(/[！-～]/g, c => String.fromCharCode(c.charCodeAt(0) - 65248)).replace(/　/g, " ") };
+}

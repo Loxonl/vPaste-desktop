@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.log","name":"错误日志","description":"只保留含独立 ERROR 或 FATAL 标记的日志行，统一 LF","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.split(/\r\n?|\n/).filter(x => /\b(ERROR|FATAL)\b/.test(x)).join("\n") };
+}

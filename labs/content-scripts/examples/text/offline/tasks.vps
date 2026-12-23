@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.tasks","name":"待办清单","description":"只取未完成的 Markdown 任务，去掉标记，按 LF 输出","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.split(/\r\n?|\n/).filter(x => /^ *- \[ \] +/.test(x)).map(x => x.replace(/^ *- \[ \] +/, "")).join("\n") };
+}

@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.ini","name":"配置键名","description":"提取简单等号配置的 ASCII 键名，不返回值","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: Array.from(s.matchAll(/^[ \t]*([A-Za-z_][\w.-]*)[ \t]*=/gm), m => m[1]).join("\n") };
+}

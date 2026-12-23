@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.nfc","name":"组合字符规范化","description":"按 NFC 规范化文本","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.normalize("NFC") };
+}

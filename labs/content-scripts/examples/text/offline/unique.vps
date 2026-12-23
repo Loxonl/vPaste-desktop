@@ -1,0 +1,7 @@
+// @vpaste-script 1
+// @manifest {"id":"local.unique","name":"重复行报告","description":"只列出出现至少两次的非空行，每项一次，按第二次出现顺序","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  const counts = Object.create(null);
+  return { type: "text", text: s.split(/\r\n?|\n/).filter(x => x && (counts[x] = (counts[x] ?? 0) + 1) === 2).join("\n") };
+}

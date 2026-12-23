@@ -48,8 +48,10 @@ pub fn frozen(exe: &Path, text: &str, tool: usize, temporary: bool) -> Result<Re
         include_str!(
             "../../../../labs/content-scripts/examples/text/packages/example.blanklines.vps"
         ),
+        include_str!("../../../../labs/content-scripts/examples/text/offline/numbers.vps"),
+        include_str!("../../../../labs/content-scripts/examples/text/offline/quote.vps"),
     ];
-    run(exe, temporary, text, packages[tool])
+    run(exe, temporary, text, packages.get(tool).ok_or("unknown tool")?)
 }
 
 fn run(exe: &Path, temporary: bool, input: &str, package: &str) -> Result<Reply, String> {
@@ -63,10 +65,12 @@ fn run(exe: &Path, temporary: bool, input: &str, package: &str) -> Result<Reply,
         case.source = Source::UseOnce;
         case.paused = true;
     }
+    let started = std::time::Instant::now();
     let child = Child::spawn(exe, &ids.run_id, BUILD, None);
     let pid = child.child_pid.ok_or("executor unavailable")?;
     let mut live = Live::with_ids(child, &dir.0, &case, ids);
     let out = run_case(&mut live, package, &case);
+    let elapsed = started.elapsed();
     let records = live.store.count("records");
     let engine = format!("cs-executor pid={pid} start engine=quickjs-ng fault=None wire=");
     let diagnostics = live.exec.diagnostics();
@@ -75,7 +79,7 @@ fn run(exe: &Path, temporary: bool, input: &str, package: &str) -> Result<Reply,
         .find(|line| line.starts_with(&engine))
         .ok_or("missing QuickJS startup diagnostic")?;
     if std::env::var_os("VPASTE_TRIM_EVIDENCE").is_some() {
-        eprintln!("{} {start}", exe.display());
+        eprintln!("{} {start} liveMs={:.3}", exe.display(), elapsed.as_secs_f64() * 1000.0);
     }
     if out.end != "OK"
         || out.delivery != "panel"

@@ -471,6 +471,13 @@ double TrimMs() {
     static const auto origin = steady_clock::now();
     return duration<double, std::milli>(steady_clock::now() - origin).count();
 }
+void TrimThreadSample(const char *event) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user);
+    auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+    std::fprintf(stderr, "dock %s ms=%.3f tid=%lu cpuMs=%.3f\n", event, TrimMs(),
+        GetCurrentThreadId(), (ticks(kernel) + ticks(user)) / 10000.0);
+}
 winrt::Microsoft::UI::Xaml::Media::CompositionTarget::Rendering_revoker g_trimRendering;
 #endif
 bool g_english = false;
@@ -5356,7 +5363,7 @@ void ApplyResponse(const std::string &bytes) {
         if (g_trim && operation == L"query") {
             std::fprintf(stderr,"dock applied ms=%.3f\n",TrimMs());
             g_dispatcher.DispatcherQueue().TryEnqueue([] {
-                std::fprintf(stderr,"dock dispatched ms=%.3f\n",TrimMs());
+                TrimThreadSample("dispatched");
             });
         }
 #endif
@@ -5514,10 +5521,10 @@ bool PrepareDockReveal(bool animate) {
             });
 #ifdef VPASTE_TRIM_DEBUG
         if (g_trim) {
-            std::fprintf(stderr, "dock prepare ms=%.3f\n", TrimMs());
+            TrimThreadSample("prepare");
             g_trimRendering = CompositionTarget::Rendering(winrt::auto_revoke, [](auto const &, auto const &) {
                 g_trimRendering.revoke();
-                std::fprintf(stderr,"dock Rendering ms=%.3f\n",TrimMs());
+                TrimThreadSample("Rendering");
             });
             commit.Completed([](auto const &, AsyncStatus status) {
                 std::fprintf(stderr,"dock commit=%d ms=%.3f\n",int(status),TrimMs());
@@ -6546,7 +6553,7 @@ HRESULT CreatePanel() noexcept {
 #ifdef VPASTE_TRIM_DEBUG
         if (g_trim) {
             std::fprintf(stderr,"dock root ms=%.3f\n",TrimMs());
-            root.Loading([](auto const &, auto const &) { std::fprintf(stderr,"dock loading ms=%.3f\n",TrimMs()); });
+            root.Loading([](auto const &, auto const &) { TrimThreadSample("loading"); });
             root.SizeChanged([](auto const &, auto const &) { std::fprintf(stderr,"dock size ms=%.3f\n",TrimMs()); });
             root.LayoutUpdated([](auto const &, auto const &) {
                 static int events{};

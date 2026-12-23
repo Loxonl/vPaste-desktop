@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.snake","name":"标识符拆词","description":"在小写或数字到大写处断词，转小写下划线","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase() };
+}

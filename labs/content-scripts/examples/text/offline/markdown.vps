@@ -1,0 +1,6 @@
+// @vpaste-script 1
+// @manifest {"id":"local.markdown","name":"提纲提取","description":"取一到六级 ATX 标题，不解析代码块","version":"1.0.0","sdk":"1.0","platforms":["windows","macos"],"tier":"normal","input":["text"],"output":"copyText","permissions":[],"settings":[],"dependencies":[],"assets":[]}
+async function run(ctx) {
+  const s = ctx.input.text;
+  return { type: "text", text: s.split(/\r\n?|\n/).filter(x => /^#{1,6} +/.test(x)).map(x => x.replace(/^#+ +/, "")).join("\n") };
+}

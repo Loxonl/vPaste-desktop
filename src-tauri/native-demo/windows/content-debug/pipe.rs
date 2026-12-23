@@ -105,8 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let text = session.result.as_ref().unwrap().text.clone();
                 if op == "trimPreview"
                     && base.is_none()
-                    && tool < 3
-                    && enabled[tool]
+                    && (enabled.get(tool).copied().unwrap_or(false) || matches!(tool, 3 | 4))
                     && workers.len() < 4
                     && undo.len() < 32
                 {
@@ -204,8 +203,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let exe = exe.clone();
                     let delay = op == "trimDelay";
                     workers.push(thread::spawn(move || {
+                        let started = Instant::now();
                         let reply = host::frozen(&exe, &row.text, tool, row.temporary());
-                        thread::sleep(Duration::from_millis(if delay { 3000 } else { 450 }));
+                        // Keep the processing indicator visible for at least 450 ms.
+                        let wait = if delay {
+                            Duration::from_secs(3)
+                        } else {
+                            Duration::from_millis(450).saturating_sub(started.elapsed())
+                        };
+                        thread::sleep(wait);
                         let _ = tx.send((ticket, reply));
                     }));
                 }

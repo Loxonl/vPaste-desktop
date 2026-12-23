@@ -1,5 +1,18 @@
 namespace {
 namespace trim {
+// Run and Revise rebuild the buttons disabled. Observe this task within its own deadline.
+winrt::Windows::Foundation::IAsyncAction WaitForResult(bool preview = false) {
+    const winrt::apartment_context ui;
+    const auto expected = task;
+    while (task == expected && std::chrono::steady_clock::now() < deadline) {
+        if ((preview ? apply : confirm).IsEnabled()) co_return;
+        co_await winrt::resume_after(std::chrono::milliseconds(25));
+        co_await ui;
+    }
+    std::fprintf(stderr, "result unavailable task=%u preview=%d\n", unsigned(expected), int(preview));
+    throw winrt::hresult_error(E_FAIL);
+}
+
 winrt::fire_and_forget Verify() {
     try {
         using namespace winrt::Windows::Storage;
@@ -38,14 +51,12 @@ winrt::fire_and_forget Verify() {
             click(actions.at(2));
             co_await capture(L"back.png");
             Navigate(Key::Enter);
-            co_await winrt::resume_after(std::chrono::milliseconds(950));
-            co_await ui;
+            co_await WaitForResult();
             co_await capture(L"compare.png");
             result.Select(5,3);
             co_await capture(L"selection.png");
             click(tools.at(0));
-            co_await winrt::resume_after(std::chrono::milliseconds(800));
-            co_await ui;
+            co_await WaitForResult(true);
             co_await capture(L"preview.png");
             winrt::check_hresult(result.Text()==L"HellovPaste" && !save.IsEnabled()?S_OK:E_FAIL);
             click(apply);
@@ -53,6 +64,22 @@ winrt::fire_and_forget Verify() {
             click(undo);
             co_await capture(L"undo.png");
             winrt::check_hresult(result.Text()==L"Hello··vPaste"?S_OK:E_FAIL);
+            click(tools.at(3));
+            co_await WaitForResult(true);
+            winrt::check_hresult(result.Text()==L"1.·Hello··vPaste" ? S_OK:E_FAIL);
+            co_await capture(L"numbers.png");
+            click(discard);
+            co_await WaitForResult();
+            winrt::check_hresult(result.Text()==L"Hello··vPaste" ? S_OK:E_FAIL);
+            click(tools.at(4));
+            co_await WaitForResult(true);
+            winrt::check_hresult(result.Text()==L">·Hello··vPaste" ? S_OK:E_FAIL);
+            co_await capture(L"quote.png");
+            click(apply);
+            co_await WaitForResult();
+            click(undo);
+            co_await WaitForResult();
+            winrt::check_hresult(result.Text()==L"Hello··vPaste" ? S_OK:E_FAIL);
             click(confirm); click(confirm);
             co_await capture(L"copied.png");
             for(int i=0;i<4;++i) {
@@ -63,8 +90,7 @@ winrt::fire_and_forget Verify() {
                 winrt::check_hresult(GetFocus()==targets[i%2]?S_OK:E_FAIL);
                 SetActiveWindow(window);
                 Run(0);
-                co_await winrt::resume_after(std::chrono::milliseconds(920));
-                co_await ui;
+                co_await WaitForResult();
                 co_await capture(i==0 ? L"target-a.png" : i==1 ? L"target-b.png" : L"target-ready.png");
                 if(i<2) {
                     click(paste); click(paste);
@@ -89,8 +115,7 @@ winrt::fire_and_forget Verify() {
             co_await capture(L"timeout.png");
             winrt::check_hresult(!paste.IsEnabled() && state.Text()==L"已超时" ? S_OK:E_FAIL);
             Run(0);
-            co_await winrt::resume_after(std::chrono::milliseconds(950));
-            co_await ui;
+            co_await WaitForResult();
             click(save); click(save);
             co_await capture(L"saved.png");
             Back(); Back();
@@ -113,8 +138,7 @@ winrt::fire_and_forget Verify() {
                 else {
                     if (i==2) Navigate(Key::Down);
                     Navigate(Key::Enter);
-                    co_await winrt::resume_after(std::chrono::milliseconds(950));
-                    co_await ui;
+                    co_await WaitForResult();
                     co_await capture(i==2 ? L"dedupe.png" : i==4 ? L"rich-result.png" : L"temporary-result.png");
                     winrt::check_hresult(confirm.IsEnabled() && save.IsEnabled()==(i!=7) ? S_OK:E_FAIL);
                     Back();

@@ -115,7 +115,7 @@ void Run(int index, bool slow = false) {
 
 void Revise(const wchar_t *op, int index=0) {
     if (std::wstring_view(op)==L"trimPreview") {
-        tool=index;
+        if (index < 3) tool=index; // Preview-only actions keep the original rerun target.
         deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
     }
     int length = result.SelectionLength();
@@ -269,6 +269,8 @@ void View(Page next) {
         body.Children().Append(Label(L"继续处理    选中右侧片段，或不选以处理全文      · 代表空格，↵ 代表换行",13));
         tools.clear();
         for(int i=0;i<3;++i) tools.push_back(add(names[i],[i]{ Revise(L"trimPreview",i); }));
+        tools.push_back(add(L"行号",[]{ Revise(L"trimPreview",3); }));
+        tools.push_back(add(L"引用",[]{ Revise(L"trimPreview",4); }));
         undo = add(L"撤销",[]{ Revise(L"trimUndo"); });
         body.Children().Append(nav);
         nav=Stack(true);
@@ -404,6 +406,8 @@ void Update(Json const &data) {
     const bool ready=data.GetNamedBoolean(L"ready");
     caption.Text(preview ? L"预览 · 尚未应用" : ready && output.empty() ? L"处理结果 · 空文本" : L"处理结果");
     for(int i=0;i<3;++i) tools[i].IsEnabled(ready && !preview && (mask[i]&1));
+    tools[3].IsEnabled(ready && !preview && !output.empty());
+    tools[4].IsEnabled(ready && !preview && !output.empty());
     undo.IsEnabled(ready && !preview && draft.GetNamedNumber(L"undo")>0);
     for(auto b:{apply,discard}) {
         b.Visibility(preview ? Visibility::Visible : Visibility::Collapsed);

@@ -413,3 +413,43 @@ fn the_expiry_instant_itself_is_expired() {
     assert_eq!(l.install_curated(&e1, w.t1.as_bytes(), exp), Err(Why::CatalogExpired));
     assert!(l.install_curated(&e1, w.t1.as_bytes(), exp - 1).is_ok());
 }
+
+#[test]
+fn signed_lifecycle_rechecks_settings_and_isolates_reinstalls() {
+    let w = world();
+    let mut l = lib("signed-cycle", &w.k);
+    l.refresh(&sign_catalog(&w.k, 1, &[w.v1.clone()], &Notices::default()), NOW).unwrap();
+    let v1 = entry(&l, "example.translate", "1.0.0");
+    let a = l.install_curated(&v1, w.t1.as_bytes(), NOW).unwrap();
+    l.grant(&a, "process.translate").unwrap();
+    l.bind_secret(&a, "token").unwrap();
+    l.set(&a, "note", Json::str("keep")).unwrap();
+    let catalog = |rev| sign_catalog(&w.k, rev, &[w.v1.clone(), w.v2.clone()], &Notices::default());
+    let stale = l.refresh(&catalog(2), NOW + 1).unwrap().offers.remove(0);
+    l.set(&a, "lang", Json::str("ja")).unwrap();
+    // The earlier confirmation never showed that this newly saved choice would be lost.
+    assert_eq!(l.update(&stale, w.t2.as_bytes(), NOW + 2, Fault::None), Err(Why::ConfirmStale));
+    let current = l.refresh(&catalog(3), NOW + 3).unwrap().offers.remove(0);
+    assert_eq!(current.diff.reselect, ["lang"]);
+    assert_eq!(l.update(&current, w.t2.as_bytes(), NOW + 4, Fault::AfterStateTemp), Err(Why::Interrupted));
+    let mut l = Library::recover(&l.dir, "windows", host(&registry()), root(&w.k));
+    assert_eq!(l.get(&a).unwrap().grants, ["process.translate"]);
+    l.update(&current, w.t2.as_bytes(), NOW + 5, Fault::None).unwrap();
+    let i = l.get(&a).unwrap();
+    assert!(i.grants.is_empty() && i.secrets.is_empty());
+    assert_eq!(i.settings.get("note"), Some(&Json::str("keep")));
+    assert!(i.settings.get("lang").is_none());
+    l.rollback(&a, NOW + 6).unwrap();
+    let i = l.get(&a).unwrap();
+    assert_eq!(i.settings.get("lang"), Some(&Json::str("ja")));
+    assert!(i.grants.is_empty() && i.secrets.is_empty());
+    l.remove(&a, Remove::Script).unwrap();
+    let mut l = Library::recover(&l.dir, "windows", host(&registry()), root(&w.k));
+    assert!(l.get(&a).is_none());
+    let current_v1 = entry(&l, "example.translate", "1.0.0");
+    let b = l.install_curated(&current_v1, w.t1.as_bytes(), NOW + 7).unwrap();
+    assert_ne!(a, b);
+    let i = l.get(&b).unwrap();
+    assert!(i.grants.is_empty() && i.secrets.is_empty() && i.settings == Json::Obj(vec![]));
+    assert_eq!(l.update(&current, w.t2.as_bytes(), NOW + 8, Fault::None), Err(Why::NotFound));
+}

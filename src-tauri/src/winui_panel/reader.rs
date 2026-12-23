@@ -424,7 +424,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
             Some(directory.path().to_string_lossy().into_owned());
-        crate::config::save(crate::config::Config::default());
+        // The multi-file label is localized; pin the language instead of following the host locale.
+        crate::config::save(crate::config::Config {
+            multilingual: "Chinese".into(),
+            ..crate::config::Config::default()
+        });
         crate::clipboard::db::init();
         let area = crate::ScreenBounds {
             x: 0.0,

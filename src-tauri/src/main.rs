@@ -91,6 +91,8 @@ mod preview_behavior;
 mod release_changelog;
 #[cfg(test)]
 mod resource_budget_tests;
+#[cfg(test)]
+mod source_text;
 #[cfg(all(target_os = "windows", feature = "winui"))]
 mod winui_panel;
 #[cfg(all(target_os = "windows", feature = "winui"))]
@@ -1432,11 +1434,10 @@ mod clipboard_monitor_selection_tests {
 
     #[test]
     fn text_editor_centers_on_the_active_main_panel_monitor_not_primary_center() {
-        let source = include_str!("main.rs");
-        let start = source
-            .rfind("\nasync fn show_text_editor_window(")
-            .expect("show_text_editor_window should exist");
-        let body = &source[start..start + 900];
+        let body = crate::source_text::item_body(
+            include_str!("main.rs"),
+            "async fn show_text_editor_window(",
+        );
         assert!(
             body.contains("center_window_on_monitor(&window, main_panel_monitor(&app))"),
             "show_text_editor_window 应跟随主面板所在屏居中，而非默认落在主屏"
@@ -1454,15 +1455,11 @@ mod clipboard_monitor_selection_tests {
             assert!(crate::winui_panel::should_realign_hidden_panel_before_queue(false));
             assert!(!crate::winui_panel::should_realign_hidden_panel_before_queue(true));
         }
-        let source = include_str!("main.rs");
-        let fn_start = source
-            .rfind("\nasync fn apply_paste_queue_activation_inner(")
-            .expect("apply_paste_queue_activation_inner should exist");
-        let body = &source[fn_start..fn_start + 3200];
-        let branch = body
-            .find("if winui_queue_ui_enabled()")
-            .expect("winui_queue_ui_enabled branch should exist");
-        let branch_body = &body[branch..branch + 1100];
+        let body = crate::source_text::item_body(
+            include_str!("main.rs"),
+            "async fn apply_paste_queue_activation_inner(",
+        );
+        let branch_body = crate::source_text::item_body(body, "if winui_queue_ui_enabled()");
         let realign = branch_body
             .find("winui_panel::prepare_monitor_for_hidden_panel(&app_for_main)")
             .expect("隐藏主面板在副屏快捷键开启粘贴队列前必须先同步目标显示器");
@@ -1500,26 +1497,17 @@ mod clipboard_monitor_selection_tests {
     #[test]
     fn winui_queue_window_guards_repositioning_against_synchronous_wm_dpichanged() {
         let source = include_str!("../native-demo/windows/winui/WinUiQueueWindow.cpp");
-        let dpi_case = source
-            .find("case WM_DPICHANGED:")
-            .expect("WM_DPICHANGED handler should exist");
-        let dpi_body = &source[dpi_case..dpi_case + 220];
+        let dpi_body = crate::source_text::item_body(source, "case WM_DPICHANGED:");
         assert!(
             dpi_body.contains("self->placing"),
             "WinUiQueueWindow::WindowProc 处理 WM_DPICHANGED 时必须检查 placing 守卫，防止 Show() 跨 DPI 屏重定位触发二次缩放"
         );
-        let place_fn = source
-            .find("void QueueWindow::Place(")
-            .expect("QueueWindow::Place should exist");
-        let place_body = &source[place_fn..place_fn + 500];
+        let place_body = crate::source_text::item_body(source, "void QueueWindow::Place(");
         assert!(
             place_body.contains("std::exchange(placing, true)"),
             "QueueWindow::Place 调用 SetWindowPos 时必须置位 placing 守卫"
         );
-        let show_fn = source
-            .find("void QueueWindow::Show(")
-            .expect("QueueWindow::Show should exist");
-        let show_body = &source[show_fn..show_fn + 1100];
+        let show_body = crate::source_text::item_body(source, "void QueueWindow::Show(");
         assert!(
             show_body.contains("Place("),
             "QueueWindow::Show 跨屏重定位必须经由带 placing 守卫的 Place()"
@@ -1529,18 +1517,13 @@ mod clipboard_monitor_selection_tests {
     #[test]
     fn cross_dpi_webview_helpers_reapply_geometry_after_dpi_boundary_crossing() {
         let source = include_str!("main.rs");
-        let center_start = source
-            .rfind("\nfn center_window_on_monitor(")
-            .expect("center_window_on_monitor should exist");
-        let center_body = &source[center_start..center_start + 2200];
+        let center_body = crate::source_text::item_body(source, "fn center_window_on_monitor(");
         assert!(
             center_body.contains("needs_cross_dpi_reposition("),
             "center_window_on_monitor 跨不同 DPI 屏幕移动窗口时必须在 WM_DPICHANGED 后重算尺寸与居中坐标"
         );
-        let preview_start = source
-            .find("\nfn set_preview_rect(")
-            .expect("Windows set_preview_rect should exist");
-        let preview_body = &source[preview_start..preview_start + 2200];
+        // The first definition is the Windows one.
+        let preview_body = crate::source_text::item_body(source, "fn set_preview_rect(");
         assert!(
             preview_body.contains("needs_cross_dpi_reposition("),
             "set_preview_rect 跨不同 DPI 屏幕移动预览窗时必须在 WM_DPICHANGED 后按目标屏真实边框重设矩形"
@@ -16661,12 +16644,14 @@ mod winui_default_startup_tests {
 
     #[test]
     fn build_clipboard_window_blocks_main_webview_in_winui_and_native_modes() {
-        let source = include_str!("main.rs");
-        let builder_fn = source
-            .find("fn build_clipboard_window(")
-            .expect("build_clipboard_window must exist");
-        let guard_slice = &source[builder_fn..builder_fn + 260];
-        assert!(guard_slice.contains("!main_panel_mode::allows_main_webview()"));
+        let builder =
+            crate::source_text::item_body(include_str!("main.rs"), "fn build_clipboard_window(");
+        let guard = builder.find("!main_panel_mode::allows_main_webview()");
+        let first_window_work = builder.find("handle.primary_monitor()");
+        assert!(
+            guard.is_some_and(|guard| first_window_work.is_some_and(|work| guard < work)),
+            "build_clipboard_window must refuse the main WebView before building it"
+        );
     }
 }
 

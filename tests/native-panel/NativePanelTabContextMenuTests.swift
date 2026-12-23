@@ -8,6 +8,11 @@ final class NativePanelTabContextMenuTests: XCTestCase {
     PanelTab(id: "record:9", name: "Home", label: "record", record: true),
   ]
 
+  // Fixed tabs and scrolling custom tabs have different superviews.
+  private func tabButtons(in view: NSView) -> [PanelTabButton] {
+    view.subviews.flatMap { ($0 as? PanelTabButton).map { [$0] } ?? tabButtons(in: $0) }
+  }
+
   func testTabMenuSeparatesEditFromDeleteAndPreservesActions() throws {
     var chosen: [PanelTabMenuAction] = []
     let handler = PanelTabMenuHandler { chosen.append($0) }
@@ -50,15 +55,16 @@ final class NativePanelTabContextMenuTests: XCTestCase {
     var selections: [Int] = []
     toolbar.onTabContextMenu = { id, _ in requests.append(id) }
     toolbar.onFilter = { selections.append($0) }
-    let strip = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? PanelScroll }.first?.documentView)
     let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown,
       location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
       context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-    let buttons = strip.subviews.compactMap { $0 as? PanelTabButton }
+    let buttons = tabButtons(in: toolbar)
+    XCTAssertEqual(buttons.map(\.tabID), ["", "", "tab-1", "record:9"])
     buttons[0].rightMouseDown(with: event)
     buttons[3].rightMouseDown(with: event)
     toolbar.setTabs(Array(tabs.reversed()))
-    let reordered = strip.subviews.compactMap { $0 as? PanelTabButton }
+    let reordered = tabButtons(in: toolbar)
+    XCTAssertEqual(reordered.map(\.tabID), ["", "", "record:9", "tab-1"])
     reordered[2].rightMouseDown(with: event)
     XCTAssertEqual(requests, ["record:9", "record:9"])
     XCTAssertTrue(selections.isEmpty)

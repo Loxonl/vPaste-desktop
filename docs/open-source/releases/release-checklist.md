@@ -40,7 +40,8 @@ cargo fmt --all --check --manifest-path src-tauri/Cargo.toml
 cargo test --locked --all-targets --manifest-path src-tauri/Cargo.toml
 cargo check --locked --manifest-path src-tauri/Cargo.toml
 cargo check --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml
-cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml -- winui_startup winui_default_startup_tests main_panel_mode::tests startup_panel::tests app_updater::tests
+cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml
+npx vitest run tests/unit/scripts/winUiRuntimeInstaller.test.ts
 npm run build:windows
 ```
 

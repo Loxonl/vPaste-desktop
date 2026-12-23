@@ -143,9 +143,12 @@ jobs:
       - name: Check Windows WinUI Release compilation
         if: matrix.platform == 'Windows'
         run: cargo check --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml
-      - name: Test Windows WinUI startup and updater restart
+      - name: Run Windows WinUI Rust tests
         if: matrix.platform == 'Windows'
-        run: cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml -- winui_startup winui_default_startup_tests main_panel_mode::tests startup_panel::tests app_updater::tests
+        run: cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml
+      - name: Run Windows App Runtime installer tests
+        if: matrix.platform == 'Windows'
+        run: npx vitest run tests/unit/scripts/winUiRuntimeInstaller.test.ts
 
   required:
     name: PR checks passed

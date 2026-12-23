@@ -342,8 +342,8 @@ describe("General settings accessibility", () => {
                         bridge={bridge}
                         config={DEFAULT_CONFIG}
                         languages={[
-                            { value: "zh-CN", label: "简体中文 (大陆)" },
-                            { value: "en-US", label: "English (US)" },
+                            { value: "zh-CN", label: "简体中文" },
+                            { value: "en-US", label: "English" },
                         ]}
                         onSave={vi.fn(async () => null)}
                         t={key => key}

@@ -288,8 +288,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       guard let self, !self.closed, !self.hiding else { return }
       self.previewRequestId = nil
       if case .failure(let error) = result {
-        let message = self.local("Could not preview this item. \(error.localizedDescription)",
-          "无法预览此项。\(error.localizedDescription)")
+        let message = self.local("Preview failed: {error}",
+          "无法预览此项。{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         self.previewError = message
         self.showMessage(message)
       }
@@ -358,10 +358,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var lastDiagnostic = ""
   private var chinese: Bool { config.chinese }
   private let compatibilityMaterial: Bool
-  private func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
+  private func local(_ en: String, _ zh: String) -> String { chinese ? zh : PanelLanguage.text(en) }
 
   init(callbacks: VPastePanelCallbacks, config: PanelConfiguration) {
     self.config = config
+    PanelLanguage.labels = config.labels ?? [:]
+    PanelLanguage.code = config.language
     #if VPASTE_NATIVE_DEBUG
       compatibilityMaterial = config.developerTools == true && config.developerCompatibilityMaterial == true
     #else
@@ -553,8 +555,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       self.previews.clear()
       self.bridge.send("paste-queue-toggle") { [weak self] result in
         guard let self, !self.closed, case .failure(let error) = result else { return }
-        self.showMessage(self.local("Action failed: \(error.localizedDescription)",
-          "操作失败：\(error.localizedDescription)"))
+        self.showMessage(self.local("Action failed: {error}",
+          "操作失败：{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription))
       }
     }
     toolbar.onSettings = { [weak self] in self?.bridge.send("settings") }
@@ -643,8 +645,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       } else if name == "tabs-changed" {
         if let error = value["assignmentError"] as? String {
           self.pendingTabSelection = nil
-          let message = self.local("Tag created, but assignment failed. Add it from the original card’s Tags menu. (\(error))",
-            "标签已创建，但赋值失败。请在原卡片的「标签」菜单中添加。（\(error)）")
+          let message = self.local("Tag created, but assignment failed. Add it from the original card’s Tags menu. ({error})",
+            "标签已创建，但赋值失败。请在原卡片的「标签」菜单中添加。（{error}）").replacingOccurrences(of: "{error}", with: error)
           self.tagActionError = message
           self.showMessage(message)
         } else if let id = value["activeId"] as? String {
@@ -829,8 +831,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         if case .failure(let error) = result {
           self.requestedUpdateRevision = nil
           if !self.hiding {
-            self.showMessage(self.local("Action failed: \(error.localizedDescription)",
-              "操作失败：\(error.localizedDescription)"))
+            self.showMessage(self.local("Action failed: {error}",
+              "操作失败：{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription))
           }
         } else if action == .appStore {
           self.requestedUpdateRevision = nil
@@ -2382,8 +2384,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       removalPendingUndo = false
       removalNeedsReconcile = true
       if pointerRemovalState?.hash == target.hash { pointerRemovalState = nil }
-      let message = local("Action failed: \(error.localizedDescription)",
-        "操作失败：\(error.localizedDescription)")
+      let message = local("Action failed: {error}",
+        "操作失败：{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
       historyActionError = message
       showMessage(message)
     case .success(let data):
@@ -2456,8 +2458,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       self.removalStateAfter = self.bridge.lastRequestId
       switch result {
       case .failure(let error):
-        let message = self.local("Action failed: \(error.localizedDescription)",
-          "操作失败：\(error.localizedDescription)")
+        let message = self.local("Action failed: {error}",
+          "操作失败：{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         self.historyActionError = message
         self.showMessage(message)
         self.updateHistoryRemovalUndoUI()
@@ -2551,8 +2553,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.tabEditor = editor
         editor.show(parent: self.window, anchor: anchor)
       } catch {
-        self.showMessage(self.local("Could not open tab editor: \(error.localizedDescription)",
-          "无法打开标签编辑器：\(error.localizedDescription)"))
+        self.showMessage(self.local("Operation failed: {error}",
+          "无法打开标签编辑器：{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription))
       }
     }
   }
@@ -2613,10 +2615,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     alert.alertStyle = .warning
     alert.messageText = local("Delete Tab", "删除标签")
     alert.informativeText = tab.record
-      ? local("Remove tag “\(tab.name)” from all records? History records will be kept.",
-        "从全部记录中删除标签「\(tab.name)」？历史记录保留。")
-      : local("Delete “\(tab.name)”? History records will be kept.",
-        "删除「\(tab.name)」？历史记录会保留。")
+      ? local("Remove tag “{name}” from all records? History records will be kept.",
+        "从全部记录中删除标签「{name}」？历史记录保留。").replacingOccurrences(of: "{name}", with: tab.name)
+      : local("Delete “{name}”? History records will be kept.",
+        "删除「{name}」？历史记录会保留。").replacingOccurrences(of: "{name}", with: tab.name)
     alert.addButton(withTitle: local("Delete", "删除"))
     alert.addButton(withTitle: local("Cancel", "取消"))
     alert.buttons.first?.hasDestructiveAction = true
@@ -2751,10 +2753,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         success: nil, reload: false)
     case .assignTag(let tag):
       menuRun("tag-assign", ["hash": hash, "tagId": tag.id],
-        success: local("Added tag \(tag.name)", "已添加标签 \(tag.name)"), reloadAfterFailure: true)
+        success: local("Added tag {name}", "已添加标签 {name}").replacingOccurrences(of: "{name}", with: tag.name), reloadAfterFailure: true)
     case .removeTag(let tag):
       menuRun("tag-remove", ["hash": hash, "tagIds": [tag.id]],
-        success: local("Removed tag \(tag.name)", "已移除标签 \(tag.name)"), reloadAfterFailure: true)
+        success: local("Removed tag {name}", "已移除标签 {name}").replacingOccurrences(of: "{name}", with: tag.name), reloadAfterFailure: true)
     case .removeAllTags:
       menuRun("tag-remove", ["hash": hash, "tagIds": card.tags.map(\.id)],
         success: local("Removed all record tags", "已移除全部记录标签"), reloadAfterFailure: true)
@@ -2771,7 +2773,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       menuRun("copy-folder", ["hash": hash],
         success: local("Containing folder copied", "所在路径已复制"))
     case .copyColor(let value):
-      menuRun("copy-text", ["text": value], success: local("Copied \(value)", "已复制 \(value)"))
+      menuRun("copy-text", ["text": value], success: local("Copied {value}", "已复制 {value}").replacingOccurrences(of: "{value}", with: value))
     }
   }
 
@@ -2824,8 +2826,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
           failed?()
           return
         }
-        let message = self.local("Action failed: \(error.localizedDescription)",
-          "操作失败：\(error.localizedDescription)")
+        let message = self.local("Action failed: {error}",
+          "操作失败：{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         if reloadAfterFailure, self.hasCurrentResults {
           self.reload()
           self.tagActionError = message

@@ -1,6 +1,10 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import zhCN from "../../src/lang/locales/zh-CN";
 import enUS from "../../src/lang/locales/en-US";
+import traditional from "../../src/lang/locales/zh-Hant.json" with { type: "json" };
+import japanese from "../../src/lang/locales/ja.json" with { type: "json" };
+import spanish from "../../src/lang/locales/es.json" with { type: "json" };
+import portuguese from "../../src/lang/locales/pt.json" with { type: "json" };
 
 async function expectDialogFits(page: Page, dialog: Locator) {
     const viewport = page.viewportSize()!;
@@ -19,9 +23,14 @@ async function expectDialogFits(page: Page, dialog: Locator) {
 for (const variant of [
     { lang: "zh-CN", theme: "light", motion: "no-preference", pack: zhCN },
     { lang: "en-US", theme: "dark", motion: "reduce", pack: enUS },
+    { lang: "zh-Hant", theme: "light", motion: "no-preference", pack: traditional },
+    { lang: "ja", theme: "dark", motion: "reduce", pack: japanese },
+    { lang: "es", theme: "light", motion: "no-preference", pack: spanish },
+    { lang: "pt", theme: "dark", motion: "reduce", pack: portuguese },
 ] as const) {
     test(`approved copy fits existing settings and cleanup dialogs (${variant.lang})`, async ({ page }, testInfo) => {
-        const t = (key: string) => variant.pack.translations[key];
+        const translations: Record<string, string> = variant.pack.translations;
+        const t = (key: string) => translations[key];
         await page.setViewportSize({ width: 640, height: 520 });
         await page.emulateMedia({ reducedMotion: variant.motion });
         await page.goto(`/__settings-preview?lang=${variant.lang}&theme=${variant.theme}`);
@@ -31,6 +40,13 @@ for (const variant of [
             await expect(label).toBeVisible();
             expect(await label.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
         }
+        expect(await page.locator("[class*=sidebarBrand] span").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        await page.screenshot({ path: testInfo.outputPath("general.png"), animations: "disabled" });
+        await page.locator(".MuiSelect-select").first().click();
+        await expect(page.getByRole("option")).toHaveCount(7);
+        await expect(page.locator(".MuiMenu-paper")).toHaveCSS("opacity", "1");
+        await page.screenshot({ path: testInfo.outputPath("languages.png"), animations: "disabled" });
+        await page.keyboard.press("Escape");
         await page.getByRole("tab").nth(1).click();
         await page.getByRole("combobox", { name: t("settings.autoCleanup.title") }).click();
         await page.getByRole("option", { name: t("settings.autoCleanup.days"), exact: true }).click();
@@ -56,3 +72,15 @@ for (const variant of [
         await manual.screenshot({ path: testInfo.outputPath("manual-cleanup.png"), animations: "disabled" });
     });
 }
+
+test("switch languages and return to the system preference", async ({ page }) => {
+    await page.goto("/__settings-preview?lang=en-US");
+    for (const [label, heading] of [
+        ["繁體中文", "通用"], ["日本語", "一般"], ["Español", "General"],
+        ["Português", "Geral"], ["Seguir o sistema", "通用"], ["English", "General"],
+    ]) {
+        await page.locator(".MuiSelect-select").first().click();
+        await page.getByRole("option", { name: label, exact: true }).click();
+        await expect(page.getByRole("tab").first()).toHaveText(heading);
+    }
+});

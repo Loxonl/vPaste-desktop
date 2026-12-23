@@ -62,7 +62,7 @@ struct Guide {
     session: u64,
     preview: bool,
     mac: bool,
-    english: bool,
+    language: &'static str,
     shortcut: String,
     tabs: Vec<Value>,
     loaded: bool,
@@ -73,15 +73,22 @@ impl Filter {
         format!("tutorial-filter-{}", self.id)
     }
 
-    fn name(&self, english: bool) -> String {
-        format!("{} {}", self.emoji, if english { self.en } else { self.zh })
+    fn name(&self, language: &'static str) -> String {
+        let label = if language == "Chinese" {
+            self.zh
+        } else {
+            crate::language::labels(language)[self.en]
+                .as_str()
+                .unwrap_or(self.en)
+        };
+        format!("{} {}", self.emoji, label)
     }
 
-    fn apply(&self, tabs: &mut Vec<Value>, enabled: bool, english: bool) {
+    fn apply(&self, tabs: &mut Vec<Value>, enabled: bool, language: &'static str) {
         let id = self.tab_id();
         match (enabled, tabs.iter().any(|tab| tab["id"] == id)) {
             (true, false) => tabs.push(json!({
-                "id":id, "name":self.name(english),
+                "id":id, "name":self.name(language),
                 "filter":{"itemType":self.item_type,"appSource":"","appSources":[],
                     "favorite":"any","relativeAmount":"","relativeUnit":"day"}
             })),
@@ -95,12 +102,12 @@ fn initial_tabs(
     mut tabs: Vec<Value>,
     first_run: bool,
     already_saved: bool,
-    english: bool,
+    language: &'static str,
 ) -> (Vec<Value>, bool) {
     let initialize = first_run && !already_saved && tabs.is_empty();
     if initialize {
         for filter in FILTERS.iter().filter(|filter| filter.id != "color") {
-            filter.apply(&mut tabs, true, english);
+            filter.apply(&mut tabs, true, language);
         }
     }
     (tabs, initialize)
@@ -142,7 +149,7 @@ impl Guide {
             read_tabs()?,
             !self.preview && !crate::config::get().onboarding_completed,
             crate::custom_tabs_path().exists(),
-            self.english,
+            self.language,
         );
         if initialize {
             crate::save_custom_tabs(json!(tabs))?;
@@ -154,14 +161,14 @@ impl Guide {
 
     fn toggle(&mut self, filter: &Filter, enabled: bool) -> Result<(), String> {
         if self.preview {
-            filter.apply(&mut self.tabs, enabled, self.english);
+            filter.apply(&mut self.tabs, enabled, self.language);
             return Ok(());
         }
         let _store = super::filters::STORE_ACCESS
             .lock()
             .map_err(|error| error.to_string())?;
         let mut tabs = read_tabs()?;
-        filter.apply(&mut tabs, enabled, self.english);
+        filter.apply(&mut tabs, enabled, self.language);
         crate::save_custom_tabs(json!(tabs))?;
         self.tabs = tabs;
         Ok(())
@@ -172,24 +179,24 @@ impl Guide {
             .iter()
             .map(|filter| {
                 json!({
-                    "id":filter.id, "name":filter.name(self.english),
+                    "id":filter.id, "name":filter.name(self.language),
                     "enabled":self.tabs.iter().any(|tab| tab["id"] == filter.tab_id())
                 })
             })
             .collect();
         json!({
             "session":self.session, "ready":self.loaded, "preview":self.preview, "mac":self.mac,
-            "english":self.english, "shortcut":self.shortcut, "items":self.tabs,"filters":filters,
+            "english":self.language != "Chinese", "languageCode": self.language, "shortcut":self.shortcut, "items":self.tabs,"filters":filters,
             "permissions":self.mac.then(crate::get_onboarding_permission_status),
             "error":error.unwrap_or_default()
         })
     }
 
-    fn set_language(&mut self, english: bool) -> bool {
-        if self.english == english {
+    fn set_language(&mut self, language: &'static str) -> bool {
+        if self.language == language {
             return false;
         }
-        self.english = english;
+        self.language = language;
         if !self.loaded {
             return true;
         }
@@ -197,7 +204,7 @@ impl Guide {
         let update_tab_names = |tabs: &mut Vec<Value>| {
             for tab in tabs.iter_mut() {
                 if let Some(filter) = FILTERS.iter().find(|f| tab["id"] == f.tab_id()) {
-                    tab["name"] = json!(filter.name(english));
+                    tab["name"] = json!(filter.name(language));
                 }
             }
         };
@@ -219,7 +226,7 @@ impl Guide {
     }
 }
 
-pub(crate) fn refresh_language(app: &AppHandle, english: bool) {
+pub(crate) fn refresh_language(app: &AppHandle, language: &'static str) {
     let payload = {
         let Ok(mut active) = GUIDE.lock() else {
             return;
@@ -227,7 +234,7 @@ pub(crate) fn refresh_language(app: &AppHandle, english: bool) {
         let Some(guide) = active.as_mut() else {
             return;
         };
-        if !guide.set_language(english) {
+        if !guide.set_language(language) {
             return;
         }
         publish_real_tabs(app, guide);
@@ -267,7 +274,7 @@ fn start(app: &AppHandle, preview: Option<Value>) -> Result<(), String> {
         session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed) + 1,
         preview: preview.is_some(),
         mac: variant,
-        english: language.to_ascii_lowercase().starts_with("en"),
+        language: crate::language::native_code(language),
         shortcut: format_shortcut(&shortcut, variant),
         tabs: Vec::new(),
         loaded: false,
@@ -468,7 +475,9 @@ mod tests {
 
     #[test]
     fn first_run_defaults_match_shipping_and_do_not_replace_saved_empty_filters() {
-        let (tabs, initialize) = initial_tabs(vec![], true, false, true);
+        let (localized, _) = initial_tabs(vec![], true, false, "ja");
+        assert_eq!(localized[0]["name"], "📝 テキスト");
+        let (tabs, initialize) = initial_tabs(vec![], true, false, "English");
         assert!(initialize);
         let ids: Vec<_> = tabs.iter().map(|tab| tab["id"].as_str().unwrap()).collect();
         assert_eq!(
@@ -480,18 +489,18 @@ mod tests {
                 "tutorial-filter-file"
             ]
         );
-        assert!(initial_tabs(vec![], true, true, true).0.is_empty());
-        assert!(initial_tabs(vec![], false, false, true).0.is_empty());
+        assert!(initial_tabs(vec![], true, true, "English").0.is_empty());
+        assert!(initial_tabs(vec![], false, false, "English").0.is_empty());
     }
 
     #[test]
     fn toggling_one_filter_preserves_unrelated_order_and_is_idempotent() {
         let custom = json!({"id":"custom","name":"Mine","extra":"keep"});
         let mut tabs = vec![custom.clone()];
-        FILTERS[1].apply(&mut tabs, true, false);
-        FILTERS[4].apply(&mut tabs, true, false);
-        FILTERS[1].apply(&mut tabs, true, false);
-        FILTERS[1].apply(&mut tabs, false, false);
+        FILTERS[1].apply(&mut tabs, true, "Chinese");
+        FILTERS[4].apply(&mut tabs, true, "Chinese");
+        FILTERS[1].apply(&mut tabs, true, "Chinese");
+        FILTERS[1].apply(&mut tabs, false, "Chinese");
         assert_eq!(tabs.len(), 2);
         assert_eq!(tabs[0], custom);
         assert_eq!(tabs[1]["name"], "🎨 颜色");
@@ -505,21 +514,21 @@ mod tests {
     #[test]
     fn winui_regression_onboarding_language_update_refreshes_filter_labels() {
         let mut tabs = Vec::new();
-        FILTERS[0].apply(&mut tabs, true, false);
+        FILTERS[0].apply(&mut tabs, true, "Chinese");
         let mut guide = Guide {
             session: 1,
             preview: true,
             mac: false,
-            english: false,
+            language: "Chinese",
             shortcut: "Alt + V".into(),
             tabs,
             loaded: true,
         };
         assert_eq!(guide.state(None)["english"], false);
-        assert!(guide.set_language(true));
+        assert!(guide.set_language("English"));
         let updated = guide.state(None);
         assert_eq!(updated["english"], true);
         assert_eq!(updated["filters"][0]["name"], "📝 Text");
-        assert!(!guide.set_language(true));
+        assert!(!guide.set_language("English"));
     }
 }

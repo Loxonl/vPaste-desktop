@@ -797,15 +797,17 @@ final class PanelCardView: NSView, NSDraggingSource {
     title.stringValue =
       (chinese
         ? names[visualType] ?? visualType
-        : (visualType == "TextFile" ? "Text" : visualType))
-    formatTag.stringValue = !card.rich.isEmpty ? "Rich" : card.isGif ? "GIF" : ""
+        : PanelLanguage.text(visualType == "TextFile" ? "Text" : visualType))
+    formatTag.stringValue = !card.rich.isEmpty ? PanelLanguage.text("Rich") : card.isGif ? "GIF" : ""
     formatTag.isHidden = formatTag.stringValue.isEmpty
     pinMark.configure(pinned: card.isPinned, chinese: chinese)
     updatePinVisibility()
     favoriteMark.isHidden = !card.favorite
     let date = Date(
       timeIntervalSince1970: Double(card.time) / (card.time > 100_000_000_000 ? 1000 : 1))
-    relativeAge = (chinese ? Self.chineseAge : Self.englishAge)
+    let formatter = chinese ? Self.chineseAge : Self.englishAge
+    if !chinese { formatter.locale = Locale(identifier: PanelLanguage.labels.isEmpty ? "en_US" : PanelLanguage.code) }
+    relativeAge = formatter
       .localizedString(for: date, relativeTo: Date())
     age.stringValue = relativeAge
     let defaults: [String: UInt32] = [

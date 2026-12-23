@@ -552,13 +552,14 @@ fn check_hresult(operation: &str, result: i32) -> Result<(), String> {
 pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
     MAIN_THREAD_ID.store(current_thread_id(), std::sync::atomic::Ordering::Release);
     let language = crate::config::get().multilingual;
-    let english = language.to_ascii_lowercase().starts_with("en");
+    let english = crate::config::resolve_language(&language) != "Chinese";
     let single_click_paste =
         crate::config::get().mouse_paste_mode == crate::config::MousePasteMode::Single;
     let diagnostics_log_path =
         crate::winui_diagnostics_log_path(std::path::Path::new(&crate::get_app_data_dir()));
     if let Err(error) =
         initialize_native_with_diagnostics(english, single_click_paste, Some(&diagnostics_log_path))
+            .and_then(|()| apply_language())
             .and_then(|()| apply_behavior())
             .and_then(|()| apply_transparency())
             .and_then(|()| layout::before_show(&app))
@@ -676,12 +677,9 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
         if let Err(error) = apply_language() {
             log::debug!("WinUI language update deferred: {error}");
         }
-        let english = crate::config::get()
-            .multilingual
-            .to_ascii_lowercase()
-            .starts_with("en");
         if let Some(app) = APP.get() {
-            onboarding::refresh_language(app, english);
+            let language = crate::language::native_code(&crate::config::get().multilingual);
+            onboarding::refresh_language(app, language);
             tray::refresh(app);
         }
     });
@@ -1243,10 +1241,19 @@ pub(crate) fn apply_transparency() -> Result<(), String> {
 fn apply_language() -> Result<(), String> {
     let config = crate::config::get();
     let (language, _) = app_actions::appearance(config.multilingual, config.theme_mode);
-    let english = language.to_ascii_lowercase().starts_with("en");
     let panel = api()?;
+    let language = crate::config::resolve_language(&language);
+    let english = language != "Chinese";
+    // Keep the existing synchronous switch for the bilingual DLL. A label
+    // snapshot refreshes controls when two languages share the same flag.
     // SAFETY: the DLL synchronously applies the language on the WinUI UI thread.
-    check_hresult("language update", unsafe { (panel.set_language)(english) })
+    check_hresult("language update", unsafe { (panel.set_language)(english) })?;
+    send_response(
+        0,
+        "languageLabels",
+        Ok(json!({"labels": crate::language::labels(&language), "english": english})),
+    );
+    Ok(())
 }
 
 fn apply_click_mode() -> Result<(), String> {
@@ -2163,10 +2170,7 @@ async fn query_card(
                 if let Some(info) = info {
                     file_presentation = file_icons::presentation(
                         &info,
-                        crate::config::get()
-                            .multilingual
-                            .to_ascii_lowercase()
-                            .starts_with("en"),
+                        crate::language::native_code(&crate::config::get().multilingual),
                     );
                     file_count = info.paths.len();
                     file_format = info.extension.to_uppercase();
@@ -2715,7 +2719,7 @@ mod tests {
                     preview_path: String::new(), contains_directories: mixed,
                     image_width: None, image_height: None,
                 };
-                super::file_icons::presentation(&info, true)
+                super::file_icons::presentation(&info, "English")
             });
             let fixtures = serde_json::to_vec(&fixtures).map_err(|error| error.to_string())?;
             // SAFETY: Debug-only ABI copies fixture bytes before returning.

@@ -2,8 +2,8 @@ import type { LanguagePack } from "../types";
 
 const enUS: LanguagePack = {
     code: "English",
-    name: "English (US)",
-    nativeName: "English (US)",
+    name: "English",
+    nativeName: "English",
     translations: {
         "memory.title": "Memory monitor",
         "memory.monitoring": "Background sampling",

@@ -89,7 +89,7 @@ private extension String {
 
 private struct PanelTabEditorLabels {
   let chinese: Bool
-  func text(_ english: String, _ chinese: String) -> String { self.chinese ? chinese : english }
+  func text(_ english: String, _ chinese: String) -> String { self.chinese ? chinese : PanelLanguage.text(english) }
   var any: String { text("Any", "不限") }
   var add: String { text("Add Tab", "添加标签") }
   var recent: String { text("Recent", "最近") }
@@ -110,7 +110,7 @@ private struct PanelTabEditorLabels {
   func sourceSummary(_ sources: [String]) -> String {
     if sources.isEmpty { return any }
     if sources.count == 1 { return sourceName(sources[0]) }
-    return text("\(sources.count) apps selected", "已选择 \(sources.count) 个应用")
+    return text("{count} apps selected", "已选择 {count} 个应用").replacingOccurrences(of: "{count}", with: String(sources.count))
   }
   func fallbackName(_ filter: PanelTabEditorData.Filter) -> String {
     if !filter.appSources.isEmpty { return sourceSummary(filter.appSources) }

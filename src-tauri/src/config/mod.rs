@@ -50,6 +50,7 @@ pub enum ImageOcrEngine {
 pub struct Config {
     pub startup: bool,
     pub display_tray_icon: bool,
+    #[serde(default = "default_language")]
     pub multilingual: String,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
@@ -150,6 +151,15 @@ fn default_true() -> bool {
 
 fn default_theme_mode() -> String {
     "system".to_string()
+}
+
+pub(crate) fn resolve_language(code: &str) -> String {
+    match code {
+        "system" | "" => default_language(),
+        _ => system_language::language_for_locales([code])
+            .unwrap_or(code)
+            .to_owned(),
+    }
 }
 
 pub(crate) fn default_language() -> String {
@@ -389,6 +399,24 @@ fn persist_atomic(next: &Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{AutoCleanupPolicy, Config, MousePasteMode};
+
+    #[test]
+    fn language_preference_round_trips_without_resolving_system_or_custom_codes() {
+        for code in [
+            "Chinese", "English", "system", "zh-Hant", "ja", "es", "pt", "custom",
+        ] {
+            let config = Config {
+                multilingual: code.into(),
+                ..Config::default()
+            };
+            let saved = serde_json::to_string(&config).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Config>(&saved).unwrap().multilingual,
+                code
+            );
+        }
+        assert_eq!(super::resolve_language("system"), super::default_language());
+    }
 
     #[test]
     fn mouse_preferences_preserve_legacy_behavior_and_round_trip() {

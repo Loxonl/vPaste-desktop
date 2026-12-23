@@ -23,6 +23,16 @@ DCO / `Signed-off-by` is not required for the initial public launch.
 - Resolve review comments before merge.
 - Include a documentation decision in each PR: update docs when public behavior changes, or state why docs are not needed.
 
+## Translation pull requests
+
+Start from `main` and keep one language or wording change per PR where possible.
+For example, change `menu.pinCard` in `src/lang/locales/es.json` and check that
+“Fijar” remains distinct from “Añadir a favoritos”. Follow the
+[language pack guide](docs/open-source/language-packs.md) for new languages.
+Run `npm run check:languages`, then check narrow settings, card menus, tray and
+dialogs with synthetic data. Record the language code, terminology, platforms,
+commands, results and untested native interactions. Keep screenshots local.
+
 ## Development checks
 
 Install dependencies:

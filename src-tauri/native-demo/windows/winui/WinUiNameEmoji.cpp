@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiAppearance.h"
 
@@ -78,7 +79,7 @@ void UpdateTrigger(const Button &button, const TextBox &target) {
         text.Text(selected); text.FontSize(16); text.FontFamily(Media::FontFamily{L"Segoe UI Emoji"});
         button.Content(text);
     }
-    NameIconButton(button, winrt::hstring{English(button) ? L"Choose name emoji" : L"选择名称表情"} +
+    NameIconButton(button, winrt::hstring{English(button) ? vpaste::winui::Localized(L"Choose name emoji") : L"选择名称表情"} +
         (selected.empty() ? winrt::hstring{} : winrt::hstring{L" "} + selected));
 }
 }
@@ -86,16 +87,16 @@ void UpdateTrigger(const Button &button, const TextBox &target) {
 void SetNameEmojiLanguage(const Button &button, bool english) {
     button.Tag(winrt::box_value(english));
     const auto emoji = button.Content().try_as<TextBlock>();
-    NameIconButton(button, winrt::hstring{english ? L"Choose name emoji" : L"选择名称表情"} +
+    NameIconButton(button, winrt::hstring{english ? vpaste::winui::Localized(L"Choose name emoji") : L"选择名称表情"} +
         (emoji ? winrt::hstring{L" "} + emoji.Text() : winrt::hstring{}));
     if (const auto flyout = button.Flyout().try_as<Flyout>()) {
         const auto root = flyout.Content().as<Grid>();
-        Automation::AutomationProperties::SetName(root.Children().GetAt(0), english ? L"Name emoji" : L"名称表情");
+        Automation::AutomationProperties::SetName(root.Children().GetAt(0), english ? vpaste::winui::Localized(L"Name emoji") : L"名称表情");
     }
 }
 
 Button NameEmojiButton(const TextBox &target, bool english) {
-    Button button = NamedIconButton(Glyph(L"\uE76E"), english ? L"Choose name emoji" : L"选择名称表情");
+    Button button = NamedIconButton(Glyph(L"\uE76E"), english ? vpaste::winui::Localized(L"Choose name emoji") : L"选择名称表情");
     ApplyStyle(button, L"VPaste.RoundToolbarButton");
     button.Width(32); button.Height(32);
     button.CornerRadius(UniformRadius(8));
@@ -149,8 +150,8 @@ Button NameEmojiButton(const TextBox &target, bool english) {
             *applied = true; if (popup) popup.Hide();
         } else if (const auto message = weakError.get()) {
             const auto owner = weakButton.get();
-            message.Text(winrt::hstring{owner && English(owner) ? L"The name would be too long (maximum " : L"名称将超出长度限制（最多 "} +
-                winrt::to_hstring(input.MaxLength()) + (owner && English(owner) ? L" characters)." : L" 个字符）。"));
+            message.Text(winrt::hstring{owner && English(owner) ? vpaste::winui::Localized(L"The name would be too long (maximum ") : L"名称将超出长度限制（最多 "} +
+                winrt::to_hstring(input.MaxLength()) + (owner && English(owner) ? vpaste::winui::Localized(L" characters).") : L" 个字符）。"));
             message.Visibility(Visibility::Visible);
             if (const auto options = weakGrid.get()) {
                 const auto selected = SelectedNameEmoji(std::wstring{input.Text()});
@@ -166,7 +167,7 @@ Button NameEmojiButton(const TextBox &target, bool english) {
         if (const auto content = weakRoot.get()) content.RequestedTheme(input.ActualTheme());
         if (const auto message = weakError.get()) message.Visibility(Visibility::Collapsed);
         const auto selected = SelectedNameEmoji(std::wstring{input.Text()});
-        Automation::AutomationProperties::SetName(options, English(owner) ? L"Name emoji" : L"名称表情");
+        Automation::AutomationProperties::SetName(options, English(owner) ? vpaste::winui::Localized(L"Name emoji") : L"名称表情");
         options.SelectedItem(selected.empty() ? nullptr : winrt::box_value(selected));
         if (!selected.empty()) options.ScrollIntoView(options.SelectedItem());
     });

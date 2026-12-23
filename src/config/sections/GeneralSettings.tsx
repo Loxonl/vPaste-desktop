@@ -2,6 +2,7 @@ import * as React from "react";
 import { Button, MenuItem, Select, Stack, Switch, type SelectChangeEvent } from "@mui/material";
 import { error } from "@tauri-apps/plugin-log";
 import { isWindowsPlatform } from "../../clipboard/clipboardDrag";
+import { localeCode } from "../../lang";
 import { isMacPlatform } from "../../shortcutDisplay";
 import type { ThemeMode } from "../../theme";
 import { useAppUpdateState } from "../../update";
@@ -34,9 +35,12 @@ export default function GeneralSettings({
     const { state: updateState } = useAppUpdateState(bridge);
     const portableStartupAvailable = !updateState.portable || isWindowsPlatform();
     const showPortableStartupDescription = updateState.portable && portableStartupAvailable;
-    const languageChoices = languages.some(language => language.value === config.multilingual)
+    const languageCode = languages.some(language => language.value === config.multilingual)
+        ? config.multilingual
+        : localeCode(config.multilingual) || config.multilingual;
+    const languageChoices = languageCode === "system" || languages.some(language => language.value === languageCode)
         ? languages
-        : [{ value: config.multilingual, label: config.multilingual }, ...languages];
+        : [{ value: languageCode, label: languageCode }, ...languages];
 
     const refreshPermissionStatus = React.useCallback(() => {
         if (!isMacPlatform()) return;
@@ -68,7 +72,7 @@ export default function GeneralSettings({
         const themePreview = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
         const payload = {
             permission,
-            languageCode: config.multilingual,
+            languageCode: languageCode === "system" ? config.system_language : languageCode,
             themePreview,
         };
         localStorage.setItem(PENDING_PERMISSION_WINDOW_KEY, JSON.stringify(payload));
@@ -151,7 +155,7 @@ export default function GeneralSettings({
                         label={t("settings.language")}
                         control={(
                         <Select
-                            value={config.multilingual}
+                            value={languageCode}
                             onChange={handleLanguageChange}
                             size="small"
                             SelectDisplayProps={{ "aria-labelledby": "settings-language-label" }}
@@ -159,6 +163,7 @@ export default function GeneralSettings({
                                 minWidth: 160
                             }}
                         >
+                            <MenuItem value="system">{t("settings.theme.system")}</MenuItem>
                             {languageChoices.map(language => (
                                 <MenuItem key={language.value} value={language.value}>{language.label}</MenuItem>
                             ))}

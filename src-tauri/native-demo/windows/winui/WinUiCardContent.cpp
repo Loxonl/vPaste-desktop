@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiCardContent.h"
 #include "WinUiAppearance.h"
 #include <winrt/Microsoft.UI.Text.h>
@@ -229,9 +230,9 @@ std::wstring MediaCaption(winrt::Windows::Data::Json::JsonObject const &media,
         label << std::fixed << std::setprecision(bytes >= 10 || unit == 0 ? 0 : 1) << bytes << L" " << units[unit];
         append(label.str());
     }
-    if (media.GetNamedBoolean(L"previewLimited", false)) append(english ? L"Reduced preview" : L"轻量预览");
+    if (media.GetNamedBoolean(L"previewLimited", false)) append(english ? vpaste::winui::Localized(L"Reduced preview") : L"轻量预览");
     else if (media.GetNamedBoolean(L"isGif", false) && media.GetNamedBoolean(L"animationLimited", false))
-        append(english ? L"Still preview" : L"静态预览");
+        append(english ? vpaste::winui::Localized(L"Still preview") : L"静态预览");
     return caption;
 }
 #ifdef _DEBUG

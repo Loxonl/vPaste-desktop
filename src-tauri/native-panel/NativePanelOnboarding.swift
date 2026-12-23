@@ -65,7 +65,7 @@ final class PanelOnboardingModel: ObservableObject {
     self.state = state; self.chinese = chinese; self.scale = scale
     images = state.assets.compactMapValues { NSImage(contentsOfFile: $0) }
   }
-  func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
+  func local(_ en: String, _ zh: String) -> String { chinese ? zh : PanelLanguage.text(en) }
   func filterTitle(_ index: Int) -> String {
     [local("📝 Text", "📝 文本"), local("🖼️ Image", "🖼️ 图片"), local("🔗 Link", "🔗 链接"),
       local("📁 File", "📁 文件"), local("🎨 Color", "🎨 颜色")][index]

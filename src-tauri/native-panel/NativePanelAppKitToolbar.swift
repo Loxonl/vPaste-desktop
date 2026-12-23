@@ -401,7 +401,7 @@ final class PanelLegacyToolbar: NSView {
     built = true
     self.scale = scale
     self.chinese = chinese
-    func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
+    func local(_ en: String, _ zh: String) -> String { chinese ? zh : PanelLanguage.text(en) }
     func icon(_ symbol: String, _ label: String, _ action: Selector, in host: NSView? = nil)
       -> PanelIconButton
     {
@@ -652,8 +652,8 @@ final class PanelLegacyToolbar: NSView {
     queueButton?.active = active
     queueButton?.symbol = PanelToolbarIcon.queueSymbol(active: active)
     let label = active
-      ? (chinese ? "关闭粘贴队列" : "Close paste queue")
-      : (chinese ? "开启粘贴队列" : "Open paste queue")
+      ? (chinese ? "关闭粘贴队列" : PanelLanguage.text("Close paste queue"))
+      : (chinese ? "开启粘贴队列" : PanelLanguage.text("Open paste queue"))
     queueButton?.toolTip = label
     queueButton?.setAccessibilityLabel(label)
   }

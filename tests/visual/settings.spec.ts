@@ -39,7 +39,7 @@ test.describe("settings preview", () => {
         const focusedSelect = languageSelect.locator("xpath=..");
         await expect(focusedSelect.locator("fieldset")).toHaveCSS("border-top-width", "1px");
         const selectedLanguage = page.getByRole("option", {
-            name: "简体中文 (大陆)",
+            name: "简体中文",
             exact: true,
         });
         await expect(selectedLanguage).toHaveCSS("outline-style", "none");

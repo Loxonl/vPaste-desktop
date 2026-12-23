@@ -171,7 +171,7 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
   private func makeRow(_ option: Option, index: Int) -> Choice {
     let button = Choice(frame: NSRect(x: 1, y: CGFloat(index) * 27 + 1, width: 263, height: 25))
     button.setButtonType(.switch)
-    let title = option.recent ? option.name : local("\(option.name) (Not recent)", "\(option.name)（非近期）")
+    let title = option.recent ? option.name : local("{name} (Not recent)", "{name}（非近期）").replacingOccurrences(of: "{name}", with: option.name)
     button.title = title
     button.lineBreakMode = .byTruncatingTail
     button.toolTip = title
@@ -211,7 +211,7 @@ final class PanelSourcePicker: NSViewController, NSSearchFieldDelegate {
     updateChecks()
     onChange(selected)
   }
-  private func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
+  private func local(_ en: String, _ zh: String) -> String { chinese ? zh : PanelLanguage.text(en) }
 
   private final class FlippedView: NSView { override var isFlipped: Bool { true } }
   private final class Choice: NSButton {

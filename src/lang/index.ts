@@ -4,19 +4,32 @@ import { error } from "@tauri-apps/plugin-log";
 import { useEffect, useMemo, useState } from "react";
 import enUS from "./locales/en-US";
 import zhCN from "./locales/zh-CN";
+import traditional from "./locales/zh-Hant.json";
+import japanese from "./locales/ja.json";
+import spanish from "./locales/es.json";
+import portuguese from "./locales/pt.json";
 import type { LanguageCode, LanguagePack } from "./types";
 
-export const LANGUAGE_PACKS: LanguagePack[] = [zhCN, enUS];
+export const LANGUAGE_PACKS: LanguagePack[] = [zhCN, enUS, traditional, japanese, spanish, portuguese];
 export const FALLBACK_LANGUAGE = "English";
 
-function detectSystemLanguage(): LanguageCode {
-    const locale = typeof navigator === "undefined"
-        ? ""
-        : (navigator.languages?.[0] || navigator.language || "");
-    return locale.toLowerCase().startsWith("zh") ? "Chinese" : FALLBACK_LANGUAGE;
+export function localeCode(locale = "") {
+    const [primary, ...parts] = locale.trim().toLowerCase().split(/[.@]/)[0].split(/[-_]/);
+    if (primary === "zh") {
+        const traditional = parts.includes("hant") ||
+            (!parts.includes("hans") && parts.some(part => ["tw", "hk", "mo"].includes(part)));
+        return traditional ? "zh-Hant" : "Chinese";
+    }
+    if (primary === "en") return FALLBACK_LANGUAGE;
+    return LANGUAGE_PACKS.find(pack => pack.code === primary)?.code;
 }
 
-export const DEFAULT_LANGUAGE = detectSystemLanguage();
+export function languageForLocales(locales: readonly string[]) {
+    return locales.map(localeCode).find(Boolean) || FALLBACK_LANGUAGE;
+}
+
+export const DEFAULT_LANGUAGE = languageForLocales(typeof navigator === "undefined" ? []
+    : navigator.languages?.length ? navigator.languages : [navigator.language]);
 
 export interface LanguageBridge {
     invoke: typeof invoke;
@@ -48,7 +61,7 @@ function packMap(packs: LanguagePack[]) {
 
 export function getLanguagePack(code?: LanguageCode | null, packs: LanguagePack[] = LANGUAGE_PACKS): LanguagePack {
     const map = packMap(packs);
-    return map.get(code || "") || map.get(DEFAULT_LANGUAGE) || map.get(FALLBACK_LANGUAGE) || packs[0] || enUS;
+    return map.get(code || "") || map.get(localeCode(code || "") || "") || map.get(DEFAULT_LANGUAGE) || map.get(FALLBACK_LANGUAGE) || packs[0] || enUS;
 }
 
 export function languageOptions(packs: LanguagePack[] = LANGUAGE_PACKS) {
@@ -63,6 +76,10 @@ export function translateWithPack(
     key: string,
     params: Record<string, string | number> = {},
 ): string {
+    if ((pack.code === "es" || pack.code === "pt") && params.count === 1 &&
+        (key === "time.monthsAgo" || key === "time.yearsAgo")) {
+        return new Intl.RelativeTimeFormat(pack.code).format(-1, key === "time.monthsAgo" ? "month" : "year");
+    }
     const fallback = getLanguagePack(FALLBACK_LANGUAGE);
     const template = pack.translations[key] || fallback.translations[key] || key;
     return Object.entries(params).reduce(
@@ -72,12 +89,15 @@ export function translateWithPack(
 }
 
 export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
+    const [systemLanguage, setSystemLanguage] = useState(DEFAULT_LANGUAGE);
     const [configuredLanguageCode, setLanguageCode] = useState(DEFAULT_LANGUAGE);
     const [previewLanguageCode, setPreviewLanguageCode] = useState<LanguageCode | null>(null);
     const [packs, setPacks] = useState<LanguagePack[]>(LANGUAGE_PACKS);
 
     useEffect(() => {
+        let changed = false;
         const unlistenLanguageChanged = bridge.listen<string>("language-changed", event => {
+            changed = true;
             setLanguageCode(event.payload || DEFAULT_LANGUAGE);
         });
 
@@ -102,7 +122,8 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
         bridge.invoke<string>("get_config")
             .then(config => {
                 const parsed = JSON.parse(config);
-                setLanguageCode(parsed.multilingual || DEFAULT_LANGUAGE);
+                setSystemLanguage(parsed.system_language || DEFAULT_LANGUAGE);
+                if (!changed) setLanguageCode(parsed.multilingual || DEFAULT_LANGUAGE);
             })
             .catch(e => error(`Failed to load language config: ${e}`));
 
@@ -111,8 +132,10 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
         };
     }, [bridge]);
 
-    const languageCode = previewLanguageCode || configuredLanguageCode;
-    const pack = useMemo(() => getLanguagePack(languageCode, packs), [languageCode, packs]);
+    const selected = previewLanguageCode || configuredLanguageCode;
+    const resolved = selected === "system" ? systemLanguage : selected;
+    const pack = useMemo(() => getLanguagePack(resolved, packs), [resolved, packs]);
+    const languageCode = pack.code;
     const t = useMemo(
         () => (key: string, params?: Record<string, string | number>) => translateWithPack(pack, key, params),
         [pack],

@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
 #include "WinUiIconMotion.h"
@@ -205,7 +206,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
     bool hasRevision = false;
 
     winrt::hstring Text(const wchar_t *chinese, const wchar_t *englishText) const {
-        return english ? winrt::hstring{englishText} : winrt::hstring{chinese};
+        return english ? winrt::hstring{vpaste::winui::Localized(englishText)} : winrt::hstring{chinese};
     }
 
     bool IsDark() const {

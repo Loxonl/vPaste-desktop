@@ -71,7 +71,7 @@ fn compact_path(path: &str) -> String {
     }
 }
 
-pub(super) fn presentation(info: &crate::FilePreviewInfo, english: bool) -> Value {
+pub(super) fn presentation(info: &crate::FilePreviewInfo, language: &str) -> Value {
     let multiple = info.kind == "multiple";
     let folder = info.kind == "single-folder";
     let mixed = multiple && info.contains_directories;
@@ -83,7 +83,9 @@ pub(super) fn presentation(info: &crate::FilePreviewInfo, english: bool) -> Valu
     let label = if folder {
         String::new()
     } else if multiple {
-        if english {
+        if let Some(template) = crate::language::translation(language, "clipboard.fileCount") {
+            template.replace("{count}", &info.paths.len().to_string())
+        } else if language != "Chinese" {
             format!("{} files", info.paths.len())
         } else {
             format!("{} 个文件", info.paths.len())
@@ -119,7 +121,8 @@ pub(super) fn presentation(info: &crate::FilePreviewInfo, english: bool) -> Valu
         "path": compact_path(&info.display_path), "fullPath": info.display_path,
         "secondary": if multiple {
             if info.secondary_text.is_empty() {
-                if english { "and more files" } else { "等多个文件" }
+                crate::language::translation(language, "clipboard.multipleFiles")
+                    .unwrap_or(if language == "Chinese" { "等多个文件" } else { "and more files" })
             } else { info.secondary_text.as_str() }
         } else { "" },
         "multiple": multiple && !mixed, "exists": info.exists,
@@ -171,40 +174,50 @@ mod tests {
     #[test]
     fn preserves_shipping_text_folder_unknown_and_multiple_product_glyphs() {
         let mut file = info("C:/notes.txt");
-        assert_eq!(presentation(&file, true)["light"]["name"], "text-document");
+        assert_eq!(
+            presentation(&file, "English")["light"]["name"],
+            "text-document"
+        );
         file.kind = "single-folder".into();
-        assert_eq!(presentation(&file, true)["label"], "");
-        assert_eq!(presentation(&file, true)["light"]["name"], "yellow-folder");
+        assert_eq!(presentation(&file, "English")["label"], "");
+        assert_eq!(
+            presentation(&file, "English")["light"]["name"],
+            "yellow-folder"
+        );
         file.kind = "multiple".into();
         file.paths.push("C:/other.pdf".into());
-        assert_eq!(presentation(&file, true)["label"], "2 files");
-        assert_eq!(presentation(&file, true)["secondary"], "and more files");
-        assert_eq!(presentation(&file, false)["secondary"], "等多个文件");
+        assert_eq!(presentation(&file, "English")["label"], "2 files");
+        assert_eq!(presentation(&file, "es")["label"], "2 archivos");
         assert_eq!(
-            presentation(&file, false)["light"]["name"],
+            presentation(&file, "English")["secondary"],
+            "and more files"
+        );
+        assert_eq!(presentation(&file, "Chinese")["secondary"], "等多个文件");
+        assert_eq!(
+            presentation(&file, "Chinese")["light"]["name"],
             "document-stack"
         );
         file.contains_directories = true;
         assert_eq!(
-            presentation(&file, true)["light"]["name"],
+            presentation(&file, "English")["light"]["name"],
             "folder-resource"
         );
         file = info("C:/unknown.something-vpaste");
         file.exists = false;
-        assert_eq!(presentation(&file, true)["light"]["name"], "document");
-        assert_eq!(presentation(&file, true)["exists"], false);
+        assert_eq!(presentation(&file, "English")["light"]["name"], "document");
+        assert_eq!(presentation(&file, "English")["exists"], false);
     }
 
     #[test]
     fn sends_only_embedded_file_icon_identity_per_theme() {
-        let file = presentation(&info("C:/src/main.ts"), true);
+        let file = presentation(&info("C:/src/main.ts"), "English");
         assert_eq!(
             file["light"],
             json!({"name": "typescript", "asset": "typescript"})
         );
         assert_eq!(file["dark"], file["light"]);
 
-        let themed = presentation(&info("C:/project/example.toml"), true);
+        let themed = presentation(&info("C:/project/example.toml"), "English");
         assert_eq!(
             themed["light"],
             json!({"name": "toml_light", "asset": "toml_light"})
@@ -214,10 +227,10 @@ mod tests {
         let mut folder = info("C:/notes");
         folder.kind = "single-folder".into();
         assert_eq!(
-            presentation(&folder, true)["light"]["asset"],
+            presentation(&folder, "English")["light"]["asset"],
             "vpaste-yellow-folder"
         );
-        let unknown = presentation(&info("C:/unknown.something-vpaste"), true);
+        let unknown = presentation(&info("C:/unknown.something-vpaste"), "English");
         assert_eq!(unknown["dark"]["asset"], "document");
     }
 }

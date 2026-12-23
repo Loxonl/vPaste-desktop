@@ -138,7 +138,14 @@ fn menu(
 ) -> Menu {
     use tauri_plugin_global_shortcut::Modifiers;
 
+    let resolved = if packs.iter().any(|pack| pack.code == language) {
+        language.to_owned()
+    } else {
+        crate::config::resolve_language(language)
+    };
+    let language = resolved.as_str();
     let language = if matches!(language, "Chinese" | "English")
+        || !crate::language::labels(language).is_null()
         || packs.iter().any(|pack| pack.code == language)
     {
         language
@@ -157,6 +164,7 @@ fn menu(
                     .filter(|text| !text.is_empty())
                     .unwrap_or(english)
             })
+            .or_else(|| crate::language::translation(language, key))
             .unwrap_or(if language == "Chinese" {
                 chinese
             } else {

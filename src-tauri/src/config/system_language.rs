@@ -1,7 +1,4 @@
-//! Chooses the default `multilingual` value for a freshly created config.
-//!
-//! Only used when no saved language exists; a user's saved choice is never
-//! overridden by this module.
+//! Resolve system preferences for new configs and explicit follow-system mode.
 
 pub const CHINESE: &str = "Chinese";
 pub const ENGLISH: &str = "English";
@@ -25,15 +22,21 @@ where
     S: AsRef<str>,
 {
     locales.into_iter().find_map(|locale| {
-        let primary = locale
-            .as_ref()
-            .trim()
-            .split(['-', '_', '.', '@'])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match primary.as_str() {
-            "zh" => Some(CHINESE),
+        let locale = locale.as_ref().trim().to_ascii_lowercase();
+        let mut parts = locale.split(['.', '@']).next()?.split(['-', '_']);
+        match parts.next()? {
+            "zh" => {
+                let region = parts.clone().any(|part| matches!(part, "tw" | "hk" | "mo"));
+                let script = parts.find(|part| matches!(*part, "hant" | "hans"));
+                Some(if script == Some("hant") || (script.is_none() && region) {
+                    "zh-Hant"
+                } else {
+                    CHINESE
+                })
+            }
+            "ja" => Some("ja"),
+            "es" => Some("es"),
+            "pt" => Some("pt"),
             "en" => Some(ENGLISH),
             _ => None,
         }
@@ -113,7 +116,7 @@ fn preferred_locales() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_env_locale, language_for_locales};
+    use super::{first_env_locale, language_for_locales, CHINESE};
 
     #[test]
     fn follows_first_supported_preferred_language() {
@@ -125,12 +128,16 @@ mod tests {
             language_for_locales(["en-US", "zh-Hans-CN"]),
             Some("English")
         );
-        assert_eq!(language_for_locales(["zh_TW.UTF-8"]), Some("Chinese"));
+        assert_eq!(language_for_locales(["zh-Hans-HK"]), Some(CHINESE));
+        assert_eq!(language_for_locales(["zh-MO"]), Some("zh-Hant"));
+        assert_eq!(language_for_locales(["fr", "pt_BR"]), Some("pt"));
+        assert_eq!(language_for_locales(["es-MX"]), Some("es"));
+        assert_eq!(language_for_locales(["zh_TW.UTF-8"]), Some("zh-Hant"));
         assert_eq!(
             language_for_locales(["fr-FR", "zh-Hant-TW", "en"]),
-            Some("Chinese")
+            Some("zh-Hant")
         );
-        assert_eq!(language_for_locales(["ja-JP", "en-JP"]), Some("English"));
+        assert_eq!(language_for_locales(["ja-JP", "en-JP"]), Some("ja"));
     }
 
     #[test]

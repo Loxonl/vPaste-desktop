@@ -69,6 +69,7 @@ winrt::Windows::Foundation::IAsyncAction NextNativeFrame() {
 #include <winrt/Windows.Storage.Streams.h>
 #endif
 
+#include "WinUiLanguage.h"
 #include "WinUiQueueView.h"
 #include "WinUiQueueWindow.h"
 #include "WinUiTrayWindow.h"
@@ -630,7 +631,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     HistoryRowVisual &row, std::wstring const &hash);
 
 winrt::hstring Text(const wchar_t *chinese, const wchar_t *english) {
-    return g_english ? winrt::hstring{english} : winrt::hstring{chinese};
+    return g_english ? winrt::hstring{vpaste::winui::Localized(english)} : winrt::hstring{chinese};
 }
 
 const wchar_t *FilterValue(int index) {
@@ -1467,6 +1468,12 @@ winrt::hstring FormatCardTime(std::uint64_t milliseconds, std::uint64_t now) {
     const auto minutes = seconds / 60, hours = minutes / 60, days = hours / 24, months = days / 30;
     const auto amount = seconds < 60 ? seconds : minutes < 60 ? minutes : hours < 24 ? hours
         : days < 30 ? days : months < 12 ? months : days / 365;
+    if (g_english && !vpaste::winui::translations.empty()) {
+        const auto format = seconds < 60 ? L"{count}s ago" : minutes < 60 ? L"{count}m ago"
+            : hours < 24 ? L"{count}h ago" : days < 30 ? L"{count}d ago"
+            : months < 12 ? L"{count}mo ago" : L"{count}y ago";
+        return winrt::hstring{vpaste::winui::FormatLabel(format, L"{count}", std::to_wstring(amount))};
+    }
     const auto suffix = seconds < 60 ? Text(L"秒前", L"s ago") : minutes < 60 ? Text(L"分钟前", L"m ago")
         : hours < 24 ? Text(L"小时前", L"h ago") : days < 30 ? Text(L"天前", L"d ago")
         : months < 12 ? Text(L"个月前", L"mo ago") : Text(L"年前", L"y ago");
@@ -3447,7 +3454,7 @@ void UpdateQueueSelectionControls() {
         if (countChanged) if (const auto peer = Peers::FrameworkElementAutomationPeer::FromElement(g_panel.selectionCount))
             peer.RaiseAutomationEvent(Peers::AutomationEvents::LiveRegionChanged);
     }
-    g_panel.queueAdd.Content(winrt::box_value(g_english ? L"Add " + countText + L" items" : L"加入 " + countText + L" 项"));
+    g_panel.queueAdd.Content(winrt::box_value(g_english ? winrt::hstring{vpaste::winui::FormatLabel(L"Add {count} items", L"{count}", countText)} : L"加入 " + countText + L" 项"));
     g_panel.cancelSelection.Visibility(g_queueSelectionMode
         ? winrt::Microsoft::UI::Xaml::Visibility::Visible
         : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
@@ -3552,9 +3559,9 @@ winrt::fire_and_forget ConfirmDeleteTab(std::wstring id) {
     bool completed = false;
     try {
         const auto description = record
-            ? g_english ? L"Remove tag “" + name + L"” from all records? History records will be kept."
+            ? g_english ? vpaste::winui::FormatLabel(L"Remove tag “{name}” from all records? History records will be kept.", L"{name}", name)
                         : L"从全部记录中删除标签「" + name + L"」？历史记录保留。"
-            : g_english ? L"Delete “" + name + L"”? History records will be kept."
+            : g_english ? vpaste::winui::FormatLabel(L"Delete “{name}”? History records will be kept.", L"{name}", name)
                         : L"删除「" + name + L"」？历史记录会保留。";
         dialog = vpaste::winui::MakeConfirmationDialog(g_panel.root,
             Text(L"删除标签", L"Delete Tab"), winrt::hstring{description},
@@ -3977,6 +3984,20 @@ void ApplyResponse(const std::string &bytes) {
         const auto response = JsonObject::Parse(winrt::to_hstring(bytes));
         const auto id = static_cast<std::uint64_t>(response.GetNamedNumber(L"id", 0));
         const auto operation = response.GetNamedString(L"op", L"");
+        if (operation == L"languageLabels") {
+            const auto data = response.GetNamedObject(L"data");
+            decltype(vpaste::winui::translations) labels;
+            if (data.HasKey(L"labels") && data.GetNamedValue(L"labels").ValueType() == JsonValueType::Object) {
+                for (const auto &entry : data.GetNamedObject(L"labels")) {
+                    labels.emplace(entry.Key().c_str(), entry.Value().GetString().c_str());
+                }
+            }
+            if (labels != vpaste::winui::translations) {
+                vpaste::winui::translations.swap(labels);
+                SendMessageW(g_panel.window, kSetLanguage, data.GetNamedBoolean(L"english"), 0);
+            }
+            return;
+        }
         if (operation == L"historyRemovalDiscarded") {
             const bool refresh = HistoryRemovalRefreshPending();
             ResetHistoryRemovalUndo();
@@ -11231,7 +11252,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     co_await CaptureNativeView(sourceFlyout.Content().as<FrameworkElement>(), folder,
                         winrt::hstring{L"filter-source-picker"} + suffix);
                     sourceFlyout.Hide(); co_await NextNativeFrame();
-                    const auto recordEditor = g_panel.recordTagEditor->TestLoad(9, english ? L"📌 Work" : L"📌 工作", L"", english).as<StackPanel>();
+                    const auto recordEditor = g_panel.recordTagEditor->TestLoad(9, english ? vpaste::winui::Localized(L"📌 Work") : L"📌 工作", L"", english).as<StackPanel>();
                     g_panel.recordTagEditor->SetTheme(english ? ElementTheme::Dark : ElementTheme::Light);
                     Border recordHost; recordHost.Padding(vpaste::winui::UniformThickness(12));
                     recordHost.RequestedTheme(english ? ElementTheme::Dark : ElementTheme::Light);
@@ -11268,7 +11289,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     readerData.SetNamedValue(L"batch", winrt::Windows::Data::Json::JsonValue::CreateBooleanValue(true));
                     auto readerFile = winrt::Windows::Data::Json::JsonArray::Parse(winrt::to_hstring(fileFixtures)).GetObjectAt(6);
                     readerFile.SetNamedValue(L"path", winrt::Windows::Data::Json::JsonValue::CreateStringValue(L"C:/Design specification.pdf"));
-                    readerFile.SetNamedValue(L"label", winrt::Windows::Data::Json::JsonValue::CreateStringValue(english ? L"3 files" : L"3 个文件"));
+                    readerFile.SetNamedValue(L"label", winrt::Windows::Data::Json::JsonValue::CreateStringValue(english ? vpaste::winui::Localized(L"3 files") : L"3 个文件"));
                     readerData.SetNamedValue(L"file", readerFile);
                     sampleReader.Receive(readerSample);
                     co_await CaptureNativeView(sampleReader.TestRoot(), folder, winrt::hstring{L"native-reader-files"} + suffix);

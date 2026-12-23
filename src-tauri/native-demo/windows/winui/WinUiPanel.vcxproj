@@ -114,6 +114,7 @@
     <ClInclude Include="WinUiTrayWindow.h" />
     <ClInclude Include="WinUiTagManager.h" />
     <ClInclude Include="WinUiAppearance.h" />
+    <ClInclude Include="WinUiLanguage.h" />
     <ClInclude Include="WinUiMenuFocus.h" />
     <ClInclude Include="WinUiRichContent.h" />
     <ClInclude Include="WinUiDrag.h" />

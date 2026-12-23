@@ -1,6 +1,7 @@
 #include <windows.h>
 #undef GetCurrentTime
 #undef GetClassName
+#include "WinUiLanguage.h"
 #include "WinUiOnboarding.h"
 #include "WinUiAppearance.h"
 #include "WinUiMotion.h"
@@ -175,7 +176,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         } catch (...) {}
     }
 
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
+    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     Seconds Duration(wchar_t const *name) const { return Seconds{CachedMotionTiming().DurationByName(name)}; }
     float Distance(wchar_t const *name) const { return CachedMotionTiming().DistanceByName(name); }
 
@@ -658,7 +659,8 @@ void OnboardingView::Update(JsonObject const &data, std::uint64_t request) {
     if (impl_->finished || request < impl_->latestRequest) return;
     const bool loaded = data.GetNamedBoolean(L"ready");
     const bool nextEnglish = data.GetNamedBoolean(L"english", impl_->english);
-    const bool changed = impl_->ready != loaded || impl_->english != nextEnglish;
+    const bool changed = impl_->ready != loaded || impl_->english != nextEnglish ||
+        data.GetNamedString(L"languageCode", L"") != impl_->snapshot.GetNamedString(L"languageCode", L"");
     impl_->snapshot = data;
     impl_->ready = loaded;
     impl_->english = nextEnglish;

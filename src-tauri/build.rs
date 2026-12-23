@@ -298,6 +298,7 @@ fn build_winui_panel() {
     println!("cargo:rerun-if-changed={TAG_MANAGER_SOURCE}");
     println!("cargo:rerun-if-changed={TAG_MANAGER_HEADER}");
     println!("cargo:rerun-if-changed={APPEARANCE_HEADER}");
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiLanguage.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiBackdrop.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMaterialRecipe.h");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMenuFocus.h");

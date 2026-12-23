@@ -505,7 +505,7 @@ export default function Clipboard() {
                 const initialTabs = initializeTutorialFilterTabs(
                     storedTabs.length > 0 ? storedTabs : localTabs,
                     config.onboarding_completed === false,
-                    key => translateWithPack(getLanguagePack(config.multilingual), key),
+                    key => translateWithPack(getLanguagePack(config.multilingual === "system" ? config.system_language : config.multilingual), key),
                 );
                 customTabsStorageReadyRef.current = true;
                 if (storedTabs.length > 0 || initialTabs !== localTabs) {

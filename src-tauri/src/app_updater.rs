@@ -1168,8 +1168,14 @@ fn notify_ready_once(app: &AppHandle, version: &str) {
     if let Err(err) = write_file_atomically(&marker, version.as_bytes()) {
         error!("failed to record update notification: {err}");
     }
-    let language = config::get().multilingual;
-    let (title, body) = if language == "Chinese" {
+    let language = config::resolve_language(&config::get().multilingual);
+    let labels = crate::language::labels(&language);
+    let (title, body) = if let (Some(title), Some(body)) = (
+        labels["Update ready"].as_str(),
+        labels["Restart to install {version}"].as_str(),
+    ) {
+        (title, body.replace("{version}", version))
+    } else if language == "Chinese" {
         (
             "vPaste 更新已就绪",
             format!("版本 {version} 已下载，重启 vPaste 即可完成更新"),

@@ -1,3 +1,4 @@
+#include "WinUiLanguage.h"
 #include "WinUiQueueWindow.h"
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
@@ -175,7 +176,7 @@ void QueueWindow::Hide() {
 }
 
 void QueueWindow::SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme) {
-    SetWindowTextW(window, english ? L"vPaste — Paste queue" : L"vPaste — 粘贴队列");
+    SetWindowTextW(window, english ? vpaste::winui::Localized(L"vPaste — Paste queue") : L"vPaste — 粘贴队列");
     viewport.RequestedTheme(theme);
     const BOOL dark = ResolveDarkTheme(theme, viewport.ActualTheme());
     (void)DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));

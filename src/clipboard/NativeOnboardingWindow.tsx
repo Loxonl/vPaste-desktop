@@ -52,7 +52,7 @@ export default function NativeOnboardingWindow() {
             const config = JSON.parse(rawConfig) as ConfigData;
             const { stored, tabs: previous } = configuredTutorialTabs(value);
             const initial = initializeTutorialFilterTabs(previous, config.onboarding_completed === false,
-                key => translateWithPack(getLanguagePack(config.multilingual), key));
+                key => translateWithPack(getLanguagePack(config.multilingual === "system" ? config.system_language : config.multilingual), key));
             if (initial !== previous || (!stored.length && previous.length)) {
                 saveCustomTabs(initial);
                 await invoke("save_custom_tabs", { tabs: initial });

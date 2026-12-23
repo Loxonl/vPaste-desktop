@@ -3,7 +3,7 @@ import type { LanguagePack } from "../types";
 const zhCN: LanguagePack = {
     code: "Chinese",
     name: "Chinese (Simplified)",
-    nativeName: "简体中文 (大陆)",
+    nativeName: "简体中文",
     translations: {
         "memory.title": "内存监测",
         "memory.monitoring": "后台采样",

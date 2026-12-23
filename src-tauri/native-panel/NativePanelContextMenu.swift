@@ -82,7 +82,7 @@ enum PanelContextMenu {
 
   static func label(_ key: String, chinese: Bool) -> String {
     guard let pair = labels[key] else { return key }
-    return chinese ? pair.1 : pair.0
+    return chinese ? pair.1 : PanelLanguage.text(pair.0)
   }
 
   static func editorAnchor(mouse: NSPoint, primaryHeight: CGFloat) -> [CGFloat] {
@@ -188,7 +188,7 @@ enum PanelContextMenu {
   static func tabMenu(chinese: Bool, handler: PanelTabMenuHandler) -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
-    let titles = chinese ? ["编辑标签", "删除"] : ["Edit Tab", "Delete"]
+    let titles = chinese ? ["编辑标签", "删除"] : ["Edit Tab", "Delete"].map(PanelLanguage.text)
     for (index, title) in titles.enumerated() {
       let item = NSMenuItem(title: title, action: #selector(PanelTabMenuHandler.select(_:)), keyEquivalent: "")
       item.target = handler

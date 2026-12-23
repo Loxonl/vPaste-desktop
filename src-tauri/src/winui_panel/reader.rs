@@ -145,7 +145,7 @@ pub(super) fn prepare(
                     "count":info.paths.len(), "directory":info.contains_directories,
                     "batch":info.kind == "multiple",
                     "file":super::file_icons::presentation(&info,
-                        crate::config::get().multilingual.to_ascii_lowercase().starts_with("en"))}),
+                        crate::language::native_code(&crate::config::get().multilingual))}),
             }
         }
         _ => return Ok(None),

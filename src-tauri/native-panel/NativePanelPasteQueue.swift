@@ -106,7 +106,7 @@ final class PanelPasteQueueBar: NSView {
     content.autoresizingMask = [.width, .height]
     countBadge.reducedTransparency = PanelDisplayOptions.system.reducedTransparency
     replaceBackdrop()
-    prompt.stringValue = chinese ? "选择要加入队列的项目" : "Select items to add to the queue"
+    prompt.stringValue = chinese ? "选择要加入队列的项目" : PanelLanguage.text("Select items to add to the queue")
     prompt.font = .systemFont(ofSize: 12 * scale, weight: .semibold)
     prompt.lineBreakMode = .byTruncatingTail
     countBadge.label.font = .systemFont(ofSize: 11 * scale, weight: .semibold)
@@ -159,7 +159,7 @@ final class PanelPasteQueueBar: NSView {
   }
   func update(count: Int, busy: Bool) {
     countBadge.label.stringValue = String(count)
-    add.title = chinese ? "加入 \(count) 项" : "Add \(count) items"
+    add.title = chinese ? "加入 \(count) 项" : PanelLanguage.text("Add {count} items").replacingOccurrences(of: "{count}", with: String(count))
     add.setAccessibilityLabel(add.title)
     add.isEnabled = count > 0 && !busy
     add.attributedTitle = NSAttributedString(string: add.title, attributes: [
@@ -248,6 +248,7 @@ struct NativePasteQueueSnapshot: Decodable {
   let epoch: UInt64
   var revision: UInt64
   let language: String
+  var labels: [String: String]? = nil
   let theme: String
   var items: [NativePasteQueueItem]
   let error: Failure?
@@ -812,9 +813,9 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
 
   private var chinese: Bool {
     guard let language = state?.language else { return false }
-    return language == "Chinese" || language.hasPrefix("zh")
+    return language == "Chinese" || (language.hasPrefix("zh") && language != "zh-Hant")
   }
-  private func local(_ english: String, _ chinese: String) -> String { self.chinese ? chinese : english }
+  private func local(_ english: String, _ chinese: String) -> String { self.chinese ? chinese : (state?.labels?[english] ?? english) }
   private func stack(_ views: [NSView], vertical: Bool = true) -> NSStackView {
     let view = NSStackView(views: views)
     view.orientation = vertical ? .vertical : .horizontal

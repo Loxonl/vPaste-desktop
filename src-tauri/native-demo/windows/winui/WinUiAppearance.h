@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include "WinUiLanguage.h"
 #undef GetCurrentTime
 #include <string>
 #include <utility>
@@ -760,12 +761,12 @@ inline void ApplyHeaderButton(const winrt::Microsoft::UI::Xaml::Controls::Button
 }
 
 inline winrt::hstring TypeLabel(const winrt::hstring &type, bool english) {
-    if (type == L"Image") return english ? L"Image" : L"图片";
-    if (type == L"File") return english ? L"File" : L"文件";
-    if (type == L"TextFile") return english ? L"Text file" : L"文本文件";
-    if (type == L"Link") return english ? L"Link" : L"链接";
-    if (type == L"Color") return english ? L"Color" : L"颜色";
-    return english ? L"Text" : L"文本";
+    if (type == L"Image") return english ? Localized(L"Image") : L"图片";
+    if (type == L"File") return english ? Localized(L"File") : L"文件";
+    if (type == L"TextFile") return english ? Localized(L"Text file") : L"文本文件";
+    if (type == L"Link") return english ? Localized(L"Link") : L"链接";
+    if (type == L"Color") return english ? Localized(L"Color") : L"颜色";
+    return english ? Localized(L"Text") : L"文本";
 }
 
 inline winrt::hstring TypeGlyph(const winrt::hstring &type) {

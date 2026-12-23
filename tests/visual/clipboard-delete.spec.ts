@@ -15,9 +15,9 @@ type DeleteProbe = Window & { __deleteProbe: {
 const card = (page: Page, hash: string) => page.locator(`[data-results-active="true"] [data-hash="${hash}"][class*="clipboard-card"]`);
 const deletions = (page: Page) => page.evaluate(() => (window as DeleteProbe).__deleteProbe.deleted);
 
-async function openClipboard(page: Page, mac: boolean, holdDelete = false, holdSearch = false) {
+async function openClipboard(page: Page, mac: boolean, holdDelete = false, holdSearch = false, multilingual = "Chinese") {
     await page.emulateMedia({ reducedMotion: mac ? "reduce" : "no-preference" });
-    await page.addInitScript(({ mac, holdDelete, holdSearch }) => {
+    await page.addInitScript(({ mac, holdDelete, holdSearch, multilingual }) => {
         Object.defineProperty(navigator, "platform", { value: mac ? "MacIntel" : "Win32", configurable: true });
         Object.defineProperty(navigator, "userAgentData", { value: { platform: mac ? "macOS" : "Windows" }, configurable: true });
         let nextId = 0;
@@ -40,7 +40,7 @@ async function openClipboard(page: Page, mac: boolean, holdDelete = false, holdS
             __deleteProbe: probe,
             __TAURI_INTERNALS__: {
                 invoke: async (command: string, args: Record<string, unknown> = {}) => {
-                    if (command === "get_config") return JSON.stringify({ multilingual: "Chinese", onboarding_completed: true });
+                    if (command === "get_config") return JSON.stringify({ multilingual, onboarding_completed: true });
                     if (command === "is_quick_input_modifier_pressed") return false;
                     if (command === "search") {
                         probe.searches += 1;
@@ -69,7 +69,7 @@ async function openClipboard(page: Page, mac: boolean, holdDelete = false, holdS
                 metadata: { currentWindow: { label: "clipboard" }, currentWebview: { label: "clipboard" } },
             },
         });
-    }, { mac, holdDelete, holdSearch });
+    }, { mac, holdDelete, holdSearch, multilingual });
     await page.goto("/clipboard");
     await expect(card(page, "first")).toBeVisible({ timeout: 15_000 });
     await page.evaluate(() => (window as DeleteProbe).__deleteProbe.emitShow());
@@ -158,3 +158,13 @@ test("settings show the platform deletion key without a recorder", async ({ page
         await page.screenshot({ path: testInfo.outputPath(`settings-delete-${platform}.png`), animations: "disabled" });
     }
 });
+
+for (const [code, label] of [["zh-Hant", "刪除紀錄"], ["ja", "履歴から削除"], ["es", "Eliminar entrada"], ["pt", "Excluir registro"]]) {
+    test(`localized card menu ${code}`, async ({ page }, testInfo) => {
+        await page.setViewportSize({ width: 640, height: 520 });
+        await openClipboard(page, false, false, false, code);
+        await card(page, "first").click({ button: "right" });
+        await expect(page.getByText(label, { exact: true })).toBeInViewport();
+        await page.screenshot({ path: testInfo.outputPath("card-menu.png"), animations: "disabled" });
+    });
+}

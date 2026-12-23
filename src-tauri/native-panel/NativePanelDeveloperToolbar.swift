@@ -28,7 +28,7 @@ final class PanelDeveloperTools: ObservableObject {
     self.chinese = chinese
     self.enabled = enabled
     self.compatibilityMaterial = compatibilityMaterial
-    func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
+    func local(_ en: String, _ zh: String) -> String { chinese ? zh : PanelLanguage.text(en) }
     actions = [
       Action(id: "tutorial-mac", symbol: "applelogo", title: local("Mac tutorial", "Mac 引导"), text: "Mac"),
       Action(id: "language", symbol: "", title: local("Preview Chinese", "预览英文"), text: chinese ? "中" : "EN"),
@@ -106,10 +106,10 @@ final class PanelDeveloperToolbar: NSView {
       addSubview(button)
     }
     eye.action = #selector(toggle)
-    eye.toolTip = tools.chinese ? "显示／隐藏 DEV 工具栏" : "Show/hide DEV toolbar"
+    eye.toolTip = tools.chinese ? "显示／隐藏 DEV 工具栏" : PanelLanguage.text("Show/hide DEV toolbar")
     eye.setAccessibilityLabel(eye.toolTip)
     more.action = #selector(openMenu)
-    more.toolTip = tools.chinese ? "更多 DEV 工具" : "More DEV tools"
+    more.toolTip = tools.chinese ? "更多 DEV 工具" : PanelLanguage.text("More DEV tools")
     more.setAccessibilityLabel(more.toolTip)
     updateAppearance()
   }

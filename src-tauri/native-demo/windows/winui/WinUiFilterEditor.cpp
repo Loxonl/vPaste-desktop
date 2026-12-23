@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiFilterEditor.h"
 #include "WinUiAppearance.h"
 #include "WinUiIconMotion.h"
@@ -265,7 +266,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         CloseEditorFlyout(std::exchange(flyout, nullptr), std::exchange(returnFocus, {}));
     }
 
-    winrt::hstring Text(const wchar_t *zh, const wchar_t *en) const { return english ? en : zh; }
+    winrt::hstring Text(const wchar_t *zh, const wchar_t *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     void SetError(const winrt::hstring &message) {
         error.Text(message);
         error.Visibility(message.empty() ? Visibility::Collapsed : Visibility::Visible);
@@ -394,7 +395,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         sourceLabel.Text(Text(L"来源应用", L"Source app"));
         const auto summary = selectedSources.empty() ? Text(L"不限", L"Any")
             : selectedSources.size() == 1 ? SourceName(*selectedSources.begin())
-            : english ? winrt::to_hstring(selectedSources.size()) + L" apps selected"
+            : english ? winrt::hstring{vpaste::winui::FormatLabel(L"{count} apps selected", L"{count}", std::to_wstring(selectedSources.size()))}
             : L"已选择 " + winrt::to_hstring(selectedSources.size()) + L" 个应用";
         Grid content; content.ColumnSpacing(6);
         for (auto const &selected : selectedSources) {

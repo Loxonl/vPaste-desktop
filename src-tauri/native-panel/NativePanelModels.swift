@@ -1,5 +1,13 @@
 import AppKit
 
+// AppKit owns one main panel at a time. The floating queue has its own snapshot.
+enum PanelLanguage {
+  static var labels: [String: String] = [:]
+  static var code = "English"
+
+  static func text(_ english: String) -> String { labels[english] ?? english }
+}
+
 struct PanelFrame: Decodable {
   let x: Double
   let y: Double
@@ -13,14 +21,15 @@ enum PanelUpdateAction: String, Decodable {
 
   func title(chinese: Bool) -> String {
     switch self {
-    case .restart: return chinese ? "更新并重启" : "Update and restart"
-    case .appStore: return chinese ? "前往 App Store 更新" : "Update in App Store"
+    case .restart: return chinese ? "更新并重启" : PanelLanguage.text("Update and restart")
+    case .appStore: return chinese ? "前往 App Store 更新" : PanelLanguage.text("Update in App Store")
     }
   }
 }
 
 struct PanelConfiguration: Decodable {
   let session: UInt64
+  var labels: [String: String]? = nil
   let pasteQueue: PanelPasteQueueStatus?
   var updateAction: PanelUpdateAction? = nil
   var updateRevision: UInt64? = nil
@@ -46,7 +55,7 @@ struct PanelConfiguration: Decodable {
   let hideDuration: Double
   let showCurve: [Double]
   let hideCurve: [Double]
-  var chinese: Bool { language == "Chinese" || language.hasPrefix("zh") }
+  var chinese: Bool { language == "Chinese" || (language.hasPrefix("zh") && language != "zh-Hant") }
   var isLinkAutoPreviewEnabled: Bool { linkAutoPreview ?? true }
 }
 // Queue selection carries metadata and hashes, never card/image payloads.

@@ -313,6 +313,7 @@ intentionally not run, per request.
 | Capture does not need a window | macOS listener emits through AppHandle with the same capture/retry/queue logic |
 | Auxiliary actions do not manufacture a hidden main window | Optional source for settings, target-screen fallback notices, native return focus and AppKit size previews |
 | Configuration still applies | Native wake reads Rust language/theme settings and the target display's configured/recommended size |
+| [Built-in languages](../language-packs.md) and Follow system | **S** A panel refresh and the floating queue receive translated labels. **U** The isolated tray test saves and reloads all six codes. **X** Not applicable. **A/M pending** Switch languages with an open panel, inspect the queue and card menus, verify VoiceOver and focus, then restart with a Traditional Chinese system locale. |
 
 Launcher/parser, Swift focus and existing source coverage are kept for future
 execution. Local checks compile/typecheck and exercise the real isolated runtime;

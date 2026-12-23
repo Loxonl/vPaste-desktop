@@ -1,3 +1,4 @@
+#include "WinUiLanguage.h"
 #include "WinUiTrayWindow.h"
 #include "WinUiAppearance.h"
 #include "WinUiCardArtwork.h"
@@ -222,7 +223,7 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         if (window) DestroyWindow(std::exchange(window, nullptr));
     }
 
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
+    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     bool Visible() const noexcept { return window && IsWindowVisible(window); }
 
     static LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wparam, LPARAM lparam) {

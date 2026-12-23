@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiAppActions.h"
 #include "WinUiAppearance.h"
 #include "WinUiCardArtwork.h"
@@ -71,7 +72,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
     bool ready = false, installing = false, confirming = false, closing = false;
     winrt::hstring version;
 
-    winrt::hstring Text(const wchar_t *zh, const wchar_t *en) const { return english ? en : zh; }
+    winrt::hstring Text(const wchar_t *zh, const wchar_t *en) const { return english ? vpaste::winui::Localized(en) : zh; }
 
     void OpenTool(std::wstring const &name) {
         if (!developer || !toolsVisible || pendingTool) return;

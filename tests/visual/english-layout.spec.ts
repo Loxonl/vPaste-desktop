@@ -13,7 +13,7 @@ async function expectControlLabelsToFit(page: Page) {
                 : [];
         }),
     );
-    expect(clipped, "English control labels must not be horizontally clipped").toEqual([]);
+    expect(clipped, "Control labels must not be horizontally clipped").toEqual([]);
 }
 
 test.describe("localized layout", () => {
@@ -65,43 +65,53 @@ test.describe("localized layout", () => {
         }
     }
 
-    test("English settings controls fit at the minimum window size", async ({ page }) => {
-        await page.setViewportSize({ width: 640, height: 520 });
-        await page.goto("/__settings-preview?lang=en-US&platform=windows&theme=light");
-        for (let section = 0; section < 4; section++) {
-            await page.getByRole("tab").nth(section).click();
-            await expect(page.getByRole("tabpanel")).toHaveAttribute("id", `vertical-tabpanel-${section}`);
+    for (const [lang, manage, more, clear] of [
+        ["en-US", "Manage protected apps", "More queue actions", "Clear queue"],
+        ["zh-Hant", "管理保護應用程式", "更多佇列操作", "清空佇列"],
+        ["ja", "保護対象のアプリを管理", "その他のキュー操作", "キューを空にする"],
+        ["es", "Gestionar apps protegidas", "Más acciones de la cola", "Vaciar cola"],
+        ["pt", "Gerenciar apps protegidos", "Mais ações da fila", "Esvaziar fila"],
+    ]) {
+        test(`${lang} settings controls fit at the minimum window size`, async ({ page }, testInfo) => {
+            await page.setViewportSize({ width: 640, height: 520 });
+            await page.goto(`/__settings-preview?lang=${lang}&platform=windows&theme=light`);
+            for (let section = 0; section < 4; section++) {
+                await page.getByRole("tab").nth(section).click();
+                await expect(page.getByRole("tabpanel")).toHaveAttribute("id", `vertical-tabpanel-${section}`);
+                await page.screenshot({ path: testInfo.outputPath(`section-${section}.png`), animations: "disabled" });
+                await expectControlLabelsToFit(page);
+            }
+            await page.getByRole("tab").nth(1).click();
+            await page.getByRole("button", { name: manage }).click();
+            await expect(page.getByRole("dialog")).toBeVisible();
             await expectControlLabelsToFit(page);
-        }
-        await page.getByRole("tab").nth(1).click();
-        await page.getByRole("button", { name: "Manage protected apps" }).click();
-        await expect(page.getByRole("dialog")).toBeVisible();
-        await expectControlLabelsToFit(page);
-    });
-
-    test("English auxiliary window controls and queue actions fit", async ({ page }) => {
-        await page.addInitScript(() => {
-            Object.defineProperty(navigator, "language", { configurable: true, value: "en-US" });
-            Object.defineProperty(navigator, "languages", { configurable: true, value: ["en-US"] });
         });
-        const surfaces = [
-            { path: "/tray-menu", width: 216, height: 184, ready: "nav" },
-            { path: "/tab-editor", width: 302, height: 416, ready: "button" },
-            { path: "/paste-fallback-notice", width: 560, height: 76, ready: "[role='status']" },
-            { path: "/onboarding-permission?permission=background", width: 720, height: 560, ready: "button" },
-            { path: "/paste-queue", width: 360, height: 448, ready: "button" },
-        ];
-        for (const surface of surfaces) {
-            await page.setViewportSize({ width: surface.width, height: surface.height });
-            await page.goto(surface.path);
-            await expect(page.locator(surface.ready).first()).toBeVisible();
+
+        test(`${lang} auxiliary window controls and queue actions fit`, async ({ page }, testInfo) => {
+            await page.addInitScript(locale => {
+                Object.defineProperty(navigator, "language", { configurable: true, value: locale });
+                Object.defineProperty(navigator, "languages", { configurable: true, value: [locale] });
+            }, lang);
+            const surfaces = [
+                { path: "/tray-menu", width: 216, height: 184, ready: "nav" },
+                { path: "/tab-editor", width: 302, height: 416, ready: "button" },
+                { path: "/paste-fallback-notice", width: 560, height: 76, ready: "[role='status']" },
+                { path: "/onboarding-permission?permission=background", width: 720, height: 560, ready: "button" },
+                { path: "/paste-queue", width: 360, height: 448, ready: "button" },
+            ];
+            for (const surface of surfaces) {
+                await page.setViewportSize({ width: surface.width, height: surface.height });
+                await page.goto(surface.path);
+                await expect(page.locator(surface.ready).first()).toBeVisible();
+                await page.screenshot({ path: testInfo.outputPath(surface.path.slice(1).split("?")[0] + ".png"), animations: "disabled" });
+                await expectControlLabelsToFit(page);
+            }
+            await page.getByRole("button", { name: more }).click();
+            await expect(page.getByRole("menuitem", { name: clear })).toBeVisible();
             await expectControlLabelsToFit(page);
-        }
-        await page.getByRole("button", { name: "More queue actions" }).click();
-        await expect(page.getByRole("menuitem", { name: "Clear queue" })).toBeVisible();
-        await expectControlLabelsToFit(page);
-        await page.getByRole("menuitem", { name: "Clear queue" }).click();
-        await expect(page.getByRole("alertdialog")).toBeVisible();
-        await expectControlLabelsToFit(page);
-    });
+            await page.getByRole("menuitem", { name: clear }).click();
+            await expect(page.getByRole("alertdialog")).toBeVisible();
+            await expectControlLabelsToFit(page);
+        });
+    }
 });

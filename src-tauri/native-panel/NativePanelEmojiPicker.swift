@@ -141,14 +141,14 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   @objc private func clearSelection() { choose("") }
 
   private func local(_ english: String, _ chinese: String) -> String {
-    self.chinese ? chinese : english
+    self.chinese ? chinese : PanelLanguage.text(english)
   }
 
   static func matches(_ emojis: [String], query: String) -> [String] {
     let tokens = query.split(whereSeparator: \.isWhitespace)
     guard !tokens.isEmpty else { return emojis }
     return emojis.filter { emoji in
-      let keywords = names[emoji].map { "\($0.english) \($0.chinese)" } ?? ""
+      let keywords = names[emoji].map { "\($0.english) \($0.chinese) \(PanelLanguage.text($0.english))" } ?? ""
       let text = "\(emoji) \(keywords)"
       return tokens.allSatisfy { text.range(of: String($0), options: [.caseInsensitive, .diacriticInsensitive]) != nil }
     }
@@ -217,7 +217,7 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   private struct Name {
     let english: String
     let chinese: String
-    func label(chinese: Bool) -> String { chinese ? self.chinese : english }
+    func label(chinese: Bool) -> String { chinese ? self.chinese : PanelLanguage.text(english) }
   }
 
   // Search labels are keyed by glyph; the shared catalog still controls membership and order.

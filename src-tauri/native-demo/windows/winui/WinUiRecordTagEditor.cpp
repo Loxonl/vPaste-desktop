@@ -1,5 +1,6 @@
 #include <windows.h>
 #undef GetCurrentTime
+#include "WinUiLanguage.h"
 #include "WinUiRecordTagEditor.h"
 #include "WinUiAppearance.h"
 #include "WinUiIconMotion.h"
@@ -50,7 +51,7 @@ struct RecordTagEditor::Impl : std::enable_shared_from_this<RecordTagEditor::Imp
     bool english = false, active = false, busy = false, createdForItem = false;
 
     Impl(Request send, Saved onSaved) : request(std::move(send)), saved(std::move(onSaved)) {}
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
+    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     void Language() {
         title.Text(tagId && !createdForItem
             ? Text(L"编辑记录标签", L"Edit Record Tag") : Text(L"添加记录标签", L"Add Record Tag"));

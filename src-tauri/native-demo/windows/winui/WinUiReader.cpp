@@ -1,3 +1,4 @@
+#include "WinUiLanguage.h"
 #include "WinUiReader.h"
 #include "WinUiResourceProbe.h"
 #include "WinUiAppearance.h"
@@ -207,19 +208,19 @@ struct ReaderImagePane {
 
     void Localize(bool useEnglish) {
         english = useEnglish;
-        NameIconButton(zoomOut, english ? L"Zoom out" : L"缩小");
-        NameIconButton(zoomIn, english ? L"Zoom in" : L"放大");
-        if (ocr) NameIconButton(ocr, english ? L"Recognize text" : L"文字识别");
-        if (error) error.Message(english ? L"Copy failed. Try again." : L"复制失败，请重试");
+        NameIconButton(zoomOut, english ? vpaste::winui::Localized(L"Zoom out") : L"缩小");
+        NameIconButton(zoomIn, english ? vpaste::winui::Localized(L"Zoom in") : L"放大");
+        if (ocr) NameIconButton(ocr, english ? vpaste::winui::Localized(L"Recognize text") : L"文字识别");
+        if (error) error.Message(english ? vpaste::winui::Localized(L"Copy failed. Try again.") : L"复制失败，请重试");
         UpdateZoomLabel();
     }
 
     void UpdateZoomLabel() const {
         const auto label = zoom ? winrt::to_hstring(static_cast<int>(std::lround(*zoom * 100))) + L"%"
-            : winrt::hstring{english ? L"Fit" : L"适应"};
+            : winrt::hstring{english ? vpaste::winui::Localized(L"Fit") : L"适应"};
         zoomLabel.Text(label);
-        NameIconButton(zoomReset, zoom ? english ? L"Fit to window" : L"适应窗口"
-            : english ? L"Actual size (100%)" : L"实际大小（100%）");
+        NameIconButton(zoomReset, zoom ? english ? vpaste::winui::Localized(L"Fit to window") : L"适应窗口"
+            : english ? vpaste::winui::Localized(L"Actual size (100%)") : L"实际大小（100%）");
     }
 
     void SetZoom(std::optional<double> next) {
@@ -424,7 +425,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         CleanupBuiltWindow();
     }
 
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? en : zh; }
+    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     std::uint64_t Send(wchar_t const *op, winrt::hstring const &text = {}) {
         return request ? request(op, latest, text) : 0;
     }
@@ -1683,7 +1684,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             info.Children().Append(path);
             if (data.GetNamedBoolean(L"batch", false)) {
                 const auto count = static_cast<unsigned>(data.GetNamedNumber(L"count", 1));
-                auto note = ReaderText(english ? winrt::to_hstring(count) + L" files. Batch preview is not supported yet"
+                auto note = ReaderText(english ? winrt::to_hstring(count) + vpaste::winui::Localized(L" files. Batch preview is not supported yet")
                     : L"共 " + winrt::to_hstring(count) + L" 个文件，暂不支持批量文件预览", 13);
                 ApplyStyle(note, L"VPaste.Secondary"); note.TextAlignment(TextAlignment::Center);
                 note.Margin(Thickness{0, 14, 0, 0}); info.Children().Append(note);

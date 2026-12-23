@@ -379,7 +379,7 @@ final class PanelToolbarState: ObservableObject {
       compatibilityMaterial: compatibilityMaterial)
     fixedChoices = [
       ("All", "全部", "", "square.grid.3x3.fill"), ("Favorites", "收藏", "", "star"),
-    ].map { PanelFilterChoice(title: chinese ? $0.1 : $0.0, emoji: $0.2, symbol: $0.3) }
+    ].map { PanelFilterChoice(title: chinese ? $0.1 : PanelLanguage.text($0.0), emoji: $0.2, symbol: $0.3) }
     choices = fixedChoices
     developer.onAction = { [weak self] action in
       guard let self, !self.closed else { return }
@@ -392,7 +392,7 @@ final class PanelToolbarState: ObservableObject {
     search.isHidden = true
     setSearchMaterial(.system, liquidGlass: liquidGlass)
   }
-  func local(_ en: String, _ zh: String) -> String { chinese ? zh : en }
+  func local(_ en: String, _ zh: String) -> String { chinese ? zh : PanelLanguage.text(en) }
   var interactive: Bool { !closed && !navigationLocked && draggingTabID.isEmpty }
   func dragging(_ id: String?) {
     guard !closed else { return }

@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 const root = "src-tauri/native-demo/windows/winui/";
 const keyboard = readFileSync(root + "WinUiKeyboard.cpp", "utf8");
 const panel = readFileSync(root + "WinUiPanel.cpp", "utf8");
-const app = readFileSync("src-tauri/src/main.rs", "utf8");
+const previewWindow = readFileSync("src-tauri/src/preview_window.rs", "utf8");
 const bridge = readFileSync("src-tauri/src/winui_panel.rs", "utf8");
 const cardActions = readFileSync(root + "WinUiCardActions.cpp", "utf8");
 
@@ -36,8 +36,8 @@ it("keeps the native tag check column without adding an icon column", () => {
 });
 
 it("scopes the shared preview toolbar to Windows WinUI fallback windows", () => {
-    expect(app).toContain('let native_toolbar = cfg!(target_os = "windows") && main_panel_mode::winui();');
-    expect(app).toMatch(/PreviewPayload \{\s*text_truncated,\s*request_id,\s*navigation_direction: [^,]+, [^,]+,\s*hover: [^,]+,\s*native_toolbar,/);
+    expect(previewWindow).toContain('let native_toolbar = cfg!(target_os = "windows") && main_panel_mode::winui();');
+    expect(previewWindow).toMatch(/PreviewPayload \{\s*text_truncated,\s*request_id,\s*navigation_direction: [^,]+, [^,]+,\s*hover: [^,]+,\s*native_toolbar,/);
 });
 
 it("gives image recognition its own text scan icon without changing its command", () => {

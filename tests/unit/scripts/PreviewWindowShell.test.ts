@@ -2,10 +2,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const mainSource = readFileSync(
-    join(process.cwd(), "src-tauri", "src", "main.rs"),
-    "utf8",
-);
+// The preview window commands live in preview_window.rs; the rest of the
+// window shell is still in main.rs.
+const mainSource = ["main.rs", "preview_window.rs"]
+    .map(file => readFileSync(join(process.cwd(), "src-tauri", "src", file), "utf8"))
+    .join("\n");
 const previewStyles = readFileSync(
     join(process.cwd(), "src", "clipboard", "Preview.module.css"),
     "utf8",

@@ -1244,16 +1244,24 @@ fn apply_language() -> Result<(), String> {
     let panel = api()?;
     let language = crate::config::resolve_language(&language);
     let english = language != "Chinese";
-    // Keep the existing synchronous switch for the bilingual DLL. A label
-    // snapshot refreshes controls when two languages share the same flag.
-    // SAFETY: the DLL synchronously applies the language on the WinUI UI thread.
-    check_hresult("language update", unsafe { (panel.set_language)(english) })?;
+    if let Some(english) = bilingual_flag(&language) {
+        // SAFETY: the DLL synchronously applies the language on the WinUI UI thread.
+        check_hresult("language update", unsafe { (panel.set_language)(english) })?;
+    }
     send_response(
         0,
         "languageLabels",
         Ok(json!({"labels": crate::language::labels(&language), "english": english})),
     );
     Ok(())
+}
+
+// English/Chinese keep the synchronous switch. A pack skips it: changed labels
+// refresh the DLL once, so it never shows a stale pack or English first.
+fn bilingual_flag(language: &str) -> Option<bool> {
+    crate::language::labels(language)
+        .is_null()
+        .then_some(language != "Chinese")
 }
 
 fn apply_click_mode() -> Result<(), String> {
@@ -2435,6 +2443,15 @@ fn bounded_card_display_text(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pack_languages_refresh_once_through_labels() {
+        for code in ["zh-Hant", "ja", "es", "pt"] {
+            assert_eq!(super::bilingual_flag(code), None, "{code}");
+        }
+        assert_eq!(super::bilingual_flag("English"), Some(true));
+        assert_eq!(super::bilingual_flag("Chinese"), Some(false));
+    }
+
     #[test]
     fn history_summary_keeps_record_identity_when_editing_changes_its_hash() {
         let summary = |hash: &str| {

@@ -16,7 +16,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { error } from "@tauri-apps/plugin-log";
 import { Item, ItemTag, ItemType } from "./Item.ts";
-import { getLanguagePack, translateWithPack, useLanguage } from "../lang";
+import { getLanguagePack, resolvedLanguage, translateWithPack, useLanguage } from "../lang";
 import { formatShortcutLabel, isMacPlatform } from "../shortcutDisplay";
 import SearchIcon from "@mui/icons-material/Search";
 import ContentPasteSearchOutlinedIcon from "@mui/icons-material/ContentPasteSearchOutlined";
@@ -505,7 +505,7 @@ export default function Clipboard() {
                 const initialTabs = initializeTutorialFilterTabs(
                     storedTabs.length > 0 ? storedTabs : localTabs,
                     config.onboarding_completed === false,
-                    key => translateWithPack(getLanguagePack(config.multilingual === "system" ? config.system_language : config.multilingual), key),
+                    key => translateWithPack(getLanguagePack(resolvedLanguage(config.multilingual, config.system_language)), key),
                 );
                 customTabsStorageReadyRef.current = true;
                 if (storedTabs.length > 0 || initialTabs !== localTabs) {

@@ -1469,6 +1469,8 @@ winrt::hstring FormatCardTime(std::uint64_t milliseconds, std::uint64_t now) {
     const auto amount = seconds < 60 ? seconds : minutes < 60 ? minutes : hours < 24 ? hours
         : days < 30 ? days : months < 12 ? months : days / 365;
     if (g_english && !vpaste::winui::translations.empty()) {
+        // Matches src/lang/index.ts::translateWithPack singular month/year labels.
+        if (amount == 1 && days >= 30) return winrt::hstring{vpaste::winui::Localized(months < 12 ? L"1mo ago" : L"1y ago")};
         const auto format = seconds < 60 ? L"{count}s ago" : minutes < 60 ? L"{count}m ago"
             : hours < 24 ? L"{count}h ago" : days < 30 ? L"{count}d ago"
             : months < 12 ? L"{count}mo ago" : L"{count}y ago";
@@ -9296,6 +9298,16 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     FormatCardTime(clock - 10ULL * 86400000, clock) == Text(L"10天前", L"10d ago") &&
                     FormatCardTime(clock - 30ULL * 86400000, clock) == Text(L"1个月前", L"1mo ago") &&
                     FormatCardTime(clock - 365ULL * 86400000, clock) == Text(L"1年前", L"1y ago") ? S_OK : E_FAIL);
+            }
+            {
+                g_english = true;
+                decltype(vpaste::winui::translations) labels{
+                    {L"1mo ago", L"hace 1 mes"}, {L"{count}mo ago", L"Hace {count} meses"}};
+                vpaste::winui::translations.swap(labels);
+                const bool singular = FormatCardTime(clock - 30ULL * 86400000, clock) == L"hace 1 mes" &&
+                    FormatCardTime(clock - 60ULL * 86400000, clock) == L"Hace 2 meses";
+                vpaste::winui::translations.swap(labels);
+                winrt::check_hresult(singular ? S_OK : E_FAIL);
             }
             g_english = originalEnglish;
             currentStage = 26;

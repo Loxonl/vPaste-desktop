@@ -148,8 +148,8 @@
   "Delete “{name}”? History records will be kept.": "tabs.deleteConfirmDesc",
   "Add {count} items": "pasteQueue.addSelected",
   "Action failed: {error}": "clipboard.actionFailed",
-  "Preview failed: {error}": "clipboard.previewFailed",
-  "Operation failed: {error}": "editor.failed",
+  "Could not preview this item. {error}": "clipboard.previewItemFailed",
+  "Could not open tab editor: {error}": "tabs.editorOpenFailed",
   "Added tag {name}": "tags.assigned",
   "Removed tag {name}": "tags.removed",
   "Copied {value}": "clipboard.colorCopied",
@@ -158,5 +158,7 @@
   "{count}h ago": "time.hoursAgo",
   "{count}d ago": "time.daysAgo",
   "{count}mo ago": "time.monthsAgo",
-  "{count}y ago": "time.yearsAgo"
+  "{count}y ago": "time.yearsAgo",
+  "1mo ago": "time.monthAgo",
+  "1y ago": "time.yearAgo"
 }

@@ -288,7 +288,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       guard let self, !self.closed, !self.hiding else { return }
       self.previewRequestId = nil
       if case .failure(let error) = result {
-        let message = self.local("Preview failed: {error}",
+        let message = self.local("Could not preview this item. {error}",
           "无法预览此项。{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         self.previewError = message
         self.showMessage(message)
@@ -2553,7 +2553,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         self.tabEditor = editor
         editor.show(parent: self.window, anchor: anchor)
       } catch {
-        self.showMessage(self.local("Operation failed: {error}",
+        self.showMessage(self.local("Could not open tab editor: {error}",
           "无法打开标签编辑器：{error}").replacingOccurrences(of: "{error}", with: error.localizedDescription))
       }
     }

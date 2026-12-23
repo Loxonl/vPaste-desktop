@@ -24,6 +24,10 @@ export function localeCode(locale = "") {
     return LANGUAGE_PACKS.find(pack => pack.code === primary)?.code;
 }
 
+export function resolvedLanguage(language?: LanguageCode,systemLanguage?: LanguageCode) {
+    return language === "system" ? systemLanguage : language;
+}
+
 export function languageForLocales(locales: readonly string[]) {
     return locales.map(localeCode).find(Boolean) || FALLBACK_LANGUAGE;
 }
@@ -71,15 +75,16 @@ export function languageOptions(packs: LanguagePack[] = LANGUAGE_PACKS) {
     }));
 }
 
+const SINGULAR_AGES: Record<string, string> = { "time.monthsAgo": "time.monthAgo", "time.yearsAgo": "time.yearAgo" };
+
 export function translateWithPack(
     pack: LanguagePack,
     key: string,
     params: Record<string, string | number> = {},
 ): string {
-    if ((pack.code === "es" || pack.code === "pt") && params.count === 1 &&
-        (key === "time.monthsAgo" || key === "time.yearsAgo")) {
-        return new Intl.RelativeTimeFormat(pack.code).format(-1, key === "time.monthsAgo" ? "month" : "year");
-    }
+    // Native panels read the same singular labels through nativeKeys.json.
+    const singular = params.count === 1 ? SINGULAR_AGES[key] : undefined;
+    if (singular && pack.translations[singular]) return pack.translations[singular];
     const fallback = getLanguagePack(FALLBACK_LANGUAGE);
     const template = pack.translations[key] || fallback.translations[key] || key;
     return Object.entries(params).reduce(
@@ -133,7 +138,7 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
     }, [bridge]);
 
     const selected = previewLanguageCode || configuredLanguageCode;
-    const resolved = selected === "system" ? systemLanguage : selected;
+    const resolved = resolvedLanguage(selected, systemLanguage);
     const pack = useMemo(() => getLanguagePack(resolved, packs), [resolved, packs]);
     const languageCode = pack.code;
     const t = useMemo(

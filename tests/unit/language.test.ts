@@ -1,7 +1,7 @@
 import nativeKeys from "../../src/lang/nativeKeys.json";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { getLanguagePack, languageForLocales, languageOptions, LANGUAGE_PACKS, translateWithPack, useLanguage, type LanguageBridge } from "../../src/lang";
+import { getLanguagePack, languageForLocales, languageOptions, LANGUAGE_PACKS, resolvedLanguage, translateWithPack, useLanguage, type LanguageBridge } from "../../src/lang";
 
 describe("built-in languages", () => {
     it("keeps names independent of the current language", () => {
@@ -25,6 +25,18 @@ describe("built-in languages", () => {
         expect(getLanguagePack(custom.code, [...LANGUAGE_PACKS, custom])).toBe(custom);
         expect(translateWithPack(custom, "settings.language")).toBe("Language");
         expect(translateWithPack(getLanguagePack("ja"), "time.daysAgo", { count: 3 })).toBe("3日前");
+    });
+    it("shares singular ages, the system label and system resolution", () => {
+        const custom = { ...LANGUAGE_PACKS[0], code: "custom", translations: { "time.monthsAgo": "{count} M" } };
+        expect(translateWithPack(getLanguagePack("es"), "time.monthsAgo", { count: 1 })).toBe("hace 1 mes");
+        expect(translateWithPack(getLanguagePack("pt"), "time.yearsAgo", { count: 1 })).toBe("há 1 ano");
+        expect(translateWithPack(getLanguagePack("es"), "time.monthsAgo", { count: 2 })).toBe("Hace 2 meses");
+        expect(translateWithPack(getLanguagePack("English"), "time.yearsAgo", { count: 1 })).toBe("1y ago");
+        expect(translateWithPack(custom, "time.monthsAgo", { count: 1 })).toBe("1 M");
+        expect(nativeKeys["1mo ago"]).toBe("time.monthAgo");
+        expect(translateWithPack(getLanguagePack("ja"), "settings.language.system")).toBe("システムに合わせる");
+        expect(resolvedLanguage("system", "ja")).toBe("ja");
+        expect(resolvedLanguage("es", "ja")).toBe("es");
     });
     it("restores the native system choice and responds to language changes", async () => {
         let change!: (event: { payload: string }) => void;

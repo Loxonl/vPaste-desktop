@@ -2,7 +2,7 @@ import * as React from "react";
 import { Button, MenuItem, Select, Stack, Switch, type SelectChangeEvent } from "@mui/material";
 import { error } from "@tauri-apps/plugin-log";
 import { isWindowsPlatform } from "../../clipboard/clipboardDrag";
-import { localeCode } from "../../lang";
+import { localeCode, resolvedLanguage } from "../../lang";
 import { isMacPlatform } from "../../shortcutDisplay";
 import type { ThemeMode } from "../../theme";
 import { useAppUpdateState } from "../../update";
@@ -72,7 +72,7 @@ export default function GeneralSettings({
         const themePreview = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
         const payload = {
             permission,
-            languageCode: languageCode === "system" ? config.system_language : languageCode,
+            languageCode: resolvedLanguage(languageCode, config.system_language),
             themePreview,
         };
         localStorage.setItem(PENDING_PERMISSION_WINDOW_KEY, JSON.stringify(payload));
@@ -163,7 +163,7 @@ export default function GeneralSettings({
                                 minWidth: 160
                             }}
                         >
-                            <MenuItem value="system">{t("settings.theme.system")}</MenuItem>
+                            <MenuItem value="system">{t("settings.language.system")}</MenuItem>
                             {languageChoices.map(language => (
                                 <MenuItem key={language.value} value={language.value}>{language.label}</MenuItem>
                             ))}

@@ -74,6 +74,8 @@ const zhCN: LanguagePack = {
         "time.daysAgo": "{count}天前",
         "time.monthsAgo": "{count}个月前",
         "time.yearsAgo": "{count}年前",
+        "time.monthAgo": "1个月前",
+        "time.yearAgo": "1年前",
 
         "clipboard.favorite": "已收藏",
         "clipboard.dragging": "正在拖动",
@@ -123,6 +125,7 @@ const zhCN: LanguagePack = {
         "pasteQueue.addSelected": "加入 {count} 项",
         "pasteQueue.cancelSelection": "取消选择",
         "clipboard.previewFailed": "预览失败：{error}",
+        "clipboard.previewItemFailed": "无法预览此项。{error}",
         "clipboard.previewUnsupported": "暂不支持该类型的预览",
         "clipboard.favoriteAdded": "已加入个人收藏",
         "clipboard.favoriteRemoved": "已取消收藏",
@@ -247,6 +250,7 @@ const zhCN: LanguagePack = {
         "tabs.cancel": "取消",
         "tabs.deleteConfirmTitle": "删除标签",
         "tabs.deleteConfirmDesc": "删除「{name}」？历史记录会保留。",
+        "tabs.editorOpenFailed": "无法打开标签编辑器：{error}",
 
         "tags.manage": "管理记录标签",
         "tags.createRecord": "创建记录标签",
@@ -356,6 +360,7 @@ const zhCN: LanguagePack = {
         "settings.startupPortable": "移动程序文件夹后，请手动运行一次以更新启动路径。",
         "settings.trayIcon": "显示托盘图标",
         "settings.language": "语言",
+        "settings.language.system": "跟随系统",
         "settings.themeMode": "主题模式",
         "settings.theme.system": "跟随系统",
         "settings.theme.light": "浅色模式",

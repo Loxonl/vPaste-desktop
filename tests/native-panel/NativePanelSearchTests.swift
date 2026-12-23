@@ -126,6 +126,47 @@ final class NativePanelSearchTests: XCTestCase {
     XCTAssertTrue(window.makeFirstResponder(list))
   }
 
+  func testPinMessageDoesNotRevealDiagnosticsAndExpiresLikeTheWebViewToast() throws {
+    try withPanel { controller, search, _ in
+      let window = try XCTUnwrap(search.window as? NativeHistoryPanel)
+      let bar = try XCTUnwrap(allViews(try XCTUnwrap(window.contentView)).first { $0 is PanelInfoBar } as? PanelInfoBar)
+      XCTAssertTrue(bar.isHidden)
+      try focusList(window)
+      _ = window.keyHandler?(try key(35, characters: "p", window: window))
+      let pin = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "pin" })
+      XCTAssertEqual(pin["pinned"] as? Bool, true)
+      reply(controller, pin, data: [:])
+      XCTAssertFalse(bar.isHidden)
+      XCTAssertEqual(bar.label.stringValue, "Pinned")
+
+      // The pin reload refreshes the status line; it must not replace the message with diagnostics.
+      let sync = try XCTUnwrap(searchRequests.last { $0["op"] as? String == "history-sync" })
+      XCTAssertEqual(sync["hash"] as? String, "A")
+      let checkpoint = try XCTUnwrap(sync["checkpoint"] as? [String: Any])
+      reply(controller, sync, data: [
+        "token": ["viewId": "old", "revision": 2], "baseRevision": 1, "full": true,
+        "pages": [["pageIndex": 0, "hashes": ["A"]]], "refs": [ref("A")], "knownCount": 1,
+        "hasMore": false, "anchorIndex": 0, "selectedIndex": 0, "offset": 0,
+        "viewportRevision": checkpoint["viewportRevision"] ?? 0, "invalidated": [], "resourcesChanged": false])
+      XCTAssertFalse(bar.isHidden)
+      XCTAssertEqual(bar.label.stringValue, "Pinned")
+
+      let expired = expectation(description: "The message bar collapses after the WebView toast duration")
+      DispatchQueue.main.asyncAfter(deadline: .now() + 2.7) { expired.fulfill() }
+      wait(for: [expired], timeout: 4)
+      XCTAssertTrue(bar.isHidden)
+
+      // The developer diagnostics toggle still shows the memory and history details.
+      let toolbar = try XCTUnwrap(Mirror(reflecting: controller).children.first { $0.label == "toolbar" }?.value
+        as? PanelToolbar)
+      toolbar.onDiagnostics?()
+      XCTAssertFalse(bar.isHidden)
+      XCTAssertTrue(bar.label.stringValue.hasPrefix("Native preview"))
+      toolbar.onDiagnostics?()
+      XCTAssertTrue(bar.isHidden)
+    }
+  }
+
   func testSearchShortcutsAndFiltersKeepEditorAndDownWithTextInput() throws {
     try withPanel(keywords: "fixture") { controller, search, editor in
       let window = try XCTUnwrap(search.window)

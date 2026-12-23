@@ -255,6 +255,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private let emptyState = PanelEmptyState()
   private var infoHeight: NSLayoutConstraint!
   private var footer: NSTextField { infoBar.label }
+  // Only the developer toggle shows diagnostics; messages are transient like WebView toasts.
+  private var diagnosticsVisible = false
+  private var messageExpiry: DispatchWorkItem?
+  private var showingError = false
   private let list = PanelList()
   private let layout = PanelListLayout()
   private let scroll = PanelScroll()
@@ -559,7 +563,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     toolbar.onUpdate = { [weak self] action in self?.requestUpdate(action) }
     refreshUpdateButton()
     toolbar.onUndoHistory = { [weak self] in _ = self?.undoHistoryDeletion() }
-    toolbar.onDiagnostics = { [weak self] in self?.setInfoVisible(self?.infoBar.isHidden ?? true) }
+    toolbar.onDiagnostics = { [weak self] in
+      guard let self else { return }
+      self.diagnosticsVisible.toggle()
+      self.endMessage()
+      self.setInfoVisible(self.diagnosticsVisible)
+      self.status()
+    }
     toolbar.onDeveloper = { [weak self] action in
       guard let self, !self.closed else { return }
       self.previews.clear()
@@ -1098,7 +1108,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private func setInfoVisible(_ visible: Bool) {
     infoBar.isHidden = !visible
     infoHeight.constant = visible ? 28 * config.scale : 0
-    toolbar.setInfoVisible(visible)
+    toolbar.setInfoVisible(diagnosticsVisible)
     root.layoutSubtreeIfNeeded()
     syncListSize()
     scheduleViewport()
@@ -1107,6 +1117,18 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     footer.stringValue = message
     setInfoVisible(true)
     if count == 0 { emptyState.show(title: message, detail: "") }
+    endMessage()
+    let expiry = DispatchWorkItem { [weak self] in
+      guard let self, !self.closed else { return }
+      self.messageExpiry = nil
+      self.status()
+    }
+    messageExpiry = expiry
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: expiry)
+  }
+  private func endMessage() {
+    messageExpiry?.cancel()
+    messageExpiry = nil
   }
   func controlTextDidEndEditing(_ obj: Notification) {
     pendingSubmit = nil
@@ -1911,7 +1933,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
 
     if let error = pasteQueue.error ?? historyActionError ?? tagActionError ?? previewError {
       footer.stringValue = error
+      showingError = true
       return
+    }
+    if showingError { showingError = false; endMessage() }
+    if !diagnosticsVisible {
+      if messageExpiry == nil, !infoBar.isHidden { setInfoVisible(false) }
+      if !infoBar.isHidden { return }
     }
     if count == 0 {
       footer.stringValue = PanelLanguage.text("No matching history")

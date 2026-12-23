@@ -4,8 +4,10 @@
 #include "WinUiLanguage.h"
 #undef GetCurrentTime
 #include <string>
+#include <string_view>
 #include <utility>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -787,13 +789,38 @@ inline void ApplyHeaderButton(const winrt::Microsoft::UI::Xaml::Controls::Button
     if (const auto icon = button.Content().try_as<FontIcon>()) icon.ClearValue(FrameworkElement::StyleProperty());
 }
 
-inline winrt::hstring TypeLabel(const winrt::hstring &type, bool english) {
-    if (type == L"Image") return english ? Localized(L"Image") : L"图片";
-    if (type == L"File") return english ? Localized(L"File") : L"文件";
-    if (type == L"TextFile") return english ? Localized(L"Text file") : L"文本文件";
-    if (type == L"Link") return english ? Localized(L"Link") : L"链接";
-    if (type == L"Color") return english ? Localized(L"Color") : L"颜色";
-    return english ? Localized(L"Text") : L"文本";
+inline std::string_view ResourceBytes(wchar_t const *name) {
+    const auto module = GetModuleHandleW(L"VPasteWinUiPanel.dll");
+    const auto resource = FindResourceW(module, name, RT_RCDATA);
+    winrt::check_bool(resource != nullptr);
+    const auto bytes = static_cast<char const *>(LockResource(LoadResource(module, resource)));
+    winrt::check_bool(bytes != nullptr);
+    return {bytes, SizeofResource(module, resource)};
+}
+
+inline winrt::hstring Text(const wchar_t *key, const wchar_t *english = nullptr) {
+    return winrt::hstring{Localized(key, english)};
+}
+
+// Simplified Chinese is embedded, so startup and switching never wait for the backend.
+inline void UseLanguage(bool english) {
+    static const auto chinese = [] {
+        Translations labels;
+        for (const auto &entry : winrt::Windows::Data::Json::JsonObject::Parse(
+                 winrt::to_hstring(ResourceBytes(L"VPASTE_CHINESE_LABELS"))))
+            labels.emplace(entry.Key().c_str(), entry.Value().GetString().c_str());
+        return labels;
+    }();
+    SetTranslations(english ? Translations{} : chinese);
+}
+
+inline winrt::hstring TypeLabel(const winrt::hstring &type) {
+    if (type == L"Image") return Text(L"Image");
+    if (type == L"File") return Text(L"File");
+    if (type == L"TextFile") return Text(L"Text file");
+    if (type == L"Link") return Text(L"Link");
+    if (type == L"Color") return Text(L"Color");
+    return Text(L"Text");
 }
 
 inline winrt::hstring TypeGlyph(const winrt::hstring &type) {

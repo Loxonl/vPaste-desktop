@@ -80,16 +80,15 @@ pub(super) fn presentation(info: &crate::FilePreviewInfo, language: &str) -> Val
     } else {
         info.extension.trim().trim_start_matches('.').to_uppercase()
     };
+    let translate = |english| {
+        crate::language::labels(language)[english]
+            .as_str()
+            .unwrap_or(english)
+    };
     let label = if folder {
         String::new()
     } else if multiple {
-        if let Some(template) = crate::language::translation(language, "clipboard.fileCount") {
-            template.replace("{count}", &info.paths.len().to_string())
-        } else if language != "Chinese" {
-            format!("{} files", info.paths.len())
-        } else {
-            format!("{} 个文件", info.paths.len())
-        }
+        translate("{count} files").replace("{count}", &info.paths.len().to_string())
     } else {
         extension.clone()
     };
@@ -121,8 +120,7 @@ pub(super) fn presentation(info: &crate::FilePreviewInfo, language: &str) -> Val
         "path": compact_path(&info.display_path), "fullPath": info.display_path,
         "secondary": if multiple {
             if info.secondary_text.is_empty() {
-                crate::language::translation(language, "clipboard.multipleFiles")
-                    .unwrap_or(if language == "Chinese" { "等多个文件" } else { "and more files" })
+                translate("and more files")
             } else { info.secondary_text.as_str() }
         } else { "" },
         "multiple": multiple && !mixed, "exists": info.exists,

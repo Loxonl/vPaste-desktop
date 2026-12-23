@@ -12,7 +12,7 @@ final class NativePanelTabEditorTests: XCTestCase {
     defer { parent.close() }
     for kind in ["record", "filter"] {
       let data = try decode(#"{"kind":"\#(kind)","name":"Notes","emojis":["📌"]}"#)
-      let editor = PanelTabEditor(data: data, chinese: false, onSave: { _ in }, onCancel: {})
+      let editor = PanelTabEditor(data: data, onSave: { _ in }, onCancel: {})
       defer { editor.close() }
       editor.show(parent: parent, anchor: NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY))
       let child = try XCTUnwrap(parent.childWindows?.first as? NSPanel)
@@ -52,7 +52,7 @@ final class NativePanelTabEditorTests: XCTestCase {
     let parent = NativeHistoryPanel(dockedFrame: NSRect(x: 40, y: 80, width: 300, height: 300))
     defer { parent.close() }
     let data = try decode(#"{"kind":"record","name":"Notes","emojis":["📌"]}"#)
-    let editor = PanelTabEditor(data: data, chinese: false, onSave: { _ in }, onCancel: {})
+    let editor = PanelTabEditor(data: data, onSave: { _ in }, onCancel: {})
     defer { editor.close() }
     editor.show(parent: parent, anchor: NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY))
     let child = try XCTUnwrap(parent.childWindows?.first as? NSPanel)
@@ -66,15 +66,15 @@ final class NativePanelTabEditorTests: XCTestCase {
 
   func testFilterDefaultsAndRecordPayload() throws {
     let filter = try decode(#"{"kind":"filter","name":""}"#)
-    let draft = try filter.payload(name: "  ", filter: nil, chinese: false)
+    let draft = try filter.payload(name: "  ", filter: nil)
     XCTAssertEqual(draft["name"] as? String, "Add Tab")
     XCTAssertEqual(draft["filter"] as? NSDictionary, [
       "itemType": "", "appSources": [], "favorite": "any", "relativeAmount": "", "relativeUnit": "day",
     ] as NSDictionary)
 
     let record = try decode(#"{"kind":"record","name":"Last week"}"#)
-    XCTAssertThrowsError(try record.payload(name: " \n ", filter: nil, chinese: false))
-    let recordDraft = try record.payload(name: "  Research  ", filter: nil, chinese: false)
+    XCTAssertThrowsError(try record.payload(name: " \n ", filter: nil))
+    let recordDraft = try record.payload(name: "  Research  ", filter: nil)
     XCTAssertEqual(recordDraft["name"] as? String, "Research")
     XCTAssertNil(recordDraft["filter"])
   }
@@ -94,8 +94,8 @@ final class NativePanelTabEditorTests: XCTestCase {
         "Recent 2 Weeks", "最近2周"),
     ]
     for (filter, english, chinese) in filters {
-      XCTAssertEqual(try data.payload(name: "", filter: filter, chinese: false)["name"] as? String, english)
-      XCTAssertEqual(try data.payload(name: "", filter: filter, chinese: true)["name"] as? String, chinese)
+      XCTAssertEqual(try data.payload(name: "", filter: filter)["name"] as? String, english)
+      XCTAssertEqual(try withLanguage("Chinese") { try data.payload(name: "", filter: filter)["name"] as? String }, chinese)
     }
   }
 
@@ -105,14 +105,14 @@ final class NativePanelTabEditorTests: XCTestCase {
       {"kind":"filter","name":"\(original)","filter":{"itemType":"","appSources":[],"favorite":"any",
       "relativeAmount":"1.5","relativeUnit":"day"}}
       """)
-    XCTAssertEqual(try data.payload(name: original, filter: nil, chinese: false)["name"] as? String, original)
-    XCTAssertNoThrow(try data.payload(name: String(repeating: "😀", count: 10), filter: nil, chinese: false))
-    XCTAssertThrowsError(try data.payload(name: String(repeating: "😀", count: 11), filter: nil, chinese: false))
+    XCTAssertEqual(try data.payload(name: original, filter: nil)["name"] as? String, original)
+    XCTAssertNoThrow(try data.payload(name: String(repeating: "😀", count: 10), filter: nil))
+    XCTAssertThrowsError(try data.payload(name: String(repeating: "😀", count: 11), filter: nil))
     for amount in ["0", "-2", "1.25", "1e3", "18446744073709551616"] {
-      XCTAssertThrowsError(try data.payload(name: original, filter: relative(amount), chinese: false))
+      XCTAssertThrowsError(try data.payload(name: original, filter: relative(amount)))
     }
     for amount in ["", "2", "1.5"] {
-      let draft = try data.payload(name: original, filter: relative(amount), chinese: false)
+      let draft = try data.payload(name: original, filter: relative(amount))
       XCTAssertEqual((draft["filter"] as? [String: Any])?["relativeAmount"] as? String, amount)
     }
   }
@@ -146,7 +146,7 @@ final class NativePanelTabEditorTests: XCTestCase {
 
   func testNewRelativeAmountDoesNotSendArbitrarilyLongZeroPadding() throws {
     let data = try decode(#"{"kind":"filter","name":""}"#)
-    let draft = try data.payload(name: "Example", filter: relative(String(repeating: "0", count: 65_536) + "2"), chinese: false)
+    let draft = try data.payload(name: "Example", filter: relative(String(repeating: "0", count: 65_536) + "2"))
     XCTAssertEqual((draft["filter"] as? [String: Any])?["relativeAmount"] as? String, "2")
   }
 
@@ -184,7 +184,7 @@ final class NativePanelTabEditorTests: XCTestCase {
     var drafts: [[String: Any]] = []
     var cancellationCount = 0
     let editor = PanelTabEditor(data: try decode(#"{"kind":"record","name":"Original"}"#),
-      chinese: false, onSave: { drafts.append($0) }, onCancel: { cancellationCount += 1 })
+      onSave: { drafts.append($0) }, onCancel: { cancellationCount += 1 })
     defer { editor.close() }
     editor.show(parent: parent, anchor: NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY))
     let child = try XCTUnwrap(parent.childWindows?.first as? NSPanel)
@@ -231,7 +231,7 @@ final class NativePanelTabEditorTests: XCTestCase {
     other.alphaValue = 0
     defer { other.close() }
     let editor = PanelTabEditor(data: try decode(#"{"kind":"record","name":"Original"}"#),
-      chinese: false, onSave: { _ in }, onCancel: {})
+      onSave: { _ in }, onCancel: {})
     defer { editor.close() }
     var keyChanges: [Bool] = []
     editor.onKeyChange = { keyChanges.append($0) }
@@ -264,7 +264,7 @@ final class NativePanelTabEditorTests: XCTestCase {
     defer { parent.close() }
     var eventCount = 0
     let editor = PanelTabEditor(data: try decode(#"{"kind":"record","name":"Original"}"#),
-      chinese: false, onSave: { _ in eventCount += 1 }, onCancel: { eventCount += 1 })
+      onSave: { _ in eventCount += 1 }, onCancel: { eventCount += 1 })
     defer { editor.close() }
     editor.show(parent: parent, anchor: .zero)
     let child = try XCTUnwrap(parent.childWindows?.first)
@@ -293,7 +293,7 @@ final class NativePanelTabEditorTests: XCTestCase {
       "emojis":["❤️","📌"]}
       """)
     var draft: [String: Any]?
-    let editor = PanelTabEditor(data: data, chinese: false, onSave: { draft = $0 }, onCancel: {})
+    let editor = PanelTabEditor(data: data, onSave: { draft = $0 }, onCancel: {})
     // Tests drive each action synchronously; production uses system animation.
     editor.sourcePopover.animates = false
     editor.emojiPopover.animates = false
@@ -441,7 +441,7 @@ final class NativePanelTabEditorTests: XCTestCase {
       .init(source: "Safari", icon_path: icon.path), .init(source: "Mail", icon_path: icon.path),
       .init(source: "Notes", icon_path: icon.path), .init(source: "Missing", icon_path: icon.path + ".missing"),
     ], emojis: nil, sourcesUnavailable: nil)
-    let editor = PanelTabEditor(data: data, chinese: false, onSave: { _ in }, onCancel: {})
+    let editor = PanelTabEditor(data: data, onSave: { _ in }, onCancel: {})
     editor.sourcePopover.animates = false
     defer { editor.close() }
     editor.show(parent: parent, anchor: NSPoint(x: 200, y: 400))

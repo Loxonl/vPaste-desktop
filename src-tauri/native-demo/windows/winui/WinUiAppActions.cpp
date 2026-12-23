@@ -68,11 +68,10 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
     std::function<void()> materialTunerToggle;
     bool materialTunerActive = false;
 #endif
-    bool english = false, developer = false, toolsVisible = true, darkPreview = false, compact = false;
+    bool developer = false, toolsVisible = true, darkPreview = false, compact = false;
     bool ready = false, installing = false, confirming = false, closing = false;
     winrt::hstring version;
 
-    winrt::hstring Text(const wchar_t *zh, const wchar_t *en) const { return english ? vpaste::winui::Localized(en) : zh; }
 
     void OpenTool(std::wstring const &name) {
         if (!developer || !toolsVisible || pendingTool) return;
@@ -176,7 +175,7 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
 
     void Refresh() {
         tools.Visibility(developer ? Visibility::Visible : Visibility::Collapsed);
-        NameIconButton(tools, toolsVisible ? Text(L"隐藏开发工具", L"Hide developer tools") : Text(L"显示开发工具", L"Show developer tools"));
+        NameIconButton(tools, toolsVisible ? Text(L"Hide developer tools") : Text(L"Show developer tools"));
         developerGroup.Visibility(developer && toolsVisible ? Visibility::Visible : Visibility::Collapsed);
         // 窄屏下隐藏非必需 DEV 文本标识及引导字样，避免挤压中间标签栏和右侧主操作按钮。
         if (developerBadge) developerBadge.Visibility(compact ? Visibility::Collapsed : Visibility::Visible);
@@ -193,18 +192,17 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
         if (updateBadge) {
             updateBadge.Visibility(ready && !installing && !pendingInstall ? Visibility::Visible : Visibility::Collapsed);
         }
-        const auto label = installing || pendingInstall ? Text(L"正在安装…", L"Installing…") : Text(L"重启更新", L"Restart to update");
+        const auto label = installing || pendingInstall ? Text(L"Installing…") : Text(L"Restart to update");
         NameIconButton(update, label + (version.empty() ? L"" : L" · " + version));
     }
 
     void LocalizeConfirmation() {
         if (!confirmation) return;
-        confirmation.Title(winrt::box_value(Text(L"更新并重启？", L"Update and restart?")));
-        confirmation.Content(winrt::box_value(english
-            ? L"vPaste " + version + L" will be installed and the app will restart."
-            : L"将安装 vPaste " + version + L" 并自动重启。"));
-        confirmation.PrimaryButtonText(Text(L"重启更新", L"Restart to update"));
-        confirmation.CloseButtonText(Text(L"取消", L"Cancel"));
+        confirmation.Title(winrt::box_value(Text(L"Update and restart?")));
+        confirmation.Content(winrt::box_value(winrt::hstring{FormatLabel(
+            L"vPaste {version} will be installed and the app will restart.", L"{version}", version)}));
+        confirmation.PrimaryButtonText(Text(L"Restart to update"));
+        confirmation.CloseButtonText(Text(L"Cancel"));
     }
 
 #ifdef _DEBUG
@@ -235,9 +233,9 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
     void Localize() {
         std::size_t index = 0;
         guideCaptions.clear();
-        const auto set = [&](const wchar_t *zh, const wchar_t *en, const wchar_t *path, const wchar_t *caption = nullptr) {
+        const auto set = [&](const wchar_t *label, const wchar_t *path, const wchar_t *caption = nullptr) {
             const auto button = developerButtons[index++];
-            NameIconButton(button, Text(zh, en));
+            NameIconButton(button, Text(label));
             if (caption) {
                 StackPanel content;
                 content.Orientation(Orientation::Horizontal); content.Spacing(3);
@@ -259,21 +257,21 @@ struct AppActions::Impl : std::enable_shared_from_this<Impl> {
                     });
                 }
             } else {
-                TextBlock text; text.Text(english ? L"EN" : L"中"); text.FontSize(10); text.FontWeight({720});
+                TextBlock text; text.Text(Text(L"EN")); text.FontSize(10); text.FontWeight({720});
                 button.Content(text);
             }
         };
-        set(L"Windows 使用引导", L"Windows tutorial", WindowsGuideMark, L"Win");
-        set(L"Mac 使用引导", L"Mac tutorial", HeaderArtwork::Apple, L"Mac");
-        set(L"切换预览语言", L"Switch preview language", nullptr);
-        set(L"切换预览主题", L"Switch preview theme", darkPreview ? HeaderArtwork::DarkModeRounded : HeaderArtwork::LightModeRounded);
+        set(L"Windows tutorial", WindowsGuideMark, L"Win");
+        set(L"Mac tutorial", HeaderArtwork::Apple, L"Mac");
+        set(L"Switch preview language", nullptr);
+        set(L"Switch preview theme", darkPreview ? HeaderArtwork::DarkModeRounded : HeaderArtwork::LightModeRounded);
 #ifdef _DEBUG
-        set(L"材质与透明度调试", L"Material & Transparency Tuner", HeaderArtwork::TuneOutlined);
+        set(L"Material & Transparency Tuner", HeaderArtwork::TuneOutlined);
         ApplyMaterialTunerState();
 #endif
-        set(L"测试间", L"Test room", HeaderArtwork::ScienceOutlined);
-        set(L"内存监视器", L"Memory monitor", HeaderArtwork::MemoryOutlined);
-        set(L"组件样板间（浏览器）", L"UI Lab (browser)", HeaderArtwork::DashboardCustomizeOutlined);
+        set(L"Test room", HeaderArtwork::ScienceOutlined);
+        set(L"Memory monitor", HeaderArtwork::MemoryOutlined);
+        set(L"UI Lab (browser)", HeaderArtwork::DashboardCustomizeOutlined);
         LocalizeConfirmation(); Refresh();
     }
 
@@ -381,7 +379,7 @@ Button AppActions::ToolsButton() const { return impl_->tools; }
 Button AppActions::UpdateButton() const { return impl_->update; }
 bool AppActions::Receive(JsonObject const &response) { return impl_->Receive(response); }
 bool AppActions::ModalOpen() const { return impl_->confirming || impl_->closing; }
-void AppActions::SetLanguage(bool english) { impl_->english = english; impl_->Localize(); }
+void AppActions::RefreshLanguage() { impl_->Localize(); }
 void AppActions::SetTheme(ElementTheme theme) { if (impl_->confirmation) impl_->confirmation.RequestedTheme(theme); }
 void AppActions::SetCompact(bool compact) {
     if (impl_->compact == compact) return;
@@ -423,6 +421,8 @@ void Invoke(FrameworkElement const &element) {
 }
 
 winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement owner, std::uint32_t &stage) {
+    const LanguageScope language;
+    UseLanguage(false);
     std::vector<JsonObject> requests;
     std::vector<winrt::hstring> errors;
     std::uint64_t requestId = 0;
@@ -579,7 +579,7 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
     winrt::check_hresult(!actions.MaterialTunerActive() &&
         Automation::AutomationProperties::GetItemStatus(tools[4]) == L"aria-pressed=false" ? S_OK : E_FAIL);
     stage = 100;
-    actions.SetLanguage(true);
+    UseLanguage(true); actions.RefreshLanguage();
     winrt::check_hresult(Automation::AutomationProperties::GetName(actions.ToolsButton()) == L"Hide developer tools" &&
         Automation::AutomationProperties::GetName(tools[4]) == L"Material & Transparency Tuner" &&
         Automation::AutomationProperties::GetName(tools[7]) == L"UI Lab (browser)" ? S_OK : E_FAIL);
@@ -587,7 +587,7 @@ winrt::Windows::Foundation::IAsyncAction TestAppActionsControls(FrameworkElement
     winrt::check_hresult(actions.ModalOpen() && !actions.UpdateButton().IsEnabled() && actions.TestDialog().DefaultButton() == ContentDialogButton::Close &&
         actions.TestDialog().PrimaryButtonText() == L"Restart to update" ? S_OK : E_FAIL);
     actions.SetTheme(ElementTheme::Dark);
-    actions.SetLanguage(false);
+    UseLanguage(false); actions.RefreshLanguage();
     winrt::check_hresult(actions.TestDialog().RequestedTheme() == ElementTheme::Dark && actions.TestDialog().CloseButtonText() == L"取消" ? S_OK : E_FAIL);
     actions.Deactivate();
     for (int frame = 0; frame < 30 && !actions.UpdateButton().IsEnabled(); ++frame) co_await NextNativeFrame();

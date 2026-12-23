@@ -8,7 +8,7 @@ const commands = readFileSync("src-tauri/src/main.rs", "utf8");
 describe("native queue feedback follows the shipping queue", () => {
     it("keeps busy state quiet instead of inserting a working message on every action", () => {
         expect(reference).not.toContain("Working…");
-        expect(native).not.toContain('Text(L"正在处理…", L"Working…")');
+        expect(native).not.toContain('Text(L"Working…")');
     });
 
     it("uses a named text action for Undo outside the scrollable queue rows", () => {

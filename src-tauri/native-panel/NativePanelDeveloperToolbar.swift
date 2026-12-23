@@ -11,7 +11,6 @@ final class PanelDeveloperTools: ObservableObject {
     didSet { Self.rememberedExpanded = expanded }
   }
   let scale: CGFloat
-  let chinese: Bool
   let enabled: Bool
   let compatibilityMaterial: Bool
   var onAction: ((String) -> Void)?
@@ -23,24 +22,22 @@ final class PanelDeveloperTools: ObservableObject {
     var text = ""
   }
   let actions: [Action]
-  init(scale: CGFloat, chinese: Bool, enabled: Bool = true, compatibilityMaterial: Bool = false) {
+  init(scale: CGFloat, enabled: Bool = true, compatibilityMaterial: Bool = false) {
     self.scale = scale
-    self.chinese = chinese
     self.enabled = enabled
     self.compatibilityMaterial = compatibilityMaterial
-    func local(_ en: String, _ zh: String) -> String { chinese ? zh : PanelLanguage.text(en) }
     actions = [
-      Action(id: "tutorial-mac", symbol: "applelogo", title: local("Mac tutorial", "Mac 引导"), text: "Mac"),
-      Action(id: "language", symbol: "", title: local("Preview Chinese", "预览英文"), text: chinese ? "中" : "EN"),
-      Action(id: "theme", symbol: "sun.max", title: local("Toggle theme preview", "切换主题预览")),
+      Action(id: "tutorial-mac", symbol: "applelogo", title: PanelLanguage.text("Mac tutorial"), text: "Mac"),
+      Action(id: "language", symbol: "", title: PanelLanguage.text("Preview Chinese"), text: PanelLanguage.text("EN")),
+      Action(id: "theme", symbol: "sun.max", title: PanelLanguage.text("Toggle theme preview")),
       Action(id: "compatibility-material", symbol: "square.on.square",
-        title: local("Force compatibility material", "强制使用兼容材质")),
-      Action(id: "test-room", symbol: "testtube.2", title: local("Test room", "测试间")),
-      Action(id: "memory", symbol: "memorychip", title: local("Memory monitor", "内存监控")),
-      Action(id: "native-panel", symbol: "macwindow", title: local("Native main panel (current)", "原生主界面（当前）")),
-      Action(id: "ui-lab", symbol: "square.grid.2x2", title: local("UI Lab (requires Vite)", "UI 样板间（需要 Vite）")),
-      Action(id: "refresh", symbol: "arrow.clockwise", title: local("Refresh", "刷新")),
-      Action(id: "diagnostics", symbol: "info.circle", title: local("Memory and history details", "内存与历史记录统计")),
+        title: PanelLanguage.text("Force compatibility material")),
+      Action(id: "test-room", symbol: "testtube.2", title: PanelLanguage.text("Test room")),
+      Action(id: "memory", symbol: "memorychip", title: PanelLanguage.text("Memory monitor")),
+      Action(id: "native-panel", symbol: "macwindow", title: PanelLanguage.text("Native main panel (current)")),
+      Action(id: "ui-lab", symbol: "square.grid.2x2", title: PanelLanguage.text("UI Lab (requires Vite)")),
+      Action(id: "refresh", symbol: "arrow.clockwise", title: PanelLanguage.text("Refresh")),
+      Action(id: "diagnostics", symbol: "info.circle", title: PanelLanguage.text("Memory and history details")),
     ]
   }
   func width(toolbarWidth: CGFloat, searching: Bool) -> CGFloat {
@@ -106,10 +103,10 @@ final class PanelDeveloperToolbar: NSView {
       addSubview(button)
     }
     eye.action = #selector(toggle)
-    eye.toolTip = tools.chinese ? "显示／隐藏 DEV 工具栏" : PanelLanguage.text("Show/hide DEV toolbar")
+    eye.toolTip = PanelLanguage.text("Show/hide DEV toolbar")
     eye.setAccessibilityLabel(eye.toolTip)
     more.action = #selector(openMenu)
-    more.toolTip = tools.chinese ? "更多 DEV 工具" : PanelLanguage.text("More DEV tools")
+    more.toolTip = PanelLanguage.text("More DEV tools")
     more.setAccessibilityLabel(more.toolTip)
     updateAppearance()
   }

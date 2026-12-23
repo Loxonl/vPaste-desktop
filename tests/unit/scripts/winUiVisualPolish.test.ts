@@ -155,7 +155,7 @@ describe("WinUI complete native presentation", () => {
     it("finishes management context and feedback with native primitives", () => {
         const queue = native("WinUiQueueView.cpp");
         const tags = native("WinUiTagManager.cpp");
-        contains(queue, "TypeLabel(item.itemType, english)");
+        contains(queue, "TypeLabel(item.itemType)");
         contains(queue, 'GridLength{34, GridUnitType::Pixel}');
         contains(queue, "InfoBar feedback");
         contains(tags, "InfoBar feedback");

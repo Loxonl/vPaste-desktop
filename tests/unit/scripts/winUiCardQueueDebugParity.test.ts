@@ -1,7 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import en from "../../../src/lang/locales/en-US";
+import zh from "../../../src/lang/locales/zh-CN";
+import chinese from "../../../src/lang/nativeChinese.json";
 
+const nativeChinese: Record<string, string> = chinese;
 const native = (name: string) => readFileSync(resolve("src-tauri/native-demo/windows/winui", name), "utf8");
 const rust = (name: string) => readFileSync(resolve("src-tauri/src", name), "utf8");
 
@@ -30,27 +34,22 @@ describe("card, queue and developer reference parity", () => {
     });
     it("uses the shipping queue wording in both languages", () => {
         const queue = native("WinUiQueueView.cpp");
-        for (const [locale, shortcut] of [["zh-CN", "Ctrl + V"], ["en-US", "Ctrl + V"]]) {
-            const translations = readFileSync(resolve("src/lang/locales", locale + ".ts"), "utf8");
-            for (const key of ["reverse", "clear", "clearConfirm", "emptyIntercepting", "next", "keep", "pasted", "undo"]) {
-                const label = translations.match(new RegExp(`"pasteQueue\\.${key}": "([^"]+)"`))?.[1];
-                expect(label, key).toBeTruthy();
-                expect(queue).toContain(`L"${label?.replace("{shortcut}", shortcut)}"`);
-            }
+        for (const key of ["reverse", "clear", "clearConfirm", "emptyIntercepting", "next", "keep", "pasted", "undo"] as const) {
+            const [label, text] = [en, zh].map(pack => pack.translations[`pasteQueue.${key}`].replace("{shortcut}", "Ctrl + V"));
+            expect(queue).toContain(`L"${label}"`);
+            // "Next" alone is the tutorial step, so the queue has its own key.
+            expect(nativeChinese[key === "next" ? "Next item" : label], key).toBe(text);
         }
     });
     it("exits the WinUI paste queue directly while keeping Clear Queue confirmation and busy protection", () => {
         const panel = native("WinUiPanel.cpp");
         const queue = native("WinUiQueueView.cpp");
         const rustMain = readFileSync(resolve("src-tauri/src/main.rs"), "utf8");
-        for (const locale of ["zh-CN", "en-US"]) {
-            const translations = readFileSync(resolve("src/lang/locales", locale + ".ts"), "utf8");
-            const exit = translations.match(/"pasteQueue\.close": "([^"]+)"/)?.[1];
-            const warning = translations.match(/"pasteQueue\.exitConfirm": "([^"]+)"/)?.[1];
-            expect(panel).toContain(`L"${exit}"`);
-            expect(queue).toContain(`L"${exit}"`);
-            expect(queue).not.toContain(`L"${warning}"`);
-        }
+        const exit = en.translations["pasteQueue.close"];
+        expect(panel).toContain(`L"${exit}"`);
+        expect(queue).toContain(`L"${exit}"`);
+        expect(nativeChinese[exit]).toBe(zh.translations["pasteQueue.close"]);
+        for (const pack of [en, zh]) expect(queue).not.toContain(`L"${pack.translations["pasteQueue.exitConfirm"]}"`);
         expect(panel).not.toContain("queueConfirmExit");
         expect(panel).not.toContain("queueExitRequested");
         expect(queue).toContain("clearConfirmBar");

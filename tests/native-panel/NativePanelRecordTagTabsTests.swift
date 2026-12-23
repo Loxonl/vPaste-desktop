@@ -34,7 +34,7 @@ final class NativePanelRecordTagTabsTests: XCTestCase {
 
   func testToolbarShowsOnlyAllAndFavoritesUntilDynamicTabsArrive() throws {
     guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     XCTAssertEqual(state.choices.map(\.title), ["All", "Favorites"])
     state.setTabs(tabs)
     XCTAssertEqual(state.choices.map(\.label), ["All", "Favorites", "📝 Text", "Home"])
@@ -45,7 +45,7 @@ final class NativePanelRecordTagTabsTests: XCTestCase {
 
   func testFallbackToolbarRebuildsItsDynamicTabs() {
     let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 900, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     XCTAssertEqual(toolbar.tabTitles, ["All", "Favorites"])
     toolbar.setTabs(tabs)
     XCTAssertEqual(toolbar.tabTitles, ["All", "Favorites", "📝 Text", "Home"])
@@ -66,7 +66,7 @@ final class NativePanelRecordTagTabsTests: XCTestCase {
   func testAddButtonReportsThroughTheToolbarUntilClosed() throws {
     guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 900, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     var requests = 0
     toolbar.onAddTab = { requests += 1 }
     let host = try XCTUnwrap(toolbar.subviews.first as? PanelSwiftUIToolbarHost)
@@ -79,7 +79,7 @@ final class NativePanelRecordTagTabsTests: XCTestCase {
 
   @available(macOS 12.0, *)
   func testCreationActionNeverBecomesANativeFilterTab() {
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     state.setTabs(tabs)
     let control = PanelFilterControl(state: state)
     defer { control.releaseContent(); state.close() }
@@ -95,8 +95,8 @@ final class NativePanelRecordTagTabsTests: XCTestCase {
   func testAddButtonOffersTheWebViewsTwoTagKinds() throws {
     var chosen: [Bool] = []
     let handler = PanelTabKindHandler { chosen.append($0) }
-    let menu = PanelContextMenu.tabKindMenu(chinese: true, handler: handler)
-    let english = PanelContextMenu.tabKindMenu(chinese: false, handler: handler)
+    let menu = try withLanguage("Chinese") { PanelContextMenu.tabKindMenu(handler: handler) }
+    let english = PanelContextMenu.tabKindMenu(handler: handler)
     if #available(macOS 14.4, *) {
       XCTAssertEqual(menu.items.map(\.title), ["筛选型标签", "记录型标签"])
       XCTAssertEqual(menu.items.map(\.subtitle), ["按筛选条件自动归类", "手动添加到粘贴项"])

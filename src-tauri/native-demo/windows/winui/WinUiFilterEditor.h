@@ -21,7 +21,7 @@ public:
     FilterEditor &operator=(FilterEditor &&) = delete;
 
     void Show(winrt::Microsoft::UI::Xaml::FrameworkElement anchor,
-              winrt::Windows::Data::Json::JsonObject draft, bool english,
+              winrt::Windows::Data::Json::JsonObject draft,
               winrt::Microsoft::UI::Xaml::ElementTheme theme,
               winrt::Microsoft::UI::Xaml::FrameworkElement owner = nullptr,
               std::function<void()> closed = {});
@@ -29,9 +29,9 @@ public:
     void Hide();
     bool IsOpen() const;
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
-    void SetLanguage(bool english);
+    void RefreshLanguage();
 #ifdef _DEBUG
-    winrt::Microsoft::UI::Xaml::FrameworkElement TestLoad(winrt::Windows::Data::Json::JsonObject draft, bool english);
+    winrt::Microsoft::UI::Xaml::FrameworkElement TestLoad(winrt::Windows::Data::Json::JsonObject draft);
     void TestName(const winrt::hstring &name);
     winrt::hstring TestName() const;
     void TestTypeIndex(int index);

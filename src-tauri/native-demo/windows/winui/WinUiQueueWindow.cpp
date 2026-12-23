@@ -175,8 +175,8 @@ void QueueWindow::Hide() {
     }
 }
 
-void QueueWindow::SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme) {
-    SetWindowTextW(window, english ? vpaste::winui::Localized(L"vPaste — Paste queue") : L"vPaste — 粘贴队列");
+void QueueWindow::SetAppearance(winrt::Microsoft::UI::Xaml::ElementTheme theme) {
+    SetWindowTextW(window, Localized(L"vPaste — Paste queue"));
     viewport.RequestedTheme(theme);
     const BOOL dark = ResolveDarkTheme(theme, viewport.ActualTheme());
     (void)DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));

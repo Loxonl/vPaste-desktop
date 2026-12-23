@@ -4,7 +4,6 @@ import AppKit
 final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   private let emojis: [String]
   private let selected: String
-  private let chinese: Bool
   private let choose: (String) -> Void
   private let dismiss: () -> Void
   private let search = NSSearchField()
@@ -16,11 +15,10 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   private let columns = 8
   private var displayed: [String] = []
 
-  init(emojis: [String], selected: String, chinese: Bool, choose: @escaping (String) -> Void,
+  init(emojis: [String], selected: String, choose: @escaping (String) -> Void,
     dismiss: @escaping () -> Void) {
     self.emojis = emojis
     self.selected = selected
-    self.chinese = chinese
     self.choose = choose
     self.dismiss = dismiss
     super.init(nibName: nil, bundle: nil)
@@ -33,7 +31,7 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
     let root = NSView(frame: NSRect(x: 0, y: 0, width: 288, height: 302))
     view = root
     search.frame = NSRect(x: 12, y: 266, width: 264, height: 24)
-    let searchTitle = local("Search icons", "搜索图标")
+    let searchTitle = PanelLanguage.text("Search icons")
     search.placeholderString = searchTitle
     search.setAccessibilityLabel(searchTitle)
     search.delegate = self
@@ -41,7 +39,7 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
 
     clear.frame = NSRect(x: 12, y: 232, width: 264, height: 28)
     clear.cell = ClearChoiceCell(textCell: "")
-    clear.title = local("No emoji", "不使用图标")
+    clear.title = PanelLanguage.text("No emoji")
     clear.alignment = .left
     clear.image = PanelSymbol.image("nosign", fallback: "xmark.circle", pointSize: 13, weight: .light, scale: .small)
     clear.imagePosition = .imageLeading
@@ -59,7 +57,7 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
     noResults.frame = NSRect(x: 12, y: 190, width: 264, height: 24)
     noResults.alignment = .center
     noResults.textColor = .secondaryLabelColor
-    noResults.stringValue = local("No matching icons", "没有匹配的图标")
+    noResults.stringValue = PanelLanguage.text("No matching icons")
     root.addSubview(noResults)
     reload(query: "")
   }
@@ -117,7 +115,7 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
       y: CGFloat(index / columns) * cell + 1, width: cell - 2, height: cell - 2))
     button.title = emoji
     button.font = .systemFont(ofSize: 17)
-    let name = Self.names[emoji]?.label(chinese: chinese) ?? emoji
+    let name = Self.names[emoji].map { PanelLanguage.text($0.english) } ?? emoji
     button.toolTip = name
     button.setAccessibilityLabel(name)
     button.tag = index
@@ -139,10 +137,6 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   }
 
   @objc private func clearSelection() { choose("") }
-
-  private func local(_ english: String, _ chinese: String) -> String {
-    self.chinese ? chinese : PanelLanguage.text(english)
-  }
 
   static func matches(_ emojis: [String], query: String) -> [String] {
     let tokens = query.split(whereSeparator: \.isWhitespace)
@@ -217,9 +211,9 @@ final class PanelEmojiPicker: NSViewController, NSSearchFieldDelegate {
   private struct Name {
     let english: String
     let chinese: String
-    func label(chinese: Bool) -> String { chinese ? self.chinese : PanelLanguage.text(english) }
   }
 
+  // Both columns stay searchable in every UI language; displayed names come from the label table.
   // Search labels are keyed by glyph; the shared catalog still controls membership and order.
   private static let names: [String: Name] = Dictionary(uniqueKeysWithValues: """
     📝|Memo note|备忘录 笔记

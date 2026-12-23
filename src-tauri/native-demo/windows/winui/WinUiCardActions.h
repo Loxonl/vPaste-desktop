@@ -50,11 +50,11 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutItem MakeCardMenuItem(
 winrt::Microsoft::UI::Xaml::Controls::PathIcon MakeImageTextIcon();
 winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutItem MakeImageTextAction(
     winrt::Microsoft::UI::Xaml::Controls::MenuFlyout const &flyout,
-    std::wstring const &hash, bool english, CardActionRequest const &request);
+    std::wstring const &hash, CardActionRequest const &request);
 CardMenuExtras AppendCardActions(
     winrt::Microsoft::UI::Xaml::Controls::MenuFlyout const &menu,
     winrt::Microsoft::UI::Xaml::Controls::Grid const &shortcuts,
-    std::wstring const &hash, winrt::hstring const &type, bool english, CardActionRequest request,
+    std::wstring const &hash, winrt::hstring const &type, CardActionRequest request,
     winrt::hstring const &plainShortcut);
 void UpdateCardActions(winrt::Microsoft::UI::Xaml::Controls::MenuFlyout const &flyout, CardMenuExtras const &menu,
     winrt::Windows::Data::Json::JsonObject const &metadata,

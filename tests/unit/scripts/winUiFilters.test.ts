@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 import { APP_SOURCE_NAME_KEYS, displayAppSource } from "../../../src/clipboard/appSource";
 import enUS from "../../../src/lang/locales/en-US";
 import zhCN from "../../../src/lang/locales/zh-CN";
+import chinese from "../../../src/lang/nativeChinese.json";
+
+const nativeChinese: Record<string, string> = chinese;
 
 const read = (path: string) => readFileSync(path, "utf8");
 const native = "src-tauri/native-demo/windows/winui/";
@@ -11,8 +14,8 @@ describe("WinUI custom filter architecture", () => {
     it("keeps every native source-app label aligned with the shipping localizations", () => {
         const editor = read(`${native}WinUiFilterEditor.cpp`);
         const mapping = editor.match(/constexpr AppSourceName AppSourceNames\[\] = \{([\s\S]*?)\n\};/)?.[1] ?? "";
-        const labels = Array.from(mapping.matchAll(/\{L"([^"]+)", L"([^"]*)", L"([^"]*)"\}/g),
-            ([, source, zh, en]) => [source, { zh, en }]);
+        const labels = Array.from(mapping.matchAll(/\{L"([^"]+)", L"([^"]*)"\}/g),
+            ([, source, en]) => [source, { zh: nativeChinese[en] ?? en, en }]);
         const expected = Object.fromEntries(Object.keys(APP_SOURCE_NAME_KEYS).map(source => [source, {
             zh: displayAppSource(`${source}.exe`, key => zhCN.translations[key]),
             en: displayAppSource(`${source}.exe`, key => enUS.translations[key]),

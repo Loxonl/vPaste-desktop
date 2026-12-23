@@ -11,8 +11,8 @@ mod tests;
 // Serializes native editor saves, not other existing storage writers.
 static SAVE: Mutex<()> = Mutex::new(());
 const EMOJIS: &str = include_str!("../../../src/clipboard/name-prefix-emojis.json");
-const INVALID: &str = "Invalid tab draft / 无效的标签内容";
-const NAME: &str = "Enter a tab name / 请输入标签名称";
+const INVALID: &str = "Invalid tab draft";
+const NAME: &str = "Enter a tab name";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,7 +73,7 @@ impl Filter {
                 .parse::<u64>()
                 .is_ok_and(|value| value > 0 && value <= 9_007_199_254_740_991)
         {
-            return Err("Enter a positive whole number / 时间范围请输入正整数".into());
+            return Err("Enter a positive whole number".into());
         }
         let mut sources = Vec::new();
         for value in self
@@ -115,7 +115,7 @@ fn save_filter(tabs: &mut Vec<Value>, id: &str, draft: Draft) -> Result<String, 
         Some(
             tabs.iter()
                 .position(|tab| tab["id"] == id)
-                .ok_or("Tab no longer exists / 标签已不存在")?,
+                .ok_or("Tab no longer exists")?,
         )
     };
     let old = existing.map(|i| &tabs[i]).unwrap_or(&Value::Null);

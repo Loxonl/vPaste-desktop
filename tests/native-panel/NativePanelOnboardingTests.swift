@@ -4,7 +4,7 @@ import XCTest
 @MainActor
 final class NativePanelOnboardingTests: XCTestCase {
   func testOlderSessionUpdatesCannotRestartAnAdvancedStep() {
-    let model = PanelOnboardingModel(state: state(step: 2, revision: 4), chinese: false, scale: 1)
+    let model = PanelOnboardingModel(state: state(step: 2, revision: 4), scale: 1)
     model.apply(state(step: 1, revision: 3))
     XCTAssertEqual(model.state.step, 2)
     XCTAssertEqual(model.state.revision, 4)
@@ -16,7 +16,7 @@ final class NativePanelOnboardingTests: XCTestCase {
   }
 
   func testClosingCancelsScheduledAnimationAndRequestCallbacks() {
-    let model = PanelOnboardingModel(state: state(step: 0), chinese: true, scale: 1)
+    let model = PanelOnboardingModel(state: state(step: 0), scale: 1)
     var requests = 0
     model.onAction = { _, _ in requests += 1 }
     model.play(reduced: false)
@@ -27,7 +27,7 @@ final class NativePanelOnboardingTests: XCTestCase {
   }
 
   func testPausingForWindowHidingKeepsActionsAvailableOnReturn() {
-    let model = PanelOnboardingModel(state: state(step: 2), chinese: false, scale: 1)
+    let model = PanelOnboardingModel(state: state(step: 2), scale: 1)
     var requests = 0
     model.onAction = { _, _ in requests += 1 }
     model.play(reduced: false)
@@ -42,7 +42,7 @@ final class NativePanelOnboardingTests: XCTestCase {
     let motion = PanelOnboardingMotion.standard
     XCTAssertEqual(motion.welcomeDuration, 1.5, accuracy: 0.0001)
     XCTAssertEqual(motion.shortcutDuration, 1.14, accuracy: 0.0001)
-    let model = PanelOnboardingModel(state: state(step: 3), chinese: false, scale: 1)
+    let model = PanelOnboardingModel(state: state(step: 3), scale: 1)
     model.play(reduced: true)
     XCTAssertTrue(model.entered)
     XCTAssertEqual(model.keyScale, 1)
@@ -52,7 +52,7 @@ final class NativePanelOnboardingTests: XCTestCase {
   }
 
   func testToolbarTabsPreferProductionCustomTabsAndKeepPreviewIsolated() {
-    let previewModel = PanelOnboardingModel(state: state(step: 2), chinese: false, scale: 1)
+    let previewModel = PanelOnboardingModel(state: state(step: 2), scale: 1)
     XCTAssertEqual(previewModel.toolbarTabs.map(\.id), [
       "tutorial-preview-0", "tutorial-preview-1", "tutorial-preview-2", "tutorial-preview-3",
     ])
@@ -64,7 +64,7 @@ final class NativePanelOnboardingTests: XCTestCase {
       PanelTab(id: "record:7", name: "Pinned", label: "", record: true),
     ]
     let productionModel = PanelOnboardingModel(
-      state: state(step: 2, tabs: realTabs), chinese: false, scale: 1)
+      state: state(step: 2, tabs: realTabs), scale: 1)
     XCTAssertEqual(productionModel.toolbarTabs, realTabs)
     productionModel.close()
   }

@@ -35,7 +35,7 @@
     "check:release": "node scripts/check-release-version.mjs",
     "check:release-notes": "node scripts/release-changelog.mjs --check",
     "check:styles": "node scripts/check-ui-style-architecture.mjs",
-    "check:languages": "vitest run tests/unit/language.test.ts",
+    "check:languages": "vitest run tests/unit/language.test.ts tests/unit/scripts/nativeLanguage.test.ts",
     "check:ui": "npm run check:languages && npm run check:styles && npm run build && npm run test:unit && npm run test:visual",
     "preview": "vite preview",
     "test": "vitest",

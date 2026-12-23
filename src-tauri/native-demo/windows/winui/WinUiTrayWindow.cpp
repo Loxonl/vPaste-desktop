@@ -179,7 +179,7 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     std::array<std::uint64_t, Commands.size()> pending{};
     Placement placement{};
     double textScale = 1;
-    bool english = false, paused = false, updateReady = false, mouseWasDown = false, statusInitialized = false;
+    bool paused = false, updateReady = false, mouseWasDown = false, statusInitialized = false;
     winrt::hstring mainShortcut;
     ElementTheme theme = ElementTheme::Default;
 
@@ -223,7 +223,6 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         if (window) DestroyWindow(std::exchange(window, nullptr));
     }
 
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     bool Visible() const noexcept { return window && IsWindowVisible(window); }
 
     static LRESULT CALLBACK WindowProc(HWND handle, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -731,7 +730,6 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         const auto previousHeight = ContentHeight(updateReady) * textScale;
         const bool previousPaused = paused;
         const bool animateStatus = statusInitialized && Visible();
-        english = data.GetNamedBoolean(L"english");
         paused = data.GetNamedBoolean(L"paused");
         updateReady = data.GetNamedBoolean(L"updateReady");
         textScale = data.GetNamedNumber(L"textScale");
@@ -740,20 +738,20 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         const auto mode = data.GetNamedString(L"theme");
         theme = mode == L"dark" ? ElementTheme::Dark : mode == L"light" ? ElementTheme::Light : ElementTheme::Default;
         root.RequestedTheme(theme);
-        const auto title = Text(L"vPaste 菜单", L"vPaste menu");
+        const auto title = Text(L"vPaste menu");
         SetWindowTextW(window, title.c_str()); AutomationProperties::SetName(root, title);
-        const auto statusTitle = Text(L"剪贴板记录", L"Clipboard history");
+        const auto statusTitle = Text(L"Clipboard history");
         const auto statusDesc = paused
-            ? Text(L"已暂停监听剪贴板", L"Monitoring paused")
-            : Text(L"正在监听新复制内容", L"Monitoring clipboard");
+            ? Text(L"Monitoring paused")
+            : Text(L"Monitoring clipboard");
         statusLabel.Text(statusTitle);
         statusSubtitle.Text(statusDesc);
         AutomationProperties::SetName(buttons[Status], statusTitle + L", " + statusDesc);
 
-        const auto mainText = Text(L"显示主面板", L"Show main window");
-        const auto settingsText = Text(L"设置", L"Settings");
-        const auto updateText = Text(L"更新并重启", L"Update and restart");
-        const auto quitText = Text(L"退出", L"Quit");
+        const auto mainText = Text(L"Show main window");
+        const auto settingsText = Text(L"Settings");
+        const auto updateText = Text(L"Update and restart");
+        const auto quitText = Text(L"Quit");
         rowLabels[Main].Text(mainText);
         AutomationProperties::SetName(buttons[Main], mainText);
         AutomationProperties::SetHelpText(buttons[Main], mainShortcut);
@@ -857,7 +855,8 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
         popup.rowIcons[UpdateRow] && popup.rowIcons[Main] && popup.rowIcons[Settings] && popup.rowIcons[Quit] &&
         popup.mainShortcutLabel && popup.mainShortcutLabel.Visibility() == Visibility::Collapsed);
     stage = 27804;
-    const auto profile = JsonObject::Parse(LR"({"english":true,"paused":true,"updateReady":false,"theme":"dark","textScale":1,"mainShortcut":"Alt+V"})");
+    const auto profile = JsonObject::Parse(LR"({"paused":true,"updateReady":false,"theme":"dark","textScale":1,"mainShortcut":"Alt+V"})");
+    UseLanguage(true);
     popup.Update(profile);
     RECT afterPause{};
     require(popup.Visible() && GetWindowRect(popup.window, &afterPause) && EqualRect(&bounds, &afterPause) &&

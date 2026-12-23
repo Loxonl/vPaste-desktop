@@ -1243,7 +1243,6 @@ fn apply_language() -> Result<(), String> {
     let (language, _) = app_actions::appearance(config.multilingual, config.theme_mode);
     let panel = api()?;
     let language = crate::config::resolve_language(&language);
-    let english = language != "Chinese";
     if let Some(english) = bilingual_flag(&language) {
         // SAFETY: the DLL synchronously applies the language on the WinUI UI thread.
         check_hresult("language update", unsafe { (panel.set_language)(english) })?;
@@ -1251,7 +1250,7 @@ fn apply_language() -> Result<(), String> {
     send_response(
         0,
         "languageLabels",
-        Ok(json!({"labels": crate::language::labels(&language), "english": english})),
+        Ok(json!({"labels": crate::language::labels(&language)})),
     );
     Ok(())
 }
@@ -1259,8 +1258,7 @@ fn apply_language() -> Result<(), String> {
 // English/Chinese keep the synchronous switch. A pack skips it: changed labels
 // refresh the DLL once, so it never shows a stale pack or English first.
 fn bilingual_flag(language: &str) -> Option<bool> {
-    crate::language::labels(language)
-        .is_null()
+    (language == "Chinese" || crate::language::labels(language).is_null())
         .then_some(language != "Chinese")
 }
 
@@ -1572,7 +1570,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                     )
                     .await
                 } else {
-                    Err("Invalid quick-input key / 无效的快速粘贴按键".into())
+                    Err("Invalid quick-input key".into())
                 }
             }
             "imageText" => ocr::open(app.clone(), request.hash, preview_request.unwrap()).await,
@@ -1848,7 +1846,7 @@ fn pack_history_query_page(
 
 fn query_page_size(requested: usize) -> Result<usize, String> {
     if requested > 10_000 {
-        return Err("History window is too large; reopen without position retention / 已加载范围过大，请关闭位置保留后重新打开".into());
+        return Err("History window is too large; reopen without position retention".into());
     }
     Ok(requested.max(36))
 }
@@ -2332,7 +2330,7 @@ async fn run_history_action(
     let _action = ClipboardActionGuard::acquire()?;
     let info = crate::history_item_action_info(hash.clone()).await?;
     if plain_text && !["Text", "TextFile", "Link"].contains(&info.item_type.as_str()) {
-        return Err("This record is not text / 此记录不能作为纯文本操作".into());
+        return Err("This record is not text".into());
     }
     if let Some(path) = info.missing_paths.first() {
         return Err(format!("Source file is missing: {path}"));

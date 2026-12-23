@@ -23,7 +23,6 @@ struct Filter {
     id: &'static str,
     item_type: &'static str,
     emoji: &'static str,
-    zh: &'static str,
     en: &'static str,
 }
 
@@ -34,35 +33,30 @@ const FILTERS: [Filter; 5] = [
         id: "text",
         item_type: "Text",
         emoji: "📝",
-        zh: "文本",
         en: "Text",
     },
     Filter {
         id: "image",
         item_type: "Image",
         emoji: "🖼️",
-        zh: "图片",
         en: "Image",
     },
     Filter {
         id: "link",
         item_type: "Link",
         emoji: "🔗",
-        zh: "链接",
         en: "Link",
     },
     Filter {
         id: "file",
         item_type: "File",
         emoji: "📁",
-        zh: "文件",
         en: "File",
     },
     Filter {
         id: "color",
         item_type: "Color",
         emoji: "🎨",
-        zh: "颜色",
         en: "Color",
     },
 ];
@@ -73,13 +67,9 @@ impl Filter {
     }
 
     fn name(&self, language: &'static str) -> String {
-        let label = if language == "Chinese" {
-            self.zh
-        } else {
-            crate::language::labels(language)[self.en]
-                .as_str()
-                .unwrap_or(self.en)
-        };
+        let label = crate::language::labels(language)[self.en]
+            .as_str()
+            .unwrap_or(self.en);
         format!("{} {}", self.emoji, label)
     }
 

@@ -17,9 +17,9 @@ final class NativePanelContextMenuTests: XCTestCase {
   }
 
   private func options(
-    _ card: PanelCard, tags: [PanelTag] = [], colors: [PanelColorOption] = [], chinese: Bool = false
+    _ card: PanelCard, tags: [PanelTag] = [], colors: [PanelColorOption] = []
   ) -> [PanelMenuOption] {
-    PanelContextMenu.options(card: card, tags: .loaded(tags), colors: colors, chinese: chinese)
+    PanelContextMenu.options(card: card, tags: .loaded(tags), colors: colors)
   }
 
   func testOffersImageTextOnlyForImagesAfterPreview() {
@@ -47,7 +47,7 @@ final class NativePanelContextMenuTests: XCTestCase {
   func testUnpinMenuPreservesFavoriteAndUsesTemplateSymbol() throws {
     var pinned = card("Text", favorite: true)
     pinned.pinned = true
-    XCTAssertEqual(options(pinned, chinese: true).first { $0.action == .pin(false) }?.title, "取消置顶")
+    XCTAssertEqual(try withLanguage("Chinese") { options(pinned).first { $0.action == .pin(false) }?.title }, "取消置顶")
     let menu = PanelContextMenu.menu(options(pinned), handler: PanelMenuHandler { _ in })
     let item = try XCTUnwrap(menu.item(withTitle: "Unpin"))
     XCTAssertEqual(item.keyEquivalent, "p")
@@ -55,12 +55,12 @@ final class NativePanelContextMenuTests: XCTestCase {
     XCTAssertNotNil(menu.item(withTitle: "Remove favorite"))
   }
 
-  func testUsesNativeParityChineseLabels() {
-    let menu = options(card("Text"), chinese: true)
+  func testUsesNativeParityChineseLabels() throws {
+    let menu = try withLanguage("Chinese") { options(card("Text")) }
     XCTAssertEqual(menu.filter { !$0.isSeparator }.map(\.title), [
       "复制并粘贴", "粘贴为纯文本", "预览", "编辑文本", "置顶", "收藏", "标签", "删除记录",
     ])
-    XCTAssertEqual(options(card("Image"), chinese: true).first { $0.action == .viewImageText }?.title, "识别图片文字")
+    XCTAssertEqual(try withLanguage("Chinese") { options(card("Image")).first { $0.action == .viewImageText }?.title }, "识别图片文字")
     XCTAssertEqual(options(card("Image")).first { $0.action == .viewImageText }?.title, "Recognize text in image")
   }
 
@@ -82,7 +82,7 @@ final class NativePanelContextMenuTests: XCTestCase {
 
   func testQueueMenuKeepsPlainTextVisibleButDisabledWithoutOfferingCopyAndPaste() {
     let menu = PanelContextMenu.options(card: card("Text"), tags: .loaded([]), colors: nil,
-      chinese: false, queueActive: true)
+      queueActive: true)
     XCTAssertEqual(menu.first?.action, .pastePlainText)
     let handler = PanelMenuHandler { _ in XCTFail("Disabled Queue paste ran") }
     let item = PanelContextMenu.menu(menu, handler: handler).items[0]
@@ -100,7 +100,7 @@ final class NativePanelContextMenuTests: XCTestCase {
     for card in cards {
       for queue in [false, true] {
         let options = PanelContextMenu.options(card: card, tags: .loaded([tag]), colors: nil,
-          chinese: false, queueActive: queue)
+          queueActive: queue)
         let menu = PanelContextMenu.menu(options, handler: handler)
         let sections = menu.items.split(omittingEmptySubsequences: false, whereSeparator: \.isSeparatorItem)
         XCTAssertEqual(sections.count, queue && !PanelContextMenu.isTextLike(card.itemType) ? 3 : 4)
@@ -147,8 +147,8 @@ final class NativePanelContextMenuTests: XCTestCase {
     XCTAssertNotEqual(fallbackFilter.tiffRepresentation, tag.tiffRepresentation)
     let tab = PanelTabMenuHandler { _ in }
     let kind = PanelTabKindHandler { _ in }
-    for menu in [PanelContextMenu.tabMenu(chinese: false, handler: tab),
-      PanelContextMenu.tabKindMenu(chinese: false, handler: kind)] {
+    for menu in [PanelContextMenu.tabMenu(handler: tab),
+      PanelContextMenu.tabKindMenu(handler: kind)] {
       let actions = menu.items.filter { !$0.isSeparatorItem }
       XCTAssertEqual(actions.count, 2)
       XCTAssertTrue(actions.allSatisfy { $0.image?.isTemplate == true })
@@ -253,7 +253,7 @@ final class NativePanelContextMenuTests: XCTestCase {
       (.failed, ["Tags unavailable", "Retry loading tags"]),
       (.loaded([]), ["Create and assign tag…", "No record tags"]),
     ] {
-      let options = PanelContextMenu.options(card: card("Color"), tags: availability, colors: nil, chinese: false)
+      let options = PanelContextMenu.options(card: card("Color"), tags: availability, colors: nil)
       let menu = PanelContextMenu.menu(options, handler: handler)
       XCTAssertTrue(menu.item(withTitle: "Preview")?.isEnabled == true)
       XCTAssertTrue(menu.item(withTitle: "Add favorite")?.isEnabled == true)

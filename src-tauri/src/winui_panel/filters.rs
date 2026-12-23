@@ -53,7 +53,7 @@ fn apply_change(mut stored: Value, request: &Value) -> Result<Value, String> {
         let index = tabs
             .iter()
             .position(|tab| tab["id"] == id)
-            .ok_or("Filter no longer exists / 筛选标签已不存在")?;
+            .ok_or("Filter no longer exists")?;
         tabs.remove(index);
         return Ok(stored);
     }
@@ -68,14 +68,14 @@ fn apply_change(mut stored: Value, request: &Value) -> Result<Value, String> {
             .iter()
             .any(|tab| tab["id"] == id && tab["name"].as_str().map(str::trim) == Some(name));
     if name.is_empty() || (name.encode_utf16().count() > 20 && !unchanged_name) {
-        return Err("Use a name of 1–20 characters / 名称应为 1–20 个字符".into());
+        return Err("Use a name of 1–20 characters".into());
     }
     let filter = draft["filter"]
         .as_object()
         .ok_or("Invalid filter conditions")?;
     let item_type = filter.get("itemType").and_then(Value::as_str).unwrap_or("");
     if !["", "Text", "Image", "File", "Link", "Color"].contains(&item_type) {
-        return Err("Invalid content type / 无效的内容类型".into());
+        return Err("Invalid content type".into());
     }
     if let Some(amount) = filter
         .get("relativeAmount")
@@ -83,7 +83,7 @@ fn apply_change(mut stored: Value, request: &Value) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
     {
         if amount.parse::<u64>().ok().filter(|n| *n > 0).is_none() {
-            return Err("Use a positive whole number / 时间范围请输入正整数".into());
+            return Err("Use a positive whole number".into());
         }
     }
     if !["any", "yes", "no"].contains(
@@ -97,7 +97,7 @@ fn apply_change(mut stored: Value, request: &Value) -> Result<Value, String> {
             .and_then(Value::as_str)
             .unwrap_or("day"),
     ) {
-        return Err("Invalid filter conditions / 无效的筛选条件".into());
+        return Err("Invalid filter conditions".into());
     }
     if let Some(sources) = filter.get("appSources") {
         if sources
@@ -116,7 +116,7 @@ fn apply_change(mut stored: Value, request: &Value) -> Result<Value, String> {
         let current = tabs
             .iter_mut()
             .find(|tab| tab["id"] == id)
-            .ok_or("Filter no longer exists / 筛选标签已不存在")?;
+            .ok_or("Filter no longer exists")?;
         current["name"] = json!(name);
         if !current["filter"].is_object() {
             current["filter"] = json!({});
@@ -134,7 +134,7 @@ pub(super) fn history_label(id: &str, tag_name: &str) -> Result<String, String> 
     let tab = tabs
         .as_array()
         .and_then(|tabs| tabs.iter().find(|tab| tab["id"] == id))
-        .ok_or("Filter no longer exists / 筛选标签已不存在")?;
+        .ok_or("Filter no longer exists")?;
     label_for_tab(tab, tag_name)
 }
 

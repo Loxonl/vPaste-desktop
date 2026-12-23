@@ -5,7 +5,11 @@ enum PanelLanguage {
   static var labels: [String: String] = [:]
   static var code = "English"
 
-  static func text(_ english: String) -> String { labels[english] ?? english }
+  // English source text is the key. Pass `english` only when the key is not the English text itself.
+  static func text(_ key: String, english: String? = nil) -> String { labels[key] ?? english ?? key }
+  static var locale: Locale {
+    Locale(identifier: ["English": "en_US", "Chinese": "zh_CN"][code] ?? code)
+  }
 }
 
 struct PanelFrame: Decodable {
@@ -19,10 +23,10 @@ enum PanelUpdateAction: String, Decodable {
   case restart
   case appStore = "app-store"
 
-  func title(chinese: Bool) -> String {
+  var title: String {
     switch self {
-    case .restart: return chinese ? "更新并重启" : PanelLanguage.text("Update and restart")
-    case .appStore: return chinese ? "前往 App Store 更新" : PanelLanguage.text("Update in App Store")
+    case .restart: return PanelLanguage.text("Update and restart")
+    case .appStore: return PanelLanguage.text("Update in App Store")
     }
   }
 }
@@ -55,7 +59,6 @@ struct PanelConfiguration: Decodable {
   let hideDuration: Double
   let showCurve: [Double]
   let hideCurve: [Double]
-  var chinese: Bool { language == "Chinese" || (language.hasPrefix("zh") && language != "zh-Hant") }
   var isLinkAutoPreviewEnabled: Bool { linkAutoPreview ?? true }
 }
 // Queue selection carries metadata and hashes, never card/image payloads.
@@ -413,7 +416,7 @@ final class PanelBridge {
       // The editor needs a reply to leave its saving state when a legacy draft is too large.
       if op == "tab-editor-save" {
         completion?(.failure(NSError(domain: "vPaste", code: 1, userInfo: [
-          NSLocalizedDescriptionKey: "Tab draft is too large / 标签内容过长"
+          NSLocalizedDescriptionKey: PanelLanguage.text("Tab draft is too large")
         ])))
       }
       return nil
@@ -439,7 +442,7 @@ final class PanelBridge {
     else { return }
     if let error = value["error"] as? String {
       completion(
-        .failure(NSError(domain: "vPaste", code: 1, userInfo: [NSLocalizedDescriptionKey: error])))
+        .failure(NSError(domain: "vPaste", code: 1, userInfo: [NSLocalizedDescriptionKey: PanelLanguage.text(error)])))
     } else {
       completion(.success(value["data"] ?? NSNull()))
     }

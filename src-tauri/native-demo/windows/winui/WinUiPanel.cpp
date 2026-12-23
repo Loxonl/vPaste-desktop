@@ -172,6 +172,7 @@ constexpr UINT kPanelResponse = WM_APP + 5;
 constexpr UINT kRefreshHistory = WM_APP + 6;
 constexpr UINT kSetTheme = WM_APP + 7;
 constexpr UINT kSetLanguage = WM_APP + 8;
+constexpr WPARAM kKeepTranslations = 2;
 constexpr UINT kSetClickMode = WM_APP + 9;
 constexpr UINT kRefreshTags = WM_APP + 10;
 constexpr UINT kSetQueueView = WM_APP + 11;
@@ -512,7 +513,6 @@ PanelRequest SnapshotRequestCallback() noexcept {
     std::lock_guard lock(g_stateMutex);
     return g_request;
 }
-bool g_english = false;
 bool g_singleClickPaste = true;
 bool g_updatingLanguage = false;
 bool g_updatingTagFilter = false;
@@ -636,9 +636,7 @@ void HideLoadingIndicator();
 winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     HistoryRowVisual &row, std::wstring const &hash);
 
-winrt::hstring Text(const wchar_t *chinese, const wchar_t *english) {
-    return g_english ? winrt::hstring{vpaste::winui::Localized(english)} : winrt::hstring{chinese};
-}
+using vpaste::winui::Text;
 
 const wchar_t *FilterValue(int index) {
     switch (index) {
@@ -787,10 +785,10 @@ void UpdateFilterLabels() {
     const bool populate = g_panel.filter.Items().Size() == 0;
     std::uint32_t index = 0;
     for (const auto &label : {
-             Text(L"所有", L"All"), Text(L"收藏", L"Favorites"),
-             Text(L"文件", L"Files"), Text(L"链接", L"Links"),
-             Text(L"照片", L"Images"), Text(L"颜色", L"Colors"),
-             Text(L"文本", L"Text")}) {
+             Text(L"All"), Text(L"Favorites"),
+             Text(L"Files"), Text(L"Links"),
+             Text(L"Images"), Text(L"Colors"),
+             Text(L"Text")}) {
         if (populate) {
             SelectorBarItem tab;
             const auto glyph = index == 0 ? L"\uE71D" : index == 1 ? L"\uE734" :
@@ -820,7 +818,7 @@ void UpdateFilterLabels() {
     }
     if (populate) g_panel.filter.SelectedItem(g_panel.filter.Items().GetAt(0));
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-        g_panel.filter, Text(L"剪贴项分类", L"Clipboard categories"));
+        g_panel.filter, Text(L"Clipboard categories"));
 }
 
 bool RebuildTagFilter();
@@ -1519,22 +1517,16 @@ winrt::hstring FormatCardTime(std::uint64_t milliseconds, std::uint64_t now) {
     // Keep all thresholds and compact English labels in sync with
     // src/lang/index.ts::formatRelativeTime; old items never become dates.
     const auto seconds = (now > milliseconds ? now - milliseconds : 0) / 1000;
-    if (seconds < 10) return Text(L"刚刚", L"Just now");
+    if (seconds < 10) return Text(L"Just now");
     const auto minutes = seconds / 60, hours = minutes / 60, days = hours / 24, months = days / 30;
     const auto amount = seconds < 60 ? seconds : minutes < 60 ? minutes : hours < 24 ? hours
         : days < 30 ? days : months < 12 ? months : days / 365;
-    if (g_english && !vpaste::winui::translations.empty()) {
-        // Matches src/lang/index.ts::translateWithPack singular month/year labels.
-        if (amount == 1 && days >= 30) return winrt::hstring{vpaste::winui::Localized(months < 12 ? L"1mo ago" : L"1y ago")};
-        const auto format = seconds < 60 ? L"{count}s ago" : minutes < 60 ? L"{count}m ago"
-            : hours < 24 ? L"{count}h ago" : days < 30 ? L"{count}d ago"
-            : months < 12 ? L"{count}mo ago" : L"{count}y ago";
-        return winrt::hstring{vpaste::winui::FormatLabel(format, L"{count}", std::to_wstring(amount))};
-    }
-    const auto suffix = seconds < 60 ? Text(L"秒前", L"s ago") : minutes < 60 ? Text(L"分钟前", L"m ago")
-        : hours < 24 ? Text(L"小时前", L"h ago") : days < 30 ? Text(L"天前", L"d ago")
-        : months < 12 ? Text(L"个月前", L"mo ago") : Text(L"年前", L"y ago");
-    return winrt::hstring{std::to_wstring(amount)} + suffix;
+    // Matches src/lang/index.ts::translateWithPack singular month/year labels.
+    if (amount == 1 && days >= 30) return months < 12 ? Text(L"1mo ago") : Text(L"1y ago");
+    const auto format = seconds < 60 ? L"{count}s ago" : minutes < 60 ? L"{count}m ago"
+        : hours < 24 ? L"{count}h ago" : days < 30 ? L"{count}d ago"
+        : months < 12 ? L"{count}mo ago" : L"{count}y ago";
+    return winrt::hstring{vpaste::winui::FormatLabel(format, L"{count}", std::to_wstring(amount))};
 }
 
 std::optional<winrt::Windows::UI::Color> ParseColor(const winrt::hstring &text) {
@@ -1654,7 +1646,7 @@ void UpdateHistoryState() {
     } else {
         HideLoadingIndicator();
     }
-    g_panel.staleHistory.Title(Text(L"查询失败：以下不是最新结果", L"Search failed: showing previous results"));
+    g_panel.staleHistory.Title(Text(L"Search failed: showing previous results"));
     g_panel.staleHistory.IsOpen(g_historyFailed && !g_hashes.empty());
     g_panel.emptyState.Visibility(empty ? Visibility::Visible : Visibility::Collapsed);
     const auto heading = g_panel.emptyState.Children().GetAt(1).as<TextBlock>();
@@ -1670,20 +1662,20 @@ void UpdateHistoryState() {
             : tabEmpty ? L"\uE71C"
             : L"\uE77F");
     }
-    heading.Text(g_historyFailed ? Text(L"暂时无法读取历史", L"History is unavailable")
-        : hasSearch ? Text(L"没有找到匹配的内容", L"No matching items")
-        : favoriteEmpty ? Text(L"还没有收藏的剪贴项", L"No favorites yet")
-        : tabEmpty ? Text(L"当前标签下暂无剪贴项", L"No items in this tab")
-        : Text(L"剪贴板还是空的", L"Your clipboard shelf is empty"));
+    heading.Text(g_historyFailed ? Text(L"History is unavailable")
+        : hasSearch ? Text(L"No matching items")
+        : favoriteEmpty ? Text(L"No favorites yet")
+        : tabEmpty ? Text(L"No items in this tab")
+        : Text(L"Your clipboard shelf is empty"));
     detail.Text(g_historyFailed ? g_panel.staleHistory.Message()
-        : hasSearch ? Text(L"试试更换关键词，或清空当前搜索条件。", L"Try another keyword or clear your search.")
-        : favoriteEmpty ? Text(L"点击卡片星标或右键收藏，常用内容会固定在这里。", L"Star a card or favorite it from the menu to keep it handy.")
-        : tabEmpty ? Text(L"尝试切换其他标签，或重置当前筛选条件。", L"Switch to another tab or reset the current filter.")
-        : Text(L"在其他应用中复制文字、图片或文件，它们会出现在这里。", L"Copy text, images or files in another app to see them here."));
+        : hasSearch ? Text(L"Try another keyword or clear your search.")
+        : favoriteEmpty ? Text(L"Star a card or favorite it from the menu to keep it handy.")
+        : tabEmpty ? Text(L"Switch to another tab or reset the current filter.")
+        : Text(L"Copy text, images or files in another app to see them here."));
     g_panel.resetFilters.Content(winrt::box_value(hasSearch && !hasCategoryFilter
-        ? Text(L"清空搜索", L"Clear search")
-        : favoriteEmpty ? Text(L"查看全部", L"Show all")
-        : Text(L"重置筛选", L"Reset filters")));
+        ? Text(L"Clear search")
+        : favoriteEmpty ? Text(L"Show all")
+        : Text(L"Reset filters")));
     g_panel.retry.Visibility(g_historyFailed ? Visibility::Visible : Visibility::Collapsed);
     g_panel.resetFilters.Visibility(!g_historyFailed && filtered ? Visibility::Visible : Visibility::Collapsed);
     if (enteringEmpty && PanelVisible()) vpaste::winui::FadeFeedback(g_panel.emptyState);
@@ -1692,8 +1684,8 @@ void UpdateHistoryState() {
 
 void UpdateHistoryCount() {
     g_panel.status.Text(g_queueSelectionMode
-        ? std::to_wstring(g_queueSelectedHashes.size()) + L" " + Text(L"条已选择", L"selected")
-        : std::to_wstring(g_hashes.size()) + (g_hasMore ? L"+ " : L" ") + Text(L"条剪贴项", L"clipboard items"));
+        ? std::to_wstring(g_queueSelectedHashes.size()) + L" " + Text(L"selected")
+        : std::to_wstring(g_hashes.size()) + (g_hasMore ? L"+ " : L" ") + Text(L"clipboard items"));
 }
 
 bool IsCardAction(winrt::Windows::Foundation::IInspectable const &source) {
@@ -1847,7 +1839,7 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
             g_searchSubmitRequestId = 0;
             g_panel.reader->CloseOcrDraft();
         } else if (op == L"imageText") {
-            ShowFeedback(Text(L"请先处理当前图片文字草稿", L"Close the current image text draft before opening another."), true);
+            ShowFeedback(Text(L"Close the current image text draft before opening another."), true);
         }
         return 0;
     }
@@ -2003,8 +1995,8 @@ void SetCardDetailState(HistoryRowVisual &row, CardDetailState state, const winr
     using namespace winrt::Microsoft::UI::Xaml;
     row.detailState = state;
     if (!row.detailFeedback) return;
-    row.detailStatus.Text(state == CardDetailState::Loading ? Text(L"正在读取预览…", L"Loading preview…")
-        : state == CardDetailState::Failed ? Text(L"预览暂不可用", L"Preview unavailable") : L"");
+    row.detailStatus.Text(state == CardDetailState::Loading ? Text(L"Loading preview…")
+        : state == CardDetailState::Failed ? Text(L"Preview unavailable") : L"");
     winrt::Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(row.detailStatus, winrt::box_value(message));
     row.retryDetails.Visibility(state == CardDetailState::Failed ? Visibility::Visible : Visibility::Collapsed);
     row.retryDetails.IsEnabled(state == CardDetailState::Failed);
@@ -2050,7 +2042,7 @@ void RequestCardDetails(const std::wstring &hash, bool refresh, bool force) {
     row->cardRequestId = SendRequest(L"card", hash, false, 0, {}, {}, 0, refresh ? L"refresh" : L"");
     row->pendingBitmap = nullptr;
     SetCardDetailState(*row, row->cardRequestId ? CardDetailState::Loading : CardDetailState::Failed,
-        Text(L"暂时无法读取预览，请重试", L"Could not request this preview; retry"));
+        Text(L"Could not request this preview; retry"));
 }
 
 bool CanSyncLinkPreviews() {
@@ -2238,13 +2230,13 @@ std::uint64_t SendEditorRequest(const std::wstring &operation, winrt::Windows::D
     if (!callback) return 0;
     if (operation == L"recordTagAssign" && (!g_recordTagAssignmentTarget ||
         payload.GetNamedString(L"hash") != g_recordTagAssignmentTarget->hash || !FindCard(*g_recordTagAssignmentTarget))) {
-        throw winrt::hresult_error(E_FAIL, Text(L"原剪贴项不再可用", L"The original clipboard item is no longer available."));
+        throw winrt::hresult_error(E_FAIL, Text(L"The original clipboard item is no longer available."));
     }
     const auto id = ++g_requestId;
     payload.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(id)));
     payload.Insert(L"op", JsonValue::CreateStringValue(operation));
     const auto bytes = winrt::to_string(payload.Stringify());
-    if (bytes.size() > 16 * 1024) throw winrt::hresult_invalid_argument(L"Request too large / 请求内容过大");
+    if (bytes.size() > 16 * 1024) throw winrt::hresult_invalid_argument(Text(L"Request too large"));
     if (operation == L"recordTagAssign") g_cardTagRequests.insert(id);
     callback(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
     return id;
@@ -2306,13 +2298,13 @@ void ShowFilterEditor(winrt::Windows::Data::Json::JsonObject draft) {
         const auto current = std::find_if(g_customFilters.begin(), g_customFilters.end(),
             [&](auto const &filter) { return filter.GetNamedString(L"id", L"") == id; });
         if (current == g_customFilters.end()) {
-            ShowFeedback(Text(L"筛选标签已不存在", L"Filter no longer exists"), true); return;
+            ShowFeedback(Text(L"Filter no longer exists"), true); return;
         }
         draft = winrt::Windows::Data::Json::JsonObject::Parse(current->Stringify());
     }
     g_searchSubmitRequestId = 0;
     (void)SendRequest(L"previewDismiss");
-    g_panel.filterEditor->Show(EditorAnchor(std::wstring{id}), draft, g_english, g_panel.root.RequestedTheme(),
+    g_panel.filterEditor->Show(EditorAnchor(std::wstring{id}), draft, g_panel.root.RequestedTheme(),
         g_panel.root, EditorFocusReturn(std::wstring{id}));
 }
 
@@ -2335,7 +2327,7 @@ void ShowRecordTagEditor(std::int64_t id = 0, const std::wstring &hash = {}) {
     const auto tabId = id ? RecordTabId(id) : L"";
     const auto returnFocus = EditorFocusReturn(tabId, hash);
     const auto generation = g_editorGeneration;
-    g_panel.recordTagEditor->Show(EditorAnchor(tabId, hash), id, name, hash, g_english,
+    g_panel.recordTagEditor->Show(EditorAnchor(tabId, hash), id, name, hash,
         g_panel.root.RequestedTheme(), g_panel.root, [returnFocus, generation] {
             if (generation == g_editorGeneration) g_recordTagAssignmentTarget.reset();
             returnFocus();
@@ -2352,15 +2344,15 @@ void PopulateCardTagMenu(const winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutS
         MenuFlyoutItem item; item.Text(text); item.IsEnabled(false); tagsItem.Items().Append(item);
     };
     if (!g_recordTagsLoaded) {
-        hint(g_recordTagsFailed ? Text(L"标签读取失败", L"Could not load tags") : Text(L"正在读取标签…", L"Loading tags…"));
+        hint(g_recordTagsFailed ? Text(L"Could not load tags") : Text(L"Loading tags…"));
         if (g_recordTagsFailed) {
-            MenuFlyoutItem retry; retry.Text(Text(L"重试", L"Try again"));
+            MenuFlyoutItem retry; retry.Text(Text(L"Try again"));
             retry.Click([dismiss](auto const &, auto const &) { dismiss(); RefreshTags(); });
             tagsItem.Items().Append(retry);
         }
         return;
     }
-    if (g_tagIds.empty()) hint(Text(L"还没有标签", L"No tags yet"));
+    if (g_tagIds.empty()) hint(Text(L"No tags yet"));
     std::size_t assignedCount = 0;
     for (std::size_t index = 0; index < g_tagIds.size(); ++index) {
         const auto tagId = g_tagIds[index];
@@ -2378,14 +2370,14 @@ void PopulateCardTagMenu(const winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutS
             toggle.IsChecked(assigned);
             if (!g_queueSelectionMode && HistoryRowsCurrent() && FindCard(target) &&
                 !SendRequest(assigned ? L"removeTag" : L"assignTag", target.hash, false, tagId))
-                ShowFeedback(Text(L"标签更改未发送，请重试", L"Could not send the tag change. Try again."), true);
+                ShowFeedback(Text(L"Could not send the tag change. Try again."), true);
         });
         tagsItem.Items().Append(tagOption);
     }
     if (assignedCount && assignedCount == g_tagIds.size())
-        hint(Text(L"已添加全部标签", L"All tags are assigned"));
+        hint(Text(L"All tags are assigned"));
     MenuFlyoutItem createTag;
-    createTag.Text(Text(L"新建并添加标签…", L"Create and assign tag…"));
+    createTag.Text(Text(L"Create and assign tag…"));
     vpaste::winui::SetCardMenuItemIcon(createTag, vpaste::winui::CardArtwork::Add);
     createTag.Click([createRequested, dismiss](auto const &, auto const &) {
         *createRequested = true;
@@ -2395,11 +2387,11 @@ void PopulateCardTagMenu(const winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutS
     if (assignedCount) {
         tagsItem.Items().Append(MenuFlyoutSeparator{});
         MenuFlyoutItem clearTags;
-        clearTags.Text(Text(L"移除全部标签", L"Remove all assigned tags"));
+        clearTags.Text(Text(L"Remove all assigned tags"));
         clearTags.Click([target, dismiss](auto const &, auto const &) {
             dismiss();
             if (!g_queueSelectionMode && HistoryRowsCurrent() && FindCard(target) && !SendRequest(L"clearTags", target.hash))
-                ShowFeedback(Text(L"标签更改未发送，请重试", L"Could not send the tag change. Try again."), true);
+                ShowFeedback(Text(L"Could not send the tag change. Try again."), true);
         });
         tagsItem.Items().Append(clearTags);
     }
@@ -2488,7 +2480,7 @@ void BringSelectedTabIntoView(winrt::Microsoft::UI::Xaml::Controls::SelectorBar 
             SyncTabIndicator();
         } catch (winrt::hresult_error const &error) {
             std::fprintf(stderr, "WinUI category positioning failed: 0x%08X %s\n", static_cast<unsigned>(error.code()), winrt::to_string(error.message()).c_str());
-            ShowFeedback(Text(L"无法定位所选标签", L"Could not locate the selected tab"), true);
+            ShowFeedback(Text(L"Could not locate the selected tab"), true);
         }
     });
 }
@@ -2654,7 +2646,7 @@ void RebuildDynamicTabs() {
         std::find(g_dynamicIds.begin(), g_dynamicIds.end(), id) == g_dynamicIds.end()) g_dynamicIds.push_back(id);
     for (auto const &id : available) if (std::find(g_dynamicIds.begin(), g_dynamicIds.end(), id) == g_dynamicIds.end()) g_dynamicIds.push_back(id);
     JsonArray signature;
-    signature.Append(JsonValue::CreateBooleanValue(g_english));
+    signature.Append(JsonValue::CreateNumberValue(vpaste::winui::languageRevision));
     for (auto const &id : g_dynamicIds) {
         signature.Append(JsonValue::CreateStringValue(id));
         const auto filter = std::find_if(filters.begin(), filters.end(),
@@ -2690,7 +2682,7 @@ void RebuildDynamicTabs() {
         vpaste::winui::SetCardMenuItemIcon(remove, vpaste::winui::CardArtwork::Delete);
         const auto filter = std::find_if(filters.begin(), filters.end(),
             [&](auto const &draft) { return std::wstring{draft.GetNamedString(L"id")} == id; });
-        const auto contentKey = winrt::hstring{g_english ? L"en:" : L"zh:"} + (filter != filters.end()
+        const auto contentKey = winrt::to_hstring(vpaste::winui::languageRevision) + L":" + (filter != filters.end()
             ? filter->Stringify() : winrt::hstring{g_tagNames[std::find_if(g_tagIds.begin(), g_tagIds.end(),
                 [&](auto tagId) { return RecordTabId(tagId) == id; }) - g_tagIds.begin()]});
         const auto old = std::find_if(existing.begin(), existing.end(), [&](auto const &entry) { return entry.first == id; });
@@ -2708,7 +2700,7 @@ void RebuildDynamicTabs() {
         if (filter != filters.end()) {
             const auto draft = *filter;
             StyleDynamicTab(tab, draft.GetNamedString(L"name"));
-            edit.Text(Text(L"编辑筛选", L"Edit filter")); remove.Text(Text(L"删除筛选", L"Delete filter"));
+            edit.Text(Text(L"Edit filter")); remove.Text(Text(L"Delete filter"));
             edit.Click([draft](auto const &, auto const &) { ShowFilterEditor(draft); });
             remove.Click([draft](auto const &, auto const &) { (void)ConfirmDeleteTab(std::wstring{draft.GetNamedString(L"id")}); });
             tab.DoubleTapped([draft](auto const &, auto const &args) { ShowFilterEditor(draft); args.Handled(true); });
@@ -2716,7 +2708,7 @@ void RebuildDynamicTabs() {
             const auto index = std::find_if(g_tagIds.begin(), g_tagIds.end(), [&](auto tagId) { return RecordTabId(tagId) == id; }) - g_tagIds.begin();
             const auto tagId = g_tagIds[index];
             StyleDynamicTab(tab, winrt::hstring{g_tagNames[index]});
-            edit.Text(Text(L"编辑标签", L"Edit tag")); remove.Text(Text(L"删除标签…", L"Delete tag…"));
+            edit.Text(Text(L"Edit tag")); remove.Text(Text(L"Delete tag…"));
             edit.Click([tagId](auto const &, auto const &) { ShowRecordTagEditor(tagId); });
             remove.Click([tagId](auto const &, auto const &) { (void)ConfirmDeleteTab(RecordTabId(tagId)); });
             tab.DoubleTapped([tagId](auto const &, auto const &args) { ShowRecordTagEditor(tagId); args.Handled(true); });
@@ -2820,7 +2812,7 @@ bool RebuildTagFilter() {
     if (!g_panel.tagFilter) return false;
     g_updatingTagFilter = true;
     g_panel.tagFilter.Items().Clear();
-    g_panel.tagFilter.Items().Append(winrt::box_value(Text(L"全部标签", L"All tags")));
+    g_panel.tagFilter.Items().Append(winrt::box_value(Text(L"All tags")));
     int selectedIndex = 0;
     std::wstring selectedName;
     for (std::size_t index = 0; index < g_tagNames.size(); ++index) {
@@ -2888,7 +2880,7 @@ void RequestHistory(bool preserveSearchSubmit, bool removalRefresh) {
         // 严禁写入搜索关键词，仅记录发送失败事件用于排障。
         LogWinUiError("send_history_query", E_FAIL, "SendRequest(query) returned 0");
         // A failed dispatch has no reply to retire the pending Enter.
-        FailHistoryQuery(Text(L"查询无法发送，请缩短搜索词或重试。", L"Could not send the query. Shorten the search text or try again."));
+        FailHistoryQuery(Text(L"Could not send the query. Shorten the search text or try again."));
         return;
     }
     g_historyLoading = true;
@@ -2947,7 +2939,7 @@ void RequestMoreHistory(bool automatic = false) {
             g_historyView.lastAutoCursor.reset();
             g_panel.more.IsEnabled(g_hasMore);
             UpdateHistoryState();
-            ShowFeedback(Text(L"加载更多失败，请重试", L"Could not load more items; try again"), true);
+            ShowFeedback(Text(L"Could not load more items; try again"), true);
             return;
         }
         g_historyLoading = true;
@@ -3122,13 +3114,13 @@ void RequestSelectedAction(const wchar_t *operation) {
     const auto found = std::find(g_hashes.begin(), g_hashes.end(), g_selectedHash);
     if (g_queueSelectionMode) {
         if (g_panel.status) {
-            g_panel.status.Text(Text(L"请先退出队列选择模式", L"Exit queue selection mode first"));
+            g_panel.status.Text(Text(L"Exit queue selection mode first"));
         }
         return;
     }
     if (g_selectedHash.empty() || found == g_hashes.end()) {
         if (g_panel.status) {
-            g_panel.status.Text(Text(L"请先选择一个剪贴项", L"Select a clipboard item first"));
+            g_panel.status.Text(Text(L"Select a clipboard item first"));
         }
         return;
     }
@@ -3208,7 +3200,7 @@ void ToggleQueueCardPreview(std::wstring const &hash) {
         if (!g_queuePreviewFocus || g_queuePreviewFocus->closed)
             g_queuePreviewFocus = QueuePreviewFocus{{hash, card->recordId}, request};
     } else if (!g_panel.reader || !g_panel.reader->HasOcrDraft()) {
-        ShowFeedback(Text(L"无法打开预览，请重试", L"Could not request the preview. Try again."), true);
+        ShowFeedback(Text(L"Could not request the preview. Try again."), true);
     }
 }
 
@@ -3544,7 +3536,7 @@ void UpdateQueueSelectionControls() {
     g_panel.selectionBar.Visibility(g_queueSelectionMode
         ? winrt::Microsoft::UI::Xaml::Visibility::Visible
         : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-    g_panel.selectionTitle.Text(Text(L"选择要加入队列的项目", L"Select items to add to the queue"));
+    g_panel.selectionTitle.Text(Text(L"Select items to add to the queue"));
     winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
         g_panel.selectionBar, g_panel.selectionTitle.Text());
     const auto countText = winrt::hstring{std::to_wstring(g_queueSelectedHashes.size())};
@@ -3559,14 +3551,15 @@ void UpdateQueueSelectionControls() {
         if (countChanged) if (const auto peer = Peers::FrameworkElementAutomationPeer::FromElement(g_panel.selectionCount))
             peer.RaiseAutomationEvent(Peers::AutomationEvents::LiveRegionChanged);
     }
-    g_panel.queueAdd.Content(winrt::box_value(g_english ? winrt::hstring{vpaste::winui::FormatLabel(L"Add {count} items", L"{count}", countText)} : L"加入 " + countText + L" 项"));
+    g_panel.queueAdd.Content(winrt::box_value(
+        winrt::hstring{vpaste::winui::FormatLabel(L"Add {count} items", L"{count}", countText)}));
     g_panel.cancelSelection.Visibility(g_queueSelectionMode
         ? winrt::Microsoft::UI::Xaml::Visibility::Visible
         : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
     if (g_panel.queueOpen) {
         const auto targetStyleKey = g_queueViewActive ? L"AccentButtonStyle" : L"VPaste.HeaderButton";
         vpaste::winui::NameIconButton(g_panel.queueOpen, g_queueViewActive
-            ? Text(L"退出粘贴队列", L"Exit Paste Queue") : Text(L"粘贴队列", L"Paste Queue"));
+            ? Text(L"Exit Paste Queue") : Text(L"Paste Queue"));
         const auto expected = winrt::Microsoft::UI::Xaml::Application::Current().Resources()
             .Lookup(winrt::box_value(targetStyleKey)).as<winrt::Microsoft::UI::Xaml::Style>();
         if (g_panel.queueOpen.Style() != expected) {
@@ -3620,11 +3613,11 @@ void ToggleQueueSelectionMode(bool updateStatus = true) {
     if (updateStatus && g_panel.status) {
         if (g_queueSelectionMode) {
             g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " +
-                Text(L"条已选择", L"selected"));
+                Text(L"selected"));
         } else {
             const auto suffix = g_hasMore ? L"+" : L"";
             g_panel.status.Text(std::to_wstring(g_hashes.size()) + suffix + L" " +
-                Text(L"条剪贴项", L"clipboard items"));
+                Text(L"clipboard items"));
         }
     }
     UpdateQueueSelectionControls();
@@ -3638,7 +3631,7 @@ void AddSelectedItemsToQueue() {
     g_queueSelectionAdding = g_queueSelectionAddRequest != 0;
     if (!g_queueSelectionAdding) {
         g_queueSubmittedHashes.clear();
-        ShowFeedback(Text(L"无法发送加入队列请求，请重试。", L"Could not send the queue add request. Try again."), true);
+        ShowFeedback(Text(L"Could not send the queue add request. Try again."), true);
     }
     UpdateQueueSelectionControls();
 }
@@ -3664,13 +3657,11 @@ winrt::fire_and_forget ConfirmDeleteTab(std::wstring id) {
     bool completed = false;
     try {
         const auto description = record
-            ? g_english ? vpaste::winui::FormatLabel(L"Remove tag “{name}” from all records? History records will be kept.", L"{name}", name)
-                        : L"从全部记录中删除标签「" + name + L"」？历史记录保留。"
-            : g_english ? vpaste::winui::FormatLabel(L"Delete “{name}”? History records will be kept.", L"{name}", name)
-                        : L"删除「" + name + L"」？历史记录会保留。";
+            ? vpaste::winui::FormatLabel(L"Remove tag “{name}” from all records? History records will be kept.", L"{name}", name)
+            : vpaste::winui::FormatLabel(L"Delete “{name}”? History records will be kept.", L"{name}", name);
         dialog = vpaste::winui::MakeConfirmationDialog(g_panel.root,
-            Text(L"删除标签", L"Delete Tab"), winrt::hstring{description},
-            Text(L"删除", L"Delete"), Text(L"取消", L"Cancel"));
+            Text(L"Delete Tab"), winrt::hstring{description},
+            Text(L"Delete"), Text(L"Cancel"));
         g_panel.deletionDialog = dialog;
         const auto result = co_await dialog.ShowAsync();
         if (g_panel.deletionDialog != dialog) co_return;
@@ -3683,7 +3674,7 @@ winrt::fire_and_forget ConfirmDeleteTab(std::wstring id) {
             else payload.Insert(L"tabId", JsonValue::CreateStringValue(id));
             g_tabDeleteOperation = record ? L"recordTagDelete" : L"filtersDelete";
             g_tabDeleteRequest = SendEditorRequest(g_tabDeleteOperation, payload);
-            if (!g_tabDeleteRequest) ShowFeedback(Text(L"删除失败，请重试", L"Could not delete; try again"), true);
+            if (!g_tabDeleteRequest) ShowFeedback(Text(L"Could not delete; try again"), true);
         }
         focusReturn();
     } catch (winrt::hresult_error const &error) {
@@ -3740,7 +3731,7 @@ void SendNextHistoryRemoval() {
         g_historyRemovalRequest = SendEditorRequest(L"delete", payload);
         if (g_historyRemovalRequest) break;
         g_historyRemovalQueue.pop_front();
-        ShowFeedback(Text(L"删除失败，请重试", L"Could not delete. Try again."), true);
+        ShowFeedback(Text(L"Could not delete. Try again."), true);
     }
     UpdateHistoryRemovalUndo();
     ScheduleHistoryRemovalRefresh();
@@ -3817,7 +3808,7 @@ void UndoHistoryRemoval() {
     g_historyRemovalRequest = SendEditorRequest(L"undoDelete", payload);
     if (g_historyRemovalRequest) g_historyRemovalTimer.Stop();
     else
-        ShowFeedback(Text(L"撤销失败，请重试", L"Could not undo deletion. Try again."), true);
+        ShowFeedback(Text(L"Could not undo deletion. Try again."), true);
     UpdateHistoryRemovalUndo();
 }
 
@@ -3837,7 +3828,7 @@ void TriggerFavoriteChange(CardTarget const &target, bool nextFavorite) {
     auto *card = FindCard(target);
     if (!card) return;
     if (!SendRequest(L"favorite", target.hash, nextFavorite)) {
-        ShowFeedback(Text(L"收藏更改未发送，请重试", L"Could not send the favorite change. Try again."), true);
+        ShowFeedback(Text(L"Could not send the favorite change. Try again."), true);
         return;
     }
     card->favorite = nextFavorite;
@@ -3847,7 +3838,7 @@ void TriggerFavoriteChange(CardTarget const &target, bool nextFavorite) {
     UpdateFavoriteButtonVisibility(*card);
     if (card->favoriteButton) {
         vpaste::winui::NameIconButton(card->favoriteButton,
-            nextFavorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite"));
+            nextFavorite ? Text(L"Remove favorite") : Text(L"Add favorite"));
         if (const auto glyph = card->favoriteButton.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>()) {
             vpaste::winui::AnimatePulseScale(glyph, 1.22f, 0.18, vpaste::winui::FavoriteBounceResource);
         }
@@ -3861,7 +3852,7 @@ void TriggerPinChange(CardTarget const &target, bool nextPinned) {
     auto *card = FindCard(target);
     if (!card) return;
     if (!SendRequest(L"pin", target.hash, nextPinned)) {
-        ShowFeedback(Text(L"置顶状态更新失败，请重试", L"Could not update pin state. Try again."), true);
+        ShowFeedback(Text(L"Could not update pin state. Try again."), true);
         return;
     }
     card->pinned = nextPinned;
@@ -3871,7 +3862,7 @@ void TriggerPinChange(CardTarget const &target, bool nextPinned) {
     UpdatePinButtonVisibility(*card);
     if (card->pinButton) {
         vpaste::winui::NameIconButton(card->pinButton,
-            nextPinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin"));
+            nextPinned ? Text(L"Unpin") : Text(L"Pin"));
         if (const auto glyph = card->pinButton.Content().try_as<winrt::Microsoft::UI::Xaml::FrameworkElement>()) {
             vpaste::winui::AnimatePulseScale(glyph, 1.22f, 0.18, vpaste::winui::PinBounceResource);
         }
@@ -3904,7 +3895,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     flyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
     Grid shortcuts;
     const auto items = flyout.Items();
-    const auto pasteItem = MakeCardShortcut(flyout, Text(L"复制并粘贴", L"Copy and paste"),
+    const auto pasteItem = MakeCardShortcut(flyout, Text(L"Copy and paste"),
         CardArtwork::Paste, L"Enter", [rowHash, requestCardAction] {
             (void)requestCardAction(L"paste", rowHash, {});
         });
@@ -3913,10 +3904,10 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
         if (!g_behavior.plainBinding.key) return {};
         return winrt::hstring{ShortcutLabel(g_behavior.plainShortcut)};
     };
-    const auto menuExtras = AppendCardActions(flyout, shortcuts, rowHash, type, g_english, requestCardAction, plainShortcut());
+    const auto menuExtras = AppendCardActions(flyout, shortcuts, rowHash, type, requestCardAction, plainShortcut());
     const auto pinIntent = std::make_shared<bool>(row.pinned);
     const auto pinLabel = [](bool pinned) {
-        return pinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin");
+        return pinned ? Text(L"Unpin") : Text(L"Pin");
     };
     const auto pinArtwork = [](bool pinned) -> CardArtwork::DualLayerGlyph const & {
         return pinned ? CardArtwork::PinOff : CardArtwork::Pin;
@@ -3928,7 +3919,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     shortcuts.Children().Append(pinItem);
     const auto favoriteIntent = std::make_shared<bool>(row.favorite);
     const auto favoriteLabel = [](bool favorite) {
-        return favorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite");
+        return favorite ? Text(L"Remove favorite") : Text(L"Add favorite");
     };
     const auto favoriteArtwork = [](bool favorite) -> CardArtwork::DualLayerGlyph const & {
         return favorite ? CardArtwork::RemoveFavorite : CardArtwork::Favorite;
@@ -3938,25 +3929,25 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
             TriggerFavoriteChange(target, !*favoriteIntent);
         });
     shortcuts.Children().Append(favoriteItem);
-    const auto deleteItem = MakeCardShortcut(flyout, Text(L"删除记录", L"Delete record"),
+    const auto deleteItem = MakeCardShortcut(flyout, Text(L"Delete record"),
         CardArtwork::Delete, L"Delete", [rowHash, target] {
             if (FindCard(target)) DeleteCard(rowHash);
         });
     shortcuts.Children().Append(deleteItem);
 
     MenuFlyoutSubItem tagSlot;
-    tagSlot.Text(Text(L"标签", L"Tags"));
+    tagSlot.Text(Text(L"Tags"));
     SetCardMenuSubItemIcon(tagSlot, CardArtwork::Tag);
     items.Append(tagSlot);
     if (IsEditableTextItem(type)) {
-        items.Append(MakeCardMenuItem(flyout, Text(L"编辑文本", L"Edit text"),
+        items.Append(MakeCardMenuItem(flyout, Text(L"Edit text"),
             CardArtwork::Edit, L"F2", [rowHash, requestCardAction] {
                 (void)requestCardAction(L"edit", rowHash, {});
             }));
     } else if (type == L"Image") {
-        items.Append(MakeImageTextAction(flyout, rowHash, g_english, requestCardAction));
+        items.Append(MakeImageTextAction(flyout, rowHash, requestCardAction));
     }
-    const auto previewItem = MakeCardMenuItem(flyout, Text(L"预览", L"Preview"), CardArtwork::Preview, L"Space", [target] {
+    const auto previewItem = MakeCardMenuItem(flyout, Text(L"Preview"), CardArtwork::Preview, L"Space", [target] {
         if (!HistoryRowsCurrent() || !FindCard(target)) return;
         if (g_queueSelectionMode) ToggleQueueCardPreview(target.hash);
         else (void)SendCardAction(L"previewToggle", target.hash, {});
@@ -4070,8 +4061,8 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
 
 
 winrt::hstring ItemTypeLabel(const winrt::hstring &type) {
-    if (type == L"TextFile") return Text(L"文本", L"Text");
-    return vpaste::winui::TypeLabel(type, g_english);
+    if (type == L"TextFile") return Text(L"Text");
+    return vpaste::winui::TypeLabel(type);
 }
 
 void ReadHistoryRemovalState(winrt::Windows::Data::Json::JsonObject const &data) {
@@ -4091,18 +4082,19 @@ void ApplyResponse(const std::string &bytes) {
         const auto operation = response.GetNamedString(L"op", L"");
         if (operation == L"languageLabels") {
             const auto data = response.GetNamedObject(L"data");
-            decltype(vpaste::winui::translations) labels;
+            vpaste::winui::Translations labels;
             if (data.HasKey(L"labels") && data.GetNamedValue(L"labels").ValueType() == JsonValueType::Object) {
                 for (const auto &entry : data.GetNamedObject(L"labels")) {
                     labels.emplace(entry.Key().c_str(), entry.Value().GetString().c_str());
                 }
             }
-            if (labels != vpaste::winui::translations) {
-                vpaste::winui::translations.swap(labels);
-                SendMessageW(g_panel.window, kSetLanguage, data.GetNamedBoolean(L"english"), 0);
-            }
+            if (vpaste::winui::SetTranslations(std::move(labels)))
+                SendMessageW(g_panel.window, kSetLanguage, kKeepTranslations, 0);
             return;
         }
+        // Backend errors are English keys. Unlisted diagnostics pass through unchanged.
+        if (response.HasKey(L"error") && response.GetNamedValue(L"error").ValueType() == JsonValueType::String)
+            response.SetNamedValue(L"error", JsonValue::CreateStringValue(Text(response.GetNamedString(L"error").c_str())));
         if (operation == L"historyRemovalDiscarded") {
             const bool refresh = HistoryRemovalRefreshPending();
             ResetHistoryRemovalUndo();
@@ -4132,9 +4124,9 @@ void ApplyResponse(const std::string &bytes) {
                     std::erase(g_queueSelectedHashes, hash);
                     UpdateQueueSelectionControls();
                 }
-                ShowHistoryRemovalNotice(Text(L"记录已删除", L"Record deleted"));
+                ShowHistoryRemovalNotice(Text(L"Record deleted"));
             } else if (data.GetNamedBoolean(L"restored", false)) {
-                ShowHistoryRemovalNotice(Text(L"记录已恢复", L"Record restored"));
+                ShowHistoryRemovalNotice(Text(L"Record restored"));
             }
             SendNextHistoryRemoval();
             return;
@@ -4274,7 +4266,7 @@ void ApplyResponse(const std::string &bytes) {
                 }
                 if (touched) {
                     if (g_queueSelectionMode) {
-                        g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " + Text(L"条已选择", L"selected"));
+                        g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " + Text(L"selected"));
                     }
                     UpdateQueueSelectionControls();
                     ApplyRowTheme();
@@ -4311,7 +4303,7 @@ void ApplyResponse(const std::string &bytes) {
         }
         if (operation == L"nativeEditorOpen") {
             if (!g_panel.textEditor) {
-                const auto failure = Text(L"无法打开文字编辑器，请重试。", L"Could not open the text editor. Try again.");
+                const auto failure = Text(L"Could not open the text editor. Try again.");
                 if (response.HasKey(L"error")) {
                     ShowFeedback(failure, true);
                     return;
@@ -4323,17 +4315,13 @@ void ApplyResponse(const std::string &bytes) {
                     // 按具体错误码映射准确反馈，避免把超限或不支持编辑的原因吞成泛化重试提示。
                     winrt::hstring message = failure;
                     if (error == L"editor.missing") {
-                        message = Text(L"找不到原剪贴记录。",
-                            L"The original clipboard record is no longer available.");
+                        message = Text(L"The original clipboard record is no longer available.");
                     } else if (error == L"editor.tooLarge") {
-                        message = Text(L"内容超过可保存的大小。",
-                            L"The content exceeds the supported size.");
+                        message = Text(L"The content exceeds the supported size.");
                     } else if (error == L"editor.unsupported") {
-                        message = Text(L"该条目不支持文字编辑。",
-                            L"This item does not support text editing.");
+                        message = Text(L"This item does not support text editing.");
                     } else if (error == L"editor.richUnavailable") {
-                        message = Text(L"富文本读取不完整，无法编辑。原记录未修改。",
-                            L"Rich text could not be fully loaded for editing. The original record is unchanged.");
+                        message = Text(L"Rich text could not be fully loaded for editing. The original record is unchanged.");
                     } else {
                         message = error;
                     }
@@ -4345,7 +4333,7 @@ void ApplyResponse(const std::string &bytes) {
                     [](auto const &op, auto generation, auto const &document) {
                         return SendDocumentRequest(op.c_str(), generation, document);
                     }, g_panel.window, true);
-                editor->SetAppearance(g_english, g_panel.root.RequestedTheme());
+                editor->SetAppearance(g_panel.root.RequestedTheme());
                 try {
                     editor->Receive(response);
                     g_panel.textEditor = std::move(editor);
@@ -4397,7 +4385,7 @@ void ApplyResponse(const std::string &bytes) {
         if (operation == L"hoverPreview" || operation == L"hoverDismiss") return;
         if (g_panel.appActions && g_panel.appActions->Receive(response)) return;
         if (operation == L"captureRejected") {
-            ShowFeedback(Text(L"复制内容过大，未加入历史记录", L"Copied content is too large to save in history"),
+            ShowFeedback(Text(L"Copied content is too large to save in history"),
                 winrt::Microsoft::UI::Xaml::Controls::InfoBarSeverity::Warning);
             return;
         }
@@ -4461,7 +4449,7 @@ void ApplyResponse(const std::string &bytes) {
             else {
                 if (operation == L"filtersDelete") RefreshFilters();
                 else RefreshTags();
-                ShowFeedback(Text(L"标签已删除，剪贴项仍然保留", L"Tag deleted; clipboard items kept"));
+                ShowFeedback(Text(L"Tag deleted; clipboard items kept"));
             }
             return;
         }
@@ -4567,7 +4555,7 @@ void ApplyResponse(const std::string &bytes) {
                 }
             }
             if (operation == L"queueAdd") {
-                g_panel.status.Text(Text(L"已加入粘贴队列", L"Added to paste queue"));
+                g_panel.status.Text(Text(L"Added to paste queue"));
                 if (selectionAdd && g_queueSelectionMode) {
                     for (const auto &hash : g_queueSubmittedHashes)
                         g_queueSelectedHashes.erase(std::remove(g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(), hash), g_queueSelectedHashes.end());
@@ -4578,7 +4566,7 @@ void ApplyResponse(const std::string &bytes) {
                             g_panel.history.SelectedItems().Append(g_panel.history.Items().GetAt(static_cast<std::uint32_t>(index)));
                     g_updatingHistorySelection = false;
                     UpdateQueueSelectionControls(); ApplyRowTheme();
-                    g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " + Text(L"条已选择", L"selected"));
+                    g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " + Text(L"selected"));
                 }
             }
             return;
@@ -4586,7 +4574,7 @@ void ApplyResponse(const std::string &bytes) {
         if (operation == L"assignTag" || operation == L"removeTag" || operation == L"clearTags") {
             if (!g_cardTagRequests.erase(id)) return;
             const bool failed = response.HasKey(L"error");
-            ShowFeedback(failed ? response.GetNamedString(L"error") : Text(L"标签已更新", L"Tags updated"), failed);
+            ShowFeedback(failed ? response.GetNamedString(L"error") : Text(L"Tags updated"), failed);
             RequestHistory(true);
             return;
         }
@@ -4726,7 +4714,7 @@ void ApplyResponse(const std::string &bytes) {
             if (row.itemType == L"File" || row.itemType == L"Link") {
                 const auto fileCount = static_cast<int>(data.GetNamedNumber(L"fileCount", 0));
                 const auto title = fileCount > 1
-                    ? winrt::hstring{std::to_wstring(fileCount)} + Text(L" 个文件", L" files")
+                    ? winrt::hstring{std::to_wstring(fileCount)} + Text(L" files")
                     : data.GetNamedString(L"displayTitle", L"");
                 if (!title.empty()) row.preview.Text(title);
                 const auto subtitle = data.GetNamedString(L"displaySubtitle", L"");
@@ -4779,7 +4767,7 @@ void ApplyResponse(const std::string &bytes) {
             ApplyNaturalImageBounds(row);
             const auto dimensions = row.itemType == L"Image" || row.itemType == L"File" ? data.GetNamedString(L"dimensions", L"")
                 : row.itemType == L"Link" ? winrt::hstring{}
-                : winrt::hstring{vpaste::winui::MediaCaption(media, data.GetNamedString(L"dimensions", L""), g_english, false)};
+                : winrt::hstring{vpaste::winui::MediaCaption(media, data.GetNamedString(L"dimensions", L""), false)};
             row.dimensions.Text(dimensions);
             row.dimensions.Visibility(dimensions.empty()
                                           ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
@@ -4790,7 +4778,7 @@ void ApplyResponse(const std::string &bytes) {
                 row.dimensionsFrame.Visibility(row.dimensions.Visibility());
             }
             if (row.itemType == L"Image") {
-                row.subtitle.Text(detail.empty() ? L"" : Text(L"含文本", L"Text included"));
+                row.subtitle.Text(detail.empty() ? L"" : Text(L"Text included"));
                 row.subtitle.Visibility(detail.empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
                     : winrt::Microsoft::UI::Xaml::Visibility::Visible);
             }
@@ -4873,21 +4861,20 @@ void ApplyResponse(const std::string &bytes) {
         }
         if (operation != L"query" && operation != L"queryMore") {
             if (operation == L"copy" || operation == L"copyPlain" || operation == L"copyFolder" || operation == L"copyColor") {
-                g_panel.status.Text(Text(L"已复制", L"Copied"));
+                g_panel.status.Text(Text(L"Copied"));
                 RequestHistory();
             } else if (operation == L"paste" || operation == L"pastePlain" || operation == L"quickPaste") {
-                g_panel.status.Text(Text(L"已粘贴", L"Pasted"));
+                g_panel.status.Text(Text(L"Pasted"));
             } else if (operation == L"favorite") {
-                g_panel.status.Text(Text(L"收藏状态已更新", L"Favorite updated"));
+                g_panel.status.Text(Text(L"Favorite updated"));
                 RequestHistory();
             } else if (operation == L"pin") {
                 g_panel.status.Text(data.GetNamedBoolean(L"pinned", false)
-                    ? Text(L"已置顶", L"Pinned")
-                    : Text(L"已取消置顶", L"Unpinned"));
+                    ? Text(L"Pinned")
+                    : Text(L"Unpinned"));
                 RequestHistory();
             } else {
-                g_panel.status.Text(data.GetNamedString(
-                    L"message", Text(L"操作已完成", L"Action completed")));
+                g_panel.status.Text(Text(data.GetNamedString(L"message", L"Action completed").c_str()));
             }
             if (operation == L"copy" || operation == L"favorite" || operation == L"pin" ||
                 operation == L"copyPlain" || operation == L"copyFolder" || operation == L"copyColor" ||
@@ -5091,7 +5078,7 @@ void ApplyResponse(const std::string &bytes) {
                 titleLine.Children().Append(frame);
                 return std::pair{text, frame};
             };
-            const auto [richBadge, richBadgeFrame] = formatBadge(Text(L"富文本", L"Rich"));
+            const auto [richBadge, richBadgeFrame] = formatBadge(Text(L"Rich"));
             const auto [gifBadge, gifBadgeFrame] = formatBadge(L"GIF");
             titleBlock.Children().Append(titleLine);
             const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -5104,7 +5091,7 @@ void ApplyResponse(const std::string &bytes) {
             cardActions.Orientation(Orientation::Horizontal);
             const auto pinIcon = vpaste::winui::Glyph(pinned ? L"\uE842" : L"\uE718");
             Button pinButton = vpaste::winui::NamedIconButton(pinIcon,
-                pinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin"));
+                pinned ? Text(L"Unpin") : Text(L"Pin"));
             vpaste::winui::BindIconMotion(pinButton);
             pinButton.Width(24);
             pinButton.Height(24);
@@ -5114,7 +5101,7 @@ void ApplyResponse(const std::string &bytes) {
             cardActions.Children().Append(pinButton);
             const auto favoriteIcon = vpaste::winui::Glyph(favorite ? L"\uE735" : L"\uE734");
             Button favoriteButton = vpaste::winui::NamedIconButton(favoriteIcon,
-                favorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite"));
+                favorite ? Text(L"Remove favorite") : Text(L"Add favorite"));
             vpaste::winui::BindIconMotion(favoriteButton);
             favoriteButton.Width(24);
             favoriteButton.Height(24);
@@ -5269,7 +5256,7 @@ void ApplyResponse(const std::string &bytes) {
             auto detailStatus = MakeText(L"", 11); detailStatus.MaxLines(1); detailStatus.TextTrimming(TextTrimming::CharacterEllipsis);
             detailStatus.VerticalAlignment(VerticalAlignment::Center); vpaste::winui::ApplyStyle(detailStatus, L"VPaste.Secondary");
             detailFeedback.Children().Append(detailStatus);
-            auto retryDetails = vpaste::winui::NamedIconButton(vpaste::winui::Glyph(L"\uE72C"), Text(L"重试预览", L"Retry preview"));
+            auto retryDetails = vpaste::winui::NamedIconButton(vpaste::winui::Glyph(L"\uE72C"), Text(L"Retry preview"));
             vpaste::winui::BindIconMotion(retryDetails);
             retryDetails.Width(24); retryDetails.Height(24); retryDetails.MinWidth(24); retryDetails.MinHeight(24);
             Grid::SetColumn(retryDetails, 1); detailFeedback.Children().Append(retryDetails);
@@ -5597,7 +5584,7 @@ void ApplyResponse(const std::string &bytes) {
             winrt::to_hresult(),
             "unknown exception");
         if (g_panel.status) {
-            g_panel.status.Text(Text(L"无法显示剪贴板历史", L"Could not display clipboard history"));
+            g_panel.status.Text(Text(L"Could not display clipboard history"));
             if (applyingQuery) FailHistoryQuery(g_panel.status.Text());
         }
     }
@@ -6005,14 +5992,14 @@ void ShowQueueWithoutActivation() noexcept {
     } catch (winrt::hresult_error const &error) {
         LogWinUiError("show_queue_without_activation", error.code(), winrt::to_string(error.message()));
         try {
-            if (g_panel.queueView) g_panel.queueView->SetError(L"Could not show queue / 无法显示队列");
+            if (g_panel.queueView) g_panel.queueView->SetError(vpaste::winui::Localized(L"Could not show queue"));
         } catch (...) {
             LogWinUiError("show_queue_set_error", winrt::to_hresult());
         }
     } catch (...) {
         LogWinUiError("show_queue_without_activation", winrt::to_hresult());
         try {
-            if (g_panel.queueView) g_panel.queueView->SetError(L"Could not show queue / 无法显示队列");
+            if (g_panel.queueView) g_panel.queueView->SetError(vpaste::winui::Localized(L"Could not show queue"));
         } catch (...) {
             LogWinUiError("show_queue_set_error", winrt::to_hresult());
         }
@@ -6033,7 +6020,7 @@ void SetTagManagerActive(bool active) {
         (void)SendRequest(L"previewDismiss");
         g_panel.tagManagerViewActive = true;
         const auto theme = g_panel.root.RequestedTheme();
-        g_panel.tagManager->SetLanguage(g_english);
+        g_panel.tagManager->RefreshLanguage();
         g_panel.tagManager->SetTheme(theme);
         g_panel.xamlSource.Content(g_panel.tagManager->Root());
         ApplyActiveLayout();
@@ -6055,9 +6042,9 @@ void SetQueueViewActive(bool active) {
         if (!g_panel.queueWindow) g_panel.queueWindow = std::make_unique<vpaste::winui::QueueWindow>(
             g_panel.window, *g_panel.queueView, [] { (void)SendRequest(L"queueClose"); });
         const auto theme = g_panel.root.RequestedTheme();
-        g_panel.queueView->SetLanguage(g_english);
+        g_panel.queueView->RefreshLanguage();
         g_panel.queueView->SetTheme(theme);
-        g_panel.queueWindow->SetAppearance(g_english, theme);
+        g_panel.queueWindow->SetAppearance(theme);
         g_panel.queueWindow->Show(g_dockedLayout.panelScale, !g_queueViewActive);
         g_panel.queueView->Activate();
         const bool entering = !g_queueViewActive;
@@ -6113,8 +6100,8 @@ void ResizeIsland() noexcept {
 void ApplyActiveLayout() {
     if (!g_panel.window || !g_panel.root) return;
     const bool management = g_panel.tagManagerViewActive;
-    SetWindowTextW(g_panel.window, g_panel.tagManagerViewActive ? Text(L"vPaste — 管理标签", L"vPaste — Manage tags").c_str()
-        : Text(L"vPaste — 剪贴板历史", L"vPaste — Clipboard history").c_str());
+    SetWindowTextW(g_panel.window, g_panel.tagManagerViewActive ? Text(L"vPaste — Manage tags").c_str()
+        : Text(L"vPaste — Clipboard history").c_str());
     const auto currentStyle = GetWindowLongPtrW(g_panel.window, GWL_STYLE);
     const auto frameBits = static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_POPUP);
     const auto style = (currentStyle & ~frameBits) |
@@ -6431,12 +6418,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             if (g_panel.appActions) g_panel.appActions->SetTheme(effectiveTheme);
             ApplyRowTheme();
             if (g_panel.queueView) g_panel.queueView->SetTheme(theme);
-            if (g_panel.queueWindow) g_panel.queueWindow->SetAppearance(g_english, theme);
+            if (g_panel.queueWindow) g_panel.queueWindow->SetAppearance(theme);
             if (g_panel.tagManager) g_panel.tagManager->SetTheme(theme);
             if (g_panel.filterEditor) g_panel.filterEditor->SetTheme(theme);
             if (g_panel.recordTagEditor) g_panel.recordTagEditor->SetTheme(theme);
-            if (g_panel.reader) g_panel.reader->SetAppearance(g_english, theme);
-            if (g_panel.textEditor) g_panel.textEditor->SetAppearance(g_english, theme);
+            if (g_panel.reader) g_panel.reader->SetAppearance(theme);
+            if (g_panel.textEditor) g_panel.textEditor->SetAppearance(theme);
 #ifdef _DEBUG
             if (g_panel.acrylicTuner) {
                 const bool dark = IsDarkTheme();
@@ -6522,58 +6509,58 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         if (wparam == VK_MENU) ShowAltHints(false);
         return DefWindowProcW(window, message, wparam, lparam);
     case kSetLanguage: {
-        g_english = wparam != 0;
+        if (wparam != kKeepTranslations) vpaste::winui::UseLanguage(wparam != 0);
         g_updatingLanguage = true;
-        SetWindowTextW(window, Text(L"vPaste — 剪贴板历史", L"vPaste — Clipboard history").c_str());
-        g_panel.search.PlaceholderText(Text(L"搜索剪贴板历史", L"Search clipboard history"));
+        SetWindowTextW(window, Text(L"vPaste — Clipboard history").c_str());
+        g_panel.search.PlaceholderText(Text(L"Search clipboard history"));
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-            g_panel.searchButton, Text(L"搜索", L"Search"));
+            g_panel.searchButton, Text(L"Search"));
         winrt::Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(g_panel.searchButton,
-            winrt::box_value(Text(L"搜索 (Ctrl+F)", L"Search (Ctrl+F)")));
-        vpaste::winui::NameIconButton(g_panel.searchLead, Text(L"聚焦搜索框", L"Focus search field"));
+            winrt::box_value(Text(L"Search (Ctrl+F)")));
+        vpaste::winui::NameIconButton(g_panel.searchLead, Text(L"Focus search field"));
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-            g_panel.search, Text(L"搜索剪贴板历史", L"Search clipboard history"));
+            g_panel.search, Text(L"Search clipboard history"));
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-            g_panel.tagFilter, Text(L"按标签筛选", L"Filter by tag"));
-        g_panel.tagFilter.Header(winrt::box_value(Text(L"按标签筛选", L"Filter by tag")));
+            g_panel.tagFilter, Text(L"Filter by tag"));
+        g_panel.tagFilter.Header(winrt::box_value(Text(L"Filter by tag")));
         UpdateFilterLabels();
-        vpaste::winui::NameIconButton(g_panel.addTag, Text(L"添加标签", L"Add tab"));
+        vpaste::winui::NameIconButton(g_panel.addTag, Text(L"Add tab"));
         if (const auto menu = g_panel.addTag.Flyout().try_as<winrt::Microsoft::UI::Xaml::Controls::MenuFlyout>(); menu && menu.Items().Size() == 2) {
-            menu.Items().GetAt(0).as<winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutItem>().Text(Text(L"筛选型标签", L"Filter Tag"));
-            menu.Items().GetAt(1).as<winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutItem>().Text(Text(L"记录型标签", L"Record Tag"));
+            menu.Items().GetAt(0).as<winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutItem>().Text(Text(L"Filter Tag"));
+            menu.Items().GetAt(1).as<winrt::Microsoft::UI::Xaml::Controls::MenuFlyoutItem>().Text(Text(L"Record Tag"));
         }
-        if (g_panel.recordTagEditor) g_panel.recordTagEditor->SetLanguage(g_english);
-        if (g_panel.filterEditor) g_panel.filterEditor->SetLanguage(g_english);
+        if (g_panel.recordTagEditor) g_panel.recordTagEditor->RefreshLanguage();
+        if (g_panel.filterEditor) g_panel.filterEditor->RefreshLanguage();
         if (g_panel.customTabs) winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-            g_panel.customTabs, Text(L"自定义筛选标签", L"Custom filter tabs"));
+            g_panel.customTabs, Text(L"Custom filter tabs"));
         UpdateShortcutLabels();
-        g_panel.more.Content(winrt::box_value(Text(L"加载更多", L"Load more")));
-        g_panel.resetFilters.Content(winrt::box_value(Text(L"清除筛选", L"Clear filters")));
-        g_panel.retry.Content(winrt::box_value(Text(L"重试", L"Try again")));
+        g_panel.more.Content(winrt::box_value(Text(L"Load more")));
+        g_panel.resetFilters.Content(winrt::box_value(Text(L"Clear filters")));
+        g_panel.retry.Content(winrt::box_value(Text(L"Try again")));
         g_panel.staleHistory.ActionButton().as<winrt::Microsoft::UI::Xaml::Controls::Button>()
-            .Content(winrt::box_value(Text(L"重试", L"Try again")));
+            .Content(winrt::box_value(Text(L"Try again")));
         vpaste::winui::NameIconButton(g_panel.cancelSelection,
-            Text(L"取消队列选择", L"Cancel queue selection"));
+            Text(L"Cancel queue selection"));
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-            g_panel.loading, Text(L"正在读取历史", L"Loading history"));
-        g_panel.queueAdd.Content(winrt::box_value(Text(L"加入队列", L"Add to queue")));
-        vpaste::winui::NameIconButton(g_panel.undoDelete, Text(L"撤销删除", L"Undo deletion"));
+            g_panel.loading, Text(L"Loading history"));
+        g_panel.queueAdd.Content(winrt::box_value(Text(L"Add to queue")));
+        vpaste::winui::NameIconButton(g_panel.undoDelete, Text(L"Undo deletion"));
         vpaste::winui::NameIconButton(g_panel.queueOpen, g_queueViewActive
-            ? Text(L"退出粘贴队列", L"Exit Paste Queue") : Text(L"粘贴队列", L"Paste Queue"));
-        vpaste::winui::NameIconButton(g_panel.settings, Text(L"设置", L"Settings"));
-        if (g_panel.appActions) g_panel.appActions->SetLanguage(g_english);
-        if (g_panel.queueView) g_panel.queueView->SetLanguage(g_english);
-        if (g_panel.queueWindow) g_panel.queueWindow->SetAppearance(g_english, g_panel.root.RequestedTheme());
-        if (g_panel.tagManager) g_panel.tagManager->SetLanguage(g_english);
-        if (g_panel.reader) g_panel.reader->SetAppearance(g_english, g_panel.root.RequestedTheme());
-        if (g_panel.textEditor) g_panel.textEditor->SetAppearance(g_english, g_panel.root.RequestedTheme());
+            ? Text(L"Exit Paste Queue") : Text(L"Paste Queue"));
+        vpaste::winui::NameIconButton(g_panel.settings, Text(L"Settings"));
+        if (g_panel.appActions) g_panel.appActions->RefreshLanguage();
+        if (g_panel.queueView) g_panel.queueView->RefreshLanguage();
+        if (g_panel.queueWindow) g_panel.queueWindow->SetAppearance(g_panel.root.RequestedTheme());
+        if (g_panel.tagManager) g_panel.tagManager->RefreshLanguage();
+        if (g_panel.reader) g_panel.reader->SetAppearance(g_panel.root.RequestedTheme());
+        if (g_panel.textEditor) g_panel.textEditor->SetAppearance(g_panel.root.RequestedTheme());
         if (g_panel.customTabs) {
             winrt::Windows::Data::Json::JsonArray filters;
             for (const auto &draft : g_customFilters) filters.Append(draft);
             ApplyFilters(filters);
         }
         RebuildTagFilter();
-        g_panel.status.Text(Text(L"正在读取剪贴板历史…", L"Loading clipboard history…"));
+        g_panel.status.Text(Text(L"Loading clipboard history…"));
         g_updatingLanguage = false;
         g_historyView.renderedItems.clear();
         for (std::size_t index = 0; index < g_panel.rows.size(); ++index) {
@@ -6585,16 +6572,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 row.menu = {};
             }
             if (row.type) row.type.Text(ItemTypeLabel(row.visualType.empty() ? row.itemType : row.visualType));
-            if (row.richBadge) row.richBadge.Text(Text(L"富文本", L"Rich"));
+            if (row.richBadge) row.richBadge.Text(Text(L"Rich"));
             const bool pinned = index < g_pinned.size() && g_pinned[index];
             if (row.pinButton) {
                 vpaste::winui::NameIconButton(row.pinButton,
-                    pinned ? Text(L"取消置顶", L"Unpin") : Text(L"置顶", L"Pin"));
+                    pinned ? Text(L"Unpin") : Text(L"Pin"));
             }
             const bool favorite = index < g_favorites.size() && g_favorites[index];
             if (row.favoriteButton) {
                 vpaste::winui::NameIconButton(row.favoriteButton,
-                    favorite ? Text(L"取消收藏", L"Remove favorite") : Text(L"收藏", L"Add favorite"));
+                    favorite ? Text(L"Remove favorite") : Text(L"Add favorite"));
             }
         }
         RequestHistory();
@@ -6768,14 +6755,14 @@ void ToggleMaterialTunerWindow() {
         std::fprintf(stderr, "WinUI material tuner toggle failed: 0x%08X %s\n",
             static_cast<unsigned>(error.code()), msg.c_str());
         LogWinUiError("material_tuner_toggle", error.code(), msg);
-        ShowFeedback(L"材质与透明度调参浮窗打开失败：" + error.message(), true);
+        ShowFeedback(Text(L"Could not open the material tuner") + L": " + error.message(), true);
         if (g_panel.appActions) g_panel.appActions->SetMaterialTunerActive(false);
     } catch (...) {
         const auto hr = winrt::to_hresult();
         std::fprintf(stderr, "WinUI material tuner toggle failed: 0x%08X\n",
             static_cast<unsigned>(hr.value));
         LogWinUiError("material_tuner_toggle", hr);
-        ShowFeedback(L"材质与透明度调参浮窗打开失败", true);
+        ShowFeedback(Text(L"Could not open the material tuner"), true);
         if (g_panel.appActions) g_panel.appActions->SetMaterialTunerActive(false);
     }
 }
@@ -6798,7 +6785,7 @@ HRESULT CreatePanel() noexcept {
 
         HWND createdWindow = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kWindowClass,
-            Text(L"vPaste — 剪贴板历史", L"vPaste — Clipboard history").c_str(), kDockedWindowStyle,
+            Text(L"vPaste — Clipboard history").c_str(), kDockedWindowStyle,
             0, 0, kWindowWidth, static_cast<int>(kPanelHeight), nullptr,
             nullptr, GetModuleHandleW(nullptr), nullptr);
         if (createdWindow == nullptr) {
@@ -6924,12 +6911,12 @@ HRESULT CreatePanel() noexcept {
                 const auto effective = EffectivePanelTheme(requested);
                 if (g_panel.appActions) g_panel.appActions->SetTheme(effective);
                 if (g_panel.queueView) g_panel.queueView->SetTheme(requested);
-                if (g_panel.queueWindow) g_panel.queueWindow->SetAppearance(g_english, requested);
+                if (g_panel.queueWindow) g_panel.queueWindow->SetAppearance(requested);
                 if (g_panel.tagManager) g_panel.tagManager->SetTheme(requested);
                 if (g_panel.filterEditor) g_panel.filterEditor->SetTheme(requested);
                 if (g_panel.recordTagEditor) g_panel.recordTagEditor->SetTheme(requested);
-                if (g_panel.reader) g_panel.reader->SetAppearance(g_english, requested);
-                if (g_panel.textEditor) g_panel.textEditor->SetAppearance(g_english, requested);
+                if (g_panel.reader) g_panel.reader->SetAppearance(requested);
+                if (g_panel.textEditor) g_panel.textEditor->SetAppearance(requested);
             } catch (winrt::hresult_error const &error) {
                 LogWinUiError("root_actual_theme_changed", error.code(), winrt::to_string(error.message()));
             } catch (...) {
@@ -6992,12 +6979,12 @@ HRESULT CreatePanel() noexcept {
             button.Content(vpaste::winui::MakeAnimatedIcon(AnimatedVisuals::AnimatedFindVisualSource{}, Symbol::Find));
             vpaste::winui::BindAnimatedIcon(button);
         }
-        Automation::AutomationProperties::SetName(g_panel.searchButton, Text(L"搜索", L"Search"));
-        ToolTipService::SetToolTip(g_panel.searchButton, winrt::box_value(Text(L"搜索 (Ctrl+F)", L"Search (Ctrl+F)")));
+        Automation::AutomationProperties::SetName(g_panel.searchButton, Text(L"Search"));
+        ToolTipService::SetToolTip(g_panel.searchButton, winrt::box_value(Text(L"Search (Ctrl+F)")));
         g_panel.searchButton.Click([](auto const &, auto const &) { ShowSearch(); });
-        vpaste::winui::NameIconButton(g_panel.searchLead, Text(L"聚焦搜索框", L"Focus search field"));
+        vpaste::winui::NameIconButton(g_panel.searchLead, Text(L"Focus search field"));
         g_panel.searchLead.Click([](auto const &, auto const &) { g_panel.search.Focus(FocusState::Programmatic); });
-        g_panel.search.PlaceholderText(Text(L"搜索剪贴板历史", L"Search clipboard history"));
+        g_panel.search.PlaceholderText(Text(L"Search clipboard history"));
         g_panel.search.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(),
             [](auto const &sender, auto const &) {
                 if (sender != g_panel.search) return;
@@ -7016,7 +7003,7 @@ HRESULT CreatePanel() noexcept {
                 }
             });
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-            g_panel.search, Text(L"搜索剪贴板历史", L"Search clipboard history"));
+            g_panel.search, Text(L"Search clipboard history"));
         header.Children().Append(searchGroup);
         root.SizeChanged([](auto const &, auto const &) { UpdateSearchWidth(); });
         g_panel.searchField.PointerEntered([](auto const &, auto const &) { SetSearchPointerOver(true); });
@@ -7140,7 +7127,7 @@ HRESULT CreatePanel() noexcept {
             }
             BringSelectedTabIntoView(g_panel.customTabs);
         });
-        Automation::AutomationProperties::SetName(g_panel.customTabs, Text(L"自定义筛选标签", L"Custom filter tabs"));
+        Automation::AutomationProperties::SetName(g_panel.customTabs, Text(L"Custom filter tabs"));
         g_panel.customTabs.SelectionChanged([](auto const &sender, auto const &) {
             if (!g_panel.customTabs || sender != g_panel.customTabs ||
                 g_updatingTagFilter || !g_panel.customTabs.SelectedItem()) return;
@@ -7165,7 +7152,7 @@ HRESULT CreatePanel() noexcept {
             PostMessageW(g_panel.window, kFocusHistory, 0, 0);
         });
         g_panel.filterStrip.Children().Append(g_panel.customTabs);
-        g_panel.addTag = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Add}, Text(L"添加标签", L"Add tab"));
+        g_panel.addTag = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Add}, Text(L"Add tab"));
         vpaste::winui::ApplyHeaderButton(g_panel.addTag);
         vpaste::winui::BindIconMotion(g_panel.addTag);
         MenuFlyout addMenu;
@@ -7176,7 +7163,7 @@ HRESULT CreatePanel() noexcept {
         addMenu.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
         addMenu.ShouldConstrainToRootBounds(false);
         MenuFlyoutItem addFilter;
-        addFilter.Text(Text(L"筛选型标签", L"Filter Tag"));
+        addFilter.Text(Text(L"Filter Tag"));
         vpaste::winui::SetCardMenuItemIcon(addFilter, vpaste::winui::CardArtwork::Filter);
         addFilter.Click([](auto const &, auto const &) {
             winrt::Windows::Data::Json::JsonObject draft;
@@ -7185,7 +7172,7 @@ HRESULT CreatePanel() noexcept {
         });
         addMenu.Items().Append(addFilter);
         MenuFlyoutItem addRecordTag;
-        addRecordTag.Text(Text(L"记录型标签", L"Record Tag"));
+        addRecordTag.Text(Text(L"Record Tag"));
         vpaste::winui::SetCardMenuItemIcon(addRecordTag, vpaste::winui::CardArtwork::Tag);
         addRecordTag.Click([](auto const &, auto const &) { ShowRecordTagEditor(); });
         addMenu.Items().Append(addRecordTag);
@@ -7282,8 +7269,8 @@ HRESULT CreatePanel() noexcept {
         g_panel.tagFilter.MinHeight(32);
         g_panel.tagFilter.VerticalAlignment(VerticalAlignment::Center);
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
-            g_panel.tagFilter, Text(L"按标签筛选", L"Filter by tag"));
-        g_panel.tagFilter.Items().Append(winrt::box_value(Text(L"全部标签", L"All tags")));
+            g_panel.tagFilter, Text(L"Filter by tag"));
+        g_panel.tagFilter.Items().Append(winrt::box_value(Text(L"All tags")));
         g_panel.tagFilter.SelectedIndex(0);
         g_panel.tagFilter.SelectionChanged([](auto const &, auto const &) {
             if (g_updatingTagFilter) return;
@@ -7485,7 +7472,7 @@ HRESULT CreatePanel() noexcept {
                     }
                     if (g_panel.status) {
                         g_panel.status.Text(std::to_wstring(g_queueSelectedHashes.size()) + L" " +
-                            Text(L"条已选择", L"selected"));
+                            Text(L"selected"));
                     }
                 } else {
                     UpdateSingleHistorySelection(g_panel.history.SelectedIndex());
@@ -7511,7 +7498,7 @@ HRESULT CreatePanel() noexcept {
         recovery.Spacing(8);
         g_panel.resetFilters = Button();
         vpaste::winui::ApplyStyle(g_panel.resetFilters, L"VPaste.CompactButton");
-        g_panel.resetFilters.Content(winrt::box_value(Text(L"重置筛选", L"Reset filters")));
+        g_panel.resetFilters.Content(winrt::box_value(Text(L"Reset filters")));
         g_panel.resetFilters.Click([](auto const &, auto const &) {
             if (g_searchTimer) g_searchTimer.Stop();
             SetSearchText(L"");
@@ -7522,7 +7509,7 @@ HRESULT CreatePanel() noexcept {
         recovery.Children().Append(g_panel.resetFilters);
         g_panel.retry = Button();
         vpaste::winui::ApplyStyle(g_panel.retry, L"VPaste.CompactButton");
-        g_panel.retry.Content(winrt::box_value(Text(L"重试", L"Try again")));
+        g_panel.retry.Content(winrt::box_value(Text(L"Try again")));
         g_panel.retry.Click([](auto const &, auto const &) { RequestHistory(); });
         recovery.Children().Append(g_panel.retry);
         g_panel.emptyState.Children().Append(recovery);
@@ -7532,7 +7519,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.loading.Height(2);
         g_panel.loading.VerticalAlignment(VerticalAlignment::Top);
         g_panel.loading.Visibility(Visibility::Collapsed);
-        Automation::AutomationProperties::SetName(g_panel.loading, Text(L"正在读取历史", L"Loading history"));
+        Automation::AutomationProperties::SetName(g_panel.loading, Text(L"Loading history"));
         Grid::SetRow(g_panel.loading, 1);
         root.Children().Append(g_panel.loading);
         g_panel.staleHistory = InfoBar();
@@ -7541,7 +7528,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.staleHistory.VerticalAlignment(VerticalAlignment::Top);
         g_panel.staleHistory.HorizontalAlignment(HorizontalAlignment::Center);
         Button retryStale;
-        retryStale.Content(winrt::box_value(Text(L"重试", L"Try again")));
+        retryStale.Content(winrt::box_value(Text(L"Try again")));
         retryStale.Click([](auto const &, auto const &) { RequestHistory(); });
         g_panel.staleHistory.ActionButton(retryStale);
         Grid::SetRow(g_panel.staleHistory, 1);
@@ -7571,7 +7558,7 @@ HRESULT CreatePanel() noexcept {
         root.Children().Append(g_panel.historyRemovalNotice);
 
         g_panel.queueAdd = Button();
-        g_panel.queueAdd.Content(winrt::box_value(Text(L"加入队列", L"Add to queue")));
+        g_panel.queueAdd.Content(winrt::box_value(Text(L"Add to queue")));
         g_panel.queueAdd.Style(Application::Current().Resources().Lookup(winrt::box_value(L"AccentButtonStyle")).as<Style>());
         g_panel.queueAdd.Height(vpaste::winui::CompactActionSize);
         g_panel.queueAdd.FontSize(13);
@@ -7579,7 +7566,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.queueAdd.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
         g_panel.queueAdd.Click([](auto const &, auto const &) { AddSelectedItemsToQueue(); });
         g_panel.cancelSelection = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Cancel},
-            Text(L"取消队列选择", L"Cancel queue selection"));
+            Text(L"Cancel queue selection"));
         vpaste::winui::BindIconMotion(g_panel.cancelSelection);
         g_panel.cancelSelection.Visibility(Visibility::Collapsed);
         g_panel.cancelSelection.VerticalAlignment(VerticalAlignment::Center);
@@ -7607,7 +7594,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.selectionBar.Visibility(Visibility::Collapsed);
         Grid::SetRow(g_panel.selectionBar, 1);
         root.Children().Append(g_panel.selectionBar);
-        g_panel.undoDelete = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Undo}, Text(L"撤销删除", L"Undo deletion"));
+        g_panel.undoDelete = vpaste::winui::NamedIconButton(SymbolIcon{Symbol::Undo}, Text(L"Undo deletion"));
         vpaste::winui::BindIconMotion(g_panel.undoDelete);
         Automation::AutomationProperties::SetAutomationId(g_panel.undoDelete, L"history-undo-delete");
         g_panel.undoDelete.Click([](auto const &, auto const &) { UndoHistoryRemoval(); });
@@ -7618,7 +7605,7 @@ HRESULT CreatePanel() noexcept {
         queueIcon.FontSize(vpaste::winui::CompactIconSize);
         queueIcon.Width(vpaste::winui::CompactIconSize);
         queueIcon.Height(vpaste::winui::CompactIconSize);
-        g_panel.queueOpen = vpaste::winui::NamedIconButton(queueIcon, Text(L"粘贴队列", L"Paste Queue"));
+        g_panel.queueOpen = vpaste::winui::NamedIconButton(queueIcon, Text(L"Paste Queue"));
         vpaste::winui::BindIconMotion(g_panel.queueOpen);
         g_panel.queueOpen.Click([](auto const &, auto const &) {
             (void)SendRequest(g_queueViewActive ? L"queueClose" : L"queueOpen");
@@ -7633,7 +7620,7 @@ HRESULT CreatePanel() noexcept {
 #ifdef _DEBUG
         g_panel.appActions->SetMaterialTunerCallback([] { ToggleMaterialTunerWindow(); });
 #endif
-        g_panel.appActions->SetLanguage(g_english);
+        g_panel.appActions->RefreshLanguage();
         root.AllowDrop(true);
         const auto internalCardDrag = [](auto const &, auto const &args) {
             vpaste::winui::SuppressInternalCardDrag(args, g_panel.cardDrag && g_panel.cardDrag->Active());
@@ -7658,7 +7645,7 @@ HRESULT CreatePanel() noexcept {
         g_panel.commands.Children().Append(g_panel.queueOpen);
         g_panel.settings = vpaste::winui::NamedIconButton(
             vpaste::winui::MakeAnimatedIcon(AnimatedVisuals::AnimatedSettingsVisualSource{}, Symbol::Setting),
-            Text(L"设置", L"Settings"));
+            Text(L"Settings"));
         vpaste::winui::BindAnimatedIcon(g_panel.settings, vpaste::winui::AnimatedIconHover::Scale);
         g_panel.settings.Click([](auto const &, auto const &) { (void)SendRequest(L"settings"); });
         g_panel.commands.Children().Append(g_panel.settings);
@@ -7667,13 +7654,13 @@ HRESULT CreatePanel() noexcept {
             vpaste::winui::ApplyHeaderButton(action);
         }
         g_panel.more = Button();
-        g_panel.more.Content(winrt::box_value(Text(L"加载更多", L"Load more")));
+        g_panel.more.Content(winrt::box_value(Text(L"Load more")));
         g_panel.more.MinHeight(32);
         g_panel.more.IsEnabled(false);
         g_panel.more.Click([](auto const &, auto const &) { RequestMoreHistory(); });
         g_panel.more.VerticalAlignment(VerticalAlignment::Center);
         g_panel.history.Footer(g_panel.more);
-        g_panel.status = MakeText(Text(L"正在读取剪贴板历史…", L"Loading clipboard history…"), 13);
+        g_panel.status = MakeText(Text(L"Loading clipboard history…"), 13);
         g_panel.status.VerticalAlignment(VerticalAlignment::Center);
         g_panel.status.MaxWidth(100);
         g_panel.status.MaxLines(1);
@@ -7744,7 +7731,7 @@ HRESULT CreatePanel() noexcept {
                 return SendRequest(operation.c_str(), hash, false, 0, hashes);
             },
             [] { (void)SendRequest(L"queueClose"); });
-        g_panel.queueView->SetLanguage(g_english);
+        g_panel.queueView->RefreshLanguage();
         g_panel.queueView->SetTheme(root.RequestedTheme());
         g_panel.cardDrag = std::make_unique<vpaste::winui::CardDragSource>(
             [](const std::wstring &operation, const std::wstring &hash) { return SendRequest(operation.c_str(), hash); },
@@ -7761,7 +7748,7 @@ HRESULT CreatePanel() noexcept {
                     return;
                 }
                 if (!error.empty()) ShowFeedback(error, true);
-                else if (accepted) ShowFeedback(Text(L"已交给目标应用", L"Sent to target application"));
+                else if (accepted) ShowFeedback(Text(L"Sent to target application"));
                 if (std::exchange(g_historyRefreshAfterDrag, false)) RequestHistory();
                 PostMessageW(g_panel.window, kSyncHistoryViewport, 0, 0);
             },
@@ -7777,7 +7764,7 @@ HRESULT CreatePanel() noexcept {
                 return SendTagManagerRequest(operation, tagId, name);
             },
             [] { SetTagManagerActive(false); });
-        g_panel.tagManager->SetLanguage(g_english);
+        g_panel.tagManager->RefreshLanguage();
         g_panel.tagManager->SetTheme(root.RequestedTheme());
         g_panel.filterEditor = std::make_unique<vpaste::winui::FilterEditor>(
             SendEditorRequest,
@@ -7794,8 +7781,8 @@ HRESULT CreatePanel() noexcept {
                     g_updatingLanguage = languageGuard;
                 }
                 RefreshTags();
-                ShowFeedback(operation == L"recordTagDelete" ? Text(L"标签已删除，剪贴项仍然保留", L"Tag deleted; clipboard items kept")
-                    : operation == L"recordTagAssign" ? Text(L"标签已添加到剪贴项", L"Tag assigned to item") : Text(L"标签已保存", L"Tag saved"));
+                ShowFeedback(operation == L"recordTagDelete" ? Text(L"Tag deleted; clipboard items kept")
+                    : operation == L"recordTagAssign" ? Text(L"Tag assigned to item") : Text(L"Tag saved"));
             });
 
         phase = "create native reader";
@@ -7814,7 +7801,7 @@ HRESULT CreatePanel() noexcept {
             }
             return SendDocumentRequest(operation.c_str(), generation, document);
         }, g_panel.window);
-        g_panel.reader->SetAppearance(g_english, root.RequestedTheme());
+        g_panel.reader->SetAppearance(root.RequestedTheme());
         phase = "attach panel controls";
         root.Children().Append(g_panel.shadowReceiver);
         // 正式主面板无命中拦截装饰层：主画布叠层 + 顶栏 1 DIP 底部分隔发丝线 + 1 DIP 顶部玻璃高光边，
@@ -7903,7 +7890,7 @@ HRESULT CreatePanel() noexcept {
     }
 }
 
-void RunUiThread() noexcept {
+void RunUiThread(bool english) noexcept {
     // 无论正常退出还是启动失败提前返回，均在退出前更新 g_uiThreadExited 并通知等待方。
     struct UiThreadExitSignal {
         ~UiThreadExitSignal() noexcept {
@@ -7926,6 +7913,7 @@ void RunUiThread() noexcept {
     HRESULT result = S_OK;
     winrt::Microsoft::UI::Xaml::Application xamlApplication{nullptr};
     try {
+        vpaste::winui::UseLanguage(english);
         g_dispatcher = winrt::Microsoft::UI::Dispatching::DispatcherQueueController::
             CreateOnCurrentThread();
         xamlApplication = winrt::make<XamlApplication>().as<
@@ -8208,7 +8196,6 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     }
     g_visibilityChanged = visibilityChanged;
     g_request = request;
-    g_english = english;
     g_singleClickPaste = singleClickPaste;
     g_startFinished = false;
     g_startTimedOut = false;
@@ -8216,7 +8203,7 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_initialize(
     g_uiThreadExited = false;
     g_startResult = E_PENDING;
     try {
-        g_uiThread = std::thread(RunUiThread);
+        g_uiThread = std::thread(RunUiThread, english);
     } catch (...) {
         return E_FAIL;
     }
@@ -8737,16 +8724,18 @@ winrt::Windows::Foundation::IAsyncAction CheckNameEmojiPalette(
         ApplyNameEmoji(L"👩‍💻 Notes", L"📌") == L"📌 👩‍💻 Notes" ? S_OK : E_FAIL);
     SetTagManagerActive(true);
     TextBox input; input.MaxLength(20); input.Text(L"1️⃣ Work");
-    auto trigger = NameEmojiButton(input, false);
+    const LanguageScope language;
+    UseLanguage(false);
+    auto trigger = NameEmojiButton(input);
     auto popup = trigger.Flyout().as<Flyout>();
     auto content = popup.Content().as<Grid>();
     stage = 4401;
     winrt::check_hresult(content.Children().Size() == 2 && content.RowDefinitions().Size() == 2 ? S_OK : E_FAIL);
     auto options = content.Children().GetAt(0).as<GridView>();
     winrt::check_hresult(options.ItemContainerTransitions().Size() == 0 && Grid::GetRow(options) == 0 ? S_OK : E_FAIL);
-    SetNameEmojiLanguage(trigger, true);
+    UseLanguage(true); RefreshNameEmojiLanguage(trigger);
     winrt::check_hresult(Automation::AutomationProperties::GetName(options) == L"Name emoji" ? S_OK : E_FAIL);
-    SetNameEmojiLanguage(trigger, false);
+    UseLanguage(false); RefreshNameEmojiLanguage(trigger);
     // 在隔离 XAML 岛里调用真实表情控件，并通过编辑文本移除表情。
     popup.Content(nullptr);
     StackPanel fixture; fixture.Spacing(8);
@@ -8957,7 +8946,11 @@ winrt::fire_and_forget RunNativePresentationRegression(
             winrt::check_hresult(heading.Children().GetAt(1)
                 .as<winrt::Microsoft::UI::Xaml::Controls::TextBlock>().Text() == L"1 / 100" ? S_OK : E_FAIL);
             currentStage = 5;
-            g_panel.queueView->SetLanguage(true);
+            {
+                const vpaste::winui::LanguageScope language;
+                vpaste::winui::UseLanguage(true);
+                g_panel.queueView->RefreshLanguage();
+            }
             g_panel.queueView->SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme::Dark);
             g_panel.queueView->SetError(L"Synthetic error");
             ApplyResponse(R"({"id":0,"op":"queueStateUpdate","data":{"active":true,"busy":false,"capacity":100,"revision":2,"items":[{"hash":"test-b","itemType":"Text","previewContent":"New capture","appSource":"Test"},{"hash":"test-c","itemType":"Text","previewContent":"Another capture","appSource":"Test"}],"error":null,"undoHash":"test-undo"}})");
@@ -8999,7 +8992,11 @@ winrt::fire_and_forget RunNativePresentationRegression(
             winrt::check_hresult(tagRows.Children().Size() == 2 ? S_OK : E_FAIL);
             winrt::check_hresult(tagNameAt(0) == L"Projects" ? S_OK : E_FAIL);
             currentStage = 9;
-            g_panel.tagManager->SetLanguage(true);
+            {
+                const vpaste::winui::LanguageScope language;
+                vpaste::winui::UseLanguage(true);
+                g_panel.tagManager->RefreshLanguage();
+            }
             g_panel.tagManager->SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme::Dark);
             g_panel.tagManager->SetError(L"Synthetic tag save failure");
             winrt::check_hresult(tagRows.Children().Size() == 2 ? S_OK : E_FAIL);
@@ -9022,8 +9019,8 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 firstCardMenu.Placement() == winrt::Microsoft::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft ? S_OK : E_FAIL);
             winrt::check_hresult(g_selectedHash == L"test-a" &&
                 winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::GetName(CardShortcutGrid(firstCardMenu).Children().GetAt(0)) ==
-                    Text(L"复制并粘贴", L"Copy and paste") &&
-                FindCardMenuCommand(firstCardMenu, Text(L"编辑文本", L"Edit text")) ? S_OK : E_FAIL);
+                    Text(L"Copy and paste") &&
+                FindCardMenuCommand(firstCardMenu, Text(L"Edit text")) ? S_OK : E_FAIL);
             g_panel.history.SelectedIndex(1);
             ApplyResponse(R"({"id":301,"op":"query","data":{"items":[{"hash":"test-c"},{"hash":"test-a"},{"hash":"test-b"}]}})");
             winrt::check_hresult(g_selectedHash == L"test-b" && g_panel.history.SelectedIndex() == 2 ? S_OK : E_FAIL);
@@ -9210,7 +9207,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
             winrt::check_hresult(g_panel.commands.Children().Size() == 7 && g_panel.commands.Children().GetAt(2) == g_panel.undoDelete &&
                 g_panel.commands.Orientation() == winrt::Microsoft::UI::Xaml::Controls::Orientation::Horizontal &&
                 g_panel.commands.Spacing() == 8 ? S_OK : E_FAIL);
-            const bool originalEnglish = g_english;
+            const bool originalEnglish = vpaste::winui::translations.empty();
             for (const bool english : {false, true}) {
                 WindowProc(g_panel.window, kSetLanguage, english, 0);
                 RequestHistory(); // Selecting the already active first tab need not issue a query.
@@ -9397,8 +9394,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
             const auto addRow = tagRoot.Children().GetAt(1).as<Grid>();
             const auto addField = addRow.Children().GetAt(1).as<TextBox>();
             for (const bool english : {false, true}) {
-                g_panel.queueView->SetLanguage(english);
-                g_panel.tagManager->SetLanguage(english);
+                vpaste::winui::UseLanguage(english);
+                g_panel.queueView->RefreshLanguage();
+                g_panel.tagManager->RefreshLanguage();
                 for (const float width : {360.0f, 640.0f, 960.0f}) {
                     for (const auto &view : {queueRoot, tagRoot}) {
                         view.Width(width);
@@ -9416,8 +9414,9 @@ winrt::fire_and_forget RunNativePresentationRegression(
             }
             queueRoot.Width(vpaste::winui::QueueContentWidth);
             tagRoot.ClearValue(FrameworkElement::WidthProperty());
-            g_panel.queueView->SetLanguage(originalEnglish);
-            g_panel.tagManager->SetLanguage(originalEnglish);
+            vpaste::winui::UseLanguage(originalEnglish);
+            g_panel.queueView->RefreshLanguage();
+            g_panel.tagManager->RefreshLanguage();
             const auto dialog = vpaste::winui::MakeConfirmationDialog(g_panel.root,
                 L"Confirm", L"Synthetic confirmation", L"Delete", L"Cancel");
             winrt::check_hresult(dialog.XamlRoot() == g_panel.root.XamlRoot() &&
@@ -9429,26 +9428,24 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 ParseColor(L"#12345680")->A == 128 && !ParseColor(L"#not-a-color") && !ParseColor(L"") ? S_OK : E_FAIL);
             const std::uint64_t clock = 1800000000000;
             for (const bool english : {false, true}) {
-                g_english = english;
+                vpaste::winui::UseLanguage(english);
                 winrt::check_hresult(FormatCardTime(0, clock).empty() &&
-                    FormatCardTime(clock, clock) == Text(L"刚刚", L"Just now") &&
-                    FormatCardTime(clock - 120000, clock) == winrt::hstring{L"2"} + Text(L"分钟前", L"m ago") &&
-                    FormatCardTime(clock - 10000, clock) == Text(L"10秒前", L"10s ago") &&
-                    FormatCardTime(clock - 10ULL * 86400000, clock) == Text(L"10天前", L"10d ago") &&
-                    FormatCardTime(clock - 30ULL * 86400000, clock) == Text(L"1个月前", L"1mo ago") &&
-                    FormatCardTime(clock - 365ULL * 86400000, clock) == Text(L"1年前", L"1y ago") ? S_OK : E_FAIL);
+                    FormatCardTime(clock, clock) == Text(L"Just now") &&
+                    FormatCardTime(clock - 120000, clock) == (english ? L"2m ago" : L"2分钟前") &&
+                    FormatCardTime(clock - 10000, clock) == (english ? L"10s ago" : L"10秒前") &&
+                    FormatCardTime(clock - 10ULL * 86400000, clock) == (english ? L"10d ago" : L"10天前") &&
+                    FormatCardTime(clock - 30ULL * 86400000, clock) == (english ? L"1mo ago" : L"1个月前") &&
+                    FormatCardTime(clock - 365ULL * 86400000, clock) == (english ? L"1y ago" : L"1年前") ? S_OK : E_FAIL);
             }
             {
-                g_english = true;
-                decltype(vpaste::winui::translations) labels{
-                    {L"1mo ago", L"hace 1 mes"}, {L"{count}mo ago", L"Hace {count} meses"}};
-                vpaste::winui::translations.swap(labels);
+                const vpaste::winui::LanguageScope language;
+                vpaste::winui::SetTranslations({
+                    {L"1mo ago", L"hace 1 mes"}, {L"{count}mo ago", L"Hace {count} meses"}});
                 const bool singular = FormatCardTime(clock - 30ULL * 86400000, clock) == L"hace 1 mes" &&
                     FormatCardTime(clock - 60ULL * 86400000, clock) == L"Hace 2 meses";
-                vpaste::winui::translations.swap(labels);
                 winrt::check_hresult(singular ? S_OK : E_FAIL);
             }
-            g_english = originalEnglish;
+            vpaste::winui::UseLanguage(originalEnglish);
             currentStage = 26;
             std::fprintf(stderr, "WinUI history: content and dynamic tabs\n");
             ApplyResponse(R"({"id":900,"op":"query","data":{"items":[
@@ -9506,12 +9503,12 @@ winrt::fire_and_forget RunNativePresentationRegression(
             if (g_searchTimer) g_searchTimer.Stop();
             ApplyResponse(R"({"id":930,"op":"query","data":{"items":[],"hasMore":false}})");
             winrt::check_hresult(g_panel.emptyState.Children().GetAt(1).as<TextBlock>().Text() ==
-                Text(L"剪贴板还是空的", L"Your clipboard shelf is empty") ? S_OK : E_FAIL);
+                Text(L"Your clipboard shelf is empty") ? S_OK : E_FAIL);
             currentStage = 28;
             ApplyResponse(R"({"id":940,"op":"copy","error":"Synthetic copy failure"})");
             winrt::check_hresult(g_panel.feedback.IsOpen() &&
                 g_panel.feedback.Severity() == InfoBarSeverity::Error && g_panel.feedback.IsClosable() ? S_OK : E_FAIL);
-            ShowFeedback(Text(L"已复制", L"Copied"));
+            ShowFeedback(Text(L"Copied"));
             winrt::check_hresult(g_panel.feedback.IsOpen() &&
                 g_panel.feedback.Severity() == InfoBarSeverity::Success && g_feedbackTimer.IsRunning() ? S_OK : E_FAIL);
             DismissFeedback();
@@ -9605,7 +9602,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
             winrt::check_hresult(g_panel.rows[1].preview.Text() == L"Reference" &&
                 g_panel.rows[1].subtitle.Text() == L"https://example.com/path" &&
                 g_panel.rows[2].dimensionsFrame &&
-                g_panel.rows[2].preview.Text() == winrt::hstring{L"3"} + Text(L" 个文件", L" files") &&
+                g_panel.rows[2].preview.Text() == winrt::hstring{L"3"} + Text(L" files") &&
                 g_panel.rows[2].subtitle.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
             // Invoke the same native controls exposed to users. No real clipboard
             // action runs: the request callback here records synthetic messages.
@@ -9865,7 +9862,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     },
                     [&](const JsonArray &items) { winrt::check_hresult(items.Size() == 1 ? S_OK : E_FAIL); ++savedCount; }};
                 const auto draft = JsonObject::Parse(LR"({"id":"design","name":"设计素材","filter":{"itemType":"Image","appSources":["Saved but absent"],"favorite":"yes"}})");
-                auto editorRoot = editor.TestLoad(draft, false);
+                auto editorRoot = editor.TestLoad(draft);
                 editor.Receive(JsonObject::Parse(LR"({"id":1,"op":"filterSources","data":{"sources":[{"source":"Code","icon_path":""}]}})"));
                 editor.TestName(L"Keep this draft"); editor.TestSave(); editor.TestSave();
                 winrt::check_hresult(editorRequests.size() == 2 && editorRequests.back().GetNamedString(L"op") == L"filtersSave" &&
@@ -9889,6 +9886,8 @@ winrt::fire_and_forget RunNativePresentationRegression(
                         .as<Automation::Provider::IInvokeProvider>().Invoke();
                 };
                 const auto find = FindCardMenuCommand;
+                const LanguageScope language;
+                UseLanguage(true);
                 // SendCardAction rejects targets outside the current history view.
                 RequestHistory();
                 auto actionRows = JsonObject::Parse(LR"({"op":"query","data":{"items":[{"hash":"plain-fixture","itemType":"Text"},{"hash":"color-fixture","itemType":"Color"}]}})");
@@ -9897,7 +9896,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 for (auto const *type : {L"Text", L"TextFile", L"Link"}) {
                     MenuFlyout menu;
                     Grid shortcuts;
-                    AppendCardActions(menu, shortcuts, L"plain-fixture", type, true, SendCardAction, L"Shift+Enter");
+                    AppendCardActions(menu, shortcuts, L"plain-fixture", type, SendCardAction, L"Shift+Enter");
                     menu.Items().Append(MakeCardShortcutRow(shortcuts, MenuFlyoutItem{}));
                     winrt::check_hresult(!find(menu, L"Copy as plain text") && find(menu, L"Paste as plain text") &&
                         !find(menu, L"Export image…") ? S_OK : E_FAIL);
@@ -9909,7 +9908,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 }
                 MenuFlyout files;
                 Grid fileShortcuts;
-                const auto fileMenu = AppendCardActions(files, fileShortcuts, L"file-fixture", L"File", true, SendCardAction, {});
+                const auto fileMenu = AppendCardActions(files, fileShortcuts, L"file-fixture", L"File", SendCardAction, {});
                 files.Items().Append(MakeCardShortcutRow(fileShortcuts, MenuFlyoutItem{}));
                 winrt::check_hresult(find(files, L"Open containing folder") && find(files, L"Copy containing folder") &&
                     !find(files, L"Paste as plain text") && fileMenu.exportImage.Visibility() == Visibility::Collapsed &&
@@ -9917,14 +9916,14 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 UpdateCardActions(files, fileMenu, JsonObject::Parse(LR"({"canExportImage":true})"), L"file-fixture", SendCardAction);
                 winrt::check_hresult(fileMenu.exportImage.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
                 MenuFlyout image;
-                const auto imageMenu = AppendCardActions(image, Grid{}, L"image-fixture", L"Image", true, SendCardAction, {});
-                image.Items().Append(MakeImageTextAction(image, L"image-fixture", true, SendCardAction));
+                const auto imageMenu = AppendCardActions(image, Grid{}, L"image-fixture", L"Image", SendCardAction, {});
+                image.Items().Append(MakeImageTextAction(image, L"image-fixture", SendCardAction));
                 const auto recognize = find(image, L"Recognize text in image");
                 winrt::check_hresult(recognize && CardCommandIcon(recognize).try_as<PathIcon>() && find(image, L"Export image…") &&
                     !find(image, L"Open containing folder") && !imageMenu.exportImage.IsEnabled() &&
                     !ToolTipService::GetToolTip(imageMenu.exportImage) ? S_OK : E_FAIL);
                 MenuFlyout colors;
-                const auto colorMenu = AppendCardActions(colors, Grid{}, L"color-fixture", L"Color", true, SendCardAction, {});
+                const auto colorMenu = AppendCardActions(colors, Grid{}, L"color-fixture", L"Color", SendCardAction, {});
                 winrt::check_hresult(!colorMenu.colors.IsEnabled() && !ToolTipService::GetToolTip(colorMenu.colors) ? S_OK : E_FAIL);
                 UpdateCardActions(colors, colorMenu, JsonObject::Parse(LR"JSON({"colorFormats":[{"format":"HEX","value":"#0B86FF"},{"format":"RGB","value":"rgb(11, 134, 255)"},{"format":"HSL","value":"hsl(210, 100%, 52%)"}]})JSON"), L"color-fixture", SendCardAction);
                 const auto formats = colorMenu.colors.Items();
@@ -10390,7 +10389,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 using namespace winrt::Microsoft::UI::Xaml;
                 using namespace winrt::Microsoft::UI::Xaml::Controls;
                 using namespace winrt::Windows::Data::Json;
-                const auto useEnglish = g_english;
+                const bool useEnglish = vpaste::winui::translations.empty();
                 WindowProc(g_panel.window, kSetLanguage, true, 0);
                 g_tagIds = {9, 10}; g_tagNames = {L"Work", L"Notes"}; RebuildTagFilter();
                 SelectBuiltinCategory(2, false);
@@ -11132,7 +11131,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 currentStage = 115;
                 SetQueueViewActive(true);
                 const auto originalWidth = g_panel.root.Width();
-                const auto originalLanguage = g_english;
+                const bool originalLanguage = vpaste::winui::translations.empty();
                 for (const bool english : {false, true}) {
                     WindowProc(g_panel.window, kSetLanguage, english, 0);
                     for (const double width : {640.0, 960.0}) {
@@ -11152,8 +11151,8 @@ winrt::fire_and_forget RunNativePresentationRegression(
                             bounds.Y >= kHeaderHeight &&
                             bounds.Y + bounds.Height <= g_panel.root.ActualHeight() && g_panel.queueAdd.ActualWidth() >= 32 &&
                             g_panel.cancelSelection.ActualWidth() >= 32 && g_panel.selectionCount.Text() == L"0" &&
-                            g_panel.selectionTitle.Text() == Text(L"选择要加入队列的项目", L"Select items to add to the queue") &&
-                            winrt::unbox_value<winrt::hstring>(g_panel.queueAdd.Content()) == Text(L"加入 0 项", L"Add 0 items");
+                            g_panel.selectionTitle.Text() == Text(L"Select items to add to the queue") &&
+                            winrt::unbox_value<winrt::hstring>(g_panel.queueAdd.Content()) == (english ? L"Add 0 items" : L"加入 0 项");
                         if (!fits) std::fprintf(stderr,
                             "WinUI selection-bar bounds: english=%d width=%.1f root=%.1fx%.1f bounds=%.1f,%.1f %.1fx%.1f buttons=%.1f/%.1f count=%ls\n",
                             english, width, g_panel.root.ActualWidth(), g_panel.root.ActualHeight(),
@@ -11371,7 +11370,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                         LR"([{"id":1,"name":"工作"},{"id":2,"name":"Design references"},{"id":3,"name":"稍后处理"}])"));
                     co_await CaptureNativeView(tagRoot, folder, winrt::hstring{L"tags"} + suffix);
                     const auto filterRoot = g_panel.filterEditor->TestLoad(
-                        winrt::Windows::Data::Json::JsonObject::Parse(LR"({"id":"review-filter","name":"设计素材 / Design","filter":{"itemType":"Image","favorite":"any","relativeAmount":"7","relativeUnit":"day","appSources":["Photos"]}})"), english);
+                        winrt::Windows::Data::Json::JsonObject::Parse(LR"({"id":"review-filter","name":"设计素材 / Design","filter":{"itemType":"Image","favorite":"any","relativeAmount":"7","relativeUnit":"day","appSources":["Photos"]}})"));
                     const auto sourceRequest = requestAt(previewRequests.size() - 1);
                     auto sourceResponse = winrt::Windows::Data::Json::JsonObject::Parse(LR"({"op":"filterSources","data":{"sources":[{"source":"Photos"},{"source":"Microsoft Edge"},{"source":"Visual Studio Code"}]}})");
                     sourceResponse.Insert(L"id", sourceRequest.GetNamedValue(L"id"));
@@ -11403,7 +11402,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     co_await CaptureNativeView(sourceFlyout.Content().as<FrameworkElement>(), folder,
                         winrt::hstring{L"filter-source-picker"} + suffix);
                     sourceFlyout.Hide(); co_await NextNativeFrame();
-                    const auto recordEditor = g_panel.recordTagEditor->TestLoad(9, english ? vpaste::winui::Localized(L"📌 Work") : L"📌 工作", L"", english).as<StackPanel>();
+                    const auto recordEditor = g_panel.recordTagEditor->TestLoad(9, english ? L"📌 Work" : L"📌 工作", L"").as<StackPanel>();
                     g_panel.recordTagEditor->SetTheme(english ? ElementTheme::Dark : ElementTheme::Light);
                     Border recordHost; recordHost.Padding(vpaste::winui::UniformThickness(12));
                     recordHost.RequestedTheme(english ? ElementTheme::Dark : ElementTheme::Light);
@@ -11413,7 +11412,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     recordHost.Child(nullptr);
                     g_panel.recordTagEditor->Hide();
                     TextBox emojiName; emojiName.MaxLength(20); emojiName.Text(L"📌 Work");
-                    auto emojiTrigger = vpaste::winui::NameEmojiButton(emojiName, english);
+                    auto emojiTrigger = vpaste::winui::NameEmojiButton(emojiName);
                     auto emojiFlyout = emojiTrigger.Flyout().as<Flyout>();
                     const auto emojiContent = emojiFlyout.Content().as<Grid>();
                     emojiFlyout.Content(nullptr);
@@ -11426,7 +11425,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     g_panel.xamlSource.Content(emojiFixture); ResizeIsland();
                     co_await CaptureNativeView(emojiPlate, folder, winrt::hstring{L"name-emoji"} + suffix);
                     vpaste::winui::Reader sampleReader([](auto const &, auto, auto const &) { return 0u; });
-                    sampleReader.SetAppearance(english, english ? ElementTheme::Dark : ElementTheme::Light);
+                    sampleReader.SetAppearance(english ? ElementTheme::Dark : ElementTheme::Light);
                     auto readerSample = winrt::Windows::Data::Json::JsonObject::Parse(LR"({"op":"nativeReader","data":{
                         "generation":1,"kind":"text","text":"会议备忘 / Meeting notes\n\n确认原生界面布局\n整理本周设计参考\n同步交互与键盘操作\n\nA native reader that stays open while you browse.",
                         "rect":{"x":100,"y":100,"width":600,"height":360},"durationMs":0,"easing":[0.22,1,0.36,1]}})");
@@ -11440,7 +11439,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     readerData.SetNamedValue(L"batch", winrt::Windows::Data::Json::JsonValue::CreateBooleanValue(true));
                     auto readerFile = winrt::Windows::Data::Json::JsonArray::Parse(winrt::to_hstring(fileFixtures)).GetObjectAt(6);
                     readerFile.SetNamedValue(L"path", winrt::Windows::Data::Json::JsonValue::CreateStringValue(L"C:/Design specification.pdf"));
-                    readerFile.SetNamedValue(L"label", winrt::Windows::Data::Json::JsonValue::CreateStringValue(english ? vpaste::winui::Localized(L"3 files") : L"3 个文件"));
+                    readerFile.SetNamedValue(L"label", winrt::Windows::Data::Json::JsonValue::CreateStringValue(english ? L"3 files" : L"3 个文件"));
                     readerData.SetNamedValue(L"file", readerFile);
                     sampleReader.Receive(readerSample);
                     co_await CaptureNativeView(sampleReader.TestRoot(), folder, winrt::hstring{L"native-reader-files"} + suffix);
@@ -11826,7 +11825,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     });
                 };
                 const auto assignments = countAssignments();
-                g_panel.recordTagEditor->Show(g_panel.addTag, 0, L"Old tag", L"old-dataset", true,
+                g_panel.recordTagEditor->Show(g_panel.addTag, 0, L"Old tag", L"old-dataset",
                     g_panel.root.RequestedTheme(), g_panel.root, EditorFocusReturn(L"", L"old-dataset"));
                 co_await AwaitNativeLoaded(g_panel.recordTagEditor->TestRoot());
                 g_panel.recordTagEditor->TestSave();
@@ -11842,7 +11841,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     retired, countAssignments() == assignments);
                 const auto assignmentsAfterReset = countAssignments();
                 g_panel.recordTagEditor->Hide(); co_await NextNativeFrame();
-                g_panel.recordTagEditor->Show(g_panel.addTag, 9, L"Fresh tag", L"", true,
+                g_panel.recordTagEditor->Show(g_panel.addTag, 9, L"Fresh tag", L"",
                     g_panel.root.RequestedTheme(), g_panel.root);
                 co_await AwaitNativeLoaded(g_panel.recordTagEditor->TestRoot());
                 g_panel.recordTagEditor->TestSave();
@@ -11863,7 +11862,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 using namespace winrt::Windows::Data::Json;
                 g_panel.filterEditor->Show(g_panel.addTag,
                     JsonObject::Parse(LR"({"id":"old-filter","name":"Old filter","filter":{}})"),
-                    true, g_panel.root.RequestedTheme(), g_panel.root, EditorFocusReturn(L"old-filter"));
+                    g_panel.root.RequestedTheme(), g_panel.root, EditorFocusReturn(L"old-filter"));
                 co_await AwaitNativeLoaded(g_panel.filterEditor->TestRoot());
                 g_panel.filterEditor->TestSave();
                 auto response = JsonObject::Parse(LR"({"op":"filtersSave","data":{"items":[{"id":"old-filter","name":"Old filter"}]}})");
@@ -11879,7 +11878,7 @@ winrt::fire_and_forget RunNativePresentationRegression(
                 g_panel.filterEditor->Hide(); co_await NextNativeFrame();
                 g_panel.filterEditor->Show(g_panel.addTag,
                     JsonObject::Parse(LR"({"id":"fresh-filter","name":"Fresh filter","filter":{}})"),
-                    true, g_panel.root.RequestedTheme(), g_panel.root);
+                    g_panel.root.RequestedTheme(), g_panel.root);
                 co_await AwaitNativeLoaded(g_panel.filterEditor->TestRoot());
                 g_panel.filterEditor->TestSave();
                 const auto fresh = requestAt(previewRequests.size() - 1);
@@ -12426,8 +12425,7 @@ winrt::Windows::Foundation::IAsyncAction CheckDesktopFollowup(std::uint32_t &sta
     stage = 264;
     struct Fixture { ~Fixture() { RemoveTutorial(); } } fixture;
     const auto savedTabs = g_customFilters.size();
-    ApplyResponse(R"({"op":"nativeTutorialOpen","data":{"session":2,"preview":true,"mac":false,"english":true,
-        "ready":true,"shortcut":"Alt + V","filters":[],"items":[],"error":""}})");
+    ApplyResponse(R"({"op":"nativeTutorialOpen","data":{"session":2,"preview":true,"mac":false,"ready":true,"shortcut":"Alt + V","filters":[],"items":[],"error":""}})");
     ApplyResponse(R"({"op":"nativeTutorialState","data":{"session":1,"items":[{"id":"guide-test","name":"Stale"}]}})");
     winrt::check_hresult(!DynamicTab(L"guide-test") ? S_OK : E_FAIL);
     ApplyResponse(R"({"op":"nativeTutorialState","data":{"session":2,"ready":true,"filters":[],
@@ -13533,14 +13531,17 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     using namespace winrt::Microsoft::UI::Xaml::Controls;
     using namespace winrt::Windows::Data::Json;
     const auto require = [](bool condition) { winrt::check_hresult(condition ? S_OK : E_FAIL); };
+    const vpaste::winui::LanguageScope language;
+    vpaste::winui::UseLanguage(false);
     const std::string show = R"({"op":"nativeTrayShow","data":{"anchor":[378,360,402,384],
         "workArea":[0,0,640,420],"monitorArea":[0,0,640,480],"dpiScale":1,
-        "english":false,"paused":false,"theme":"light","textScale":1,"updateReady":false}})";
+        "paused":false,"theme":"light","textScale":1,"updateReady":false}})";
     stage = 27801;
     require(!g_panel.trayWindow && !IsWindowVisible(g_panel.window));
     ApplyResponse(show);
     require(g_panel.trayWindow && !IsWindowVisible(g_panel.window));
     co_await vpaste::winui::TestTrayWindow(*g_panel.trayWindow, stage);
+    vpaste::winui::UseLanguage(false);
     stage = 27808;
     auto &tray = *g_panel.trayWindow;
     const auto popup = tray.Handle();
@@ -13566,7 +13567,7 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     invoke(0);
     co_await NextNativeFrame();
     require(requests.size() == before && IsWindowVisible(popup));
-    ApplyResponse(R"({"op":"nativeTrayState","data":{"english":false,"paused":true,"theme":"light","textScale":1,"updateReady":false}})");
+    ApplyResponse(R"({"op":"nativeTrayState","data":{"paused":true,"theme":"light","textScale":1,"updateReady":false}})");
     const auto finish = [](std::uint64_t id, bool ok) {
         ApplyResponse("{\"op\":\"nativeTrayAction\",\"id\":" + std::to_string(id) +
             (ok ? ",\"data\":{}}" : ",\"error\":\"fixture\"}"));
@@ -13820,7 +13821,7 @@ winrt::Windows::Foundation::IAsyncAction CheckSearchSendFailure(const std::vecto
     RequestHistory(); result(LR"({"op":"query","data":{"items":[]}})");
     winrt::check_hresult(g_panel.search.Visibility() == Visibility::Collapsed &&
         g_panel.emptyState.Children().GetAt(1).as<winrt::Microsoft::UI::Xaml::Controls::TextBlock>().Text() ==
-            Text(L"剪贴板还是空的", L"Your clipboard shelf is empty") ? S_OK : E_FAIL);
+            Text(L"Your clipboard shelf is empty") ? S_OK : E_FAIL);
     stage = 308;
     RequestHistory();
     const auto twoRows = LR"({"op":"query","data":{"items":[{"hash":"synthetic-A","itemType":"Text"},{"hash":"synthetic-B","itemType":"Text"}]}})";
@@ -14430,7 +14431,7 @@ winrt::Windows::Foundation::IAsyncAction CheckQueueDirectExit(
         }
         winrt::throw_hresult(E_FAIL);
     };
-    const auto previousLanguage = g_english;
+    const bool previousLanguage = vpaste::winui::translations.empty();
     WindowProc(g_panel.window, kSetLanguage, true, 0);
     SetVisible(true, false, false);
     SetQueueViewActive(true);
@@ -15532,7 +15533,7 @@ winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
             const auto trayBackdrop = mode == 1 ? Rgb(246, 247, 249) : Rgb(32, 36, 42);
             const std::string themeName = mode == 1 ? "light" : "dark";
             for (const bool trayPaused : {false, true}) {
-                const std::string trayShow = std::string(R"({"op":"nativeTrayShow","data":{"anchor":[378,360,402,384],"workArea":[0,0,640,420],"monitorArea":[0,0,640,480],"dpiScale":1,"english":false,"paused":)") +
+                const std::string trayShow = std::string(R"({"op":"nativeTrayShow","data":{"anchor":[378,360,402,384],"workArea":[0,0,640,420],"monitorArea":[0,0,640,480],"dpiScale":1,"paused":)") +
                     (trayPaused ? "true" : "false") + R"(,"theme":")" + themeName + R"(","textScale":1,"updateReady":true,"mainShortcut":"Alt+V"}})";
                 ApplyResponse(trayShow);
                 co_await NextNativeFrame();
@@ -15989,7 +15990,11 @@ winrt::fire_and_forget RunNativeShellRegression(
             rows.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
             ApplyResponse(winrt::to_string(rows.Stringify()));
             MenuFlyout image;
-            const auto recognize = vpaste::winui::MakeImageTextAction(image, L"ocr-fixture", true, SendCardAction);
+            const auto recognize = [&] {
+                const vpaste::winui::LanguageScope language;
+                vpaste::winui::UseLanguage(true);
+                return vpaste::winui::MakeImageTextAction(image, L"ocr-fixture", SendCardAction);
+            }();
             image.Items().Append(recognize);
             const auto icon = CardCommandIconLayer(recognize, L"CardIconBase");
             winrt::check_hresult(icon && icon.Data() && recognize.Text() == L"Recognize text in image" ? S_OK : E_FAIL);
@@ -17146,8 +17151,7 @@ winrt::fire_and_forget RunNativeShellRegression(
         const auto guidePathLength = GetEnvironmentVariableW(L"VPASTE_WINUI_AUXILIARY_ARTIFACT_DIR", guidePath, MAX_PATH);
         if (guidePathLength > 0 && guidePathLength < MAX_PATH)
             guideArtifacts = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(guidePath);
-        ApplyResponse(R"({"op":"nativeTutorialOpen","data":{"session":105,"ready":true,"preview":true,"mac":false,"english":true,
-            "shortcut":"Alt + V","items":[{"id":"tutorial-filter-text","name":"Text","filter":{"itemType":"Text"}}],
+        ApplyResponse(R"({"op":"nativeTutorialOpen","data":{"session":105,"ready":true,"preview":true,"mac":false,"shortcut":"Alt + V","items":[{"id":"tutorial-filter-text","name":"Text","filter":{"itemType":"Text"}}],
             "filters":[{"id":"text","name":"Text","enabled":true},{"id":"image","name":"Image","enabled":false},
                        {"id":"link","name":"Link","enabled":true},{"id":"file","name":"File","enabled":true},{"id":"color","name":"Color","enabled":false}],"error":""}})");
         stage = 251;
@@ -17282,7 +17286,7 @@ winrt::fire_and_forget RunNativeShellRegression(
 
         stage = 256;
         ApplyResponse(R"({"op":"nativeTutorialOpen","data":{"session":106,"ready":true,"preview":true,"mac":true,
-            "english":true,"shortcut":"Option + V","items":[],"filters":[],"error":"",
+            "shortcut":"Option + V","items":[],"filters":[],"error":"",
             "permissions":{"background":{"done":true},"paste":{"done":true}}}})");
         winrt::check_hresult(g_panel.onboarding && g_panel.onboarding->Session() == 106 ? S_OK : E_FAIL);
         const auto macGuide = g_panel.onboarding->Root();
@@ -17469,7 +17473,9 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
                     return static_cast<std::uint64_t>(editorReqs.size());
                 },
                 [](JsonArray const &) {}};
-            auto root = editor.TestLoad(JsonObject::Parse(LR"({"id":"","name":"","filter":{"itemType":"Image"}})"), true);
+            const LanguageScope language;
+            UseLanguage(true);
+            auto root = editor.TestLoad(JsonObject::Parse(LR"({"id":"","name":"","filter":{"itemType":"Image"}})"));
             g_panel.root.Children().Append(host);
             host.Child(root);
             co_await NextNativeFrame();
@@ -17482,7 +17488,8 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
                 save->GetNamedObject(L"tab").GetNamedString(L"name") != editor.TestName() || !editor.IsOpen()) {
                 failures.push_back("filter_editor_blank_name_should_save_visible_default");
             }
-            editor.SetLanguage(false);
+            UseLanguage(false);
+            editor.RefreshLanguage();
             if (editor.TestTitle() != L"添加标签" && editor.TestTitle() != L"编辑标签") {
                 failures.push_back("filter_editor_set_language_no_effect");
             }
@@ -17529,15 +17536,18 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
         // 2005: OnboardingView::Update 语言切换应触发重绘 + nativeTutorialOpen 应自动退出现有标签管理器和弹框。
         stage = 2005;
         {
+            const LanguageScope language;
+            UseLanguage(false);
             SetTagManagerActive(true);
             co_await NextNativeFrame();
-            ApplyResponse(R"({"op":"nativeTutorialOpen","data":{"session":77,"ready":true,"preview":true,"mac":false,"english":false,"shortcut":"Alt+V","items":[],"filters":[{"id":"text","name":"📝 文本","enabled":false},{"id":"image","name":"🖼️ 图片","enabled":false},{"id":"link","name":"🔗 链接","enabled":false},{"id":"file","name":"📁 文件","enabled":false},{"id":"color","name":"🎨 颜色","enabled":false}]}})");
+            ApplyResponse(R"({"op":"nativeTutorialOpen","data":{"session":77,"ready":true,"preview":true,"mac":false,"shortcut":"Alt+V","items":[],"filters":[{"id":"text","name":"📝 文本","enabled":false},{"id":"image","name":"🖼️ 图片","enabled":false},{"id":"link","name":"🔗 链接","enabled":false},{"id":"file","name":"📁 文件","enabled":false},{"id":"color","name":"🎨 颜色","enabled":false}]}})");
             co_await NextNativeFrame();
             if (g_panel.tagManagerViewActive) {
                 failures.push_back("tutorial_open_left_tag_manager_covering_screen");
             }
             const auto zhTitle = g_panel.onboarding ? g_panel.onboarding->TestWelcomeTitle() : winrt::hstring{};
-            ApplyResponse(R"({"op":"nativeTutorialState","data":{"session":77,"ready":true,"preview":true,"mac":false,"english":true,"shortcut":"Alt+V","items":[],"filters":[{"id":"text","name":"📝 Text","enabled":false},{"id":"image","name":"🖼️ Image","enabled":false},{"id":"link","name":"🔗 Link","enabled":false},{"id":"file","name":"📁 File","enabled":false},{"id":"color","name":"🎨 Color","enabled":false}]}})");
+            UseLanguage(true);
+            ApplyResponse(R"({"op":"nativeTutorialState","data":{"session":77,"ready":true,"preview":true,"mac":false,"shortcut":"Alt+V","items":[],"filters":[{"id":"text","name":"📝 Text","enabled":false},{"id":"image","name":"🖼️ Image","enabled":false},{"id":"link","name":"🔗 Link","enabled":false},{"id":"file","name":"📁 File","enabled":false},{"id":"color","name":"🎨 Color","enabled":false}]}})");
             co_await NextNativeFrame();
             const auto enTitle = g_panel.onboarding ? g_panel.onboarding->TestWelcomeTitle() : winrt::hstring{};
             if (zhTitle == enTitle || enTitle.empty()) {
@@ -17551,15 +17561,15 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
         // 2006: TrayWindow Update 深色模式应同步刷新 DWM 暗色标题栏属性。
         stage = 2006;
         {
-            ApplyResponse(R"({"op":"nativeTrayShow","data":{"anchor":[300,300,300,300],"workArea":[0,0,640,480],"monitorArea":[0,0,640,480],"dpiScale":1,"english":false,"paused":false,"theme":"light","textScale":1,"updateReady":false}})");
+            ApplyResponse(R"({"op":"nativeTrayShow","data":{"anchor":[300,300,300,300],"workArea":[0,0,640,480],"monitorArea":[0,0,640,480],"dpiScale":1,"paused":false,"theme":"light","textScale":1,"updateReady":false}})");
             co_await NextNativeFrame();
-            ApplyResponse(R"({"op":"nativeTrayState","data":{"english":false,"paused":false,"theme":"dark","textScale":1,"updateReady":false}})");
+            ApplyResponse(R"({"op":"nativeTrayState","data":{"paused":false,"theme":"dark","textScale":1,"updateReady":false}})");
             BOOL trayDark = FALSE;
             if (!g_panel.trayWindow || !g_panel.trayWindow->Handle() ||
                 FAILED(DwmGetWindowAttribute(g_panel.trayWindow->Handle(), DWMWA_USE_IMMERSIVE_DARK_MODE, &trayDark, sizeof(trayDark))) || !trayDark) {
                 failures.push_back("tray_theme_dwm_sync_stale");
             }
-            ApplyResponse(R"({"op":"nativeTrayState","data":{"english":false,"paused":false,"theme":"light","textScale":1,"updateReady":false}})");
+            ApplyResponse(R"({"op":"nativeTrayState","data":{"paused":false,"theme":"light","textScale":1,"updateReady":false}})");
             BOOL trayLightDarkAttr = TRUE;
             if (!g_panel.trayWindow || !g_panel.trayWindow->Handle() ||
                 FAILED(DwmGetWindowAttribute(g_panel.trayWindow->Handle(), DWMWA_USE_IMMERSIVE_DARK_MODE, &trayLightDarkAttr, sizeof(trayLightDarkAttr))) || trayLightDarkAttr) {
@@ -17741,7 +17751,7 @@ winrt::Windows::Foundation::IAsyncAction RunBatch2RegressionTests(
             // 测试 kSetTheme 对 reader 标题栏和打开的 filterEditor 语言/主题同步生效。
             if (g_panel.filterEditor) {
                 g_panel.filterEditor->Show(g_panel.addTag, JsonObject::Parse(LR"({"id":"","name":"","filter":{}})"),
-                    g_english, g_panel.root.RequestedTheme(), g_panel.root);
+                    g_panel.root.RequestedTheme(), g_panel.root);
                 co_await NextNativeFrame();
                 WindowProc(g_panel.window, kSetLanguage, 1, 0);
                 if (g_panel.filterEditor->TestTitle() != L"Add Tab" && g_panel.filterEditor->TestTitle() != L"Edit Tab") {

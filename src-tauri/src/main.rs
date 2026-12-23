@@ -16082,17 +16082,10 @@ fn winui_fallback_notification_copy(language: &str) -> (&'static str, &'static s
     ) {
         return (title, body);
     }
-    if language.eq_ignore_ascii_case("Chinese") {
-        (
-            "vPaste 已切换至 WebView 模式",
-            "未检测到兼容的 Windows App Runtime 2.6.5 (x64)，已自动回退到 WebView 界面继续运行。安装 Windows App Runtime 2.6.5 (x64) 后重启即可使用原生界面。",
-        )
-    } else {
-        (
-            "vPaste switched to WebView mode",
-            "Compatible Windows App Runtime 2.6.5 (x64) is unavailable, so vPaste fell back to WebView mode. Install Windows App Runtime 2.6.5 (x64) and restart to use the native UI.",
-        )
-    }
+    (
+        "vPaste switched to WebView mode",
+        "Compatible Windows App Runtime 2.6.5 (x64) is unavailable, so vPaste fell back to WebView mode. Install Windows App Runtime 2.6.5 (x64) and restart to use the native UI.",
+    )
 }
 
 /// 单份应用运行日志的大小上限（2 MiB），避免沿用 tauri-plugin-log 默认 40 KB 频繁清空历史日志。

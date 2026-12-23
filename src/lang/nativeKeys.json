@@ -160,5 +160,18 @@
   "{count}mo ago": "time.monthsAgo",
   "{count}y ago": "time.yearsAgo",
   "1mo ago": "time.monthAgo",
-  "1y ago": "time.yearAgo"
+  "1y ago": "time.yearAgo",
+  "{count} files": "clipboard.fileCount",
+  "and more files": "clipboard.multipleFiles",
+  "{count} files. Batch preview is not supported yet": "preview.multipleNote",
+  "vPaste {version} will be installed and the app will restart.": "clipboard.updateConfirmDesc",
+  "Update in App Store": "tray.updateOpenAppStore",
+  "Auto-grouped by filters": "tabs.filterTagDesc",
+  "Manually added to items": "tabs.recordTagDesc",
+  "Resume Recording": "tray.resumeHistory",
+  "Pause Recording": "tray.pauseHistory",
+  "Paused": "tray.historyPausedShort",
+  "On": "tray.historyRecordingShort",
+  "Show Main Panel": "tray.showMain",
+  "Enter a tab name": "tabs.nameRequired"
 }

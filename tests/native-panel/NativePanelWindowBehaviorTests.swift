@@ -51,7 +51,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     let media = PanelMedia()
     let text = textCard("A", String(repeating: "Fixture line\n", count: 30))
     func configure() {
-      view.configure(text, placeholder: "", media: media, scale: 1, chinese: false,
+      view.configure(text, placeholder: "", media: media, scale: 1,
         query: "", selected: false)
       view.layout()
     }
@@ -94,7 +94,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
         color: darkCanvas ? "#ffffff" : "", background: "", size: 13, image: "")
       let rich = [PanelBlock(runs: [hint], rows: [[[explicit], [plain]]])]
       view.configure(textCard("rich", "", rich: rich), placeholder: "", media: media, scale: 1,
-        chinese: false, query: "", selected: false)
+        query: "", selected: false)
       XCTAssertTrue(scroll.drawsBackground)
       XCTAssertEqual(scroll.backgroundColor, PanelStyle.previewCanvas(darkCanvas))
       let storage = try XCTUnwrap(text.textStorage)
@@ -119,7 +119,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
   func testCardBorderFollowsScaleAppearanceAndContrast() throws {
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 176, height: 184))
     view.appearance = NSAppearance(named: .aqua)
-    view.configure(nil, placeholder: "", media: PanelMedia(), scale: 0.8, chinese: false,
+    view.configure(nil, placeholder: "", media: PanelMedia(), scale: 0.8,
       query: "", selected: false)
     view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
     view.layout()
@@ -148,7 +148,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     window.orderFrontRegardless()
     defer { view.releaseContent(); window.orderOut(nil) }
     view.configure(textCard("A", "Selection fixture"), placeholder: "", media: PanelMedia(), scale: 1,
-      chinese: false, query: "", selected: false)
+      query: "", selected: false)
     view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
     view.layout()
     let ring = try XCTUnwrap(view.layer?.sublayers?.compactMap { $0 as? CAShapeLayer }.first)
@@ -185,7 +185,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     XCTAssertNil(ring.animation(forKey: "card-selection"))
 
     view.configure(textCard("B", "Reused card"), placeholder: "", media: PanelMedia(), scale: 1,
-      chinese: false, query: "", selected: false)
+      query: "", selected: false)
     XCTAssertEqual(ring.opacity, 0)
     XCTAssertFalse(view.queueCheckVisible)
     XCTAssertNil(ring.animation(forKey: "card-selection"))
@@ -195,7 +195,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 198, height: 207))
     let media = PanelMedia()
     func configure(_ card: PanelCard) {
-      view.configure(card, placeholder: "", media: media, scale: 0.9, chinese: false,
+      view.configure(card, placeholder: "", media: media, scale: 0.9,
         query: "", selected: false)
       view.layout()
     }
@@ -242,7 +242,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
     view.appearance = NSAppearance(named: .darkAqua)
     view.configure(textCard("GIF", "", tags: [PanelTag(id: 1, name: "Fixture")], isGif: true),
-      placeholder: "", media: PanelMedia(), scale: 1, chinese: false, query: "", selected: false)
+      placeholder: "", media: PanelMedia(), scale: 1, query: "", selected: false)
     let labels = try XCTUnwrap(view.subviews.first).subviews.compactMap { $0 as? NSTextField }
     let tag = try XCTUnwrap(labels.first { $0.stringValue == "Fixture" })
     let format = try XCTUnwrap(labels.first { $0.stringValue == "GIF" })
@@ -274,7 +274,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     defer { view.releaseContent() }
     var card = textCard("pin", "Fixture")
     func configure() {
-      view.configure(card, placeholder: "", media: PanelMedia(), scale: 1, chinese: false,
+      view.configure(card, placeholder: "", media: PanelMedia(), scale: 1,
         query: "", selected: false)
       view.layoutSubtreeIfNeeded()
     }
@@ -328,7 +328,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
       sourceIcon: "", remote: false, time: 0, color: "", favorite: false, tags: [], assetPath: "",
       animationPath: "", dimensions: "", mediaWidth: 0, mediaHeight: 0, displayTitle: "",
       displaySubtitle: "", displaySymbol: "", fileFormat: "", isGif: false, rich: [])
-    view.configure(card, placeholder: "", media: PanelMedia(), scale: 1, chinese: false,
+    view.configure(card, placeholder: "", media: PanelMedia(), scale: 1,
       query: "", selected: false)
     var prepared = 0
     var activated = 0
@@ -357,7 +357,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
     view.configure(nil, placeholder: "Loading…", media: PanelMedia(), scale: 1,
-      chinese: false, query: "", selected: false)
+      query: "", selected: false)
     defer { view.releaseContent() }
     let start = CACurrentMediaTime()
     view.playFilterEntry(sequence: 1, hash: "entry", index: 13)
@@ -389,7 +389,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     let view = PanelCardView(frame: NSRect(x: 60, y: 30, width: 220, height: 230))
     window.contentView?.addSubview(view)
     view.configure(nil, placeholder: "Loading…", media: PanelMedia(), scale: 1,
-      chinese: false, query: "", selected: true)
+      query: "", selected: true)
     view.layoutSubtreeIfNeeded()
     let preview = try XCTUnwrap(view.dragPreviewImage())
     XCTAssertEqual(preview.size.width, 132, accuracy: 0.01)
@@ -539,7 +539,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     for scale: CGFloat in [0.8, 0.9, 1] {
       let card = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220 * scale, height: 230 * scale))
       card.configure(nil, placeholder: "Loading", media: PanelMedia(), scale: scale,
-        chinese: false, query: "", selected: true)
+        query: "", selected: true)
       card.needsLayout = true
       card.layoutSubtreeIfNeeded()
       XCTAssertFalse(card.layer?.masksToBounds ?? true, "The outer outline and shadow must remain visible")
@@ -605,7 +605,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
   func testToolbarHostingViewAcceptsFirstMouseForInactiveAppClicks() {
     _ = NSApplication.shared
     if #available(macOS 12.0, *) {
-      let host = PanelSwiftUIToolbarHost(scale: 1, chinese: false, search: NSSearchField(), developerTools: false)
+      let host = PanelSwiftUIToolbarHost(scale: 1, search: NSSearchField(), developerTools: false)
       XCTAssertTrue(host.acceptsFirstMouse(for: nil))
     }
   }
@@ -751,7 +751,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
       displayTitle: "example.com:8080", displaySubtitle: "https://example.com:8080/preview",
       displaySymbol: "link", fileFormat: "", isGif: false, rich: [])
 
-    view.configure(card, placeholder: "", media: PanelMedia(), scale: 1, chinese: true,
+    view.configure(card, placeholder: "", media: PanelMedia(), scale: 1,
       query: "", selected: false, linkAutoPreview: true)
     view.needsLayout = true
     view.layoutSubtreeIfNeeded()
@@ -766,7 +766,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
       mediaWidth: 320, mediaHeight: 180, displayTitle: "Example Docs",
       displaySubtitle: "https://example.com/docs/guide", displaySymbol: "link", fileFormat: "",
       isGif: false, rich: [])
-    view.configure(cachedCard, placeholder: "", media: PanelMedia(), scale: 1, chinese: true,
+    view.configure(cachedCard, placeholder: "", media: PanelMedia(), scale: 1,
       query: "", selected: false, linkAutoPreview: false)
     view.needsLayout = true
     view.layoutSubtreeIfNeeded()
@@ -778,7 +778,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     XCTAssertGreaterThanOrEqual(view.linkSubtitleFrame.minY, view.linkTitleFrame.maxY)
 
     // 重新启用链接自动预览时，应恢复媒体区域与缓存缩略图可见状态
-    view.configure(cachedCard, placeholder: "", media: PanelMedia(), scale: 1, chinese: true,
+    view.configure(cachedCard, placeholder: "", media: PanelMedia(), scale: 1,
       query: "", selected: false, linkAutoPreview: true)
     view.needsLayout = true
     view.layoutSubtreeIfNeeded()

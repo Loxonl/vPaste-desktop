@@ -279,30 +279,30 @@ PathIcon MakeImageTextIcon() {
 }
 
 MenuFlyoutItem MakeImageTextAction(MenuFlyout const &flyout, std::wstring const &hash,
-    bool english, CardActionRequest const &request) {
-    return MakeCardMenuItem(flyout, english ? vpaste::winui::Localized(L"Recognize text in image") : L"识别图片文字",
+    CardActionRequest const &request) {
+    return MakeCardMenuItem(flyout, Text(L"Recognize text in image"),
         CardArtwork::ScanText, {}, [request, hash] { (void)request(L"imageText", hash, {}); });
 }
 
 CardMenuExtras AppendCardActions(MenuFlyout const &flyout, Grid const &shortcuts, std::wstring const &hash,
-    winrt::hstring const &type, bool english, CardActionRequest request, winrt::hstring const &plainShortcut) {
+    winrt::hstring const &type, CardActionRequest request, winrt::hstring const &plainShortcut) {
     CardMenuExtras extras;
     const auto items = flyout.Items();
     auto action = [request, hash](const wchar_t *operation) {
         return [request, hash, operation] { (void)request(operation, hash, {}); };
     };
     if (type == L"Text" || type == L"TextFile" || type == L"Link") {
-        extras.pastePlain = MakeCardShortcut(flyout, english ? vpaste::winui::Localized(L"Paste as plain text") : L"粘贴为纯文本",
+        extras.pastePlain = MakeCardShortcut(flyout, Text(L"Paste as plain text"),
             CardArtwork::PastePlain, plainShortcut, action(L"pastePlain"));
         shortcuts.Children().Append(extras.pastePlain);
     } else if (type == L"File") {
-        shortcuts.Children().Append(MakeCardShortcut(flyout, english ? vpaste::winui::Localized(L"Copy containing folder") : L"复制所在目录",
+        shortcuts.Children().Append(MakeCardShortcut(flyout, Text(L"Copy containing folder"),
             CardArtwork::CopyFolder, {}, action(L"copyFolder")));
-        items.Append(MakeCardMenuItem(flyout, english ? vpaste::winui::Localized(L"Open containing folder") : L"打开所在目录",
+        items.Append(MakeCardMenuItem(flyout, Text(L"Open containing folder"),
             CardArtwork::OpenFolder, {}, action(L"openFolder")));
     }
     if (type == L"Image" || type == L"File") {
-        extras.exportImage = MakeCardMenuItem(flyout, english ? vpaste::winui::Localized(L"Export image…") : L"导出图片…",
+        extras.exportImage = MakeCardMenuItem(flyout, Text(L"Export image…"),
             CardArtwork::ExportImage, {}, action(L"exportPrepare"));
         extras.exportImage.IsEnabled(false);
         if (type == L"File") extras.exportImage.Visibility(Visibility::Collapsed);
@@ -310,7 +310,7 @@ CardMenuExtras AppendCardActions(MenuFlyout const &flyout, Grid const &shortcuts
     }
     if (type == L"Color") {
         extras.colors = MenuFlyoutSubItem{};
-        extras.colors.Text(english ? vpaste::winui::Localized(L"Copy color as") : L"复制颜色格式");
+        extras.colors.Text(Text(L"Copy color as"));
         SetCardMenuSubItemIcon(extras.colors, CardArtwork::CopyColor);
         extras.colors.IsEnabled(false);
         items.Append(extras.colors);
@@ -360,7 +360,7 @@ void ImageExport::Start(std::wstring const &hash) {
     hash_ = hash;
     operation_ = L"exportPrepare";
     pending_ = request_(operation_, hash_, {});
-    if (!pending_) { Cancel(); report_(L"Export unavailable / 暂时无法导出", true); }
+    if (!pending_) { Cancel(); report_(Localized(L"Export unavailable"), true); }
 }
 
 void ImageExport::Cancel() noexcept {
@@ -415,8 +415,8 @@ void ImageExport::Receive(JsonObject const &response) {
             Cancel();
             const auto warning = data.GetNamedValue(L"warning", nullptr);
             const bool hasWarning = warning && warning.ValueType() == JsonValueType::String;
-            report_(hasWarning ? L"图片已保存 / Image saved: " + std::wstring{warning.GetString()}
-                : L"Image exported / 图片已导出", hasWarning);
+            report_(hasWarning ? Localized(L"Image saved: ") + std::wstring{warning.GetString()}
+                : std::wstring{Localized(L"Image exported")}, hasWarning);
             return;
         }
         const auto generation = generation_;
@@ -433,11 +433,11 @@ void ImageExport::Receive(JsonObject const &response) {
         if (!path) { Cancel(); return; }
         operation_ = L"exportImage";
         pending_ = request_(operation_, hash_, *path);
-        if (!pending_) { Cancel(); report_(L"Export unavailable / 暂时无法导出", true); }
+        if (!pending_) { Cancel(); report_(Localized(L"Export unavailable"), true); }
     } catch (winrt::hresult_error const &error) {
         Cancel(); report_(std::wstring{error.message()}, true);
     } catch (...) {
-        Cancel(); report_(L"Export failed / 导出失败", true);
+        Cancel(); report_(Localized(L"Export failed"), true);
     }
 }
 }

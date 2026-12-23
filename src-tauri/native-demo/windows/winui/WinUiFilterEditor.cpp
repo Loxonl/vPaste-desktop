@@ -178,62 +178,62 @@ ResourceDictionary FilterTypeChipResources() {
     return Markup::XamlReader::Load(winrt::hstring{xaml}).as<ResourceDictionary>();
 }
 
-struct TypeOption { const wchar_t *value; const wchar_t *emoji; const wchar_t *chinese; const wchar_t *english; };
+struct TypeOption { const wchar_t *value; const wchar_t *emoji; const wchar_t *english; };
 constexpr TypeOption TypeOptions[] = {
-    {L"", L"", L"不限", L"Any"},
-    {L"Text", L"📝", L"文本", L"Text"},
-    {L"Image", L"🖼️", L"图片", L"Image"},
-    {L"File", L"📁", L"文件", L"File"},
-    {L"Link", L"🔗", L"链接", L"Link"},
-    {L"Color", L"🎨", L"颜色", L"Color"},
+    {L"", L"", L"Any"},
+    {L"Text", L"📝", L"Text"},
+    {L"Image", L"🖼️", L"Image"},
+    {L"File", L"📁", L"File"},
+    {L"Link", L"🔗", L"Link"},
+    {L"Color", L"🎨", L"Color"},
 };
 // Kept in parity with appSource.ts and the shipping language packs by a unit test.
-struct AppSourceName { const wchar_t *source; const wchar_t *chinese; const wchar_t *english; };
+struct AppSourceName { const wchar_t *source; const wchar_t *english; };
 constexpr AppSourceName AppSourceNames[] = {
-    {L"360chrome", L"360安全浏览器", L"360 Secure Browser"},
-    {L"360se", L"360安全浏览器", L"360 Secure Browser"},
-    {L"acrobat", L"Adobe Acrobat", L"Adobe Acrobat"},
-    {L"acrord32", L"Adobe Acrobat Reader", L"Adobe Acrobat Reader"},
-    {L"chrome", L"Google Chrome", L"Google Chrome"},
-    {L"cursor", L"Cursor", L"Cursor"},
-    {L"dingtalk", L"钉钉", L"DingTalk"},
-    {L"discord", L"Discord", L"Discord"},
-    {L"everything", L"Everything", L"Everything"},
-    {L"excel", L"Microsoft Excel", L"Microsoft Excel"},
-    {L"explorer", L"文件资源管理器", L"File Explorer"},
-    {L"feishu", L"飞书", L"Feishu"},
-    {L"firefox", L"Firefox", L"Firefox"},
-    {L"idea64", L"IntelliJ IDEA", L"IntelliJ IDEA"},
-    {L"lark", L"Lark", L"Lark"},
-    {L"listary", L"Listary", L"Listary"},
-    {L"msedge", L"Microsoft Edge", L"Microsoft Edge"},
-    {L"notepad3", L"Notepad3", L"Notepad3"},
-    {L"notion", L"Notion", L"Notion"},
-    {L"obs", L"OBS Studio", L"OBS Studio"},
-    {L"obs studio", L"OBS Studio", L"OBS Studio"},
-    {L"obs64", L"OBS Studio", L"OBS Studio"},
-    {L"obsidian", L"Obsidian", L"Obsidian"},
-    {L"onenote", L"Microsoft OneNote", L"Microsoft OneNote"},
-    {L"photoshop", L"Adobe Photoshop", L"Adobe Photoshop"},
-    {L"pixpin", L"PixPin", L"PixPin"},
-    {L"potplayer", L"PotPlayer", L"PotPlayer"},
-    {L"potplayermini64", L"PotPlayer", L"PotPlayer"},
-    {L"powerpnt", L"Microsoft PowerPoint", L"Microsoft PowerPoint"},
-    {L"pycharm64", L"PyCharm", L"PyCharm"},
-    {L"qq", L"QQ", L"QQ"},
-    {L"slack", L"Slack", L"Slack"},
-    {L"snipaste", L"Snipaste", L"Snipaste"},
-    {L"sumatrapdf", L"SumatraPDF", L"SumatraPDF"},
-    {L"tabby", L"Tabby", L"Tabby"},
-    {L"teams", L"Microsoft Teams", L"Microsoft Teams"},
-    {L"telegram", L"Telegram", L"Telegram"},
-    {L"ticktick", L"滴答清单", L"TickTick"},
-    {L"tim", L"TIM", L"TIM"},
-    {L"vpaste", L"vPaste", L"vPaste"},
-    {L"wechat", L"微信", L"WeChat"},
-    {L"weixin", L"微信", L"WeChat"},
-    {L"winword", L"Microsoft Word", L"Microsoft Word"},
-    {L"wxwork", L"企业微信", L"WeCom"},
+    {L"360chrome", L"360 Secure Browser"},
+    {L"360se", L"360 Secure Browser"},
+    {L"acrobat", L"Adobe Acrobat"},
+    {L"acrord32", L"Adobe Acrobat Reader"},
+    {L"chrome", L"Google Chrome"},
+    {L"cursor", L"Cursor"},
+    {L"dingtalk", L"DingTalk"},
+    {L"discord", L"Discord"},
+    {L"everything", L"Everything"},
+    {L"excel", L"Microsoft Excel"},
+    {L"explorer", L"File Explorer"},
+    {L"feishu", L"Feishu"},
+    {L"firefox", L"Firefox"},
+    {L"idea64", L"IntelliJ IDEA"},
+    {L"lark", L"Lark"},
+    {L"listary", L"Listary"},
+    {L"msedge", L"Microsoft Edge"},
+    {L"notepad3", L"Notepad3"},
+    {L"notion", L"Notion"},
+    {L"obs", L"OBS Studio"},
+    {L"obs studio", L"OBS Studio"},
+    {L"obs64", L"OBS Studio"},
+    {L"obsidian", L"Obsidian"},
+    {L"onenote", L"Microsoft OneNote"},
+    {L"photoshop", L"Adobe Photoshop"},
+    {L"pixpin", L"PixPin"},
+    {L"potplayer", L"PotPlayer"},
+    {L"potplayermini64", L"PotPlayer"},
+    {L"powerpnt", L"Microsoft PowerPoint"},
+    {L"pycharm64", L"PyCharm"},
+    {L"qq", L"QQ"},
+    {L"slack", L"Slack"},
+    {L"snipaste", L"Snipaste"},
+    {L"sumatrapdf", L"SumatraPDF"},
+    {L"tabby", L"Tabby"},
+    {L"teams", L"Microsoft Teams"},
+    {L"telegram", L"Telegram"},
+    {L"ticktick", L"TickTick"},
+    {L"tim", L"TIM"},
+    {L"vpaste", L"vPaste"},
+    {L"wechat", L"WeChat"},
+    {L"weixin", L"WeChat"},
+    {L"winword", L"Microsoft Word"},
+    {L"wxwork", L"WeCom"},
 };
 }
 
@@ -256,7 +256,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
     std::vector<App> apps;
     std::set<std::wstring> selectedSources;
     std::uint64_t pending = 0, sourcesRequest = 0;
-    bool english = false, busy = false, active = false;
+    bool busy = false, active = false;
     static constexpr const wchar_t *units[] = {L"minute", L"hour", L"day", L"week", L"month"};
     Impl(Request r, Saved s) : request(std::move(r)), saved(std::move(s)) {}
 
@@ -266,7 +266,6 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         CloseEditorFlyout(std::exchange(flyout, nullptr), std::exchange(returnFocus, {}));
     }
 
-    winrt::hstring Text(const wchar_t *zh, const wchar_t *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     void SetError(const winrt::hstring &message) {
         error.Text(message);
         error.Visibility(message.empty() ? Visibility::Collapsed : Visibility::Visible);
@@ -303,13 +302,13 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         return input;
     }
     void LocalizeTypeOptions() {
-        const auto header = Text(L"类型", L"Type");
+        const auto header = Text(L"Type");
         type.Header(winrt::box_value(header));
         Automation::AutomationProperties::SetName(type, header);
         for (std::uint32_t index = 0; index < std::size(TypeOptions); ++index) {
             const auto &option = TypeOptions[index];
             const auto choice = type.Items().GetAt(index).as<RadioButton>();
-            const auto label = Text(option.chinese, option.english);
+            const auto label = Text(option.english);
             if (option.emoji[0] == L'\0') {
                 choice.Content().as<TextBlock>().Text(label);
             } else {
@@ -372,7 +371,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         if (Lower(name).ends_with(L".exe")) name.resize(name.size() - 4);
         const auto normalized = Lower(name);
         for (const auto &app : AppSourceNames)
-            if (normalized == app.source) return english ? app.english : app.chinese;
+            if (normalized == app.source) return Text(app.english);
         return winrt::hstring{name};
     }
     Grid SourceIcon(std::wstring const &path) const {
@@ -392,11 +391,10 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         return icon;
     }
     void SourceSummary() {
-        sourceLabel.Text(Text(L"来源应用", L"Source app"));
-        const auto summary = selectedSources.empty() ? Text(L"不限", L"Any")
+        sourceLabel.Text(Text(L"Source app"));
+        const auto summary = selectedSources.empty() ? Text(L"Any")
             : selectedSources.size() == 1 ? SourceName(*selectedSources.begin())
-            : english ? winrt::hstring{vpaste::winui::FormatLabel(L"{count} apps selected", L"{count}", std::to_wstring(selectedSources.size()))}
-            : L"已选择 " + winrt::to_hstring(selectedSources.size()) + L" 个应用";
+            : winrt::hstring{FormatLabel(L"{count} apps selected", L"{count}", std::to_wstring(selectedSources.size()))};
         Grid content; content.ColumnSpacing(6);
         for (auto const &selected : selectedSources) {
             if (content.ColumnDefinitions().Size() == 2) break;
@@ -422,7 +420,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         sourceRows.Children().Clear();
         const auto search = Lower(std::wstring{sourceSearch.Text()});
         auto weak = weak_from_this();
-        CheckBox any; any.Content(winrt::box_value(Text(L"不限", L"Any")));
+        CheckBox any; any.Content(winrt::box_value(Text(L"Any")));
         any.IsChecked(selectedSources.empty()); any.MinHeight(36);
         any.Checked([weak](auto const &, auto const &) {
             if (const auto self = weak.lock(); self && !self->busy) {
@@ -465,7 +463,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             sourceRows.Children().Append(check);
         }
         if (sourceRows.Children().Size() == 1)
-            sourceRows.Children().Append(Label(Text(L"没有匹配的近期应用", L"No matching recent apps")));
+            sourceRows.Children().Append(Label(Text(L"No matching recent apps")));
         SourceSummary();
     }
     void Send(const wchar_t *operation, JsonObject payload) {
@@ -477,21 +475,20 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             pending = request(operation, payload);
             if (!pending) {
                 SetBusy(false);
-                SetError(Text(L"保存请求未发送，请重试", L"Could not send the save request. Try again."));
+                SetError(Text(L"Could not send the save request. Try again."));
             }
         } catch (const winrt::hresult_error &failure) {
             pending = 0; SetBusy(false); SetError(failure.message());
         }
     }
-    void ApplyLanguage(bool useEnglish) {
-        english = useEnglish;
+    void ApplyLanguage() {
         if (!active || !root) return;
         const bool isAdd = String(draft, L"id").empty();
-        if (title) title.Text(isAdd ? Text(L"添加标签", L"Add Tab") : Text(L"编辑标签", L"Edit Tab"));
-        if (close) NameIconButton(close, Text(L"关闭", L"Close"));
-        if (nameLabel) nameLabel.Text(Text(L"名称", L"Name"));
-        if (name) Automation::AutomationProperties::SetName(name, Text(L"名称", L"Name"));
-        if (emoji) SetNameEmojiLanguage(emoji, english);
+        if (title) title.Text(isAdd ? Text(L"Add Tab") : Text(L"Edit Tab"));
+        if (close) NameIconButton(close, Text(L"Close"));
+        if (nameLabel) nameLabel.Text(Text(L"Name"));
+        if (name) Automation::AutomationProperties::SetName(name, Text(L"Name"));
+        if (emoji) RefreshNameEmojiLanguage(emoji);
         auto replaceChoice = [](ComboBox const &box, winrt::hstring const &header, const std::vector<winrt::hstring> &labels) {
             if (!box) return;
             const auto selected = box.SelectedIndex();
@@ -502,32 +499,32 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             box.SelectedIndex(selected);
         };
         LocalizeTypeOptions();
-        replaceChoice(favorite, Text(L"收藏状态", L"Favorite State"),
-            {Text(L"不限", L"Any"), Text(L"仅收藏", L"Favorites only"), Text(L"未收藏", L"Not favorite")});
-        replaceChoice(unit, Text(L"单位", L"Unit"),
-            {Text(L"分钟", L"Minutes"), Text(L"小时", L"Hours"), Text(L"天", L"Days"), Text(L"周", L"Weeks"), Text(L"月", L"Months")});
+        replaceChoice(favorite, Text(L"Favorite State"),
+            {Text(L"Any"), Text(L"Favorites only"), Text(L"Not favorite")});
+        replaceChoice(unit, Text(L"Unit"),
+            {Text(L"Minutes"), Text(L"Hours"), Text(L"Days"), Text(L"Weeks"), Text(L"Months")});
         if (amount) {
-            const auto recentLabel = Text(L"最近", L"Recent");
+            const auto recentLabel = Text(L"Recent");
             amount.Header(winrt::box_value(recentLabel));
-            amount.PlaceholderText(Text(L"不限", L"Any time"));
+            amount.PlaceholderText(Text(L"Any time"));
             Automation::AutomationProperties::SetName(amount, recentLabel);
         }
-        if (sourceButton) Automation::AutomationProperties::SetName(sourceButton, Text(L"来源应用", L"Source app"));
+        if (sourceButton) Automation::AutomationProperties::SetName(sourceButton, Text(L"Source app"));
         if (sourceSearch) {
-            sourceSearch.PlaceholderText(Text(L"筛选近 7 天的来源应用", L"Find source apps from the last 7 days"));
-            Automation::AutomationProperties::SetName(sourceSearch, Text(L"筛选来源应用", L"Find source apps"));
+            sourceSearch.PlaceholderText(Text(L"Find source apps from the last 7 days"));
+            Automation::AutomationProperties::SetName(sourceSearch, Text(L"Find source apps"));
         }
-        if (cancel) cancel.Content(winrt::box_value(Text(L"取消", L"Cancel")));
-        if (save) save.Content(winrt::box_value(Text(L"保存", L"Save")));
+        if (cancel) cancel.Content(winrt::box_value(Text(L"Cancel")));
+        if (save) save.Content(winrt::box_value(Text(L"Save")));
         RenderSources();
     }
 
     void Save() {
         if (!active || busy) return;
         const auto text = std::wstring{name.Text()};
-        if (text.find_first_not_of(L" \t\r\n") == std::wstring::npos) name.Text(Text(L"新筛选", L"New filter"));
+        if (text.find_first_not_of(L" \t\r\n") == std::wstring::npos) name.Text(Text(L"New filter"));
         else if (text.size() > 20 && text != originalName) {
-            SetError(Text(L"请输入 1–20 个字符的筛选名称", L"Use a filter name of 1–20 characters")); name.Focus(FocusState::Programmatic); return;
+            SetError(Text(L"Use a filter name of 1–20 characters")); name.Focus(FocusState::Programmatic); return;
         }
         // Clone rather than mutate the active tab before persistence succeeds.
         auto next = JsonObject::Parse(draft.Stringify());
@@ -546,8 +543,8 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         JsonObject payload; payload.Insert(L"tab", next);
         Send(L"filtersSave", payload);
     }
-    void Build(JsonObject value, bool useEnglish) {
-        english = useEnglish; draft = JsonObject::Parse(value.Stringify());
+    void Build(JsonObject value) {
+        draft = JsonObject::Parse(value.Stringify());
         pending = 0; sourcesRequest = 0; busy = false; active = true; apps.clear(); selectedSources.clear();
         originalName = String(draft, L"name");
         const auto filter = Object(draft, L"filter");
@@ -560,9 +557,9 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
 
         root = Grid{}; root.Width(320); root.MaxHeight(556); root.RowSpacing(8);
         for (int i = 0; i < 4; ++i) { RowDefinition row; row.Height(GridLength{1, i == 1 ? GridUnitType::Star : GridUnitType::Auto}); root.RowDefinitions().Append(row); }
-        title = Label(String(draft, L"id").empty() ? Text(L"添加标签", L"Add Tab") : Text(L"编辑标签", L"Edit Tab"), true);
+        title = Label(String(draft, L"id").empty() ? Text(L"Add Tab") : Text(L"Edit Tab"), true);
         const auto weak = weak_from_this();
-        close = AuxiliaryClose(Text(L"关闭", L"Close"));
+        close = AuxiliaryClose(Text(L"Close"));
         BindIconMotion(close);
         close.Click([weak](auto const &sender, auto const &) {
             if (auto self = weak.lock(); self && !self->busy && sender == self->close) self->Hide();
@@ -572,16 +569,16 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         root.Children().Append(caption);
         title.TextWrapping(TextWrapping::Wrap);
         form = StackPanel{}; form.Spacing(AuxiliaryGap);
-        name = Input(Text(L"名称", L"Name"));
+        name = Input(Text(L"Name"));
         name.MaxLength(static_cast<int>(std::max<std::size_t>(20, originalName.size()))); name.Text(originalName);
         name.Header(nullptr);
         StackPanel nameGroup; nameGroup.Spacing(4);
-        nameLabel = Label(Text(L"名称", L"Name")); ApplyStyle(nameLabel, L"VPaste.Body"); nameLabel.FontSize(13);
+        nameLabel = Label(Text(L"Name")); ApplyStyle(nameLabel, L"VPaste.Body"); nameLabel.FontSize(13);
         nameGroup.Children().Append(nameLabel);
         Grid nameRow; nameRow.ColumnSpacing(8);
         ColumnDefinition emojiColumn; emojiColumn.Width(GridLength{1, GridUnitType::Auto});
         nameRow.ColumnDefinitions().Append(emojiColumn); nameRow.ColumnDefinitions().Append(ColumnDefinition{});
-        emoji = NameEmojiButton(name, english);
+        emoji = NameEmojiButton(name);
         BindIconMotion(emoji);
         nameRow.Children().Append(emoji);
         Grid::SetColumn(name, 1); nameRow.Children().Append(name); nameGroup.Children().Append(nameRow);
@@ -592,24 +589,24 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         int unitIndex = 2;
         for (int i = 0; i < 5; ++i) if (String(filter, L"relativeUnit") == units[i]) unitIndex = i;
         const auto fav = String(filter, L"favorite");
-        favorite = Choice(Text(L"收藏状态", L"Favorite State"), {Text(L"不限", L"Any"), Text(L"仅收藏", L"Favorites only"), Text(L"未收藏", L"Not favorite")}, fav == L"yes" ? 1 : fav == L"no" ? 2 : 0);
+        favorite = Choice(Text(L"Favorite State"), {Text(L"Any"), Text(L"Favorites only"), Text(L"Not favorite")}, fav == L"yes" ? 1 : fav == L"no" ? 2 : 0);
         criteria.Children().Append(favorite);
         Grid time; time.ColumnSpacing(12);
         for (int i = 0; i < 2; ++i) time.ColumnDefinitions().Append(ColumnDefinition{});
-        amount = Input(Text(L"最近", L"Recent")); amount.MaxLength(20);
-        amount.PlaceholderText(Text(L"不限", L"Any time")); amount.Text(String(filter, L"relativeAmount"));
-        unit = Choice(Text(L"单位", L"Unit"), {Text(L"分钟", L"Minutes"), Text(L"小时", L"Hours"), Text(L"天", L"Days"), Text(L"周", L"Weeks"), Text(L"月", L"Months")}, unitIndex);
+        amount = Input(Text(L"Recent")); amount.MaxLength(20);
+        amount.PlaceholderText(Text(L"Any time")); amount.Text(String(filter, L"relativeAmount"));
+        unit = Choice(Text(L"Unit"), {Text(L"Minutes"), Text(L"Hours"), Text(L"Days"), Text(L"Weeks"), Text(L"Months")}, unitIndex);
         time.Children().Append(amount); Grid::SetColumn(unit, 1); time.Children().Append(unit); criteria.Children().Append(time);
         sourceLabel = Label(L""); ApplyStyle(sourceLabel, L"VPaste.Body"); sourceLabel.FontSize(13);
         criteria.Children().Append(sourceLabel);
         sourceButton = DropDownButton{}; sourceButton.MinHeight(32);
         sourceButton.HorizontalAlignment(HorizontalAlignment::Stretch);
         sourceButton.HorizontalContentAlignment(HorizontalAlignment::Stretch);
-        Automation::AutomationProperties::SetName(sourceButton, Text(L"来源应用", L"Source app"));
+        Automation::AutomationProperties::SetName(sourceButton, Text(L"Source app"));
         StackPanel sourcePopup; sourcePopup.Width(288); sourcePopup.Spacing(8);
         sourceSearch = TextBox{}; sourceSearch.MinHeight(32); sourceSearch.FontSize(13);
-        sourceSearch.PlaceholderText(Text(L"筛选近 7 天的来源应用", L"Find source apps from the last 7 days"));
-        Automation::AutomationProperties::SetName(sourceSearch, Text(L"筛选来源应用", L"Find source apps"));
+        sourceSearch.PlaceholderText(Text(L"Find source apps from the last 7 days"));
+        Automation::AutomationProperties::SetName(sourceSearch, Text(L"Find source apps"));
         sourceSearch.TextChanged([weak](auto const &sender, auto const &) {
             if (auto self = weak.lock(); self && self->active && sender == self->sourceSearch) self->RenderSources();
         });
@@ -631,11 +628,11 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         Grid::SetRow(scroll, 1); root.Children().Append(scroll);
         error = Label(L""); error.Visibility(Visibility::Collapsed); Grid::SetRow(error, 2); root.Children().Append(error);
         actions = StackPanel{};
-        cancel = Action(Text(L"取消", L"Cancel"));
+        cancel = Action(Text(L"Cancel"));
         cancel.Click([weak](auto const &sender, auto const &) {
             if (auto self = weak.lock(); self && !self->busy && sender == self->cancel) self->Hide();
         }); actions.Children().Append(cancel);
-        save = Action(Text(L"保存", L"Save"), true);
+        save = Action(Text(L"Save"), true);
         save.Click([weak](auto const &sender, auto const &) {
             if (auto self = weak.lock(); self && sender == self->save) self->Save();
         }); actions.Children().Append(save);
@@ -661,10 +658,10 @@ FilterEditor::~FilterEditor() {
     try { Hide(); }
     catch (const winrt::hresult_error &error) { OutputDebugStringW(error.message().c_str()); }
 }
-void FilterEditor::Show(FrameworkElement anchor, JsonObject draft, bool english, ElementTheme theme,
+void FilterEditor::Show(FrameworkElement anchor, JsonObject draft, ElementTheme theme,
     FrameworkElement owner, std::function<void()> closed) {
     if (m_impl->busy) return;
-    Hide(); m_impl->Build(draft, english); m_impl->root.RequestedTheme(theme);
+    Hide(); m_impl->Build(draft); m_impl->root.RequestedTheme(theme);
     m_impl->returnFocus = std::move(closed);
     m_impl->flyout = Flyout{};
     m_impl->flyout.ShouldConstrainToRootBounds(false);
@@ -721,10 +718,10 @@ void FilterEditor::Hide() {
 }
 bool FilterEditor::IsOpen() const { return m_impl && m_impl->active; }
 void FilterEditor::SetTheme(ElementTheme theme) { if (m_impl->root) m_impl->root.RequestedTheme(theme); }
-void FilterEditor::SetLanguage(bool english) { if (m_impl) m_impl->ApplyLanguage(english); }
+void FilterEditor::RefreshLanguage() { if (m_impl) m_impl->ApplyLanguage(); }
 #ifdef _DEBUG
-FrameworkElement FilterEditor::TestLoad(JsonObject draft, bool english) {
-    Hide(); m_impl->Build(draft, english);
+FrameworkElement FilterEditor::TestLoad(JsonObject draft) {
+    Hide(); m_impl->Build(draft);
     if (m_impl->request) m_impl->sourcesRequest = m_impl->request(L"filterSources", JsonObject{});
     return m_impl->root;
 }
@@ -750,6 +747,8 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
         co_await TestOnboardingPager(host, stage);
     }
     const auto fixture = host.as<Border>();
+    const LanguageScope language;
+    UseLanguage(true);
     std::vector<JsonObject> requests;
     int saved = 0;
     FilterEditor editor{
@@ -761,7 +760,7 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
         [&](JsonArray const &) { ++saved; }};
     auto draft = JsonObject::Parse(LR"({"id":"saved","name":"Work","filter":{"itemType":"Text","appSources":["Absent app"]}})");
     Grid root{nullptr};
-    const auto mount = [&] { root = editor.TestLoad(draft, true).as<Grid>(); fixture.Child(root); };
+    const auto mount = [&] { root = editor.TestLoad(draft).as<Grid>(); fixture.Child(root); };
     const auto actions = [&] { return root.Children().GetAt(3).as<Border>().Child().as<StackPanel>(); };
     const auto form = [&] { return root.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>(); };
     const auto sourceButton = [&] {
@@ -841,9 +840,9 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(image)
         .GetPattern(Automation::Peers::PatternInterface::SelectionItem).as<Automation::Provider::ISelectionItemProvider>().Select();
     co_await NextNativeFrame();
-    editor.SetLanguage(false);
+    UseLanguage(false); editor.RefreshLanguage();
     winrt::check_hresult(types.SelectedIndex() == 2 && Automation::AutomationProperties::GetName(image) == L"图片" ? S_OK : E_FAIL);
-    editor.SetLanguage(true);
+    UseLanguage(true); editor.RefreshLanguage();
     const auto source = sourceButton();
     const auto summary = [&] {
         const auto content = source.Content().as<Grid>();
@@ -932,7 +931,8 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
     stage = 852;
     {
         const auto localizedDraft = JsonObject::Parse(LR"({"name":"本地化","filter":{"appSources":["  WeIxIn.EXE  "]}})");
-        root = editor.TestLoad(localizedDraft, false).as<Grid>(); fixture.Child(root);
+        UseLanguage(false);
+        root = editor.TestLoad(localizedDraft).as<Grid>(); fixture.Child(root);
         co_await NextNativeFrame();
         const auto localizedSource = sourceButton();
         const auto localizedSummary = [&] {
@@ -963,6 +963,7 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
         co_await closeSources(localizedSource, localizedSearch);
         editor.TestSave();
         winrt::check_hresult(requests.back().GetNamedObject(L"tab").GetNamedObject(L"filter").GetNamedArray(L"appSources").GetStringAt(0) == L"EXPLORER.exe" ? S_OK : E_FAIL);
+        UseLanguage(true);
     }
     stage = 85;
     const std::wstring legacy(32, L'x'); draft.Insert(L"name", JsonValue::CreateStringValue(legacy));
@@ -1020,7 +1021,8 @@ winrt::Windows::Foundation::IAsyncAction TestFilterEditorControls(FrameworkEleme
             const auto sampleDraft = JsonObject::Parse(dark
                 ? LR"({"id":"batch3-filter","name":"Design assets","filter":{"itemType":"Image","favorite":"yes","relativeAmount":"7","relativeUnit":"day","appSources":["chrome.exe","Code.exe"]}})"
                 : LR"({"id":"batch3-filter","name":"📌 设计素材","filter":{"itemType":"Image","favorite":"yes","relativeAmount":"7","relativeUnit":"day","appSources":["weixin.exe","explorer.exe"]}})");
-            root = editor.TestLoad(sampleDraft, dark).as<Grid>();
+            UseLanguage(dark);
+            root = editor.TestLoad(sampleDraft).as<Grid>();
             editor.SetTheme(dark ? ElementTheme::Dark : ElementTheme::Light);
             auto sampleSources = JsonObject::Parse(
                 LR"({"op":"filterSources","data":{"sources":[{"source":"weixin.exe"},{"source":"explorer.exe"},{"source":"chrome.exe"},{"source":"Code.exe"}]}})");

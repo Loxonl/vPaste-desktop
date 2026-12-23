@@ -28,7 +28,7 @@ public:
     void Refresh(bool force = false);
     void SetTags(winrt::Windows::Data::Json::JsonArray const &tags);
     void SetError(const std::wstring &message);
-    void SetLanguage(bool english);
+    void RefreshLanguage();
     void SetTheme(winrt::Microsoft::UI::Xaml::ElementTheme theme);
 
 private:

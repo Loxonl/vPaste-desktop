@@ -1175,11 +1175,6 @@ fn notify_ready_once(app: &AppHandle, version: &str) {
         labels["Restart to install {version}"].as_str(),
     ) {
         (title, body.replace("{version}", version))
-    } else if language == "Chinese" {
-        (
-            "vPaste 更新已就绪",
-            format!("版本 {version} 已下载，重启 vPaste 即可完成更新"),
-        )
     } else {
         (
             "vPaste update ready",
@@ -1202,9 +1197,7 @@ pub async fn restart_and_install_app_update(app: AppHandle) -> Result<(), String
 fn validate_confirmed_version(expected: Option<&str>, pending: &str) -> Result<(), String> {
     if let Some(version) = expected {
         if version.is_empty() || version != pending {
-            return Err(
-                "Update changed; reopen the confirmation / 更新状态已变化，请重新确认".into(),
-            );
+            return Err("Update changed; reopen the confirmation".into());
         }
     }
     Ok(())

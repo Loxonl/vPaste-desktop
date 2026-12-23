@@ -8,12 +8,12 @@ final class NativePanelTabContextMenuTests: XCTestCase {
     PanelTab(id: "record:9", name: "Home", label: "record", record: true),
   ]
 
-  func testTabMenuSeparatesEditFromDeleteAndPreservesActions() {
+  func testTabMenuSeparatesEditFromDeleteAndPreservesActions() throws {
     var chosen: [PanelTabMenuAction] = []
     let handler = PanelTabMenuHandler { chosen.append($0) }
-    let menu = PanelContextMenu.tabMenu(chinese: false, handler: handler)
+    let menu = PanelContextMenu.tabMenu(handler: handler)
     XCTAssertEqual(menu.items.map(\.title), ["Edit Tab", "", "Delete"])
-    XCTAssertEqual(PanelContextMenu.tabMenu(chinese: true, handler: handler).items.map(\.title),
+    XCTAssertEqual(try withLanguage("Chinese") { PanelContextMenu.tabMenu(handler: handler).items.map(\.title) },
       ["编辑标签", "", "删除"])
     XCTAssertEqual(menu.items.filter(\.isSeparatorItem).count, 1)
     XCTAssertNil(menu.items.first(where: \.isSeparatorItem)?.action)
@@ -23,7 +23,7 @@ final class NativePanelTabContextMenuTests: XCTestCase {
 
   func testSwiftUIContextRequestUsesIdentityWithoutSelectingTheTab() throws {
     guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }
-    let state = PanelToolbarState(scale: 1, chinese: false, search: NSSearchField())
+    let state = PanelToolbarState(scale: 1, search: NSSearchField())
     state.setTabs(tabs)
     state.choose(2)
     var requests: [String] = []
@@ -44,7 +44,7 @@ final class NativePanelTabContextMenuTests: XCTestCase {
 
   func testFallbackContextRequestDoesNotSelectAndKeepsIdentityAfterReordering() throws {
     let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 900, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     toolbar.setTabs(tabs)
     var requests: [String] = []
     var selections: [Int] = []
@@ -70,7 +70,7 @@ final class NativePanelTabContextMenuTests: XCTestCase {
   func testToolbarForwardsContextRequestsAndClearsThemOnRelease() throws {
     guard #available(macOS 12.0, *) else { throw XCTSkip("SwiftUI toolbar needs macOS 12") }
     let toolbar = PanelToolbar(frame: NSRect(x: 0, y: 0, width: 900, height: 48))
-    toolbar.configure(scale: 1, chinese: false, search: NSSearchField())
+    toolbar.configure(scale: 1, search: NSSearchField())
     let host = try XCTUnwrap(toolbar.subviews.first as? PanelSwiftUIToolbarHost)
     var requested: String?
     toolbar.onTabContextMenu = { id, _ in requested = id }

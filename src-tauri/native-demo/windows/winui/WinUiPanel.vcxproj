@@ -95,6 +95,7 @@
     <ClCompile Include="WinUiOnboarding.cpp" />
     <ClCompile Include="WinUiTrayWindow.cpp" />
     <ClCompile Include="WinUiAcrylicTuner.cpp" />
+    <ResourceCompile Include="WinUiLanguage.rc" />
     <ResourceCompile Include="WinUiNameEmoji.rc" />
     <ResourceCompile Include="WinUiMotion.rc" />
     <ResourceCompile Include="WinUiOnboarding.rc" />

@@ -95,18 +95,16 @@ final class PanelPasteQueueBar: NSView {
   }
   private let add = PanelPointerButton()
   private let scale: CGFloat
-  private let chinese: Bool
   private let liquidGlass: Bool
-  init(scale: CGFloat, chinese: Bool, liquidGlass: Bool = PanelToolbarMaterial.liquidGlass) {
+  init(scale: CGFloat, liquidGlass: Bool = PanelToolbarMaterial.liquidGlass) {
     self.scale = scale
-    self.chinese = chinese
     self.liquidGlass = liquidGlass
     super.init(frame: .zero)
     wantsLayer = true
     content.autoresizingMask = [.width, .height]
     countBadge.reducedTransparency = PanelDisplayOptions.system.reducedTransparency
     replaceBackdrop()
-    prompt.stringValue = chinese ? "选择要加入队列的项目" : PanelLanguage.text("Select items to add to the queue")
+    prompt.stringValue = PanelLanguage.text("Select items to add to the queue")
     prompt.font = .systemFont(ofSize: 12 * scale, weight: .semibold)
     prompt.lineBreakMode = .byTruncatingTail
     countBadge.label.font = .systemFont(ofSize: 11 * scale, weight: .semibold)
@@ -159,7 +157,7 @@ final class PanelPasteQueueBar: NSView {
   }
   func update(count: Int, busy: Bool) {
     countBadge.label.stringValue = String(count)
-    add.title = chinese ? "加入 \(count) 项" : PanelLanguage.text("Add {count} items").replacingOccurrences(of: "{count}", with: String(count))
+    add.title = PanelLanguage.text("Add {count} items").replacingOccurrences(of: "{count}", with: String(count))
     add.setAccessibilityLabel(add.title)
     add.isEnabled = count > 0 && !busy
     add.attributedTitle = NSAttributedString(string: add.title, attributes: [
@@ -811,11 +809,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     }
   }
 
-  private var chinese: Bool {
-    guard let language = state?.language else { return false }
-    return language == "Chinese" || (language.hasPrefix("zh") && language != "zh-Hant")
-  }
-  private func local(_ english: String, _ chinese: String) -> String { self.chinese ? chinese : (state?.labels?[english] ?? english) }
+  private func local(_ key: String, english: String? = nil) -> String { state?.labels?[key] ?? english ?? key }
   private func stack(_ views: [NSView], vertical: Bool = true) -> NSStackView {
     let view = NSStackView(views: views)
     view.orientation = vertical ? .vertical : .horizontal
@@ -870,16 +864,15 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     surface.setLiquidGlass(PanelToolbarMaterial.liquidGlass && !compatibilityMaterial)
     panel.appearance = next.theme == "dark" ? NSAppearance(named: .darkAqua)
       : next.theme == "light" ? NSAppearance(named: .aqua) : nil
-    panel.title = local("Paste Queue", "粘贴队列")
+    panel.title = local("Paste Queue")
     title.stringValue = panel.title
     count.stringValue = "\(next.items.count) / \(next.capacity)"
-    name(exit, local("Exit Paste Queue", "退出粘贴队列"))
-    name(reverse, local("Reverse order", "反转顺序"))
-    name(more, local("More queue actions", "更多队列操作"))
-    table.setAccessibilityLabel(local("Items to paste", "待粘贴项目"))
-    emptyTitle.stringValue = local("Queue is empty", "队列为空")
-    emptyHint.stringValue = local("Copy new content, then press ⌘ + V to paste from the queue.",
-      "复制新内容后，按 ⌘ + V 从队列粘贴。")
+    name(exit, local("Exit Paste Queue"))
+    name(reverse, local("Reverse order"))
+    name(more, local("More queue actions"))
+    table.setAccessibilityLabel(local("Items to paste"))
+    emptyTitle.stringValue = local("Queue is empty")
+    emptyHint.stringValue = local("Copy new content, then press ⌘ + V to paste from the queue.")
     empty.isHidden = !next.items.isEmpty
     reverse.isEnabled = !next.busy && next.items.count > 1
     more.isEnabled = !next.busy
@@ -895,7 +888,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     let canUndo = next.active && !next.busy && next.removalUndo != nil
     removalUndo.isHidden = next.removalUndo == nil
     removalUndo.isEnabled = canUndo
-    name(removalUndo, local("Restore to queue", "恢复到队列"))
+    name(removalUndo, local("Restore to queue"))
     panel.undoRemoval = canUndo ? { [weak self] in
       guard let self else { return false }
       self.undoRemovedItem()
@@ -964,8 +957,8 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
   private func showError(_ message: String?, hash: String? = nil) {
     errorBox.isHidden = message == nil
     errorText.stringValue = message ?? ""
-    retry.title = local("Retry", "重试")
-    deleteFailed.title = local("Delete", "删除")
+    retry.title = local("Retry")
+    deleteFailed.title = local("Delete")
     retry.isHidden = hash == nil
     deleteFailed.isHidden = hash == nil
     retry.isEnabled = state?.busy == false
@@ -976,7 +969,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     undoTimer?.invalidate()
     let remaining = (state?.undoExpiresAt ?? 0) / 1000 - Date().timeIntervalSince1970
     undo.isHidden = remaining <= 0
-    undo.title = local("Pasted from queue · Restore to queue", "已从队列粘贴 · 恢复到队列")
+    undo.title = local("Pasted from queue · Restore to queue")
     undo.isEnabled = state?.busy == false
     if remaining > 0 {
       undoTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
@@ -1054,12 +1047,12 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     guard let epoch = state?.epoch, alert == nil else { return }
     let sheet = NSAlert()
     alert = sheet
-    sheet.messageText = local("Clear queue", "清空队列")
-    sheet.informativeText = local("Clear every queued item? Queue mode will remain active.", "清空全部待粘贴项目？队列模式会保持激活。")
+    sheet.messageText = local("Clear queue")
+    sheet.informativeText = local("Clear every queued item? Queue mode will remain active.")
     let commit = sheet.addButton(withTitle: sheet.messageText)
     commit.hasDestructiveAction = true
     commit.isEnabled = state?.busy == false
-    sheet.addButton(withTitle: local("Keep", "保留")).keyEquivalent = "\u{1b}"
+    sheet.addButton(withTitle: local("Keep")).keyEquivalent = "\u{1b}"
     send(["op": "foreground"])
     send(["op": "confirming", "value": true])
     panel.confirming = true
@@ -1088,7 +1081,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
   @objc private func showMenu() {
     let menu = NSMenu()
     menu.autoenablesItems = false
-    let clear = menu.addItem(withTitle: local("Clear queue", "清空队列"),
+    let clear = menu.addItem(withTitle: local("Clear queue"),
       action: #selector(clearQueue), keyEquivalent: "")
     clear.target = self
     clear.isEnabled = state?.busy == false && state?.items.isEmpty == false
@@ -1116,12 +1109,12 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     }
     handle.move = { [weak self] delta in self?.move(item.hash, by: delta) == true }
     handle.isEnabled = !state.busy
-    name(handle, local("Drag to reorder", "拖动调整顺序"))
+    name(handle, local("Drag to reorder"))
     handle.setAccessibilityCustomActions([
-      NSAccessibilityCustomAction(name: local("Move up", "上移")) { [weak self] in
+      NSAccessibilityCustomAction(name: local("Move up")) { [weak self] in
         self?.move(item.hash, by: -1) == true
       },
-      NSAccessibilityCustomAction(name: local("Move down", "下移")) { [weak self] in
+      NSAccessibilityCustomAction(name: local("Move down")) { [weak self] in
         self?.move(item.hash, by: 1) == true
       },
     ])
@@ -1142,7 +1135,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     type.font = .systemFont(ofSize: 10.5)
     type.textColor = PasteQueueStyle.muted
     let next = PasteQueueBadge(followsSystemTransparency: true)
-    next.label.stringValue = local("Next", "下一项")
+    next.label.stringValue = local("Next item", english: "Next")
     next.updateColor()
     let labels = stack([title, type, next])
     labels.spacing = 3
@@ -1174,7 +1167,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     cell.updatePosition?(row == 0)
     let remove = PasteQueueButton()
     configure(remove, action: #selector(removeRow(_:)), glyph: .remove)
-    name(remove, local("Remove from queue", "从队列移除"))
+    name(remove, local("Remove from queue"))
     remove.identifier = NSUserInterfaceItemIdentifier(item.hash)
     remove.isEnabled = !state.busy
     remove.glyphVisible = false

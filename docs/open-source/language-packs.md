@@ -24,9 +24,20 @@ Previously saved choices stay selected. Release descriptions use the published C
    Keep copy, paste, pin and favorite distinct. Preserve names, shortcuts, newlines and every placeholder, including repeated parameters.
 2. Check [nativeKeys.json](../../src/lang/nativeKeys.json). A native label listed there uses the same WebView key.
    For a native-only control, edit its English lookup string's value in the pack's `native` object.
-   English and Simplified Chinese native text lives beside the control. Keep accessible names and tooltips in sync.
+   Simplified Chinese native text is in [nativeChinese.json](../../src/lang/nativeChinese.json); macOS-only labels and
+   macOS wording are in [nativeChineseMac.json](../../src/lang/nativeChineseMac.json).
+   Keep accessible names and tooltips in sync.
 3. Run the checks below. Include the affected surfaces, examples, results and untested platforms in the PR.
    Use synthetic records and keep screenshots local.
+
+## Add a native label
+
+Write the English text once in the control: `Text(L"Pin")` in WinUI or `PanelLanguage.text("Pin")` on macOS.
+Native Rust code returns the English text as its message. Then add the label to every table above.
+When one English word needs two translations, use a distinct key and pass the visible English text as the second argument,
+as in `Text(L"Next item", L"Next")`. Put changing values in placeholders such as `{count}`.
+English uses an empty table, and a missing key shows its English text.
+`npm run check:languages` fails when a label lacks a translation or a control picks between two languages itself.
 
 ## Add a built-in language
 
@@ -51,7 +62,7 @@ npx playwright test copy-review clipboard-delete settings.spec.ts english-layout
 cargo test --manifest-path src-tauri/Cargo.toml language -- --test-threads=1
 ```
 
-`npm run check:languages` checks missing and extra keys, empty strings, parameters, shared native references and locale matching.
+`npm run check:languages` checks missing and extra keys, empty strings, parameters, native labels in the C++, Swift and Rust sources, shared native references and locale matching.
 It runs as part of `npm run check:ui`. For interactive review run `npm run dev` and open
 `/__settings-preview?lang=zh-Hant&theme=light`. Check 640 × 520 and 720 × 700, light and dark,
 normal and reduced motion, the language menu, long text and both cleanup dialogs.

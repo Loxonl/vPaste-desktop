@@ -630,7 +630,7 @@ pub(super) async fn show(
         let hash = hash.clone();
         let preflight = tauri::async_runtime::spawn_blocking(move || {
             let item = crate::clipboard::try_get_by_hash(&hash)
-                .ok_or_else(|| "clipboard item is no longer available".to_string())?;
+                .ok_or_else(|| "The original clipboard item is no longer available.".to_string())?;
             let item_type = item.item_type.to_string();
             let path = if item.content.is_empty() {
                 &item.preview_content

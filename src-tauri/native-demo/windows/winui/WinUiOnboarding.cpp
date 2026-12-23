@@ -60,15 +60,6 @@ TextBlock Label(winrt::hstring const &text, double size, bool muted = false) {
     return label;
 }
 
-std::string_view ResourceBytes(wchar_t const *name) {
-    const auto module = GetModuleHandleW(L"VPasteWinUiPanel.dll");
-    const auto resource = FindResourceW(module, name, RT_RCDATA);
-    winrt::check_bool(resource != nullptr);
-    const auto bytes = static_cast<char const *>(LockResource(LoadResource(module, resource)));
-    winrt::check_bool(bytes != nullptr);
-    return {bytes, SizeofResource(module, resource)};
-}
-
 void InstallGuideStyles() {
     auto resources = Application::Current().Resources();
     if (!resources.TryLookup(winrt::box_value(L"VPaste.GuideText")))
@@ -142,12 +133,12 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         : request(std::move(callback)), snapshot(data),
           session(static_cast<std::uint64_t>(data.GetNamedNumber(L"session"))),
           preview(data.GetNamedBoolean(L"preview")), mac(data.GetNamedBoolean(L"mac")),
-          english(data.GetNamedBoolean(L"english")), ready(data.GetNamedBoolean(L"ready")) {}
+          ready(data.GetNamedBoolean(L"ready")) {}
     Request request;
     JsonObject snapshot;
     const std::uint64_t session;
     const bool preview, mac;
-    bool english;
+    unsigned language = languageRevision;
     bool ready, shown = false, leavingWelcome = false, finished = false, syncing = false;
     Step step = Step::Welcome;
     std::uint64_t latestRequest = 0;
@@ -176,7 +167,6 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         } catch (...) {}
     }
 
-    winrt::hstring Text(wchar_t const *zh, wchar_t const *en) const { return english ? vpaste::winui::Localized(en) : zh; }
     Seconds Duration(wchar_t const *name) const { return Seconds{CachedMotionTiming().DurationByName(name)}; }
     float Distance(wchar_t const *name) const { return CachedMotionTiming().DistanceByName(name); }
 
@@ -320,10 +310,10 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         orbit.Children().Append(logo);
         welcome.Children().Append(orbit);
         StackPanel copy; copy.VerticalAlignment(VerticalAlignment::Center);
-        welcomeTitle = Label(Text(L"欢迎使用 vPaste", L"Welcome to vPaste"), 42);
+        welcomeTitle = Label(Text(L"Welcome to vPaste"), 42);
         welcomeTitle.FontWeight(FontWeights::Bold());
         AutomationProperties::SetHeadingLevel(welcomeTitle, Automation::Peers::AutomationHeadingLevel::Level1);
-        welcomeSlogan = Label(Text(L"剪贴捷径，一键即达", L"Your clipboard, always one shortcut away"), 18, true);
+        welcomeSlogan = Label(Text(L"Your clipboard, always one shortcut away"), 18, true);
         welcomeSlogan.Margin(Thickness{0, 12, 0, 0});
         welcomeUnderline = Border{}; ApplyStyle(welcomeUnderline, L"VPaste.GuideUnderline");
         welcomeUnderline.Width(86); welcomeUnderline.Height(4);
@@ -350,22 +340,21 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         }
         const int index = static_cast<int>(step) - static_cast<int>(FirstStep());
         pager.SelectedPageIndex(index);
-        pager.Language(english ? L"en-US" : L"zh-CN");
-        AutomationProperties::SetName(pager, Text(L"引导步骤", L"Tutorial steps"));
+        pager.Language(Text(L"en-US"));
+        AutomationProperties::SetName(pager, Text(L"Tutorial steps"));
         const bool filters = step == Step::Filters;
         const bool last = step == Step::Shortcut;
-        auto heading = Label(filters ? Text(L"添加筛选标签", L"Add filters") : last ?
-            Text(L"记住默认快捷键", L"Keep the shortcut close") : Text(L"开启必要能力", L"Enable the essentials"), 20);
+        auto heading = Label(filters ? Text(L"Add filters") : last ?
+            Text(L"Keep the shortcut close") : Text(L"Enable the essentials"), 20);
         heading.FontWeight(FontWeights::Bold());
         AutomationProperties::SetHeadingLevel(heading, Automation::Peers::AutomationHeadingLevel::Level1);
         side.Children().Append(heading);
-        side.Children().Append(Label(filters ? Text(L"按类型快速查找复制内容", L"Quickly find copied content by type") : last ?
-            Text(L"按一次呼出窗口，再按一次收起", L"Press once to summon vPaste, then again to tuck it away") :
-            Text(L"建议现在开启这些能力；也可以先继续，之后在设置里补充",
-                L"Enable these now for the best experience, or continue and finish them later in Settings"), 13, true));
+        side.Children().Append(Label(filters ? Text(L"Quickly find copied content by type") : last ?
+            Text(L"Press once to summon vPaste, then again to tuck it away") :
+            Text(L"Enable these now for the best experience, or continue and finish them later in Settings"), 13, true));
         if (last || (mac && filters)) {
             Button previous; ApplyStyle(previous, L"VPaste.GuideNav");
-            previous.Content(winrt::box_value(Text(L"上一步", L"Previous")));
+            previous.Content(winrt::box_value(Text(L"Previous")));
             previous.MinWidth(76); previous.Margin(Thickness{0, 6, 0, 0});
             previous.Click([weak = weak_from_this()](auto const &, auto const &) {
                 if (auto self = weak.lock()) self->Go(self->step == Step::Shortcut ? Step::Filters : Step::Permissions);
@@ -376,7 +365,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         stage.VerticalAlignment(VerticalAlignment::Center);
         page.Children().Append(stage);
         ErrorRow(1);
-        AddNext(last ? Text(L"完成", L"Finish") : Text(L"下一步", L"Next"), 0, [last](Impl &self) {
+        AddNext(last ? Text(L"Finish") : Text(L"Next"), 0, [last](Impl &self) {
             if (last) self.Finish(false);
             else self.Go(self.step == Step::Permissions ? Step::Filters : Step::Shortcut);
         }, focusPrimary);
@@ -410,7 +399,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         if (!ready) {
             page.RowDefinitions().Append(AutoRow()); page.RowDefinitions().Append(AutoRow());
             ErrorRow(0);
-            AddNext(Text(L"重试", L"Retry"), 1, [](Impl &self) { self.latestRequest = self.Send(L"tutorialRetry"); });
+            AddNext(Text(L"Retry"), 1, [](Impl &self) { self.latestRequest = self.Send(L"tutorialRetry"); });
         } else if (step == Step::Welcome) BuildWelcome();
         else BuildStep(focusPrimary);
         Layout(root.ActualWidth());
@@ -514,7 +503,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
             ApplyStyle(status, granted ? L"VPaste.GuideStatus" : L"VPaste.GuideIndex");
             status.Margin(UniformThickness(7)); status.Padding(Thickness{8, 3, 8, 3});
             status.HorizontalAlignment(HorizontalAlignment::Right); status.VerticalAlignment(VerticalAlignment::Top);
-            auto state = Label(granted ? Text(L"✓ 已开启", L"✓ Enabled") : Text(L"待开启", L"Not yet"), 10);
+            auto state = Label(granted ? Text(L"✓ Enabled") : Text(L"Not yet"), 10);
             if (granted) ApplyStyle(state, L"VPaste.GuideStatusText");
             state.FontWeight(FontWeights::SemiBold()); status.Child(state);
             AutomationProperties::SetLiveSetting(state, Automation::Peers::AutomationLiveSetting::Polite);
@@ -523,11 +512,10 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
             imageFrame.Height(92); imageFrame.Child(artwork); content.Children().Append(imageFrame);
             StackPanel row; row.Spacing(4); row.Padding(Thickness{3, 0, 3, 0});
             row.VerticalAlignment(VerticalAlignment::Center);
-            auto title = Label(i == 0 ? Text(L"后台运行授权", L"Run in background") : Text(L"自动粘贴权限", L"Auto paste permission"), 14);
+            auto title = Label(i == 0 ? Text(L"Run in background") : Text(L"Auto paste permission"), 14);
             title.FontWeight(FontWeights::Bold()); row.Children().Append(title);
-            row.Children().Append(Label(i == 0 ? Text(L"允许 vPaste 在窗口关闭后继续监听剪贴板",
-                L"Allow vPaste to monitor clipboard changes after its window is closed")
-                : Text(L"允许 vPaste 粘贴到当前应用", L"Allow vPaste to paste into the active app"), 12, true));
+            row.Children().Append(Label(i == 0 ? Text(L"Allow vPaste to monitor clipboard changes after its window is closed")
+                : Text(L"Allow vPaste to paste into the active app"), 12, true));
             Grid::SetRow(row, 1); content.Children().Append(row);
             Border card;
             ApplyStyle(card, granted ? L"VPaste.GuideSelectedSection" : L"VPaste.GuideSection");
@@ -549,7 +537,7 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         Border keycap; ApplyStyle(keycap, L"VPaste.GuideSection");
         keycap.Padding(Thickness{18, 20, 18, 20});
         StackPanel label; label.Spacing(8);
-        auto title = Label(Text(L"默认快捷键", L"Default shortcut"), 12, true);
+        auto title = Label(Text(L"Default shortcut"), 12, true);
         title.TextAlignment(TextAlignment::Center); title.FontWeight(FontWeights::Bold());
         shortcutValue = Label(snapshot.GetNamedString(L"shortcut"), 52);
         shortcutValue.TextAlignment(TextAlignment::Center); shortcutValue.FontWeight(FontWeights::Bold());
@@ -658,12 +646,10 @@ void OnboardingView::Shown() { impl_->shown = true; impl_->StartWelcome(); impl_
 void OnboardingView::Update(JsonObject const &data, std::uint64_t request) {
     if (impl_->finished || request < impl_->latestRequest) return;
     const bool loaded = data.GetNamedBoolean(L"ready");
-    const bool nextEnglish = data.GetNamedBoolean(L"english", impl_->english);
-    const bool changed = impl_->ready != loaded || impl_->english != nextEnglish ||
-        data.GetNamedString(L"languageCode", L"") != impl_->snapshot.GetNamedString(L"languageCode", L"");
+    const bool changed = impl_->ready != loaded || impl_->language != languageRevision;
     impl_->snapshot = data;
     impl_->ready = loaded;
-    impl_->english = nextEnglish;
+    impl_->language = languageRevision;
     if (changed) impl_->Render();
     else impl_->UpdateControls();
 }
@@ -675,8 +661,10 @@ winrt::hstring OnboardingView::TestWelcomeTitle() const {
 
 winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement host, std::uint32_t &stage) {
     const auto fixture = host.as<Border>();
+    const LanguageScope language;
     for (const bool mac : {false, true}) {
-        auto data = JsonObject::Parse(LR"({"session":73,"ready":true,"preview":true,"english":true,"shortcut":"Alt + V",
+        UseLanguage(true);
+        auto data = JsonObject::Parse(LR"({"session":73,"ready":true,"preview":true,"shortcut":"Alt + V",
             "filters":[{"id":"text","name":"📝 Text","enabled":true}],
             "permissions":{"background":{"done":true},"paste":{"done":false}}})");
         data.Insert(L"mac", JsonValue::CreateBooleanValue(mac));
@@ -723,7 +711,7 @@ winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement ho
         invoke(previous); co_await NextNativeFrame();
         winrt::check_hresult(pager.SelectedPageIndex() == last - 1 && requests.back() ==
             std::pair<std::wstring, bool>{L"tutorialDemo", false} ? S_OK : E_FAIL);
-        data.Insert(L"english", JsonValue::CreateBooleanValue(false));
+        UseLanguage(false);
         data.GetNamedArray(L"filters").GetObjectAt(0).Insert(L"name", JsonValue::CreateStringValue(L"📝 文本"));
         guide.Update(data, requests.size());
         const auto tiles = page().Children().GetAt(1).as<Grid>();
@@ -745,12 +733,13 @@ winrt::Windows::Foundation::IAsyncAction TestOnboardingPager(FrameworkElement ho
     if (artifactLength > 0 && artifactLength < MAX_PATH) {
         const auto folder = co_await winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(artifactPath);
         for (const bool dark : {false, true}) {
+            UseLanguage(dark);
             auto sampleData = JsonObject::Parse(dark
-                ? LR"({"session":74,"ready":true,"preview":true,"mac":false,"english":true,"shortcut":"Alt + V",
+                ? LR"({"session":74,"ready":true,"preview":true,"mac":false,"shortcut":"Alt + V",
                     "filters":[{"id":"text","name":"📝 Text","enabled":true},{"id":"image","name":"🖼️ Image","enabled":true},
                                {"id":"link","name":"🔗 Link","enabled":false},{"id":"file","name":"📁 File","enabled":true},{"id":"color","name":"🎨 Color","enabled":false}],
                     "permissions":{"background":{"done":true},"paste":{"done":false}}})"
-                : LR"({"session":74,"ready":true,"preview":true,"mac":false,"english":false,"shortcut":"Alt + V",
+                : LR"({"session":74,"ready":true,"preview":true,"mac":false,"shortcut":"Alt + V",
                     "filters":[{"id":"text","name":"📝 文本","enabled":true},{"id":"image","name":"🖼️ 图片","enabled":true},
                                {"id":"link","name":"🔗 链接","enabled":false},{"id":"file","name":"📁 文件","enabled":true},{"id":"color","name":"🎨 颜色","enabled":false}],
                     "permissions":{"background":{"done":true},"paste":{"done":false}}})");

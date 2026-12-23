@@ -1,5 +1,6 @@
-//! Reuse the WebView packs in native controls. Existing bilingual controls supply
-//! their own English fallback and simplified Chinese labels.
+//! Reuse the WebView packs in native controls. English source text is the key;
+//! simplified Chinese keeps its own native wording in nativeChinese.json, and
+//! macOS adds its own labels and platform wording from nativeChineseMac.json.
 use serde_json::Value;
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -20,14 +21,27 @@ static PACKS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
         }
         (pack["code"].as_str().unwrap().to_owned(), pack)
     })
+    .chain([(
+        "Chinese".to_owned(),
+        serde_json::json!({"native": chinese_labels()}),
+    )])
     .collect()
 });
 
+fn chinese_labels() -> HashMap<String, String> {
+    let sources = [
+        include_str!("../../src/lang/nativeChinese.json"),
+        #[cfg(target_os = "macos")]
+        include_str!("../../src/lang/nativeChineseMac.json"),
+    ];
+    sources
+        .into_iter()
+        .flat_map(|source| serde_json::from_str::<HashMap<String, String>>(source).unwrap())
+        .collect()
+}
+
 pub fn native_code(preference: &str) -> &'static str {
     let code = crate::config::resolve_language(preference);
-    if code == "Chinese" {
-        return "Chinese";
-    }
     PACKS.get_key_value(&code).map_or("English", |(key, _)| key)
 }
 
@@ -38,23 +52,19 @@ pub fn labels(code: &str) -> &'static Value {
         .unwrap_or(&Value::Null)
 }
 
-pub fn translation(code: &str, key: &str) -> Option<&'static str> {
-    PACKS.get(code)?["translations"][key]
-        .as_str()
-        .filter(|text| !text.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn native_labels_reuse_webview_translations() {
-        for code in ["zh-Hant", "ja", "es", "pt"] {
-            assert_eq!(
-                labels(code)["Settings"].as_str(),
-                translation(code, "tray.settings")
-            );
+        for code in ["Chinese", "zh-Hant", "ja", "es", "pt"] {
+            if code != "Chinese" {
+                assert_eq!(
+                    labels(code)["Settings"],
+                    PACKS[code]["translations"]["tray.settings"]
+                );
+            }
             assert_ne!(labels(code)["Pin"], labels(code)["Add favorite"]);
             assert!(labels(code)
                 .as_object()
@@ -62,7 +72,17 @@ mod tests {
                 .values()
                 .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())));
         }
+        assert_eq!(labels("Chinese")["Settings"], "设置");
         assert!(labels("Unknown").is_null());
+        assert!(labels("English").is_null());
+        assert!(labels("Chinese")["Missing"].is_null());
+        // macOS keeps its platform wording on top of the shared table.
+        let all = if cfg!(target_os = "macos") {
+            "全部"
+        } else {
+            "所有"
+        };
+        assert_eq!(labels("Chinese")["All"], all);
     }
 
     #[test]
@@ -75,7 +95,10 @@ mod tests {
             "Could not open tab editor: {error}",
         ] {
             assert!(swift.contains(&format!("\"{english}\"")), "{english}");
-            for code in ["zh-Hant", "ja", "es", "pt"] {
+            for code in ["Chinese", "zh-Hant", "ja", "es", "pt"] {
+                if code == "Chinese" && !cfg!(target_os = "macos") {
+                    continue;
+                }
                 assert!(labels(code)[english].is_string(), "{code}: {english}");
             }
         }

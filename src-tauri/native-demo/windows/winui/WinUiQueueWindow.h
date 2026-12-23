@@ -19,7 +19,7 @@ public:
     QueueWindow &operator=(const QueueWindow &) = delete;
     void Show(double textScale, bool reposition = false);
     void Hide();
-    void SetAppearance(bool english, winrt::Microsoft::UI::Xaml::ElementTheme theme);
+    void SetAppearance(winrt::Microsoft::UI::Xaml::ElementTheme theme);
     HWND Handle() const { return window; }
     // 跨线程只读快照，供 Rust 侧判断光标是否落在可见粘贴队列窗口内。
     static std::uintptr_t PublishedHandle() noexcept;

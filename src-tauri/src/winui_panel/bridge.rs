@@ -100,7 +100,8 @@ pub(crate) fn response(id: u64, op: &str, result: Result<Value, String>) -> Opti
             limit
         );
         return serde_json::to_vec(&json!({"id":id, "op":op,
-            "error":"Native result is too large; narrow the filter and retry / 返回内容过大，请缩小筛选范围后重试"})).ok();
+            "error":"Native result is too large; narrow the filter and retry"}))
+        .ok();
     }
     Some(bytes)
 }

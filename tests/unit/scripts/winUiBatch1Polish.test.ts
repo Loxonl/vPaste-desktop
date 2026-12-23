@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import chinese from "../../../src/lang/nativeChinese.json";
 
 const native = (name: string) => readFileSync(resolve("src-tauri/native-demo/windows/winui", name), "utf8");
 
@@ -68,12 +69,14 @@ describe("WinUI Batch 1 polish contracts", () => {
         // 方案 A：固定名词 + 双行副态 + Win11 34x18 滑块开关 + 单按钮无障碍聚合
         expect(tray).toContain("StatusHeight = 44");
         expect(tray).toContain("SwitchTrackWidth = 34, SwitchTrackHeight = 18, SwitchThumbSize = 12");
-        expect(tray).toContain('L"剪贴板记录"');
         expect(tray).toContain('L"Clipboard history"');
-        expect(tray).toContain('L"正在监听新复制内容"');
-        expect(tray).toContain('L"已暂停监听剪贴板"');
         expect(tray).toContain('L"Monitoring clipboard"');
         expect(tray).toContain('L"Monitoring paused"');
+        expect(chinese).toMatchObject({
+            "Clipboard history": "剪贴板记录",
+            "Monitoring clipboard": "正在监听新复制内容",
+            "Monitoring paused": "已暂停监听剪贴板",
+        });
         expect(tray).toContain("switchTrack.IsHitTestVisible(false)");
         expect(tray).toContain("switchThumb.IsHitTestVisible(false)");
         expect(tray).toContain("AnimateTranslationX(switchThumb");
@@ -101,8 +104,13 @@ describe("WinUI Batch 1 polish contracts", () => {
         expect(panel).toContain("UpdateCardHoverVisual(");
         expect(panel).toContain("TriggerFavoriteChange(");
         expect(panel).toContain("AnimatePulseScale(glyph, 1.22f, 0.18");
-        expect(panel).toContain("没有找到匹配的内容");
-        expect(panel).toContain("还没有收藏的剪贴项");
-        expect(panel).toContain("当前标签下暂无剪贴项");
+        for (const [label, text] of [
+            ["No matching items", "没有找到匹配的内容"],
+            ["No favorites yet", "还没有收藏的剪贴项"],
+            ["No items in this tab", "当前标签下暂无剪贴项"],
+        ] as const) {
+            expect(panel).toContain(`Text(L"${label}")`);
+            expect(chinese[label]).toBe(text);
+        }
     });
 });

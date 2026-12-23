@@ -67,7 +67,9 @@ describe("private WinUI transport and shared motion source", () => {
 
         expect(prChecks).toContain("if: matrix.platform == 'Windows'");
         expect(prChecks).toContain("cargo check --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml");
-        expect(prChecks).toContain("cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml -- winui_startup winui_default_startup_tests main_panel_mode::tests startup_panel::tests app_updater::tests");
+        // Every non-ignored WinUI-feature test runs; a test-name filter would silently skip new modules.
+        expect(prChecks).toContain("run: cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml\n");
+        expect(prChecks).toContain("run: npx vitest run tests/unit/scripts/winUiRuntimeInstaller.test.ts");
 
         expect(tagRelease).toContain("npx tauri build --no-bundle --features winui --config src-tauri/tauri.local.conf.json");
         expect(tagRelease).toContain("VPasteWinUiPanel.dll");

@@ -154,6 +154,11 @@ jobs:
         run: |
           cargo test --locked --all-targets --manifest-path src-tauri/Cargo.toml
           cargo test --locked --manifest-path tools/verify-updater-manifest/Cargo.toml
+      - name: Run macOS native panel Swift tests
+        if: matrix.platform == 'macOS'
+        env:
+          NATIVE_PANEL_TEST_DIR: ${{ runner.temp }}/native-panel-tests
+        run: npm run test:native-panel
       - name: Check Windows WinUI Release compilation
         if: matrix.platform == 'Windows WinUI'
         run: cargo check --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml

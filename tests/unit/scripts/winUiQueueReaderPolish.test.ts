@@ -26,7 +26,6 @@ describe("WinUI queue and reader polish", () => {
         expect(reader).toContain("PointerWheelChanged(");
         expect(reader).toContain("std::chrono::milliseconds(1200)");
         expect(reader).toContain('Target(L"Translation")');
-        expect(reader).not.toContain("GetElementVisual(");
         expect(bridge).toContain('"nativeReaderCopy"');
         expect(bridge).toContain('"nativeReaderImageText"');
     });

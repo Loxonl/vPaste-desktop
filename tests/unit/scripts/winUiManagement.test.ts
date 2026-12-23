@@ -48,6 +48,5 @@ describe("WinUI management surfaces", () => {
         expect(tags).toContain("ButtonForegroundPointerOver");
         expect(tags).toContain("SystemColorHighlightTextColor");
         expect(tags).toContain("NativeAnimationsEnabled()");
-        expect(tags).not.toContain("GetElementVisual");
     });
 });

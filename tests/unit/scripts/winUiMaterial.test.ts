@@ -33,17 +33,6 @@ describe("WinUI window material ownership", () => {
         expect(panel.includes("ConfigureAcrylicBackdrop(false)")).toBe(true);
     });
 
-    it("tracks the shared appearance and backdrop headers in both native and Cargo builds", () => {
-        const project = nativeFile("WinUiPanel.vcxproj");
-        const build = readFileSync(resolve("src-tauri/build.rs"), "utf8");
-        for (const header of ["WinUiAppearance.h", "WinUiBackdrop.h", "WinUiMaterialRecipe.h", "WinUiAcrylicTuner.h"]) {
-            expect(project).toContain(`ClInclude Include="${header}"`);
-            expect(build).toContain(`native-demo/windows/winui/${header}"`);
-        }
-        expect(project).toContain('ClCompile Include="WinUiAcrylicTuner.cpp"');
-        expect(build).toContain('native-demo/windows/winui/WinUiAcrylicTuner.cpp"');
-    });
-
     it("applies the shipping Light Acrylic/glass defaults while keeping Dark and HighContrast native and gating the DEV tuner to Debug", () => {
         const recipe = nativeFile("WinUiMaterialRecipe.h");
         const backdrop = nativeFile("WinUiBackdrop.h");

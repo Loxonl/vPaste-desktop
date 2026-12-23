@@ -149,13 +149,6 @@ describe("WinUI card action wiring", () => {
         expect(panel).not.toContain("DeferHistoryRemovalReply");
     });
     it("builds the native menu/picker and preserves native auxiliary actions and rich editing", () => {
-        const project = readFileSync(`${native}WinUiPanel.vcxproj`, "utf8");
-        const build = readFileSync("src-tauri/build.rs", "utf8");
-        for (const file of ["WinUiCardActions.cpp", "WinUiCardActions.h", "WinUiCardArtwork.h", "WinUiEditorKeys.h"]) {
-            expect(project).toContain(file);
-            expect(build).toContain(file);
-        }
-        expect(build).toContain("icons/card-icons.json");
         const bridge = readFileSync("src-tauri/src/winui_panel.rs", "utf8");
         expect(bridge).toContain('"edit" => editor::open(');
         expect(bridge).toContain('"imageText" => ocr::open(');

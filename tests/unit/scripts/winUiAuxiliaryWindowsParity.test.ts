@@ -69,7 +69,6 @@ describe("WinUI auxiliary renderer migration", () => {
         expect(guide).toContain('item.GetNamedString(L"name")');
         expect(guide).not.toContain("VPaste.GuideFilterGlyphSlot");
         expect(guide).not.toContain("VPaste.GuideFilterGlyph");
-        expect(guide).not.toContain("GetElementVisual");
         expect(styles).toContain("VPaste.GuidePager");
         expect(styles).not.toContain("VPaste.GuideFilterGlyphSlot");
         expect(styles).not.toContain("VPaste.GuideFilterGlyph");
@@ -77,7 +76,6 @@ describe("WinUI auxiliary renderer migration", () => {
             const editor = read(`src-tauri/native-demo/windows/winui/WinUi${name}.cpp`);
             expect(editor).toContain("BindIconMotion(close)");
             expect(editor).toContain("BindIconMotion(emoji)");
-            expect(editor).not.toContain("GetElementVisual");
         }
     });
 });

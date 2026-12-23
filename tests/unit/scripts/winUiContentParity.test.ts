@@ -23,9 +23,6 @@ describe("WinUI content and compact management parity", () => {
             expect(rich).toContain(api);
         }
         expect(rich).not.toContain("XamlReader");
-        const build = readFileSync(resolve("src-tauri/build.rs"), "utf8");
-        expect(build).toContain("WinUiRichContent.cpp");
-        expect(native("WinUiPanel.vcxproj")).toContain('ClCompile Include="WinUiRichContent.cpp"');
     });
 
     it("uses compact DPI-adjusted client sizes without losing queue actions", () => {

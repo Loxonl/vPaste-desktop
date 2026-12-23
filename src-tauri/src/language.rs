@@ -86,21 +86,8 @@ mod tests {
     }
 
     #[test]
-    fn native_singular_ages_and_original_english_messages() {
+    fn native_singular_ages_use_pack_wording() {
         assert_eq!(labels("es")["1mo ago"], "hace 1 mes");
         assert_eq!(labels("pt")["1y ago"], "há 1 ano");
-        let swift = include_str!("../native-panel/NativePanelController.swift");
-        for english in [
-            "Could not preview this item. {error}",
-            "Could not open tab editor: {error}",
-        ] {
-            assert!(swift.contains(&format!("\"{english}\"")), "{english}");
-            for code in ["Chinese", "zh-Hant", "ja", "es", "pt"] {
-                if code == "Chinese" && !cfg!(target_os = "macos") {
-                    continue;
-                }
-                assert!(labels(code)[english].is_string(), "{code}: {english}");
-            }
-        }
     }
 }

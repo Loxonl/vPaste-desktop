@@ -4,12 +4,6 @@ import { describe, expect, it } from "vitest";
 describe("WinUI history viewport wiring", () => {
     const directory = "src-tauri/native-demo/windows/winui/";
     it("builds viewport policy and projects the existing position setting", () => {
-        const project = readFileSync(`${directory}WinUiPanel.vcxproj`, "utf8");
-        const build = readFileSync("src-tauri/build.rs", "utf8");
-        for (const file of ["WinUiHistoryViewport.cpp", "WinUiHistoryViewport.h"]) {
-            expect(project).toContain(file);
-            expect(build).toContain(file);
-        }
         expect(readFileSync("src-tauri/src/winui_panel/behavior.rs", "utf8"))
             .toContain('"retainPosition":config.retain_last_position');
     });

@@ -10,6 +10,6 @@ describe.skipIf(process.platform !== "win32")("WinUI offline runtime installatio
             ], { encoding: "utf8", timeout: 20_000 });
             expect(result.status, result.stdout + result.stderr).toBe(0);
             expect(result.stdout).toContain('"passed":true');
-        });
+        }, 25_000); // Above the 20 s spawn timeout: a cold powershell.exe start alone can exceed vitest's 5 s default.
     }
 });

@@ -1,0 +1,49 @@
+name: Set up Inno Setup
+description: Downloads, verifies and silently installs the pinned Inno Setup compiler, then exports INNO_SETUP_COMPILER.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Inno Setup 6.7.3
+      shell: pwsh
+      run: |
+        $innoUrl = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe'
+        $innoInstaller = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.3.exe'
+        $expectedHash = '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732'
+        Invoke-WebRequest -UseBasicParsing -Uri $innoUrl -OutFile $innoInstaller
+        $actualHash = (Get-FileHash -Algorithm SHA256 $innoInstaller).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+          throw "Inno Setup hash mismatch. Expected $expectedHash, found $actualHash."
+        }
+
+        $install = Start-Process -FilePath $innoInstaller `
+          -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' `
+          -Wait -PassThru
+        if ($install.ExitCode -ne 0) {
+          throw "Inno Setup installation exited with code $($install.ExitCode)."
+        }
+
+        $compilerCandidates = @(
+          "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+          "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+          "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+        )
+        $compiler = $compilerCandidates |
+          Where-Object { Test-Path -LiteralPath $_ } |
+          Select-Object -First 1
+        if (-not $compiler) {
+          throw 'Inno Setup compiler was not found after installation.'
+        }
+
+        $compilerVersion = (Get-Item -LiteralPath $compiler).VersionInfo.ProductVersion
+        if ($compilerVersion -eq '0.0.0.0') {
+          $uninstaller = Join-Path (Split-Path -Parent $compiler) 'unins000.exe'
+          if (Test-Path -LiteralPath $uninstaller) {
+            $compilerVersion = (Get-Item -LiteralPath $uninstaller).VersionInfo.ProductVersion.Trim()
+          }
+        }
+        if (-not $compilerVersion.StartsWith('6.7.3', [StringComparison]::OrdinalIgnoreCase)) {
+          throw "Expected Inno Setup 6.7.3, found $compilerVersion at $compiler."
+        }
+        "INNO_SETUP_COMPILER=$compiler" |
+          Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

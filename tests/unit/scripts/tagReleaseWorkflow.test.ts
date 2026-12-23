@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
+const universalRustTargets = "uses: ./.github/actions/setup-rust\n        with:\n          targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin x86_64-apple-darwin' || matrix.target }}";
+
 const releaseWorkflow = readFileSync(".github/workflows/tag-release.yml", "utf8");
 const draftReleaseWorkflow = readFileSync(".github/workflows/release.yml", "utf8");
 const macOSReleaseScript = readFileSync("scripts/build-macos-release.sh", "utf8");
@@ -103,7 +105,7 @@ describe("tag release signing workflow", () => {
     expect(contents).toContain("- target: aarch64-apple-darwin\n            arch: aarch64\n            updater-platform: darwin-aarch64");
     expect(contents).toContain("- target: x86_64-apple-darwin\n            arch: x86_64\n            updater-platform: darwin-x86_64");
     expect(contents).toContain('- target: universal-apple-darwin\n            arch: universal\n            updater-platform: ""');
-    expect(contents).toContain("rustup target add aarch64-apple-darwin x86_64-apple-darwin");
+    expect(contents).toContain(universalRustTargets);
     expect(contents).toContain('SKIP_UPDATER="$skip_updater"');
     const staging = contents.slice(contents.indexOf("- name: Verify and stage macOS packages"));
     for (const check of universalChecks) {
@@ -140,7 +142,7 @@ describe("tag release signing workflow", () => {
 
   it("builds an unsigned universal DMG in the draft release workflow", () => {
     expect(draftReleaseWorkflow).toContain("- target: universal-apple-darwin\n            arch: universal");
-    expect(draftReleaseWorkflow).toContain("rustup target add aarch64-apple-darwin x86_64-apple-darwin");
+    expect(draftReleaseWorkflow).toContain(universalRustTargets);
     expect(draftReleaseWorkflow).toContain(
       'lipo "$bundle/macos/vPaste.app/Contents/MacOS/vPaste" -verify_arch arm64 x86_64',
     );

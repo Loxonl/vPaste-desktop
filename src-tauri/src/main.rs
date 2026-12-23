@@ -12543,15 +12543,6 @@ async fn history_file_data_url(path: String) -> Result<String, String> {
     .map_err(|err| err.to_string())?
 }
 
-#[allow(dead_code)]
-fn is_png_file_by_infer(path: &str) -> bool {
-    infer::get_from_path(path)
-        .ok()
-        .flatten()
-        .map(|kind| kind.mime_type() == "image/png")
-        .unwrap_or_else(|| path.to_ascii_lowercase().ends_with(".png"))
-}
-
 #[cfg(target_os = "windows")]
 fn write_registered_clipboard_file(format_name: &str, path: &str) -> Result<(), String> {
     if path.is_empty() {

@@ -10377,6 +10377,169 @@ fn check_main_shortcut_registration(
 }
 
 #[cfg(test)]
+mod save_config_tests {
+    use super::{apply_system_settings, keep_background_settings, Config, SettingChange};
+    use std::cell::RefCell;
+
+    #[test]
+    fn saving_settings_keeps_values_changed_in_the_background() {
+        let mut current = Config::default();
+        current.last_update_check_at = "2026-12-24T08:00:00Z".into();
+        current.last_seen_changelog_version = Some("2.1.1".into());
+        current.winui_panel_transparency = Some(42);
+        current.clipboard_panel_size = Some(crate::panel_size::PanelSize::Small);
+        let mut next = Config::default();
+        next.multilingual = "ja".into();
+        next.last_update_check_at = "stale".into();
+        next.winui_panel_transparency = Some(90);
+
+        keep_background_settings(&current, &mut next);
+
+        assert_eq!(next.last_update_check_at, current.last_update_check_at);
+        assert_eq!(
+            next.last_seen_changelog_version,
+            current.last_seen_changelog_version
+        );
+        assert_eq!(
+            next.clipboard_panel_size,
+            Some(crate::panel_size::PanelSize::Small)
+        );
+        assert_eq!(next.winui_panel_transparency, Some(42));
+        assert_eq!(next.multilingual, "ja", "edited settings are kept");
+    }
+
+    fn change(previous: bool, next: bool) -> SettingChange {
+        SettingChange { previous, next }
+    }
+
+    /// Runs apply_system_settings against recorded fakes.
+    fn run(
+        startup: SettingChange,
+        tray: SettingChange,
+        autostart_result: impl Fn(bool) -> Result<bool, String>,
+        tray_result: impl Fn(bool) -> Result<(), String>,
+        persist_result: Result<u8, String>,
+    ) -> (Result<u8, String>, Vec<String>) {
+        let calls = RefCell::new(Vec::new());
+        let result = apply_system_settings(
+            startup,
+            tray,
+            |enabled| {
+                calls.borrow_mut().push(format!("autostart {enabled}"));
+                autostart_result(enabled)
+            },
+            |visible| {
+                calls.borrow_mut().push(format!("tray {visible}"));
+                tray_result(visible)
+            },
+            || {
+                calls.borrow_mut().push("persist".into());
+                persist_result
+            },
+        );
+        (result, calls.into_inner())
+    }
+
+    #[test]
+    fn unchanged_system_settings_only_persist() {
+        let (result, calls) = run(
+            change(true, true),
+            change(false, false),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            Ok(7),
+        );
+        assert_eq!(result, Ok(7));
+        assert_eq!(calls, ["persist"]);
+    }
+
+    #[test]
+    fn changed_system_settings_apply_before_persisting() {
+        let (result, calls) = run(
+            change(false, true),
+            change(true, false),
+            Ok,
+            |_| Ok(()),
+            Ok(7),
+        );
+        assert_eq!(result, Ok(7));
+        assert_eq!(calls, ["autostart true", "tray false", "persist"]);
+    }
+
+    #[test]
+    fn autostart_that_does_not_take_effect_stops_the_save() {
+        let (result, calls) = run(
+            change(false, true),
+            change(true, true),
+            |_| Ok(false),
+            |_| unreachable!(),
+            Ok(7),
+        );
+        assert_eq!(
+            result,
+            Err("无法注册开机启动项，开关已保持关闭".to_string())
+        );
+        assert_eq!(calls, ["autostart true", "autostart false"]);
+
+        let (result, _) = run(
+            change(true, false),
+            change(true, true),
+            |_| Ok(true),
+            |_| unreachable!(),
+            Ok(7),
+        );
+        assert_eq!(
+            result,
+            Err("无法移除开机启动项，开关状态未保存".to_string())
+        );
+    }
+
+    #[test]
+    fn persist_failure_restores_tray_then_autostart() {
+        let (result, calls) = run(
+            change(false, true),
+            change(true, false),
+            Ok,
+            |_| Ok(()),
+            Err("disk full".into()),
+        );
+        assert_eq!(result, Err("disk full".to_string()));
+        assert_eq!(
+            calls,
+            [
+                "autostart true",
+                "tray false",
+                "persist",
+                "tray true",
+                "autostart false"
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_failures_are_reported_with_the_original_error() {
+        let (result, _) = run(
+            change(false, true),
+            change(true, false),
+            // Autostart cannot be turned back off.
+            |_| Ok(true),
+            |visible| {
+                if visible {
+                    Err("tray busy".into())
+                } else {
+                    Ok(())
+                }
+            },
+            Err("disk full".into()),
+        );
+        let error = result.unwrap_err();
+        assert!(error.starts_with("disk full"));
+        assert!(error.contains("；恢复托盘失败：tray busy"));
+        assert!(error.contains("；恢复自启失败：Ok(true)"));
+    }
+}
+
+#[cfg(test)]
 mod shortcut_policy_tests {
     use super::*;
 
@@ -11021,6 +11184,67 @@ fn cleanup_legacy_autostart_entries() {
 #[cfg(not(target_os = "windows"))]
 fn cleanup_legacy_autostart_entries() {}
 
+/// Keeps values the app changes in the background, so that saving a Settings
+/// form that took its snapshot earlier cannot roll them back.
+fn keep_background_settings(current: &Config, next: &mut Config) {
+    next.last_update_check_at = current.last_update_check_at.clone();
+    next.last_seen_changelog_version = current.last_seen_changelog_version.clone();
+    // Panel sizing and WinUI transparency can change after the Settings form took its snapshot.
+    next.clipboard_panel_size = current.clipboard_panel_size;
+    next.winui_panel_transparency = current.winui_panel_transparency;
+}
+
+/// Applies the launch-at-login and tray changes, then persists the settings.
+/// When any step fails, both system settings are restored to `previous` and
+/// restore failures are appended to the error.
+fn apply_system_settings<T>(
+    startup: SettingChange,
+    tray: SettingChange,
+    mut sync_autostart: impl FnMut(bool) -> Result<bool, String>,
+    mut sync_tray: impl FnMut(bool) -> Result<(), String>,
+    persist: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let result = (|| {
+        if startup.changed() && sync_autostart(startup.next)? != startup.next {
+            return Err(if startup.next {
+                "无法注册开机启动项，开关已保持关闭".to_string()
+            } else {
+                "无法移除开机启动项，开关状态未保存".to_string()
+            });
+        }
+        if tray.changed() {
+            sync_tray(tray.next)?;
+        }
+        persist()
+    })();
+    result.map_err(|mut err| {
+        if tray.changed() {
+            if let Err(reason) = sync_tray(tray.previous) {
+                err.push_str(&format!("；恢复托盘失败：{reason}"));
+            }
+        }
+        if startup.changed() {
+            match sync_autostart(startup.previous) {
+                Ok(actual) if actual == startup.previous => (),
+                other => err.push_str(&format!("；恢复自启失败：{other:?}")),
+            }
+        }
+        err
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SettingChange {
+    previous: bool,
+    next: bool,
+}
+
+impl SettingChange {
+    fn changed(self) -> bool {
+        self.previous != self.next
+    }
+}
+
 fn persist_settings_config(mut next: Config) -> Result<Config, String> {
     #[cfg(all(target_os = "macos", debug_assertions))]
     let mut language_changed = false;
@@ -11029,11 +11253,7 @@ fn persist_settings_config(mut next: Config) -> Result<Config, String> {
         {
             language_changed = current.multilingual != next.multilingual;
         }
-        next.last_update_check_at = current.last_update_check_at.clone();
-        next.last_seen_changelog_version = current.last_seen_changelog_version.clone();
-        // Panel sizing and WinUI transparency can change after the Settings form took its snapshot.
-        next.clipboard_panel_size = current.clipboard_panel_size;
-        next.winui_panel_transparency = current.winui_panel_transparency;
+        keep_background_settings(current, &mut next);
         *current = next;
     })?;
     #[cfg(all(target_os = "macos", debug_assertions))]
@@ -11089,9 +11309,14 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     } else {
         check_autostart_enabled(&app)?
     };
-    let startup_changed = previous_startup != config_struct.startup;
-    let previous_tray = TRAY_ICON_VISIBLE.load(Ordering::SeqCst);
-    let tray_changed = previous_tray != config_struct.display_tray_icon;
+    let startup = SettingChange {
+        previous: previous_startup,
+        next: config_struct.startup,
+    };
+    let tray = SettingChange {
+        previous: TRAY_ICON_VISIBLE.load(Ordering::SeqCst),
+        next: config_struct.display_tray_icon,
+    };
     let change = |key, enable: bool| {
         if !enable {
             return unregister_main_window_shortcut(&app, Some(key));
@@ -11102,35 +11327,13 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         Ok(())
     };
     let saved_config = replace_shortcuts(previous_keys, next_keys, change, || {
-        let result = (|| {
-            if startup_changed
-                && sync_autostart(&app, config_struct.startup)? != config_struct.startup
-            {
-                return Err(if config_struct.startup {
-                    "无法注册开机启动项，开关已保持关闭".to_string()
-                } else {
-                    "无法移除开机启动项，开关状态未保存".to_string()
-                });
-            }
-            if tray_changed {
-                sync_tray_visibility(&app, config_struct.display_tray_icon)?;
-            }
-            persist_settings_config(config_struct)
-        })();
-        result.map_err(|mut err| {
-            if tray_changed {
-                if let Err(reason) = sync_tray_visibility(&app, previous_tray) {
-                    err.push_str(&format!("；恢复托盘失败：{reason}"));
-                }
-            }
-            if startup_changed {
-                match sync_autostart(&app, previous_startup) {
-                    Ok(actual) if actual == previous_startup => (),
-                    other => err.push_str(&format!("；恢复自启失败：{other:?}")),
-                }
-            }
-            err
-        })
+        apply_system_settings(
+            startup,
+            tray,
+            |enabled| sync_autostart(&app, enabled),
+            |visible| sync_tray_visibility(&app, visible).map(|_| ()),
+            || persist_settings_config(config_struct),
+        )
     })
     .map_err(|mut err| {
         // The recorder may already have released its old key before saving.

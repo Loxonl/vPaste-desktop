@@ -182,16 +182,16 @@ struct PanelFilterChoice: Equatable {
   var id = ""
   var isFixed: Bool { !symbol.isEmpty }
   var label: String { emoji.isEmpty ? title : "\(emoji) \(title)" }
-  // Only the macOS 11 button strip retains WebView-compatible sizing.
+  // Only the macOS 11–15 non-glass strip retains WebView-compatible sizing.
   func width(scale: CGFloat, selected: Bool = false) -> CGFloat {
     let text = (label as NSString).size(withAttributes: [
       .font: PanelToolbarTypography.tabFont(scale: scale, selected: selected)
     ]).width
-    // Fixed tabs include the 17px icon, 5px gap and asymmetric 10/23px padding.
-    // Dynamic tabs render the same single label as the WebView.
-    let extra: CGFloat = (isFixed ? 55 : 20) * scale
+    // 固定标签使用对称 10/10px 内边距（17px 图标槽 + 5px 间距 + 20px 左右内边距 = 42px），
+    // 不再为不存在的 A/F 徽章预留额外右侧空白。
+    let extra: CGFloat = (isFixed ? 42 : 20) * scale
     // .tab-item.record has a 74px minimum width in the WebView.
-    let minimum: CGFloat = isFixed ? 78 : record ? 74 : 58
+    let minimum: CGFloat = record ? 74 : 58
     return min(128 * scale, max(minimum * scale, text + extra))
   }
 }
@@ -248,6 +248,26 @@ extension PanelFilterChoice {
       width: textWidth, height: ceil(size.height)), withAttributes: [
         .font: font, .foregroundColor: color, .paragraphStyle: paragraph
       ])
+  }
+}
+
+@MainActor
+final class PanelTabDividerView: NSView {
+  var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+    didSet { if oldValue != increasedContrast { needsDisplay = true } }
+  }
+  override var acceptsFirstResponder: Bool { false }
+  override var canBecomeKeyView: Bool { false }
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    let dark = PanelStyle.dark(self)
+    let alpha: CGFloat = increasedContrast ? 0.45 : (dark ? 0.18 : 0.14)
+    (dark ? NSColor.white : NSColor.black).withAlphaComponent(alpha).setFill()
+    bounds.fill()
   }
 }
 
@@ -892,6 +912,14 @@ final class PanelFilterControl: NSView {
   private(set) var buttons: [PanelFilterButton] = []
   let underline = PanelTabUnderline()
   private(set) var glassSelection: NSView?
+  private(set) var tabDivider: PanelTabDividerView?
+  private(set) var dynamicScroll: PanelTabScroll?
+  private(set) var dynamicSurface: PanelTabDragSurface?
+  private weak var underlineHost: NSView?
+  private var dynamicStartX: CGFloat = 0
+  private var dynamicContentWidth: CGFloat = 0
+  private(set) var naturalWidth: CGFloat = 0
+  private var viewportLogicalWidth: CGFloat?
   private var indicatedIndex: Int?
   private var indicatorSuppressed = false
   private var revealRequest = 0
@@ -909,16 +937,45 @@ final class PanelFilterControl: NSView {
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+  func setViewportWidth(_ logicalWidth: CGFloat) {
+    guard let state, !state.closed, !state.liquidGlass else { return }
+    let clamped = max(0, logicalWidth)
+    if viewportLogicalWidth != clamped {
+      viewportLogicalWidth = clamped
+      applyNonGlassViewport(scale: state.scale)
+    }
+  }
+
+  private func applyNonGlassViewport(scale: CGFloat) {
+    let width = viewportLogicalWidth ?? naturalWidth
+    let size = NSSize(width: width, height: PanelStyle.headerHeight)
+    setFrameSize(NSSize(width: size.width * scale, height: size.height * scale))
+    setBoundsSize(size)
+    if let dynamicScroll, let dynamicSurface {
+      let scrollWidth = max(0, width - dynamicStartX)
+      dynamicScroll.frame = NSRect(x: dynamicStartX, y: 0, width: scrollWidth, height: PanelStyle.headerHeight)
+      dynamicSurface.setFrameSize(NSSize(width: max(scrollWidth, dynamicContentWidth), height: PanelStyle.headerHeight))
+      dynamicScroll.updateFade()
+    }
+  }
+
   func update(alignImmediately: Bool = false) {
     guard let state, !state.closed else { return }
     let rebuilt = choices != state.choices
     if rebuilt {
       removeTabs()
       choices = state.choices
-      let size = NSSize(width: buildTabs(state: state), height: PanelStyle.headerHeight)
-      setFrameSize(NSSize(width: size.width * state.scale, height: size.height * state.scale))
-      setBoundsSize(size)
+      naturalWidth = buildTabs(state: state)
+      if state.liquidGlass {
+        let size = NSSize(width: naturalWidth, height: PanelStyle.headerHeight)
+        setFrameSize(NSSize(width: size.width * state.scale, height: size.height * state.scale))
+        setBoundsSize(size)
+      } else {
+        applyNonGlassViewport(scale: state.scale)
+      }
     }
+    tabDivider?.increasedContrast = state.displayOptions.increasedContrast
+    dynamicSurface?.interactionEnabled = !state.navigationLocked && !state.closed
     for (index, button) in buttons.enumerated() {
       let selected = index == state.selected
       let next: NSControl.StateValue = selected ? .on : .off
@@ -944,6 +1001,21 @@ final class PanelFilterControl: NSView {
     if let state, !state.liquidGlass { underline.backgroundColor = PanelStyle.accent(self).cgColor }
   }
 
+  private func reparentUnderline(to targetView: NSView) {
+    guard underlineHost !== targetView else { return }
+    let previous = underline.presentation()?.frame ?? underline.frame
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if let oldHost = underlineHost, !previous.isEmpty {
+      underline.frame = targetView.convert(previous, from: oldHost)
+    }
+    underline.removeFromSuperlayer()
+    targetView.wantsLayer = true
+    targetView.layer?.addSublayer(underline)
+    CATransaction.commit()
+    underlineHost = targetView
+  }
+
   private func updateIndicator(animated: Bool) {
     guard let index = indicatedIndex, buttons.indices.contains(index) else { return }
     let button = buttons[index]
@@ -961,8 +1033,11 @@ final class PanelFilterControl: NSView {
         indicator.frame = target
       }
     } else {
+      let targetView: NSView = (index >= PanelFilterQuery.fixed ? dynamicSurface : nil) ?? self
+      reparentUnderline(to: targetView)
+      let targetFrame = targetView.convert(button.bounds, from: button)
       underline.isHidden = indicatorSuppressed
-      underline.place(under: button.frame, in: self, scale: 1, animated: animated)
+      underline.place(under: targetFrame, in: targetView, scale: 1, animated: animated)
     }
   }
 
@@ -1005,39 +1080,104 @@ final class PanelFilterControl: NSView {
       return button
     }
     let usesGlass = state.liquidGlass
-    let row = usesGlass ? NSView() : self
-    let height = usesGlass ? (buttons.map(\.frame.height).max() ?? 0) : PanelStyle.headerHeight
-    let spacing: CGFloat = usesGlass ? 0 : 8
-    let inset: CGFloat = usesGlass ? 3 : 4
+    let hasDynamic = buttons.count > PanelFilterQuery.fixed
+    if usesGlass {
+      let row = NSView()
+      let height = buttons.map(\.frame.height).max() ?? 0
+      let inset: CGFloat = 3
+      var x = inset
+      for (index, button) in buttons.enumerated() {
+        if hasDynamic && index == PanelFilterQuery.fixed {
+          // macOS 26 Liquid Glass 单胶囊内插入 1×16 细竖分割线，避免胶囊套胶囊。
+          let divider = PanelTabDividerView(frame: NSRect(
+            x: x + 6, y: (height - 16) / 2, width: 1, height: 16))
+          divider.increasedContrast = state.displayOptions.increasedContrast
+          divider.setAccessibilityElement(false)
+          row.addSubview(divider)
+          tabDivider = divider
+          x += 13
+        }
+        button.setFrameOrigin(NSPoint(x: x, y: (height - button.frame.height) / 2))
+        row.addSubview(button)
+        x = button.frame.maxX
+      }
+      let width = x + inset
+      #if VPASTE_LIQUID_GLASS_SDK
+        if #available(macOS 26.0, *) {
+          let glass = NSGlassEffectView(frame: NSRect(x: 4, y: (PanelStyle.headerHeight - height) / 2,
+            width: width, height: height))
+          glass.style = .regular
+          glass.cornerRadius = height / 2
+          row.frame = glass.bounds
+          let indicator = PanelTabGlassSelection(frame: .zero)
+          indicator.layer?.cornerRadius = max(0, (height - 4) / 2)
+          indicator.setAccessibilityElement(false)
+          row.addSubview(indicator, positioned: .below, relativeTo: nil)
+          glassSelection = indicator
+          glass.contentView = row
+          addSubview(glass)
+        }
+      #endif
+      setAccessibilityChildren(NSAccessibility.unignoredChildren(from: buttons))
+      return width + 8
+    }
+
+    // macOS 11–15 兼容模式方案 1b：固定左侧「全部 / 收藏」+ 1×16 细竖分割线，右侧自定义标签独立横向滚动。
+    wantsLayer = true
+    let spacing: CGFloat = 8
+    let inset: CGFloat = 4
     var x = inset
-    for button in buttons {
-      button.setFrameOrigin(NSPoint(x: x, y: (height - button.frame.height) / 2))
-      row.addSubview(button)
+    let fixedCount = min(PanelFilterQuery.fixed, buttons.count)
+    for index in 0..<fixedCount {
+      let button = buttons[index]
+      button.setFrameOrigin(NSPoint(x: x, y: 0))
+      addSubview(button)
       x = button.frame.maxX + spacing
     }
-    let width = x - spacing + inset
-    #if VPASTE_LIQUID_GLASS_SDK
-      if usesGlass, #available(macOS 26.0, *) {
-        let glass = NSGlassEffectView(frame: NSRect(x: 4, y: (PanelStyle.headerHeight - height) / 2,
-          width: width, height: height))
-        glass.style = .regular
-        glass.cornerRadius = height / 2
-        row.frame = glass.bounds
-        let indicator = PanelTabGlassSelection(frame: .zero)
-        indicator.layer?.cornerRadius = max(0, (height - 4) / 2)
-        indicator.setAccessibilityElement(false)
-        row.addSubview(indicator, positioned: .below, relativeTo: nil)
-        glassSelection = indicator
-        glass.contentView = row
-        addSubview(glass)
+    let fixedEnd = max(inset, x - spacing)
+    dynamicStartX = fixedEnd + inset
+    dynamicContentWidth = 0
+    if hasDynamic {
+      let divider = PanelTabDividerView(frame: NSRect(
+        x: fixedEnd + spacing, y: (PanelStyle.headerHeight - 16) / 2, width: 1, height: 16))
+      divider.increasedContrast = state.displayOptions.increasedContrast
+      divider.setAccessibilityElement(false)
+      addSubview(divider)
+      tabDivider = divider
+      dynamicStartX = divider.frame.maxX + spacing
+
+      let surface = PanelTabDragSurface()
+      surface.scale = 1
+      surface.interactionEnabled = !state.navigationLocked && !state.closed
+      surface.tabViews = { [weak self] in self?.draggableTabs ?? [] }
+      surface.onMove = { [weak state] source, target, before, finish in
+        guard let state, !state.closed, !state.navigationLocked, let move = state.onTabReorder
+        else { finish(); return }
+        move(source, target, before, finish)
       }
-    #endif
-    if !usesGlass {
-      wantsLayer = true
-      layer?.addSublayer(underline)
+      surface.onDragChanged = { [weak state] id in state?.dragging(id) }
+      var dynamicX: CGFloat = 0
+      for index in fixedCount..<buttons.count {
+        let button = buttons[index]
+        button.setFrameOrigin(NSPoint(x: dynamicX, y: 0))
+        surface.addSubview(button)
+        dynamicX = button.frame.maxX + spacing
+      }
+      dynamicContentWidth = max(0, dynamicX - spacing) + inset
+      surface.frame = NSRect(x: 0, y: 0, width: dynamicContentWidth, height: PanelStyle.headerHeight)
+
+      let scroll = PanelTabScroll(frame: NSRect(
+        x: dynamicStartX, y: 0, width: dynamicContentWidth, height: PanelStyle.headerHeight))
+      scroll.drawsBackground = false
+      scroll.configureFade(scale: 1)
+      scroll.documentView = surface
+      addSubview(scroll)
+      dynamicSurface = surface
+      dynamicScroll = scroll
     }
+    reparentUnderline(to: self)
     setAccessibilityChildren(NSAccessibility.unignoredChildren(from: buttons))
-    return width + (usesGlass ? 8 : 0)
+    return hasDynamic ? (dynamicStartX + dynamicContentWidth) : (fixedEnd + inset)
   }
 
   var tabFrames: [NSRect] { buttons.map { convert($0.bounds, from: $0) } }
@@ -1046,6 +1186,17 @@ final class PanelFilterControl: NSView {
   }
   func revealSelection() {
     guard let state, !state.closed else { return }
+    guard buttons.indices.contains(state.selected) else { return }
+    if let dynamicScroll {
+      guard state.selected >= PanelFilterQuery.fixed else { return }
+      let button = buttons[state.selected]
+      if let document = dynamicScroll.documentView {
+        let rect = document.convert(button.bounds, from: button)
+        document.scrollToVisible(rect.insetBy(dx: -2, dy: 0))
+        dynamicScroll.updateFade()
+      }
+      return
+    }
     let frames = tabFrames
     guard frames.indices.contains(state.selected) else { return }
     scrollToVisible(frames[state.selected].insetBy(dx: -2, dy: 0))
@@ -1068,10 +1219,19 @@ final class PanelFilterControl: NSView {
     // A selected toggle can turn itself off; the query state remains single-select.
     update()
   }
+  func cancelTabDrag(replacingTabs: Bool = false) {
+    dynamicSurface?.cancelInteraction(replacingTabs: replacingTabs)
+  }
   private func removeTabs() {
+    dynamicSurface?.releaseContent()
+    dynamicScroll?.documentView = nil
+    dynamicSurface = nil
+    dynamicScroll = nil
+    tabDivider = nil
     buttons.forEach { $0.releaseContent() }
     buttons.removeAll()
     underline.removeFromSuperlayer()
+    underlineHost = nil
     glassSelection = nil
     subviews.forEach { $0.removeFromSuperview() }
     setAccessibilityChildren([])
@@ -1125,6 +1285,14 @@ final class PanelTabScroll: PanelScroll {
   }
 }
 
+@available(macOS 12.0, *)
+@MainActor
+private final class PanelFilterHostView: NSView {
+  override var acceptsFirstResponder: Bool { false }
+  override var canBecomeKeyView: Bool { false }
+  override var isFlipped: Bool { true }
+}
+
 // Retain the existing wheel mapping and private tab-drag session around the
 // native control. This surface does not add another background or indicator.
 @available(macOS 12.0, *)
@@ -1136,6 +1304,7 @@ private struct PanelFilterViewport: NSViewRepresentable {
   @Binding var contentWidth: CGFloat?
   final class Coordinator {
     var control: PanelFilterControl?
+    var scroll: PanelTabScroll?
     var surface: PanelTabDragSurface?
     var selection: Int?
     var choices: [PanelFilterChoice] = []
@@ -1143,40 +1312,66 @@ private struct PanelFilterViewport: NSViewRepresentable {
     var contentWidth: CGFloat = 0
   }
   func makeCoordinator() -> Coordinator { Coordinator() }
-  func makeNSView(context: Context) -> PanelTabScroll {
-    let scroll = PanelTabScroll()
-    scroll.drawsBackground = false
-    scroll.configureFade(scale: state.scale)
+  func makeNSView(context: Context) -> PanelFilterHostView {
+    let host = PanelFilterHostView()
     let control = PanelFilterControl(state: state)
-    let surface = PanelTabDragSurface()
-    surface.scale = state.scale
-    surface.addSubview(control)
-    surface.tabViews = { [weak control] in control?.draggableTabs ?? [] }
-    surface.onMove = { [weak state] source, target, before, finish in
-      guard let state, !state.closed, !state.navigationLocked, let move = state.onTabReorder
-      else { finish(); return }
-      move(source, target, before, finish)
-    }
-    surface.onDragChanged = { [weak state] id in state?.dragging(id) }
-    state.cancelTabDrag = { [weak surface] replacingTabs in
-      surface?.cancelInteraction(replacingTabs: replacingTabs)
-    }
-    state.releaseTabDrag = { [weak surface, weak control] in
-      surface?.releaseContent()
-      control?.releaseContent()
-    }
     context.coordinator.control = control
-    context.coordinator.surface = surface
-    scroll.documentView = surface
-    return scroll
+    if state.liquidGlass {
+      let scroll = PanelTabScroll()
+      scroll.drawsBackground = false
+      scroll.configureFade(scale: state.scale)
+      let surface = PanelTabDragSurface()
+      surface.scale = state.scale
+      surface.addSubview(control)
+      surface.tabViews = { [weak control] in control?.draggableTabs ?? [] }
+      surface.onMove = { [weak state] source, target, before, finish in
+        guard let state, !state.closed, !state.navigationLocked, let move = state.onTabReorder
+        else { finish(); return }
+        move(source, target, before, finish)
+      }
+      surface.onDragChanged = { [weak state] id in state?.dragging(id) }
+      state.cancelTabDrag = { [weak surface] replacingTabs in
+        surface?.cancelInteraction(replacingTabs: replacingTabs)
+      }
+      state.releaseTabDrag = { [weak surface, weak control] in
+        surface?.releaseContent()
+        control?.releaseContent()
+      }
+      context.coordinator.scroll = scroll
+      context.coordinator.surface = surface
+      scroll.documentView = surface
+      host.addSubview(scroll)
+    } else {
+      state.cancelTabDrag = { [weak control] replacingTabs in
+        control?.cancelTabDrag(replacingTabs: replacingTabs)
+      }
+      state.releaseTabDrag = { [weak control] in
+        control?.releaseContent()
+      }
+      host.addSubview(control)
+    }
+    return host
   }
-  func updateNSView(_ scroll: PanelTabScroll, context: Context) {
-    guard let control = context.coordinator.control, let surface = context.coordinator.surface else { return }
-    // SwiftUI applies its frame later. Reveal must use the new search viewport.
-    scroll.setFrameSize(NSSize(width: width, height: height))
-    surface.interactionEnabled = !state.navigationLocked && !state.closed
-    control.update(alignImmediately: context.coordinator.width != width)
-    let naturalWidth = control.frame.width + 4 * state.scale
+  func updateNSView(_ host: PanelFilterHostView, context: Context) {
+    guard let control = context.coordinator.control else { return }
+    host.setFrameSize(NSSize(width: width, height: height))
+    let naturalWidth: CGFloat
+    if let scroll = context.coordinator.scroll, let surface = context.coordinator.surface {
+      // SwiftUI applies its frame later. Reveal must use the new search viewport.
+      scroll.frame = NSRect(x: 0, y: 0, width: width, height: height)
+      surface.interactionEnabled = !state.navigationLocked && !state.closed
+      control.update(alignImmediately: context.coordinator.width != width)
+      naturalWidth = control.frame.width + 4 * state.scale
+      surface.setFrameSize(NSSize(width: max(width, naturalWidth), height: height))
+      scroll.updateFade()
+      control.setFrameOrigin(NSPoint(x: 2 * state.scale, y: (height - control.frame.height) / 2))
+    } else {
+      let availableLogical = max(0, (width - 4 * state.scale) / max(0.01, state.scale))
+      control.setViewportWidth(availableLogical)
+      control.update(alignImmediately: context.coordinator.width != width)
+      naturalWidth = control.naturalWidth * state.scale + 4 * state.scale
+      control.setFrameOrigin(NSPoint(x: 2 * state.scale, y: (height - control.frame.height) / 2))
+    }
     if context.coordinator.contentWidth != naturalWidth {
       context.coordinator.contentWidth = naturalWidth
       let coordinator = context.coordinator
@@ -1188,9 +1383,6 @@ private struct PanelFilterViewport: NSViewRepresentable {
         measuredWidth.wrappedValue = naturalWidth
       }
     }
-    surface.setFrameSize(NSSize(width: max(width, naturalWidth), height: height))
-    scroll.updateFade()
-    control.setFrameOrigin(NSPoint(x: 2 * state.scale, y: (height - control.frame.height) / 2))
     if context.coordinator.selection != state.selected || context.coordinator.choices != state.choices
       || context.coordinator.width != width {
       context.coordinator.selection = state.selected
@@ -1199,10 +1391,11 @@ private struct PanelFilterViewport: NSViewRepresentable {
       control.requestReveal()
     }
   }
-  static func dismantleNSView(_ scroll: PanelTabScroll, coordinator: Coordinator) {
+  static func dismantleNSView(_ host: PanelFilterHostView, coordinator: Coordinator) {
     coordinator.surface?.releaseContent()
     coordinator.control?.releaseContent()
-    scroll.documentView = nil
+    coordinator.scroll?.documentView = nil
+    coordinator.scroll = nil
     coordinator.surface = nil
     coordinator.control = nil
   }

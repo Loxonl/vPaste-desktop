@@ -32,10 +32,14 @@ public:
         const auto top = bounds.Y + bounds.Height - 3;
         const auto oldEdges = Edges(target, targetScroll);
         const auto nextEdges = Edges(bounds, scroll);
+        // 跨固定区与滚动区切换时参考滚动基数不同，需将起点统一换算到目标 scroll 坐标系避免视口跳变。
+        const bool scrollDomainChanged = positioned && selectionChanged && std::abs(scroll - targetScroll) > 0.25f;
+        const auto visualFrom = scrollDomainChanged ? Edges(target, scroll) : oldEdges;
         // Coordinates in the scroll content stay stable when the viewport pans.
-        const bool moved = std::abs(nextEdges.x - oldEdges.x) > 0.25f || bounds.Width != target.Width;
+        const bool moved = scrollDomainChanged || std::abs(nextEdges.x - oldEdges.x) > 0.25f || bounds.Width != target.Width;
         if (positioned && selectionChanged && enabled && moved) {
-            Animate(oldEdges, nextEdges, scroll, top);
+            if (scrollDomainChanged) StopTracking();
+            Animate(visualFrom, nextEdges, scroll, top);
         } else if (!positioned || moved || (!enabled && track) || (!track && target != bounds)) {
             StopTracking();
             line.Offset({bounds.X + 10, top});

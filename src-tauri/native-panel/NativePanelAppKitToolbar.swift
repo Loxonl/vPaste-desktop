@@ -353,6 +353,13 @@ final class PanelSearchCapsule: NSView {
 }
 
 @MainActor
+private final class PanelLegacyFixedTabHost: NSView {
+  override var acceptsFirstResponder: Bool { false }
+  override var canBecomeKeyView: Bool { false }
+  override var isFlipped: Bool { true }
+}
+
+@MainActor
 final class PanelLegacyToolbar: NSView {
   var onFilter: ((Int) -> Void)?
   var onAddTab: (() -> Void)?
@@ -367,8 +374,11 @@ final class PanelLegacyToolbar: NSView {
   var onUpdate: ((PanelUpdateAction) -> Void)?
   var onDiagnostics: (() -> Void)?
   var onDeveloper: ((String) -> Void)?
+  private let fixedTabHost = PanelLegacyFixedTabHost()
+  private let tabDivider = PanelTabDividerView()
   private let tabScroll = PanelTabScroll()
   private let underline = PanelTabUnderline()
+  private weak var underlineHost: NSView?
   private var animateTabSelection = false
   private let tabStrip = PanelTabDragSurface()
   private let addButton = PanelIconButton(symbol: "plus", label: "Add tab")
@@ -425,12 +435,18 @@ final class PanelLegacyToolbar: NSView {
       guard let move = self?.onTabReorder else { finish(); return }
       move(source, target, before, finish)
     }
+    fixedTabHost.wantsLayer = true
+    addSubview(fixedTabHost)
+    tabDivider.isHidden = true
+    tabDivider.setAccessibilityElement(false)
+    addSubview(tabDivider)
     tabStrip.onDragChanged = { [weak self] id in
       self?.underline.isHidden = id != nil
       self?.needsLayout = true
       self?.onTabDragging?(id != nil)
     }
-    tabStrip.layer?.addSublayer(underline)
+    fixedTabHost.layer?.addSublayer(underline)
+    underlineHost = fixedTabHost
     tabScroll.configureFade(scale: scale)
     tabScroll.documentView = tabStrip
     tabScroll.drawsBackground = false
@@ -487,7 +503,11 @@ final class PanelLegacyToolbar: NSView {
     }
     button.isEnabled = !navigationLocked
     tabs.append(button)
-    tabStrip.addSubview(button)
+    if id.isEmpty {
+      fixedTabHost.addSubview(button)
+    } else {
+      tabStrip.addSubview(button)
+    }
   }
   // Dynamic tabs follow the fixed All and Favorites tabs.
   func setTabs(_ dynamic: [PanelTab]) {
@@ -556,26 +576,66 @@ final class PanelLegacyToolbar: NSView {
       x: queueButton.frame.minX - undoWidth - gap - devWidth, y: (bounds.height - 32 * scale) / 2,
       width: devWidth, height: 32 * scale)
     let left = pad + searchWidth + 15 * scale
-    let tabFrame = NSRect(x: left, y: 0,
-      width: max(50 * scale, developer.frame.minX - left - 10 * scale), height: bounds.height)
-    if animateSearchLayout { tabScroll.animator().frame = tabFrame }
-    else { tabScroll.frame = tabFrame }
-    var x: CGFloat = 0
-    for tab in tabs {
+    let tabsLimitRight = developer.frame.minX - 10 * scale
+    let fixedTabs = Array(tabs.prefix(PanelFilterQuery.fixed))
+    let dynamicTabs = Array(tabs.dropFirst(PanelFilterQuery.fixed))
+    let hasDynamic = !dynamicTabs.isEmpty
+    var fixedX: CGFloat = 0
+    for tab in fixedTabs {
       let width = tab.preferredWidth
-      if !tabStrip.isReordering || tab.tabID.isEmpty {
+      tab.frame = NSRect(x: fixedX, y: 0, width: width, height: bounds.height)
+      fixedX += width + 8 * scale
+    }
+    let fixedWidth = max(0, fixedX - 8 * scale)
+    let fixedHostFrame = NSRect(x: left, y: 0, width: fixedWidth, height: bounds.height)
+    let dividerWidth: CGFloat = hasDynamic ? scale : 0
+    let dividerFrame = NSRect(
+      x: fixedHostFrame.maxX + 8 * scale,
+      y: (bounds.height - 16 * scale) / 2,
+      width: dividerWidth,
+      height: 16 * scale)
+    tabDivider.isHidden = !hasDynamic
+    let scrollLeft = hasDynamic ? (dividerFrame.maxX + 8 * scale) : (fixedHostFrame.maxX + 8 * scale)
+    let tabFrame = NSRect(x: scrollLeft, y: 0,
+      width: max(40 * scale, tabsLimitRight - scrollLeft), height: bounds.height)
+    if animateSearchLayout {
+      fixedTabHost.animator().frame = fixedHostFrame
+      tabDivider.animator().frame = dividerFrame
+      tabScroll.animator().frame = tabFrame
+    } else {
+      fixedTabHost.frame = fixedHostFrame
+      tabDivider.frame = dividerFrame
+      tabScroll.frame = tabFrame
+    }
+    var x: CGFloat = 0
+    for tab in dynamicTabs {
+      let width = tab.preferredWidth
+      if !tabStrip.isReordering {
         tab.frame = NSRect(x: x, y: 0, width: width, height: bounds.height)
       }
       x += width + 8 * scale
     }
-    let addX = max(0, x - 8 * scale) + scale
+    let addX = hasDynamic ? (max(0, x - 8 * scale) + scale) : 0
     addButton.frame = NSRect(x: addX, y: (bounds.height - 36 * scale) / 2,
       width: 36 * scale, height: 36 * scale)
     tabStrip.frame = NSRect(
       x: 0, y: 0, width: max(tabFrame.width, addButton.frame.maxX), height: bounds.height)
     tabScroll.updateFade()
     if let selected = tabs.first(where: \.selected), !tabStrip.isReordering {
-      underline.place(under: selected.frame, in: tabStrip, scale: scale, animated: animateTabSelection)
+      let targetHost: NSView = selected.tabID.isEmpty ? fixedTabHost : tabStrip
+      if underlineHost !== targetHost {
+        let previous = underline.presentation()?.frame ?? underline.frame
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let oldHost = underlineHost, !previous.isEmpty {
+          underline.frame = targetHost.convert(previous, from: oldHost)
+        }
+        underline.removeFromSuperlayer()
+        targetHost.layer?.addSublayer(underline)
+        CATransaction.commit()
+        underlineHost = targetHost
+      }
+      underline.place(under: selected.frame, in: targetHost, scale: scale, animated: animateTabSelection)
     }
   }
   func showSearch() { setSearchOpen(true) }
@@ -593,6 +653,7 @@ final class PanelLegacyToolbar: NSView {
   }
   func setSearchMaterial(_ options: PanelDisplayOptions, liquidGlass: Bool) {
     searchCapsule.setMaterial(options, glass: false)
+    tabDivider.increasedContrast = options.increasedContrast
     for button in [searchButton, addButton, undoButton, queueButton, updateButton, settingsButton] {
       button?.increasedContrast = options.increasedContrast
     }
@@ -634,7 +695,9 @@ final class PanelLegacyToolbar: NSView {
     needsLayout = true
     layoutSubtreeIfNeeded()
     animateTabSelection = false
-    if tabs.indices.contains(index) { tabs[index].scrollToVisible(tabs[index].bounds) }
+    if tabs.indices.contains(index), !tabs[index].tabID.isEmpty {
+      tabs[index].scrollToVisible(tabs[index].bounds)
+    }
   }
   func setNavigationLocked(_ locked: Bool) {
     navigationLocked = locked

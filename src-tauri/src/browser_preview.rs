@@ -137,7 +137,9 @@ fn keyboard_signal(url: &reqwest::Url, token: &str) -> Option<PreviewKey> {
 }
 
 fn page_url(content: &str) -> Option<String> {
-    let url = content.split("|||").next()?.trim();
+    let url = crate::clipboard::item::LinkContent::parse(content)
+        .url
+        .trim();
     let url = if url.contains("://") {
         url.to_string()
     } else {

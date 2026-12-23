@@ -11,7 +11,10 @@ mod rich_text;
 mod tab_editor;
 
 use crate::{
-    clipboard::{self, item::ItemType},
+    clipboard::{
+        self,
+        item::{ItemType, LinkContent},
+    },
     history_views::{self, HistoryQuery},
     media_resources::{self, MediaIntent},
 };
@@ -1475,7 +1478,7 @@ fn drag_plain_text(
 ) -> String {
     match item_type {
         ItemType::TextFile => text_file_content.to_string(),
-        ItemType::Link => content.split("|||").next().unwrap_or("").trim().to_string(),
+        ItemType::Link => LinkContent::parse(content).url.trim().to_string(),
         ItemType::File | ItemType::Image => String::new(),
         _ => {
             if text_content.is_empty() {
@@ -1568,11 +1571,7 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     } else {
         String::new()
     };
-    let link: Vec<_> = if item.item_type == ItemType::Link {
-        item.content.split("|||").collect()
-    } else {
-        Vec::new()
-    };
+    let link = (item.item_type == ItemType::Link).then(|| LinkContent::parse(&item.content));
     let path = match item.item_type {
         ItemType::Image => Some(item.preview_content.clone()),
         ItemType::File if crate::is_image_preview_extension(&file_format) => {
@@ -1580,9 +1579,9 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         }
         ItemType::Link => link_auto_preview
             .then(|| {
-                link.get(1)
-                    .filter(|path| std::path::Path::new(**path).is_absolute())
-                    .map(|path| path.to_string())
+                link.map(|link| link.image_path)
+                    .filter(|path| std::path::Path::new(path).is_absolute())
+                    .map(str::to_string)
             })
             .flatten(),
         _ => None,
@@ -1611,7 +1610,7 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
             .map(|p| p.text)
             .unwrap_or_default(),
         ItemType::File => file_paths.join("\n"),
-        ItemType::Link => item.content.replace("|||", "\n"),
+        ItemType::Link => item.content.replace(LinkContent::SEPARATOR, "\n"),
         _ => {
             if item.text_content.is_empty() {
                 item.content.clone()
@@ -1640,11 +1639,11 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
                 file_format.chars().take(8).collect(),
             )
         } else if item.item_type == ItemType::Link {
-            let url = link.first().copied().unwrap_or_default();
-            let title = link
-                .get(2)
+            let link = link.unwrap_or_default();
+            let url = link.url;
+            let title = Some(link.title)
                 .filter(|title| !title.is_empty())
-                .map(|title| title.to_string())
+                .map(str::to_string)
                 .unwrap_or_else(|| {
                     tauri::Url::parse(url)
                         .ok()

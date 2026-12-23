@@ -3,6 +3,57 @@ use strum_macros::EnumString;
 
 use crate::clipboard::color;
 
+/// Stored content of a Link record:
+/// `url|||image_path|||title|||image_kind|||refresh_day`.
+///
+/// Older records may stop after any field; missing fields read as empty.
+/// Fields are returned exactly as stored, so callers decide whether to trim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkContent<'a> {
+    pub(crate) url: &'a str,
+    pub(crate) image_path: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) image_kind: &'a str,
+    pub(crate) refresh_day: &'a str,
+}
+
+impl<'a> LinkContent<'a> {
+    pub(crate) const SEPARATOR: &'static str = "|||";
+
+    pub(crate) fn parse(content: &'a str) -> Self {
+        let mut fields = content.split(Self::SEPARATOR);
+        let mut next = || fields.next().unwrap_or("");
+        Self {
+            url: next(),
+            image_path: next(),
+            title: next(),
+            image_kind: next(),
+            refresh_day: next(),
+        }
+    }
+
+    /// The stored title, or the raw URL when the title is empty.
+    pub(crate) fn title_or_url(&self) -> &'a str {
+        if self.title.is_empty() {
+            self.url
+        } else {
+            self.title
+        }
+    }
+
+    /// Joins all five fields. Callers remove separators from fetched values.
+    pub(crate) fn encode(&self) -> String {
+        [
+            self.url,
+            self.image_path,
+            self.title,
+            self.image_kind,
+            self.refresh_day,
+        ]
+        .join(Self::SEPARATOR)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct HistoryCursor {
     pub(crate) pinned: bool,
@@ -121,4 +172,95 @@ pub fn convert_type(content: &str) -> ItemType {
     }
 
     ItemType::Text
+}
+
+#[cfg(test)]
+mod link_content_tests {
+    use super::LinkContent;
+
+    #[test]
+    fn parses_every_stored_shape_without_trimming() {
+        let cases = [
+            ("", LinkContent::default()),
+            (
+                "https://example.com",
+                LinkContent {
+                    url: "https://example.com",
+                    ..Default::default()
+                },
+            ),
+            (
+                " https://example.com |||",
+                LinkContent {
+                    url: " https://example.com ",
+                    ..Default::default()
+                },
+            ),
+            (
+                "https://example.com|||/cache/a.png|||Example",
+                LinkContent {
+                    url: "https://example.com",
+                    image_path: "/cache/a.png",
+                    title: "Example",
+                    ..Default::default()
+                },
+            ),
+            (
+                "https://example.com|||/cache/a.png|||Example|||preview",
+                LinkContent {
+                    url: "https://example.com",
+                    image_path: "/cache/a.png",
+                    title: "Example",
+                    image_kind: "preview",
+                    refresh_day: "",
+                },
+            ),
+            (
+                "https://example.com||||||Title|||default-icon|||2026-08-06|||extra",
+                LinkContent {
+                    url: "https://example.com",
+                    image_path: "",
+                    title: "Title",
+                    image_kind: "default-icon",
+                    refresh_day: "2026-08-06",
+                },
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(LinkContent::parse(content), expected, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn title_falls_back_to_the_raw_url() {
+        assert_eq!(LinkContent::parse("u|||p|||Title").title_or_url(), "Title");
+        assert_eq!(LinkContent::parse("u|||p||||||kind").title_or_url(), "u");
+        assert_eq!(LinkContent::parse(" u ").title_or_url(), " u ");
+        assert_eq!(LinkContent::parse("").title_or_url(), "");
+    }
+
+    #[test]
+    fn encode_writes_all_five_fields_and_round_trips() {
+        let link = LinkContent {
+            url: "https://example.com",
+            image_path: "/cache/a.png",
+            title: "Example",
+            image_kind: "preview",
+            refresh_day: "2026-08-06",
+        };
+        let stored = link.encode();
+        assert_eq!(
+            stored,
+            "https://example.com|||/cache/a.png|||Example|||preview|||2026-08-06"
+        );
+        assert_eq!(LinkContent::parse(&stored), link);
+        assert_eq!(
+            LinkContent {
+                url: "u",
+                ..Default::default()
+            }
+            .encode(),
+            "u||||||||||||"
+        );
+    }
 }

@@ -1986,17 +1986,16 @@ struct LinkCardFields {
 }
 
 fn parse_link_card_fields(content: &str, link_auto_preview: bool) -> LinkCardFields {
-    let parts = content.split("|||").collect::<Vec<_>>();
+    let link = crate::clipboard::item::LinkContent::parse(content);
     let media_path = if link_auto_preview {
-        parts
-            .get(1)
-            .filter(|path| std::path::Path::new(**path).is_absolute())
-            .map(|path| (*path).to_string())
+        Some(link.image_path)
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .map(str::to_string)
     } else {
         None
     };
-    let title = parts.get(2).filter(|title| !title.is_empty()).copied();
-    let display_subtitle = parts.first().copied().unwrap_or("").to_string();
+    let title = Some(link.title).filter(|title| !title.is_empty());
+    let display_subtitle = link.url.to_string();
     let display_title = title.map(str::to_string).unwrap_or_else(|| {
         reqwest::Url::parse(&display_subtitle)
             .ok()
@@ -2009,12 +2008,8 @@ fn parse_link_card_fields(content: &str, link_auto_preview: bool) -> LinkCardFie
             .filter(|host| !host.is_empty())
             .unwrap_or_else(|| display_subtitle.clone())
     });
-    let image_kind = parts.get(3).copied().unwrap_or("").to_string();
-    let display_text = format!(
-        "{}\n{}",
-        title.unwrap_or_else(|| parts.first().copied().unwrap_or("")),
-        parts.first().copied().unwrap_or("")
-    );
+    let image_kind = link.image_kind.to_string();
+    let display_text = format!("{}\n{}", link.title_or_url(), link.url);
     LinkCardFields {
         media_path,
         display_title,

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 use tokio::sync::Notify;
 
-use crate::clipboard::item::{Item, ItemType};
+use crate::clipboard::item::{Item, ItemType, LinkContent};
 
 const LINK_UPDATE_COALESCE: Duration = Duration::from_millis(100);
 #[cfg(test)]
@@ -96,12 +96,7 @@ fn is_recent_link_record(record: &crate::clipboard::LinkPreviewRecord, now_milli
 }
 
 fn link_url(content: &str) -> String {
-    content
-        .split("|||")
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    LinkContent::parse(content).url.trim().to_string()
 }
 
 impl State {
@@ -122,7 +117,7 @@ impl State {
             .into_iter()
             .filter(|item| item.item_type == ItemType::Link)
         {
-            let url = item.content.split("|||").next().unwrap_or_default().trim();
+            let url = LinkContent::parse(&item.content).url.trim();
             if item.id == 0 || !crate::clipboard::is_previewable_domain_link(url) {
                 continue;
             }

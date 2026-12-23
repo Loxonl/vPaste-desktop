@@ -13132,10 +13132,8 @@ async fn copy_history_record(
             item.text_content
         } else if item.item_type == clipboard::item::ItemType::Link {
             item_type = "Text".into();
-            item.content
-                .split("|||")
-                .next()
-                .unwrap_or_default()
+            clipboard::item::LinkContent::parse(&item.content)
+                .url
                 .to_string()
         } else {
             item.content
@@ -13521,7 +13519,9 @@ fn restore_paste_queue_item(app: tauri::AppHandle, hash: &str) -> Result<CopyRec
             (paste_queue::plain_text_content(hash)?, "Text".to_string())
         }
         clipboard::item::ItemType::Link => (
-            item.content.split("|||").next().unwrap_or("").to_string(),
+            clipboard::item::LinkContent::parse(&item.content)
+                .url
+                .to_string(),
             "Link".to_string(),
         ),
         _ => (item.content, item.item_type.to_string()),

@@ -108,7 +108,9 @@ fn item_payload(item: &Item) -> Value {
                 })
             })
             .unwrap_or_else(|| item.content.clone()),
-        ItemType::Link => item.content.split("|||").next().unwrap_or_default().into(),
+        ItemType::Link => crate::clipboard::item::LinkContent::parse(&item.content)
+            .url
+            .into(),
         ItemType::TextFile => item.preview_content.clone(),
         _ if !item.text_content.is_empty() => item.text_content.clone(),
         _ => item.content.clone(),

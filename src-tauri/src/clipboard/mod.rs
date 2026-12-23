@@ -16,7 +16,9 @@ use std::hash::Hasher;
 use twox_hash::XxHash64;
 
 use crate::clipboard::db::db;
-use crate::clipboard::item::{convert_type, HistoryCursor, Item, ItemTag, ItemType, Page};
+use crate::clipboard::item::{
+    convert_type, HistoryCursor, Item, ItemTag, ItemType, LinkContent, Page,
+};
 use crate::preview_behavior::PreviewMode;
 pub(crate) use crate::preview_http::{is_previewable_domain_link, preview_http_client};
 use crate::preview_http::{
@@ -889,11 +891,8 @@ fn collect_history_refs(
             };
             let is_rich_text = rich_meta_from_source(&stored.source).is_some();
             let link_resource = if item_type == ItemType::Link {
-                let mut parts = stored.content.split("|||");
-                let _url = parts.next();
-                let media = parts.next().unwrap_or("");
-                let _title = parts.next();
-                let kind = parts.next().unwrap_or("");
+                let link = LinkContent::parse(&stored.content);
+                let (media, kind) = (link.image_path, link.image_kind);
                 if media.is_empty() && kind.is_empty() {
                     String::new()
                 } else {
@@ -950,16 +949,7 @@ fn collect_history_refs(
 fn history_preview_text(item_type: &ItemType, content: &str, preview: &str) -> String {
     match item_type {
         ItemType::Text | ItemType::Color => preview.to_string(),
-        ItemType::Link => {
-            let parts = content.split("|||").collect::<Vec<_>>();
-            parts
-                .get(2)
-                .filter(|title| !title.is_empty())
-                .copied()
-                .or_else(|| parts.first().copied())
-                .unwrap_or_default()
-                .to_string()
-        }
+        ItemType::Link => LinkContent::parse(content).title_or_url().to_string(),
         ItemType::File => serde_json::from_str::<Vec<String>>(content)
             .ok()
             .and_then(|paths| paths.first().cloned())
@@ -2510,11 +2500,11 @@ fn internal_paths_for_cleanup(
     }
 
     if item_type == "Link" {
-        if let Some(path) = content.split("|||").nth(1) {
-            let path = PathBuf::from(path);
-            if explicit_path_matches(&path) {
-                paths.push(path);
-            }
+        // An absent or empty image path never matches: it does not exist and
+        // is never a cleanup target.
+        let path = PathBuf::from(LinkContent::parse(content).image_path);
+        if explicit_path_matches(&path) {
+            paths.push(path);
         }
     }
 
@@ -2868,7 +2858,7 @@ pub fn plain_text_preview(hash: &str) -> Result<crate::clipboard_budget::TextPre
     let text = if !stored.source.is_empty() && !is_rich_meta_source(&stored.source) {
         stored.source.as_str()
     } else if stored.item_type == "Link" {
-        stored.content.split("|||").next().unwrap_or("")
+        LinkContent::parse(&stored.content).url
     } else {
         stored.content.as_str()
     };
@@ -2898,7 +2888,7 @@ pub(crate) fn plain_text_from_stored_item(stored: &StoredItem) -> Result<String,
         )
         .and_then(|bytes| String::from_utf8(bytes).map_err(|err| err.to_string()))
         .map_err(|err| format!("读取文本内容失败：{}", err)),
-        ItemType::Link => Ok(content.split("|||").next().unwrap_or("").to_string()),
+        ItemType::Link => Ok(LinkContent::parse(&content).url.to_string()),
         _ => {
             if content.len() > crate::clipboard_budget::TEXT_CAPTURE_BYTES {
                 return Err(crate::clipboard_budget::limit_error());
@@ -4445,7 +4435,7 @@ pub(crate) struct LinkPreviewRecord {
 }
 
 fn link_url_from_content(content: &str) -> String {
-    content.split("|||").next().unwrap_or("").trim().to_string()
+    LinkContent::parse(content).url.trim().to_string()
 }
 
 fn find_link_record_for_preview(url: &str) -> Result<Option<LinkPreviewRecord>, String> {
@@ -4471,30 +4461,15 @@ fn read_link_preview_record(row: &Row<'_>) -> rusqlite::Result<LinkPreviewRecord
 }
 
 fn link_record_cached_image_path(record: &LinkPreviewRecord) -> String {
-    record
-        .content
-        .split("|||")
-        .nth(1)
-        .map(|value| value.to_string())
-        .unwrap_or_default()
+    LinkContent::parse(&record.content).image_path.to_string()
 }
 
 fn link_record_cached_image_kind(record: &LinkPreviewRecord) -> String {
-    record
-        .content
-        .split("|||")
-        .nth(3)
-        .map(|value| value.to_string())
-        .unwrap_or_default()
+    LinkContent::parse(&record.content).image_kind.to_string()
 }
 
 fn link_record_cached_refresh_day(record: &LinkPreviewRecord) -> String {
-    record
-        .content
-        .split("|||")
-        .nth(4)
-        .map(|value| value.to_string())
-        .unwrap_or_default()
+    LinkContent::parse(&record.content).refresh_day.to_string()
 }
 
 fn cached_link_image_is_usable(path: &str) -> bool {
@@ -4675,12 +4650,7 @@ fn same_day_link_preview_from_loaded_rows(
         }
         let update = LinkPreviewUpdate {
             url: url.into(),
-            title: record
-                .content
-                .split("|||")
-                .nth(2)
-                .unwrap_or_default()
-                .into(),
+            title: LinkContent::parse(&record.content).title.into(),
             image_path: if usable { image_path } else { String::new() },
             image_kind,
         };
@@ -4835,26 +4805,29 @@ pub(crate) fn commit_link_preview_result(
     if update.image_path.is_empty() && cached_link_image_is_usable(&cached_image_path) {
         update.image_path = cached_image_path;
         update.image_kind = cached_image_kind;
-        update.title = record
-            .content
-            .split("|||")
-            .nth(2)
-            .unwrap_or_default()
-            .to_string();
+        update.title = LinkContent::parse(&record.content).title.to_string();
     }
-    let sanitized_title = update.title.replace("|||", " ").trim().to_string();
+    let sanitized_title = update
+        .title
+        .replace(LinkContent::SEPARATOR, " ")
+        .trim()
+        .to_string();
     let sanitized_title = if sanitized_title.is_empty() {
         host
     } else {
         sanitized_title
     };
-    let sanitized_image_path = update.image_path.replace("|||", " ");
-    let sanitized_image_kind = update.image_kind.replace("|||", " ");
+    let sanitized_image_path = update.image_path.replace(LinkContent::SEPARATOR, " ");
+    let sanitized_image_kind = update.image_kind.replace(LinkContent::SEPARATOR, " ");
 
-    let next_content = format!(
-        "{}|||{}|||{}|||{}|||{}",
-        url, sanitized_image_path, sanitized_title, sanitized_image_kind, local_day
-    );
+    let next_content = LinkContent {
+        url: &url,
+        image_path: &sanitized_image_path,
+        title: &sanitized_title,
+        image_kind: &sanitized_image_kind,
+        refresh_day: &local_day,
+    }
+    .encode();
     if record.content == next_content {
         return Ok(LinkPreviewCommitOutcome::Unchanged);
     }

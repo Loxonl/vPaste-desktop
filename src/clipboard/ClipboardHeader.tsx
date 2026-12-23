@@ -114,74 +114,91 @@ export function ClipboardTabBar({
     };
 
     return (
-        <div ref={tabBarRef} className={classes(styles, "header-tabs")} onDragOver={event => event.preventDefault()}>
-            <ButtonBase
-                disableRipple
-                className={classes(styles, `tab-item fixed ${activeTab === "all" ? 'active' : ''}`)}
-                onClick={() => selectTab("all")}
-            >
-                {activeIndicator(activeTab === "all")}
-                <AppsOutlinedIcon className={classes(styles, "tab-icon tab-icon-all")} fontSize="inherit" />
-                <span className={classes(styles, "tab-label")}>{t("tabs.all")}</span>
-                {shortcutHint("A")}
-            </ButtonBase>
-            <ButtonBase
-                disableRipple
-                className={classes(styles, `tab-item fixed ${activeTab === "favorite" ? 'active' : ''}`)}
-                onClick={() => selectTab("favorite")}
-            >
-                {activeIndicator(activeTab === "favorite")}
-                <StarBorderOutlinedIcon className={classes(styles, "tab-icon tab-icon-favorite")} fontSize="inherit" />
-                <span className={classes(styles, "tab-label")}>{t("tabs.favorite")}</span>
-                {shortcutHint("F")}
-            </ButtonBase>
-            {dynamicTabs.map(entry => {
-                const label = entry.kind === "filter" ? entry.tab.name : entry.tag.name;
-                return (
-                    <ButtonBase
-                        key={entry.id}
-                        disableRipple
-                        className={classes(styles, `tab-item ${entry.kind === "filter" ? 'custom' : 'record'} ${tutorialActive ? 'tutorial-locked' : ''} ${activeTab === entry.id ? 'active' : ''} ${draggingTabId === entry.id ? 'dragging' : ''}`)}
-                        draggable={!tutorialActive}
-                        onClick={() => selectTab(entry.id)}
-                        onDoubleClick={tutorialActive ? undefined : event => onEditTab(entry, event.currentTarget)}
-                        onContextMenu={event => {
-                            event.preventDefault();
+        <div className={classes(styles, "header-tabs")} onDragOver={event => event.preventDefault()}>
+            <div className={classes(styles, "header-tabs-fixed")}>
+                <ButtonBase
+                    disableRipple
+                    className={classes(styles, `tab-item fixed ${activeTab === "all" ? 'active' : ''}`)}
+                    onClick={() => selectTab("all")}
+                >
+                    {activeIndicator(activeTab === "all")}
+                    <span className={classes(styles, "tab-icon-slot")}>
+                        <AppsOutlinedIcon
+                            className={classes(styles, `tab-icon tab-icon-all ${altHintsVisible ? "is-hint-hidden" : ""}`)}
+                            fontSize="inherit"
+                        />
+                        {shortcutHint("A")}
+                    </span>
+                    <span className={classes(styles, "tab-label")}>{t("tabs.all")}</span>
+                </ButtonBase>
+                <ButtonBase
+                    disableRipple
+                    className={classes(styles, `tab-item fixed ${activeTab === "favorite" ? 'active' : ''}`)}
+                    onClick={() => selectTab("favorite")}
+                >
+                    {activeIndicator(activeTab === "favorite")}
+                    <span className={classes(styles, "tab-icon-slot")}>
+                        <StarBorderOutlinedIcon
+                            className={classes(styles, `tab-icon tab-icon-favorite ${altHintsVisible ? "is-hint-hidden" : ""}`)}
+                            fontSize="inherit"
+                        />
+                        {shortcutHint("F")}
+                    </span>
+                    <span className={classes(styles, "tab-label")}>{t("tabs.favorite")}</span>
+                </ButtonBase>
+            </div>
+            {dynamicTabs.length > 0 && (
+                <span className={classes(styles, "header-tabs-divider")} aria-hidden="true" />
+            )}
+            <div ref={tabBarRef} className={classes(styles, "header-tabs-scroll")}>
+                {dynamicTabs.map(entry => {
+                    const label = entry.kind === "filter" ? entry.tab.name : entry.tag.name;
+                    return (
+                        <ButtonBase
+                            key={entry.id}
+                            disableRipple
+                            className={classes(styles, `tab-item ${entry.kind === "filter" ? 'custom' : 'record'} ${tutorialActive ? 'tutorial-locked' : ''} ${activeTab === entry.id ? 'active' : ''} ${draggingTabId === entry.id ? 'dragging' : ''}`)}
+                            draggable={!tutorialActive}
+                            onClick={() => selectTab(entry.id)}
+                            onDoubleClick={tutorialActive ? undefined : event => onEditTab(entry, event.currentTarget)}
+                            onContextMenu={event => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                if (tutorialActive) {
+                                    onBlockedNavigation();
+                                    return;
+                                }
+                                onOpenContextMenu(entry, event.clientX, event.clientY);
+                            }}
+                            onDragStart={() => {
+                                if (!tutorialActive) onDragStart(entry.id);
+                            }}
+                            onDragEnd={onDragEnd}
+                            onDrop={event => {
+                                event.preventDefault();
+                                onDrop(entry.id);
+                            }}
+                        >
+                            {activeIndicator(activeTab === entry.id)}
+                            <span className={classes(styles, "tab-label")}>{label}</span>
+                        </ButtonBase>
+                    );
+                })}
+                {!tutorialActive && (
+                    <ToolbarIconButton
+                        ref={addButtonRef}
+                        className={classes(styles, "tab-add-button")}
+                        label={t("tabs.add")}
+                        aria-haspopup="menu"
+                        onClick={event => {
                             event.stopPropagation();
-                            if (tutorialActive) {
-                                onBlockedNavigation();
-                                return;
-                            }
-                            onOpenContextMenu(entry, event.clientX, event.clientY);
-                        }}
-                        onDragStart={() => {
-                            if (!tutorialActive) onDragStart(entry.id);
-                        }}
-                        onDragEnd={onDragEnd}
-                        onDrop={event => {
-                            event.preventDefault();
-                            onDrop(entry.id);
+                            onAdd(event.clientX, event.clientY);
                         }}
                     >
-                        {activeIndicator(activeTab === entry.id)}
-                        <span className={classes(styles, "tab-label")}>{label}</span>
-                    </ButtonBase>
-                );
-            })}
-            {!tutorialActive && (
-                <ToolbarIconButton
-                    ref={addButtonRef}
-                    className={classes(styles, "tab-add-button")}
-                    label={t("tabs.add")}
-                    aria-haspopup="menu"
-                    onClick={event => {
-                        event.stopPropagation();
-                        onAdd(event.clientX, event.clientY);
-                    }}
-                >
-                    <AddIcon fontSize="small" />
-                </ToolbarIconButton>
-            )}
+                        <AddIcon fontSize="small" />
+                    </ToolbarIconButton>
+                )}
+            </div>
         </div>
     );
 }

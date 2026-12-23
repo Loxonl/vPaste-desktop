@@ -2,11 +2,12 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { renderWinUiCardArtworkHeader, validateManifest } from "../../../scripts/generate-winui-card-artwork.mjs";
+import { readWinUiPanelWithSelfTests } from "./winUiPanelSource";
 
 describe("WinUI card action wiring", () => {
     const native = "src-tauri/native-demo/windows/winui/";
     it("uses one native presenter for the upward menu and its shortcut row", () => {
-        const panel = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
+        const panel = readWinUiPanelWithSelfTests();
         const start = panel.lastIndexOf("MenuFlyout EnsureCardContextMenu(");
         const menu = panel.slice(start, panel.indexOf("winrt::hstring ItemTypeLabel", start));
         expect(start).toBeGreaterThanOrEqual(0);
@@ -98,7 +99,7 @@ describe("WinUI card action wiring", () => {
         }
         expect(menuStyles).toContain('Target="AccentBrushHost.Foreground" Value="{ThemeResource MenuFlyoutItemForegroundDisabled}"');
         expect(menuStyles).toContain('Target="AccentBrushHost.Foreground" Value="{ThemeResource MenuFlyoutSubItemForegroundDisabled}"');
-        const host = readFileSync(`${native}WinUiPanel.cpp`, "utf8");
+        const host = readWinUiPanelWithSelfTests();
         expect(host).toContain("rect.Y >= secondaryBottom - 1");
         expect(host).toContain("rightInset - leftInset");
         expect(host).toContain("SetCardMenuSubItemIcon(tagSlot, CardArtwork::Tag)");

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { readWinUiPanelWithSelfTests } from "./winUiPanelSource";
 
 const nativeFile = (name: string) => readFileSync(resolve("src-tauri/native-demo/windows/winui", name), "utf8");
 
@@ -26,7 +27,7 @@ describe("WinUI window material ownership", () => {
     });
 
     it("keeps an explicit opaque fallback and the native caption in the app theme", () => {
-        const panel = nativeFile("WinUiPanel.cpp");
+        const panel = readWinUiPanelWithSelfTests();
         expect(panel.includes("g_panel.windowCanvas.Color(")).toBe(true);
         expect(panel.includes("DWMWA_USE_IMMERSIVE_DARK_MODE")).toBe(true);
         expect(panel.includes("ConfigureAcrylicBackdrop(false)")).toBe(true);

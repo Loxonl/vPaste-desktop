@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { readWinUiPanelWithSelfTests } from "./winUiPanelSource";
 
 const read = (path: string) => readFileSync(join(process.cwd(), path), "utf8");
 const native = (file: string) => read(`src-tauri/native-demo/windows/winui/${file}`);
@@ -14,7 +15,7 @@ describe("queue input and category shortcut contracts", () => {
     });
 
     it("keeps native row-identity, reduced-motion and 100-item continuity regression coverage connected", () => {
-        expect(native("WinUiPanel.cpp")).toContain("TestQueueRowContinuityControls(fixture, currentStage)");
+        expect(readWinUiPanelWithSelfTests()).toContain("TestQueueRowContinuityControls(fixture, currentStage)");
     });
 
     it("uses captured pointer sorting rather than a system drag for an internal queue", () => {

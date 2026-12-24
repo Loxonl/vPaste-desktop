@@ -165,11 +165,8 @@ fn paste_only_survives_its_own_close() {
     assert!(!paste_session_closed(7, 10, false));
 }
 
-// Dropping the sender cancels a superseded run, including while its worker is starting.
-static SCRIPT: Mutex<Option<tokio::sync::oneshot::Sender<()>>> = Mutex::new(None);
-
 fn dispose() {
-    SCRIPT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    crate::text_scripts::clear();
     *TAG_EDITOR_TARGET
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = None;
@@ -715,6 +712,9 @@ struct Request {
     point: Option<[f64; 2]>,
     #[serde(default)]
     target: String,
+    /// The `script-run` request that a script cancel or check refers to.
+    #[serde(default)]
+    run: u64,
     #[serde(default)]
     text: String,
     #[serde(default = "card_width")]
@@ -738,6 +738,47 @@ fn card_width() -> u32 {
     480
 }
 
+fn script_request(req: Request) {
+    use crate::text_scripts as scripts;
+    if !scripts::enabled() {
+        deliver(req.session, json!({"id":req.id,"error":"script.disabled"}));
+        return;
+    }
+    if req.op == "script-cancel" {
+        scripts::cancel((req.session, req.run));
+        return;
+    }
+    let started = (req.op == "script-run").then(|| scripts::begin((req.session, req.id)));
+    tauri::async_runtime::spawn(async move {
+        let result = blocking(move || {
+            let _pause = crate::auto_cleanup::pause();
+            let item = clipboard::stored_history_item(&req.hash)?;
+            if !matches!(item.item_type.as_str(), "Text" | "TextFile" | "Link") {
+                return Err("script.invalid".into());
+            }
+            clipboard::plain_text_from_stored_item(&item)
+        })
+        .await;
+        let answer = match (result, started) {
+            (Ok(text), Some(cancelled)) if current(req.session) => {
+                scripts::loaded((req.session, req.id), &text);
+                scripts::run(&req.target, text, cancelled)
+                    .await
+                    .map(Value::from)
+            }
+            (Ok(text), None) if scripts::unchanged((req.session, req.run), &text) => {
+                Ok(Value::Null)
+            }
+            (Ok(_), None) => Err("script.stale"),
+            _ => Err("script.missing"),
+        };
+        match answer {
+            Ok(data) => deliver(req.session, json!({"id":req.id,"data":data})),
+            Err(code) => deliver(req.session, json!({"id":req.id,"error":code})),
+        }
+    });
+}
+
 unsafe extern "C" fn request(bytes: *const u8, length: usize) {
     if bytes.is_null() || length == 0 || length > 64 * 1024 {
         return;
@@ -751,40 +792,11 @@ unsafe extern "C" fn request(bytes: *const u8, length: usize) {
     if !current(req.session) {
         return;
     }
-    if req.op == "script-cancel" || req.op == "script-run" {
-        if !crate::text_scripts::enabled() {
-            deliver(req.session, json!({"id":req.id,"error":"script.disabled"}));
-            return;
-        }
-        let mut active = SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
-        if req.op == "script-cancel" {
-            active.take();
-            return;
-        }
-        let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        *active = Some(cancel);
-        drop(active);
-        tauri::async_runtime::spawn(async move {
-            let result = blocking(move || {
-                let _pause = crate::auto_cleanup::pause();
-                let item = clipboard::stored_history_item(&req.hash)?;
-                if !matches!(item.item_type.as_str(), "Text" | "TextFile" | "Link") {
-                    return Err("script.invalid".into());
-                }
-                clipboard::plain_text_from_stored_item(&item)
-            })
-            .await;
-            let answer = match result {
-                Ok(text) if current(req.session) => {
-                    crate::text_scripts::run(&req.target, text, cancelled).await
-                }
-                _ => Err("script.missing"),
-            };
-            match answer {
-                Ok(text) => deliver(req.session, json!({"id":req.id,"data":text})),
-                Err(code) => deliver(req.session, json!({"id":req.id,"error":code})),
-            }
-        });
+    if matches!(
+        req.op.as_str(),
+        "script-run" | "script-check" | "script-cancel"
+    ) {
+        script_request(req);
         return;
     }
     if req.op == "close" {

@@ -1354,7 +1354,13 @@ The process flag `VPASTE_M1_SCRIPTS=1` adds **Run script…** to Text, TextFile
 and Link cards. The existing paste and edit shortcuts keep their meanings.
 Search in English or Chinese, select with ↑/↓ and press Return to preview.
 Escape cancels an active job or closes the sheet. **Copy result** writes only
-on request. An isolated memory profile uses a named test pasteboard. An ordinary
+on request, after rereading the original and comparing it with the text that
+run used. A changed or missing original is not copied. If the pasteboard
+changed since the run started, the newer content stays. Either way the preview
+stays and copying needs a new run; nothing is retried. An empty string is a
+valid result but cannot be copied. **Collapse blank lines** (`blank.collapse`)
+and **Remove all blank lines** (`blank.delete`) are separate actions.
+An isolated memory profile uses a named test pasteboard. An ordinary
 launch uses the system pasteboard and normal clipboard capture rules.
 
 The native bridge resolves the selected hash and loads plain text on a blocking
@@ -1366,7 +1372,9 @@ SDK 1.0 use cs-contract, cs-engine QuickJS-NG and cs-core K4 validation.
 This private one-shot interface does not advertise lab wire compatibility.
 The worker has an empty environment apart from the gate, no SDK operations,
 128 KiB input, 512 KiB output, a 64 MiB JS heap, a one-second engine budget
-and a three-second host deadline. Closing or superseding a run drops its child.
+and a three-second host deadline. `script-cancel` and `script-check` name the
+request id of their run, so a late one cannot affect a newer run. Closing or
+superseding a run kills its child, and every reply follows its reaping.
 This is process separation for trusted built-ins, without an OS sandbox for
 untrusted code. No arbitrary imports or automatic write-back are supported.
 
@@ -1422,3 +1430,16 @@ to its original frame.
   The worker also ran from outside the repository working directory.
 - **X / M** — No Windows, signed bundle, physical keyboard, multi-display,
   VoiceOver or real clipboard acceptance was performed.
+
+### Evidence (2026-12-24, copy conflicts and worker reaping, Apple silicon, Debug)
+
+- **U** — 641 desktop Rust tests passed, two ignored. They cover all shared
+  text cases, run identity and reaping after success, failure, timeout and
+  cancellation. Without the explicit reap, the test finds a zombie.
+- **X** — `NativeTextScriptsTests` ran with XCTest: all 8 failed before the
+  change and pass after it.
+- **A** — In the isolated app with the named pasteboard: conflict, edited and
+  deleted original, both blank-line actions, empty result, a stopped worker
+  timing out or being cancelled, and overlapping runs.
+- **M** — System pasteboard, physical keyboard, VoiceOver and a signed bundle
+  were not checked.

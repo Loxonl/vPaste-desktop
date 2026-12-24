@@ -52,5 +52,6 @@ for _ in 0..<80 {
 precondition(value(preview, "AXValue") as? String == expected)
 precondition(board.changeCount == before)
 precondition(AXUIElementPerformAction(copy, kAXPressAction as CFString) == .success)
+for _ in 0..<80 where board.string(forType: .string) != expected { usleep(50000) }
 precondition(board.changeCount != before && board.string(forType: .string) == expected)
 print("M1 preview and explicit isolated copy passed")

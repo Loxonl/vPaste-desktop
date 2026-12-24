@@ -28,7 +28,7 @@ fn editable(stored: &StoredItem) -> bool {
 
 fn revision(stored: &StoredItem) -> String {
     let content = if stored.item_type == "Link" {
-        stored.content.split("|||").next().unwrap_or("")
+        crate::clipboard::item::LinkContent::parse(&stored.content).url
     } else {
         &stored.content
     };

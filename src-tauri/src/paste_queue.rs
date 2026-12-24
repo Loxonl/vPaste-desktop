@@ -903,24 +903,16 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
             };
             let preview_text = match stored.item_type.as_str() {
                 "Image" => String::new(),
-                "Link" => {
-                    let parts = stored.content.split("|||").collect::<Vec<_>>();
-                    truncate_queue_preview(
-                        parts
-                            .get(2)
-                            .filter(|title| !title.is_empty())
-                            .copied()
-                            .or_else(|| parts.first().copied())
-                            .unwrap_or_default(),
-                        512,
-                    )
-                }
+                "Link" => truncate_queue_preview(
+                    crate::clipboard::item::LinkContent::parse(&stored.content).title_or_url(),
+                    512,
+                ),
                 _ => truncate_queue_preview(raw_preview, 512),
             };
             let content = match stored.item_type.as_str() {
                 "Image" => stored.content.clone(),
                 "Link" => {
-                    let url = stored.content.split("|||").next().unwrap_or_default();
+                    let url = crate::clipboard::item::LinkContent::parse(&stored.content).url;
                     truncate_queue_preview(url, 2048)
                 }
                 "File" => {

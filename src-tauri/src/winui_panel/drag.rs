@@ -55,11 +55,8 @@ fn from_item(item: Item, html: String, full_text: Option<String>) -> Result<Valu
         }
         ItemType::Image => payload.files = files(vec![item.preview_content], true)?,
         ItemType::Link => {
-            payload.text = item
-                .content
-                .split("|||")
-                .next()
-                .unwrap_or_default()
+            payload.text = crate::clipboard::item::LinkContent::parse(&item.content)
+                .url
                 .to_string();
             payload.url = reqwest::Url::parse(&payload.text)
                 .ok()

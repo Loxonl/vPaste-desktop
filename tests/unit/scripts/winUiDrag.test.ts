@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { readWinUiPanelWithSelfTests } from "./winUiPanelSource";
 
 const source = (name: string) => readFileSync(resolve(name), "utf8");
 const has = (text: string, token: string) => expect(text.includes(token), token).toBe(true);
@@ -54,7 +55,7 @@ describe("WinUI native drag contract", () => {
     it("hides the WinUI panel on first drag-out after deferral without canceling the drag session", () => {
         const dragHeader = source("src-tauri/native-demo/windows/winui/WinUiDrag.h");
         const dragSource = source("src-tauri/native-demo/windows/winui/WinUiDrag.cpp");
-        const panel = source("src-tauri/native-demo/windows/winui/WinUiPanel.cpp");
+        const panel = readWinUiPanelWithSelfTests();
         const rustPanel = source("src-tauri/src/winui_panel.rs");
 
         for (const token of ["IsCursorOutsidePanelRect", "bool Ready() const;", "void StopBoundaryPolling();"]) {

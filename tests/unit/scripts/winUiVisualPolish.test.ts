@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { readWinUiPanelWithSelfTests } from "./winUiPanelSource";
 
 const native = (name: string) => readFileSync(resolve("src-tauri/native-demo/windows/winui", name), "utf8");
 const contains = (source: string, token: string) => expect(source.includes(token), token).toBe(true);
@@ -112,7 +113,7 @@ describe("WinUI complete native presentation", () => {
     });
 
     it("presents different clipboard content without changing the shared bridge", () => {
-        const panel = native("WinUiPanel.cpp");
+        const panel = readWinUiPanelWithSelfTests();
         contains(panel, "UpdateCardContent(");
         contains(panel, "FormatCardTime(");
         contains(panel, "colorSwatch");
@@ -142,7 +143,7 @@ describe("WinUI complete native presentation", () => {
     });
 
     it("releases every new XAML owner on the UI thread before COM shutdown", () => {
-        const panel = native("WinUiPanel.cpp");
+        const panel = readWinUiPanelWithSelfTests();
         const cleanup = panel.slice(panel.indexOf("// Release UI objects on their STA"), panel.indexOf("CoUninitialize();"));
         for (const owner of ["loading", "emptyState", "resetFilters", "retry", "cancelSelection", "deletionDialog", "feedback", "filterStrip", "customTabs", "addTag"]) {
             contains(cleanup, `g_panel.${owner} = nullptr;`);

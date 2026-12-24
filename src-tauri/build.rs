@@ -280,6 +280,7 @@ fn build_winui_panel() {
     const SOURCE: &str = "native-demo/windows/winui/WinUiPanel.cpp";
     const QUEUE_SOURCE: &str = "native-demo/windows/winui/WinUiQueueView.cpp";
     const QUEUE_HEADER: &str = "native-demo/windows/winui/WinUiQueueView.h";
+    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiPanelSelfTests.inc");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiQueueWindow.cpp");
     println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiQueueWindow.h");
     const TAG_MANAGER_SOURCE: &str = "native-demo/windows/winui/WinUiTagManager.cpp";

@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { readWinUiPanelWithSelfTests } from "./winUiPanelSource";
 
 const read = (path: string) => readFileSync(resolve(path), "utf8");
-const panel = read("src-tauri/native-demo/windows/winui/WinUiPanel.cpp");
+const panel = readWinUiPanelWithSelfTests();
 
 describe("reviewed reference artwork and native window contracts", () => {
     it("uses the Segoe Fluent ClipboardList at toolbar size and keeps the queue motion", () => {

@@ -868,7 +868,7 @@ final class NativePanelToolbarTests: XCTestCase {
     XCTAssertTrue(shortcut.isHidden)
     toolbar.endEmptySearch()
     XCTAssertTrue(shortcut.isHidden)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+    runMainLoop(atLeast: 0.3) { !shortcut.isHidden }
     XCTAssertFalse(shortcut.isHidden)
   }
 
@@ -1078,6 +1078,17 @@ final class NativePanelToolbarTests: XCTestCase {
           toolbar.layoutSubtreeIfNeeded()
           RunLoop.main.run(until: Date(timeIntervalSinceNow: searchTransition ? 0.45 : 0.02))
           toolbar.layoutSubtreeIfNeeded()
+          // SwiftUI applies the measured tab width on a later main-queue turn. Wait until
+          // the toolbar's layout stays unchanged for several turns before asserting it.
+          var previous: [NSRect] = []
+          var stableTurns = 0
+          runMainLoop {
+            toolbar.layoutSubtreeIfNeeded()
+            let frames = descendants(of: toolbar).map { $0.frame }
+            stableTurns = frames == previous ? stableTurns + 1 : 0
+            previous = frames
+            return stableTurns >= 5
+          }
         }
         settle()
         let scroll = try XCTUnwrap(filterScroll(in: toolbar))
@@ -1217,8 +1228,10 @@ final class NativePanelToolbarTests: XCTestCase {
       XCTAssertEqual(search.controlSize, .regular)
       XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
       XCTAssertEqual(capsule.bounds.height, 30 * scale, accuracy: 0.5)
+      // At 1x backing AppKit snaps both controls to whole pixels, so an odd height leaves
+      // exactly half a point; the epsilon only absorbs floating-point noise on that 0.5.
       XCTAssertEqual(search.convert(search.bounds, to: toolbar).midY,
-        tab.convert(tab.bounds, to: toolbar).midY, accuracy: 0.5)
+        tab.convert(tab.bounds, to: toolbar).midY, accuracy: 0.5 + 1e-9)
     }
   }
 

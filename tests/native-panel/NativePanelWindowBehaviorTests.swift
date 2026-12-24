@@ -226,7 +226,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     view.mouseEntered(with: event)
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.20))
     XCTAssertNotNil(scroll.layer?.mask, "Hover must wait before running the scroll step")
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.26))
+    runMainLoop(atLeast: 0.26) { scroll.layer?.mask == nil }
     XCTAssertNil(scroll.layer?.mask, "The bottom of the existing hover scroll has no hidden line")
     view.mouseExited(with: event)
     XCTAssertNotNil(scroll.layer?.mask)

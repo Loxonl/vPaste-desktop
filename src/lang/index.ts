@@ -10,7 +10,7 @@ import spanish from "./locales/es.json";
 import portuguese from "./locales/pt.json";
 import type { LanguageCode, LanguagePack } from "./types";
 
-export const LANGUAGE_PACKS: LanguagePack[] = [zhCN, enUS, traditional, japanese, spanish, portuguese];
+export const LANGUAGE_PACKS: LanguagePack[] = [enUS, zhCN, traditional, japanese, spanish, portuguese];
 export const FALLBACK_LANGUAGE = "English";
 
 export function localeCode(locale = "") {
@@ -65,7 +65,8 @@ function packMap(packs: LanguagePack[]) {
 
 export function getLanguagePack(code?: LanguageCode | null, packs: LanguagePack[] = LANGUAGE_PACKS): LanguagePack {
     const map = packMap(packs);
-    return map.get(code || "") || map.get(localeCode(code || "") || "") || map.get(DEFAULT_LANGUAGE) || map.get(FALLBACK_LANGUAGE) || packs[0] || enUS;
+    // 未知语言码与 Rust 后端保持一致，直接回退到 English，避免前后端回退语言分歧。
+    return map.get(code || "") || map.get(localeCode(code || "") || "") || map.get(FALLBACK_LANGUAGE) || packs[0] || enUS;
 }
 
 export function languageOptions(packs: LanguagePack[] = LANGUAGE_PACKS) {
@@ -158,6 +159,7 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
 
     return {
         languageCode,
+        systemLanguage,
         setLanguageCode,
         setPreviewLanguageCode,
         pack,

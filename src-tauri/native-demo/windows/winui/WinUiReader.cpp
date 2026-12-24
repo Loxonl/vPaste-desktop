@@ -334,6 +334,38 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         std::uint64_t action = 0, copyAll = 0;
         bool edited = false, initializing = false, composing = false, imageMissing = false, hasRecord = false;
     };
+    // 记录静态预览正文中的本地化文本节点，切换语言时由 ApplyAppearance 同步刷新。
+    struct PreviewLabels {
+        TextBlock fileFallbackName{nullptr};
+        TextBlock batchNote{nullptr};
+        unsigned batchCount = 0;
+        TextBlock missingWarning{nullptr};
+        TextBlock emptyText{nullptr};
+        TextBlock truncatedNote{nullptr};
+
+        void Reset() {
+            fileFallbackName = nullptr;
+            batchNote = nullptr;
+            batchCount = 0;
+            missingWarning = nullptr;
+            emptyText = nullptr;
+            truncatedNote = nullptr;
+        }
+
+        void Refresh() const {
+            if (fileFallbackName) fileFallbackName.Text(Text(L"File"));
+            if (batchNote) {
+                batchNote.Text(winrt::hstring{FormatLabel(
+                    L"{count} files. Batch preview is not supported yet",
+                    L"{count}",
+                    std::to_wstring(batchCount))});
+            }
+            if (missingWarning) missingWarning.Text(Text(L"Source file is missing or moved"));
+            if (emptyText) emptyText.Text(Text(L"No text to preview"));
+            if (truncatedNote) truncatedNote.Text(Text(L"Partial preview; copy and paste keep the full text."));
+        }
+    };
+    PreviewLabels previewLabels;
     std::optional<Form> form;
     DispatcherTimer loadTimeout{nullptr}, copyFeedbackTimer{nullptr};
     Button::Click_revoker windowCloseClick{};
@@ -396,6 +428,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             source = nullptr;
         }
         acrylicBackdrop = nullptr;
+        previewLabels.Reset();
         root = nullptr;
         body = nullptr;
         contentFocus = nullptr;
@@ -740,6 +773,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             }
             ApplyFormStatus();
         }
+        previewLabels.Refresh();
         UpdateCopyLabel();
         const auto pinned = pin.IsChecked() && pin.IsChecked().Value();
         pin.Content().as<FontIcon>().Glyph(pinned ? L"\uE842" : L"\uE718");
@@ -1024,6 +1058,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         pending = nullptr; displayed = nullptr;
         pendingImage.reset(); displayedImage.reset();
         if (form && form->discard) std::exchange(form->discard, nullptr).Hide();
+        previewLabels.Reset();
         form.reset();
         if (body) body.Children().Clear();
         if (pin) { pin.IsChecked(false); pin.IsEnabled(false); }
@@ -1592,6 +1627,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             if (imageCaption) Grid::SetRow(description, 1);
             content.Children().Append(description);
         }
+        previewLabels.Reset();
         form.reset();
         if (kind == L"ocr" || kind == L"editor") {
             pin.IsChecked(editorWindow);
@@ -1674,6 +1710,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             icon.HorizontalAlignment(HorizontalAlignment::Center); icon.Margin(Thickness{0, 0, 0, 18});
             info.Children().Append(icon);
             auto name = ReaderText(caption.empty() ? Text(L"File") : caption, 18);
+            if (caption.empty()) previewLabels.fileFallbackName = name;
             name.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold()); name.LineHeight(24);
             name.TextAlignment(TextAlignment::Center); info.Children().Append(name);
             auto path = ReaderText(file.GetNamedString(L"path"), 12); ApplyStyle(path, L"VPaste.Secondary");
@@ -1683,11 +1720,14 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 const auto count = static_cast<unsigned>(data.GetNamedNumber(L"count", 1));
                 auto note = ReaderText(winrt::hstring{FormatLabel(
                     L"{count} files. Batch preview is not supported yet", L"{count}", std::to_wstring(count))}, 13);
+                previewLabels.batchNote = note;
+                previewLabels.batchCount = count;
                 ApplyStyle(note, L"VPaste.Secondary"); note.TextAlignment(TextAlignment::Center);
                 note.Margin(Thickness{0, 14, 0, 0}); info.Children().Append(note);
             }
             if (data.GetNamedBoolean(L"missing", false)) {
                 auto warning = ReaderText(Text(L"Source file is missing or moved"), 13);
+                previewLabels.missingWarning = warning;
                 ApplyStyle(warning, L"VPaste.WarningText"); warning.TextAlignment(TextAlignment::Center);
                 warning.Margin(Thickness{0, 14, 0, 0}); info.Children().Append(warning);
             }
@@ -1700,10 +1740,14 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             textContent.Padding(Thickness{24, 22, 24, 22});
             const auto value = data.GetNamedString(L"text", L"");
             auto text = ReaderText(value.empty() ? Text(L"No text to preview") : value);
+            if (value.empty()) previewLabels.emptyText = text;
             text.IsTextSelectionEnabled(true);
             textContent.Children().Append(text);
-            if (data.GetNamedBoolean(L"truncated", false))
-                textContent.Children().Append(ReaderText(Text(L"Partial preview; copy and paste keep the full text."), 12));
+            if (data.GetNamedBoolean(L"truncated", false)) {
+                auto truncated = ReaderText(Text(L"Partial preview; copy and paste keep the full text."), 12);
+                previewLabels.truncatedNote = truncated;
+                textContent.Children().Append(truncated);
+            }
             ScrollViewer scroll; scroll.Content(textContent);
             scroll.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
             scroll.HorizontalScrollMode(ScrollMode::Disabled); content.Children().Append(scroll);

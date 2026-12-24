@@ -412,6 +412,7 @@ function ShortcutItem({ label, value, nativeRecordingBridge, onChange, onRecordi
                     ref={recorderRef}
                     className={classes(styles, `shortcut-recorder ${recording ? "recording" : ""} ${value ? "" : "empty"} ${errorMessage ? "has-error" : ""}`)}
                     type="button"
+                    title={displayedValue}
                     aria-label={`${label}: ${displayedValue}`}
                     aria-describedby={errorMessage ? errorId : undefined}
                     onClick={startRecording}

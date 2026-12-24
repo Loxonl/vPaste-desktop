@@ -117,7 +117,10 @@ private struct PanelTabEditorLabels {
     if let favorite = favorites.dropFirst().first(where: { $0.0 == filter.favorite }) { return favorite.1 }
     if !filter.relativeAmount.isEmpty {
       let unit = units.first { $0.0 == filter.relativeUnit }?.1 ?? filter.relativeUnit
-      return PanelLanguage.code == "Chinese" ? "\(recent)\(filter.relativeAmount)\(unit)" : "\(recent) \(filter.relativeAmount) \(unit)"
+      // 统一通过语言包模板格式化相对时间范围，避免繁中/日语出现多余空格。
+      return text("Recent {count} {unit}")
+        .replacingOccurrences(of: "{count}", with: filter.relativeAmount)
+        .replacingOccurrences(of: "{unit}", with: unit)
     }
     return add
   }

@@ -8,7 +8,9 @@ pub(super) fn export_image_item(source_path: String, target_path: String) -> Res
     let source = PathBuf::from(source_path);
     let target = PathBuf::from(target_path);
     if !source.exists() {
-        return Err("图片缓存不存在或已被清理".to_string());
+        return Err(crate::language::translate_current(
+            "Image cache is missing or has been cleared",
+        ));
     }
     let image = if file_extension(&source.to_string_lossy()) == "SVG" {
         rasterize_svg_for_export(&source)?

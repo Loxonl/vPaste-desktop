@@ -1,7 +1,6 @@
 {
   "Search (⌘F)": "搜索 (⌘F)",
   "History filters": "历史记录筛选",
-  "All": "全部",
   "Undo history deletion": "撤销删除历史记录",
   "Open paste queue": "开启粘贴队列",
   "Close paste queue": "关闭粘贴队列",
@@ -219,7 +218,6 @@
   "Enter a tab name": "请输入标签名称",
   "Enter a positive whole number": "时间范围请输入正整数",
   "Tab no longer exists": "标签已不存在",
-  "The original paste app is no longer active / 原粘贴应用已不在前台": "原粘贴应用已不在前台",
   "Another clipboard action is running": "另一项剪贴板操作正在进行",
   "Export target is empty": "未选择导出位置",
   "Image cache is missing": "图片缓存不存在",

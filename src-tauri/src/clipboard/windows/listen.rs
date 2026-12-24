@@ -286,7 +286,9 @@ fn buffer_snapshot(
     let byte_size = snapshot.byte_size();
     let mut bytes = buffered_bytes.lock().unwrap();
     if bytes.saturating_add(byte_size) > MAX_BUFFERED_CAPTURE_BYTES {
-        return Err("复制内容处理缓冲区已满，请稍后再复制".to_string());
+        return Err(crate::language::translate_current(
+            "Clipboard processing buffer is full. Try copying again shortly.",
+        ));
     }
     *bytes += byte_size;
     drop(bytes);
@@ -297,7 +299,11 @@ fn buffer_snapshot(
             byte_size,
             buffered_bytes: buffered_bytes.clone(),
         })
-        .map_err(|_| "复制内容处理缓冲区已满，请稍后再复制".to_string())
+        .map_err(|_| {
+            crate::language::translate_current(
+                "Clipboard processing buffer is full. Try copying again shortly.",
+            )
+        })
 }
 
 fn next_buffered_snapshot(
@@ -578,7 +584,9 @@ fn retry_snapshot_read(
         }
     }
 
-    Err("剪贴板暂时无法读取，请重新复制".into())
+    Err(crate::language::translate_current(
+        "Clipboard is temporarily unreadable. Try copying again.",
+    ))
 }
 
 fn read_snapshot(
@@ -597,7 +605,9 @@ fn read_snapshot(
     // Check under the open clipboard, before consuming markers or any payload.
     if clipboard_sequence_number() != sequence {
         trace.event("sequence_changed_before_read", false, None);
-        return Err("剪贴板已更新，重新读取最新内容".into());
+        return Err(crate::language::translate_current(
+            "Clipboard changed; reading the latest content again.",
+        ));
     }
     let (app_source, ownerless_foreground_exe) = clipboard_app_source();
     let internal_requested = should_skip_internal_clipboard_change();
@@ -647,7 +657,9 @@ fn read_snapshot(
         .as_ref()
         .is_some_and(|text| text.len() > crate::clipboard_budget::TEXT_CAPTURE_BYTES)
     {
-        return Err("复制内容超过安全大小限制，未加入记录".into());
+        return Err(crate::language::translate_current(
+            "Copied content exceeds the safe size limit and was not saved",
+        ));
     }
     reserve_snapshot_bytes(
         text.as_ref().map(String::len).unwrap_or(0),
@@ -668,7 +680,9 @@ fn read_snapshot(
         };
         let snapshot_size = snapshot.byte_size();
         if snapshot_size > MAX_BUFFERED_CAPTURE_BYTES {
-            return Err("复制内容超过安全大小限制，未加入记录".to_string());
+            return Err(crate::language::translate_current(
+                "Copied content exceeds the safe size limit and was not saved",
+            ));
         }
         trace.event("snapshot_ready", false, Some(snapshot_size));
         return Ok(Some(snapshot));
@@ -734,16 +748,20 @@ fn read_snapshot(
     };
     let snapshot_size = snapshot.byte_size();
     if snapshot_size > MAX_BUFFERED_CAPTURE_BYTES {
-        return Err("复制内容超过安全大小限制，未加入记录".to_string());
+        return Err(crate::language::translate_current(
+            "Copied content exceeds the safe size limit and was not saved",
+        ));
     }
     trace.event("snapshot_ready", false, Some(snapshot_size));
     Ok(Some(snapshot))
 }
 
 fn reserve_snapshot_bytes(size: usize, remaining_bytes: &mut usize) -> Result<(), String> {
-    *remaining_bytes = remaining_bytes
-        .checked_sub(size)
-        .ok_or_else(|| "复制内容超过安全大小限制，未加入记录".to_string())?;
+    *remaining_bytes = remaining_bytes.checked_sub(size).ok_or_else(|| {
+        crate::language::translate_current(
+            "Copied content exceeds the safe size limit and was not saved",
+        )
+    })?;
     Ok(())
 }
 
@@ -757,7 +775,9 @@ fn check_snapshot_format_size(
         .size(name, format, || clipboard_win::size(format))
         .is_some_and(|size| size.get() > remaining_bytes)
     {
-        return Err("复制内容超过安全大小限制，未加入记录".to_string());
+        return Err(crate::language::translate_current(
+            "Copied content exceeds the safe size limit and was not saved",
+        ));
     }
     Ok(())
 }
@@ -772,7 +792,9 @@ impl From<SnapshotFormatError> for String {
     fn from(error: SnapshotFormatError) -> Self {
         match error {
             SnapshotFormatError::Native(error) => error.to_string(),
-            SnapshotFormatError::SizeLimit => "复制内容超过安全大小限制，未加入记录".into(),
+            SnapshotFormatError::SizeLimit => crate::language::translate_current(
+                "Copied content exceeds the safe size limit and was not saved",
+            ),
         }
     }
 }

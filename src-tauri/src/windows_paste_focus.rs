@@ -17,8 +17,12 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThre
 const CAPTURE_BUDGET: Duration = Duration::from_millis(200);
 const RESTORE_BUDGET: Duration = Duration::from_millis(350);
 static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
-pub(crate) const PASTE_TARGET_LOST: &str =
-    "The original paste window is no longer active / 原粘贴窗口已不在前台";
+pub(crate) const PASTE_TARGET_LOST: &str = "The original paste window is no longer active";
+
+/// 返回当前界面语言下的「原粘贴窗口失焦」提示文案。
+pub(crate) fn paste_target_lost() -> String {
+    crate::language::translate_current(PASTE_TARGET_LOST)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -56,7 +60,7 @@ impl Target {
         if current == Some(self) {
             Ok(())
         } else {
-            Err(PASTE_TARGET_LOST.into())
+            Err(paste_target_lost())
         }
     }
 }
@@ -461,10 +465,7 @@ mod tests {
                 ..target
             }),
         ] {
-            assert_eq!(
-                target.require_matching(current),
-                Err(PASTE_TARGET_LOST.into())
-            );
+            assert_eq!(target.require_matching(current), Err(paste_target_lost()));
         }
     }
 

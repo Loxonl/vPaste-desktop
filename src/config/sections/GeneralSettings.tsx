@@ -2,7 +2,7 @@ import * as React from "react";
 import { Button, MenuItem, Select, Stack, Switch, type SelectChangeEvent } from "@mui/material";
 import { error } from "@tauri-apps/plugin-log";
 import { isWindowsPlatform } from "../../clipboard/clipboardDrag";
-import { localeCode, resolvedLanguage } from "../../lang";
+import { DEFAULT_LANGUAGE, getLanguagePack, localeCode, resolvedLanguage } from "../../lang";
 import { isMacPlatform } from "../../shortcutDisplay";
 import type { ThemeMode } from "../../theme";
 import { useAppUpdateState } from "../../update";
@@ -41,6 +41,9 @@ export default function GeneralSettings({
     const languageChoices = languageCode === "system" || languages.some(language => language.value === languageCode)
         ? languages
         : [{ value: languageCode, label: languageCode }, ...languages];
+    // 解析当前系统语言自称，用于在「跟随系统」选项中直观展示实际生效语言。
+    const systemPack = getLanguagePack(config.system_language || DEFAULT_LANGUAGE);
+    const systemLanguageLabel = languages.find(language => language.value === systemPack.code)?.label || systemPack.nativeName;
 
     const refreshPermissionStatus = React.useCallback(() => {
         if (!isMacPlatform()) return;
@@ -163,7 +166,9 @@ export default function GeneralSettings({
                                 minWidth: 160
                             }}
                         >
-                            <MenuItem value="system">{t("settings.language.system")}</MenuItem>
+                            <MenuItem value="system" divider>
+                                {t("settings.language.systemWithCurrent", { language: systemLanguageLabel })}
+                            </MenuItem>
                             {languageChoices.map(language => (
                                 <MenuItem key={language.value} value={language.value}>{language.label}</MenuItem>
                             ))}

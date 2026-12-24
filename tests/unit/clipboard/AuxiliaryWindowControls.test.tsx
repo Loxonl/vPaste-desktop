@@ -324,7 +324,7 @@ describe("auxiliary window controls", () => {
         render(<TrayMenu />);
 
         await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", {
-            width: 216,
+            width: 276,
             height: 184,
         }));
         tauri.invoke.mockClear();
@@ -360,7 +360,7 @@ describe("auxiliary window controls", () => {
         });
         try {
             render(<TrayMenu />);
-            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 216, height: 184 }));
+            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 184 }));
             expect(tauri.invoke).not.toHaveBeenCalledWith("auxiliary_window_ready");
             await act(async () => { finishResize(); await resized; });
             await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("auxiliary_window_ready"));
@@ -386,12 +386,12 @@ describe("auxiliary window controls", () => {
             .mockImplementation(() => ({ x: 0, y: 0, width: 216, height: contentHeight, top: 0, right: 216, bottom: contentHeight, left: 0, toJSON: () => ({}) }));
         try {
             const view = render(<TrayMenu />);
-            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 216, height: 184 }));
+            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 184 }));
             expect(observerCallback).toBeTypeOf("function");
             tauri.invoke.mockClear();
             contentHeight = 260;
             act(() => observerCallback!([], {} as ResizeObserver));
-            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 216, height: 260 }));
+            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 260 }));
             view.unmount();
             expect(disconnect).toHaveBeenCalled();
         } finally {
@@ -411,12 +411,12 @@ describe("auxiliary window controls", () => {
             .mockReturnValue({ x: 0, y: 0, width: 216, height: 184, top: 0, right: 216, bottom: 184, left: 0, toJSON: () => ({}) });
         try {
             render(<TrayMenu />);
-            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 216, height: 184 }));
+            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 184 }));
             const frame = document.querySelector("[class*='tray-menu-frame']")!;
             Object.defineProperty(frame, "scrollHeight", { configurable: true, value: 260 });
             tauri.invoke.mockClear();
             act(() => observeChange!([], {} as ResizeObserver));
-            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 216, height: 260 }));
+            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 260 }));
         } finally {
             cleanup();
             bounds.mockRestore();

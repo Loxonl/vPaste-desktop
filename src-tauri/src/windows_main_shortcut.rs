@@ -81,7 +81,12 @@ pub fn ensure_available(app: &tauri::AppHandle) -> Result<(), String> {
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000)
         .spawn()
-        .map_err(|e| format!("无法启动 Win+V 辅助进程：{e}"))?;
+        .map_err(|e| {
+            crate::language::translate_current_with(
+                "Failed to start the Win+V helper process: {error}",
+                &[("{error}", &e.to_string())],
+            )
+        })?;
     let output = child.stdout.take().ok_or("Win+V helper stdout missing")?;
     let input = child.stdin.take().ok_or("Win+V helper stdin missing")?;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);

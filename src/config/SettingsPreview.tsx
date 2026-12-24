@@ -15,7 +15,7 @@ function readPreviewConfig() {
 
     return {
         ...DEFAULT_CONFIG,
-        multilingual: getLanguagePack(language || "Chinese").code,
+        multilingual: language ? getLanguagePack(language).code : "system",
         theme_mode: theme === "dark" ? "dark" as const : "light" as const,
         ignored_app_sources: privacyOverflow
             ? ["Code.exe", "chrome.exe", "msedge.exe", "firefox.exe"]

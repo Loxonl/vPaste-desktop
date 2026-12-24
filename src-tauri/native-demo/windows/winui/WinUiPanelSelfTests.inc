@@ -5965,10 +5965,10 @@ winrt::Windows::Foundation::IAsyncAction CheckQueueDirectExit(
 
     // 粘贴中（busy）拒绝退出时，在队列窗展示错误且完整保留队列项。
     stage = 3300;
-    ApplyResponse(R"({"id":9991,"op":"queueClose","error":"正在粘贴，请稍后再操作"})");
+    ApplyResponse(R"({"id":9991,"op":"queueClose","error":"Paste in progress. Please try again shortly."})");
     co_await NextNativeFrame();
     winrt::check_hresult(g_queueViewActive && IsWindowVisible(handle) &&
-        feedback.IsOpen() && feedback.Message() == L"正在粘贴，请稍后再操作" &&
+        feedback.IsOpen() && feedback.Message() == Text(L"Paste in progress. Please try again shortly.") &&
         rows.Children().Size() == 2 ? S_OK : E_FAIL);
 
     // Clear Queue 内联二次确认条保持完整可用（保留取消与确认清空）。

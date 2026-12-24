@@ -38,6 +38,8 @@ jobs:
           while IFS= read -r -d '' changed_path; do
             case "$changed_path" in
               *.md|docs/*|LICENSE|.github/ISSUE_TEMPLATE/*|.github/CODEOWNERS) ;;
+              # Rust 与原生面板在编译期通过 include_str! 打包 src/lang 下的翻译文件，必须触发 Rust 与 macOS 原生测试。
+              src/lang/*) code=true; rust=true ;;
               # Frontend-only paths cannot change Rust compilation or tests, so the
               # Windows and macOS Rust jobs are skipped when nothing else changed.
               src/*|tests/*|index.html|vite.config.ts|vitest.config.ts|playwright*.config.ts|tsconfig*.json) code=true ;;
@@ -67,6 +69,8 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install dependencies
         run: npm ci
+      - name: Check languages
+        run: npm run check:languages
       - name: Check styles
         run: npm run check:styles
       - name: Build frontend and check types

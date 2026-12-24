@@ -6,7 +6,7 @@ import { getLanguagePack, languageForLocales, languageOptions, LANGUAGE_PACKS, r
 describe("built-in languages", () => {
     it("keeps names independent of the current language", () => {
         expect(languageOptions().map(option => option.label)).toEqual([
-            "简体中文", "English", "繁體中文", "日本語", "Español", "Português",
+            "English", "简体中文", "繁體中文", "日本語", "Español", "Português",
         ]);
     });
     it("honors scripts before regions and skips unsupported preferences", () => {
@@ -18,6 +18,10 @@ describe("built-in languages", () => {
         expect(languageForLocales(["zha", "eng"])).toBe("English");
         expect(getLanguagePack("zh-CN").code).toBe("Chinese");
         expect(getLanguagePack("en-US").code).toBe("English");
+        // 未知语言码始终直接回退到 English，与 Rust 后端保持一致。
+        for (const unknown of ["fr-FR", "ko", "unknown-pack", ""]) {
+            expect(getLanguagePack(unknown).code).toBe("English");
+        }
     });
     it("preserves custom codes, fills absent keys and substitutes literal values", () => {
         expect(translateWithPack(getLanguagePack("pt"), "time.monthsAgo", { count: 1 })).toBe("há 1 mês");
@@ -35,6 +39,13 @@ describe("built-in languages", () => {
         expect(translateWithPack(custom, "time.monthsAgo", { count: 1 })).toBe("1 M");
         expect(nativeKeys["1mo ago"]).toBe("time.monthAgo");
         expect(translateWithPack(getLanguagePack("ja"), "settings.language.system")).toBe("システムに合わせる");
+        expect(translateWithPack(getLanguagePack("Chinese"), "settings.language.systemWithCurrent", { language: "简体中文" })).toBe("跟随系统（简体中文）");
+        expect(translateWithPack(getLanguagePack("English"), "settings.language.systemWithCurrent", { language: "English" })).toBe("Follow system (English)");
+        expect(translateWithPack(getLanguagePack("zh-Hant"), "settings.language.systemWithCurrent", { language: "繁體中文" })).toBe("跟隨系統（繁體中文）");
+        expect(translateWithPack(getLanguagePack("es"), "tutorial.debug.mac")).toBe("Probar tutorial de macOS");
+        expect(translateWithPack(getLanguagePack("es"), "clipboard.updateInstallingAction")).toBe("Instalando actualización...");
+        expect(translateWithPack(getLanguagePack("zh-Hant"), "settings.tabs.general")).toBe("一般");
+        expect(translateWithPack(getLanguagePack("zh-Hant"), "tray.quit")).toBe("結束");
         expect(resolvedLanguage("system", "ja")).toBe("ja");
         expect(resolvedLanguage("es", "ja")).toBe("es");
     });

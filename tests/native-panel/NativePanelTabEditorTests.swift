@@ -97,6 +97,10 @@ final class NativePanelTabEditorTests: XCTestCase {
       XCTAssertEqual(try data.payload(name: "", filter: filter)["name"] as? String, english)
       XCTAssertEqual(try withLanguage("Chinese") { try data.payload(name: "", filter: filter)["name"] as? String }, chinese)
     }
+    let relativeFilter = PanelTabEditorData.Filter(
+      itemType: "", appSources: [], favorite: "any", relativeAmount: "2", relativeUnit: "week")
+    XCTAssertEqual(try withLanguage("zh-Hant") { try data.payload(name: "", filter: relativeFilter)["name"] as? String }, "最近2周")
+    XCTAssertEqual(try withLanguage("ja") { try data.payload(name: "", filter: relativeFilter)["name"] as? String }, "直近2週間")
   }
 
   func testLegacyNameAndRelativeAmountCanBePreservedButEditsAreValidated() throws {

@@ -52,6 +52,46 @@ pub fn labels(code: &str) -> &'static Value {
         .unwrap_or(&Value::Null)
 }
 
+/// 按指定语言偏好（支持 `"system"`）查找英文 key 对应的多语言文案，未命中时回退英文原文。
+pub fn translate(preference: &str, english: &str) -> String {
+    let code = native_code(preference);
+    labels(code)[english].as_str().unwrap_or(english).to_owned()
+}
+
+/// 按指定语言偏好查找模板文案并替换 `{placeholder}` 占位符。
+pub fn translate_with(preference: &str, english: &str, replacements: &[(&str, &str)]) -> String {
+    let mut text = translate(preference, english);
+    for (token, value) in replacements {
+        text = text.replace(token, value);
+    }
+    text
+}
+
+/// 按当前已保存的语言偏好查找多语言文案。
+pub fn translate_current(english: &str) -> String {
+    translate(&crate::config::current_language_preference(), english)
+}
+
+/// 按当前已保存的语言偏好查找模板文案并替换占位符。
+pub fn translate_current_with(english: &str, replacements: &[(&str, &str)]) -> String {
+    translate_with(
+        &crate::config::current_language_preference(),
+        english,
+        replacements,
+    )
+}
+
+/// 判断给定文本是否命中某英文 key 在任意内置语言中的译文（含英文原文）。
+pub fn matches_any_translation(text: &str, english: &str) -> bool {
+    if text.contains(english) {
+        return true;
+    }
+    PACKS
+        .values()
+        .filter_map(|pack| pack["native"][english].as_str())
+        .any(|translated| !translated.is_empty() && text.contains(translated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,13 +116,26 @@ mod tests {
         assert!(labels("Unknown").is_null());
         assert!(labels("English").is_null());
         assert!(labels("Chinese")["Missing"].is_null());
-        // macOS keeps its platform wording on top of the shared table.
-        let all = if cfg!(target_os = "macos") {
-            "全部"
-        } else {
-            "所有"
-        };
-        assert_eq!(labels("Chinese")["All"], all);
+        // WinUI 与 macOS 简中统一使用「全部」，与 WebView 保持三端一致。
+        assert_eq!(labels("Chinese")["All"], "全部");
+        assert_eq!(translate("English", "vPaste Settings"), "vPaste Settings");
+        assert_eq!(translate("Chinese", "vPaste Settings"), "vPaste 设置");
+        assert_eq!(translate("zh-Hant", "vPaste Settings"), "vPaste 設定");
+        assert_eq!(translate("ja", "vPaste Settings"), "vPaste 設定");
+        assert_eq!(translate("es", "vPaste Settings"), "Ajustes de vPaste");
+        assert_eq!(translate("pt", "vPaste Settings"), "Ajustes do vPaste");
+        assert_eq!(
+            translate_with(
+                "ja",
+                "Paste queue holds up to {capacity} items",
+                &[("{capacity}", "20")]
+            ),
+            "貼り付けキューの上限は 20 件です"
+        );
+        assert!(matches_any_translation(
+            "O conteúdo excede o limite seguro de tamanho e não pode ser processado",
+            "Content exceeds the safe size limit and cannot be processed"
+        ));
     }
 
     #[test]

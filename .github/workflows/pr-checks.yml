@@ -64,7 +64,7 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - name: Set up Rust for license inventory
-        run: rustup toolchain install 1.91.1 --profile minimal && rustup default 1.91.1
+        uses: ./.github/actions/setup-rust
       - name: Install dependencies
         run: npm ci
       - name: Check styles
@@ -116,9 +116,10 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - name: Set up Rust
-        run: |
-          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
-          rustup default 1.91.1
+        id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
       # Restore only: main's ci-cache.yml saves dependency-only Cargo caches that every PR can read.
       - name: Restore Cargo dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -128,9 +129,9 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             tools/verify-updater-manifest/target
-          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
+          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
           restore-keys: |
-            cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-
+            cargo-${{ matrix.cache }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
       - name: Cache Windows App SDK NuGet packages
         if: matrix.platform == 'Windows WinUI'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

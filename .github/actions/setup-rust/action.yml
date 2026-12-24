@@ -1,0 +1,39 @@
+name: Set up Rust
+description: Installs the pinned Rust toolchain used by every vPaste workflow and makes it the default.
+
+inputs:
+  components:
+    description: Space-separated rustup components to add, such as rustfmt.
+    required: false
+    default: ""
+  targets:
+    description: Space-separated rustup targets to add.
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: The installed Rust toolchain version.
+    value: ${{ steps.install.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      id: install
+      shell: bash
+      env:
+        # The single Rust version for CI and release workflows.
+        RUST_VERSION: 1.91.1
+        RUST_COMPONENTS: ${{ inputs.components }}
+        RUST_TARGETS: ${{ inputs.targets }}
+      run: |
+        component_args=()
+        for component in $RUST_COMPONENTS; do component_args+=(--component "$component"); done
+        rustup toolchain install "$RUST_VERSION" --profile minimal "${component_args[@]}"
+        rustup default "$RUST_VERSION"
+        if [ -n "$RUST_TARGETS" ]; then
+          # shellcheck disable=SC2086
+          rustup target add $RUST_TARGETS
+        fi
+        echo "version=$RUST_VERSION" >> "$GITHUB_OUTPUT"

@@ -193,6 +193,8 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
 
   func testPlainTextFadeFollowsZoomAndOnlyMasksUnreadTextAcrossReuse() throws {
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 198, height: 207))
+    // The hover scroll is a motion; with Reduce Motion (on hosted runners) it never runs.
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
     let media = PanelMedia()
     func configure(_ card: PanelCard) {
       view.configure(card, placeholder: "", media: media, scale: 0.9,

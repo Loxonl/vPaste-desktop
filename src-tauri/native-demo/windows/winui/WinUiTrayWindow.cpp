@@ -40,7 +40,8 @@ using winrt::Windows::Data::Json::JsonObject;
 constexpr wchar_t TrayClass[] = L"VPasteWinUiTrayWindow";
 constexpr UINT_PTR OutsideClickTimer = 1;
 constexpr UINT OutsideClickIntervalMs = 30;
-constexpr double ContentWidth = 228, Inset = 5, Spacing = 2, StatusHeight = 44, RowHeight = 34;
+// 放宽托盘弹出宽度以兼容西语、葡语等长文案（含右侧开关与快捷键提示）而不截断。
+constexpr double ContentWidth = 280, Inset = 5, Spacing = 2, StatusHeight = 44, RowHeight = 34;
 constexpr double SeparatorHeight = 7;
 constexpr double MenuFontSize = 13, StatusFontSize = 12.5, StatusSubtitleFontSize = 10.5, ShortcutFontSize = 11.5;
 constexpr double SwitchTrackWidth = 34, SwitchTrackHeight = 18, SwitchThumbSize = 12;
@@ -829,7 +830,7 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
     require(popup.Visible() && GetWindowRect(popup.window, &bounds) && !GetWindow(popup.window, GW_OWNER) &&
         bounds.right - bounds.left == static_cast<LONG>(ContentWidth) &&
         bounds.bottom - bounds.top == static_cast<LONG>(ContentHeight(false)) &&
-        bounds.left == 276 && bounds.bottom == 358);
+        bounds.left == 390 - static_cast<LONG>(ContentWidth) / 2 && bounds.bottom == 358);
     stage = 27803;
     const auto rowFits = [&popup](std::size_t i, double height, double lastEdge) {
         const auto &button = popup.buttons[i];

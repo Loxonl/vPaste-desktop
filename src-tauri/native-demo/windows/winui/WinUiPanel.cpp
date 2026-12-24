@@ -7265,7 +7265,8 @@ HRESULT CreatePanel() noexcept {
             });
         });
         g_panel.tagFilter = ComboBox();
-        g_panel.tagFilter.Width(128);
+        // 使用最小宽度而非固定宽，避免西语/葡语等较长标签名在下拉按钮内过度截断。
+        g_panel.tagFilter.MinWidth(128);
         g_panel.tagFilter.MinHeight(32);
         g_panel.tagFilter.VerticalAlignment(VerticalAlignment::Center);
         winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
@@ -7662,7 +7663,8 @@ HRESULT CreatePanel() noexcept {
         g_panel.history.Footer(g_panel.more);
         g_panel.status = MakeText(Text(L"Loading clipboard history…"), 13);
         g_panel.status.VerticalAlignment(VerticalAlignment::Center);
-        g_panel.status.MaxWidth(100);
+        // 放宽状态提示最大宽度，减少西语/葡语加载提示过早省略。
+        g_panel.status.MaxWidth(180);
         g_panel.status.MaxLines(1);
         g_panel.status.TextTrimming(TextTrimming::CharacterEllipsis);
         g_panel.status.Margin(Thickness{0, 0, 8, 0});

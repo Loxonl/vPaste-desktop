@@ -361,6 +361,7 @@ const zhCN: LanguagePack = {
         "settings.trayIcon": "显示托盘图标",
         "settings.language": "语言",
         "settings.language.system": "跟随系统",
+        "settings.language.systemWithCurrent": "跟随系统（{language}）",
         "settings.themeMode": "主题模式",
         "settings.theme.system": "跟随系统",
         "settings.theme.light": "浅色模式",

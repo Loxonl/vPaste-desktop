@@ -13,7 +13,8 @@ import styles from "./TrayMenu.module.css";
 type TrayAction = "show_main_panel" | "open_config_window" | "quit_app";
 type PauseChangedPayload = { paused: boolean };
 
-const TRAY_MENU_CONTENT_WIDTH = 200;
+// 放宽 WebView 回退托盘宽度，避免西语/葡语等长文案在窄宽下截断或换行裁切。
+const TRAY_MENU_CONTENT_WIDTH = 260;
 const WINDOW_SURFACE_GUTTER = 8;
 const MACOS_TRAY_MENU_GUTTER_X = 10;
 const isMacOS = navigator.userAgent.toLowerCase().includes("macintosh");
@@ -148,6 +149,7 @@ export default function TrayMenu() {
                     onClick={() => void togglePause()}
                     disabled={toggleWorking}
                     aria-pressed={paused}
+                    title={t(paused ? "tray.resumeHistory" : "tray.pauseHistory")}
                 >
                     <span className={styles["tray-status-indicator"]} />
                     <span className={styles["tray-status-copy"]}>
@@ -161,6 +163,7 @@ export default function TrayMenu() {
                     <MenuItem
                         className={`${styles["tray-menu-item"]} ${styles["update-ready"]}`}
                         onClick={() => void restartForUpdate()}
+                        title={t("tray.updateRestart")}
                     >
                         {t("tray.updateRestart")}
                     </MenuItem>
@@ -169,6 +172,7 @@ export default function TrayMenu() {
                     <MenuItem
                         className={`${styles["tray-menu-item"]} ${styles["update-ready"]}`}
                         onClick={() => void openStoreUpdate()}
+                        title={t("tray.updateOpenAppStore")}
                     >
                         {t("tray.updateOpenAppStore")}
                     </MenuItem>
@@ -178,6 +182,7 @@ export default function TrayMenu() {
                         key={item.action}
                         className={styles["tray-menu-item"]}
                         onClick={() => void runAction(item.action)}
+                        title={t(item.labelKey)}
                     >
                         {t(item.labelKey)}
                     </MenuItem>

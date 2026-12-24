@@ -4,14 +4,14 @@ In Settings → General → Language, choose **Follow system** or a language by 
 
 | Display name | Saved code |
 | --- | --- |
-| 简体中文 | `Chinese` |
 | English | `English` |
+| 简体中文 | `Chinese` |
 | 繁體中文 | `zh-Hant` |
 | 日本語 | `ja` |
 | Español | `es` |
 | Português | `pt` |
 
-With **Follow system** (`system`), vPaste checks the system language preferences at startup.
+New installations default to **Follow system** (`system`), matching theme mode. With **Follow system**, vPaste checks the system language preferences at startup.
 For Chinese, an explicit script tag takes priority. `zh-Hans` selects 简体中文 and `zh-Hant` selects 繁體中文.
 The first supported system preference wins. Unsupported system preferences and missing WebView strings fall back to English.
 Previously saved choices stay selected. Release descriptions use the published Chinese or English notes.

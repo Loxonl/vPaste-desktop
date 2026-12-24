@@ -123,7 +123,9 @@ pub(crate) fn remove(hash: &str, expected_id: Option<i64>) -> Result<u64, String
         Ok((row, id, tags, ocr, files))
     })()
     .map_err(|error| match error {
-        Error::QueryReturnedNoRows => "粘贴项不存在".to_string(),
+        Error::QueryReturnedNoRows => {
+            crate::language::translate_current("Clipboard item does not exist")
+        }
         _ => error.to_string(),
     })?;
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -182,7 +184,9 @@ pub(crate) fn restore(token: u64) -> Result<bool, String> {
     })()
     .map_err(|err| err.to_string())?;
     if !result {
-        return Err("该剪贴板记录已存在".into());
+        return Err(crate::language::translate_current(
+            "Clipboard item already exists",
+        ));
     }
     let hash = undo.take().unwrap().hash;
     drop(undo);

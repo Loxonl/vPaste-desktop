@@ -618,4 +618,45 @@ describe("General settings accessibility", () => {
         expect(alert).toHaveTextContent("settings.panelTransparency.error");
         expect(slider).toHaveAccessibleDescription("settings.panelTransparency.error");
     });
+
+    it("shows follow system with the resolved system language above a divider and orders languages with English first", async () => {
+        render(
+            <MotionTestProvider>
+                <AppThemeProvider>
+                    <GeneralSettings
+                        bridge={bridge}
+                        config={{ ...DEFAULT_CONFIG, multilingual: "system", system_language: "Chinese" }}
+                        languages={[
+                            { value: "English", label: "English" },
+                            { value: "Chinese", label: "简体中文" },
+                            { value: "zh-Hant", label: "繁體中文" },
+                            { value: "ja", label: "日本語" },
+                            { value: "es", label: "Español" },
+                            { value: "pt", label: "Português" },
+                        ]}
+                        onSave={vi.fn(async () => null)}
+                        t={(key, params) => key === "settings.language.systemWithCurrent"
+                            ? `跟随系统（${params?.language}）`
+                            : key}
+                    />
+                </AppThemeProvider>
+            </MotionTestProvider>,
+        );
+
+        const select = await screen.findByRole("combobox", { name: "settings.language" });
+        expect(select).toHaveTextContent("跟随系统（简体中文）");
+        fireEvent.mouseDown(select);
+
+        const options = await screen.findAllByRole("option");
+        expect(options.map(option => option.textContent)).toEqual([
+            "跟随系统（简体中文）",
+            "English",
+            "简体中文",
+            "繁體中文",
+            "日本語",
+            "Español",
+            "Português",
+        ]);
+        expect(options[0]).toHaveClass("MuiMenuItem-divider");
+    });
 });

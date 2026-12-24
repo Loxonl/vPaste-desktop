@@ -271,12 +271,18 @@ struct OnboardingView::Impl : std::enable_shared_from_this<Impl> {
         if (compact) {
             page.RowDefinitions().Append(AutoRow()); page.RowDefinitions().Append(AutoRow());
             primary.ClearValue(FrameworkElement::WidthProperty());
+            primary.ClearValue(FrameworkElement::MinWidthProperty());
         } else {
             ColumnDefinition lead, end;
-            lead.Width(GridLength{190, GridUnitType::Pixel}); end.Width(GridLength{112, GridUnitType::Pixel});
+            lead.Width(GridLength{190, GridUnitType::Pixel});
+            // 引导主按钮列使用自适应宽度并保留最小宽，兼容西语/葡语等较长按钮文案。
+            end.Width(GridLength{1, GridUnitType::Auto});
+            end.MinWidth(112);
             page.ColumnDefinitions().Append(lead); page.ColumnDefinitions().Append(ColumnDefinition{});
             page.ColumnDefinitions().Append(end);
-            primary.Width(106);
+            primary.ClearValue(FrameworkElement::WidthProperty());
+            primary.MinWidth(106);
+            primary.Padding(Thickness{18, 0, 18, 0});
         }
         page.RowDefinitions().Append(AutoRow());
         Grid::SetColumn(stage, compact ? 0 : 1); Grid::SetRow(stage, compact ? 1 : 0);

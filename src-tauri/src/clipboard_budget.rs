@@ -42,12 +42,19 @@ impl ImageOperation {
     }
 }
 
+const LIMIT_ERROR_KEY: &str = "Content exceeds the safe size limit and cannot be processed";
+const CAPTURE_LIMIT_ERROR_KEY: &str =
+    "Copied content exceeds the safe size limit and was not saved";
+
 pub fn limit_error() -> String {
-    "内容超过安全大小限制，无法处理".to_string()
+    crate::language::translate_current(LIMIT_ERROR_KEY)
 }
 
 pub fn is_limit_error(error: &str) -> bool {
+    // 同时识别全部内置语言的超限文案与历史简中关键字，避免切语言后误判。
     error.contains("安全大小限制")
+        || crate::language::matches_any_translation(error, LIMIT_ERROR_KEY)
+        || crate::language::matches_any_translation(error, CAPTURE_LIMIT_ERROR_KEY)
 }
 
 pub fn validate_dimensions(

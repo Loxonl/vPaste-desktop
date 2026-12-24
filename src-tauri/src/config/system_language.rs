@@ -140,14 +140,40 @@ fn windows_locales(ui: &[u16], format: Option<String>) -> Vec<String> {
         .collect()
 }
 
+/// 解析非 Windows/macOS 环境的 POSIX 语言偏好：
+/// 优先使用冒号分隔的 `LANGUAGE` 列表（忽略空项与 `C`/`POSIX`），
+/// 再回退到 `LC_ALL`、`LC_MESSAGES`、`LANG` 中首个非空项。
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
+pub fn env_preferred_locales(get: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut locales = Vec::new();
+    if let Some(list) = get("LANGUAGE") {
+        for entry in list.split(':') {
+            let trimmed = entry.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("c")
+                || trimmed.eq_ignore_ascii_case("posix")
+            {
+                continue;
+            }
+            locales.push(trimmed.to_string());
+        }
+    }
+    if let Some(fallback) = first_env_locale(get) {
+        locales.push(fallback);
+    }
+    locales
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn preferred_locales() -> Vec<String> {
-    env_locale().into_iter().collect()
+    env_preferred_locales(|name| std::env::var(name).ok())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{first_env_locale, language_for_locales, windows_locales, CHINESE};
+    use super::{
+        env_preferred_locales, first_env_locale, language_for_locales, windows_locales, CHINESE,
+    };
 
     #[test]
     fn windows_prefers_display_languages_over_regional_format() {
@@ -228,5 +254,22 @@ mod tests {
             ])),
             Some("fr_FR.UTF-8".to_string())
         );
+    }
+
+    #[test]
+    fn posix_language_list_takes_priority_and_skips_c_and_empty_entries() {
+        let locales = env_preferred_locales(lookup(&[
+            ("LANGUAGE", ":C:POSIX:fr_FR:zh_TW:en_US"),
+            ("LANG", "zh_CN.UTF-8"),
+        ]));
+        assert_eq!(locales, ["fr_FR", "zh_TW", "en_US", "zh_CN.UTF-8"]);
+        assert_eq!(language_for_locales(&locales), Some("zh-Hant"));
+
+        let fallback = env_preferred_locales(lookup(&[
+            ("LANGUAGE", "  :C:POSIX"),
+            ("LC_MESSAGES", "ja_JP.UTF-8"),
+        ]));
+        assert_eq!(fallback, ["ja_JP.UTF-8"]);
+        assert_eq!(language_for_locales(&fallback), Some("ja"));
     }
 }

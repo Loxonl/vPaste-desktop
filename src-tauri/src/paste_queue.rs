@@ -172,7 +172,9 @@ fn mark_inactive() {
 
 pub(crate) fn ensure_can_exit() -> Result<(), String> {
     if is_active() && is_busy() {
-        return Err("正在粘贴，请稍后再操作".into());
+        return Err(crate::language::translate_current(
+            "Paste in progress. Please try again shortly.",
+        ));
     }
     Ok(())
 }
@@ -213,14 +215,20 @@ pub fn run_user_operation<T>(operation: impl FnOnce() -> Result<T, String>) -> R
         Ok(operation) => operation,
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(TryLockError::WouldBlock) => {
-            return Err("正在粘贴，请稍后再操作".to_string());
+            return Err(crate::language::translate_current(
+                "Paste in progress. Please try again shortly.",
+            ));
         }
     };
     if BUSY.load(Ordering::SeqCst) {
-        return Err("正在粘贴，请稍后再操作".to_string());
+        return Err(crate::language::translate_current(
+            "Paste in progress. Please try again shortly.",
+        ));
     }
     if !is_active() {
-        return Err("粘贴队列尚未激活".to_string());
+        return Err(crate::language::translate_current(
+            "Paste queue is not active",
+        ));
     }
     operation()
 }
@@ -397,7 +405,10 @@ fn merged_queue_order(current: &[String], requested: &[String]) -> Result<Vec<St
         .filter(|hash| !current_set.contains(*hash))
         .count();
     if current.len().saturating_add(new_count) > CAPACITY {
-        return Err(format!("粘贴队列最多保留 {CAPACITY} 项"));
+        return Err(crate::language::translate_current_with(
+            "Paste queue holds up to {capacity} items",
+            &[("{capacity}", &CAPACITY.to_string())],
+        ));
     }
     let mut next = current
         .iter()
@@ -415,7 +426,10 @@ fn restored_undo_order(current: &[String], hash: &str) -> Result<Vec<String>, St
         .cloned()
         .collect::<Vec<_>>();
     if next.len() >= CAPACITY {
-        return Err(format!("粘贴队列最多保留 {CAPACITY} 项"));
+        return Err(crate::language::translate_current_with(
+            "Paste queue holds up to {capacity} items",
+            &[("{capacity}", &CAPACITY.to_string())],
+        ));
     }
     next.insert(0, hash.to_string());
     Ok(next)
@@ -458,8 +472,12 @@ pub fn add_items(hashes: &[String]) -> Result<(), String> {
         .iter()
         .filter(|hash| !current_set.contains(hash.as_str()))
     {
-        let record = history_record_with_conn(&transaction, hash)?
-            .ok_or_else(|| format!("粘贴项不存在：{hash}"))?;
+        let record = history_record_with_conn(&transaction, hash)?.ok_or_else(|| {
+            crate::language::translate_current_with(
+                "Clipboard item does not exist: {hash}",
+                &[("{hash}", hash)],
+            )
+        })?;
         records.push(record);
     }
     let next = reorder_records(records, &next_hashes);
@@ -477,11 +495,13 @@ pub(crate) fn capture_item_for_epoch(
 ) -> Result<(), String> {
     let incoming = record_from_capture(item, source);
     let result = if !is_active() {
-        Err("粘贴队列未开启".to_string())
+        Err(crate::language::translate_current(
+            "Paste queue is not open",
+        ))
     } else {
         let _operation = lock_operation();
         if !is_active() || activation_epoch() != expected_epoch {
-            Err("粘贴队列已关闭".to_string())
+            Err(crate::language::translate_current("Paste queue is closed"))
         } else {
             (|| {
                 let mut conn = db();
@@ -607,10 +627,15 @@ pub(crate) fn undo_native_removal(id: u64) -> Result<bool, String> {
         .iter()
         .any(|record| record.stored.hash == entry.record.stored.hash)
     {
-        return Err("该项目已在粘贴队列中".into());
+        return Err(crate::language::translate_current(
+            "This item is already in the paste queue",
+        ));
     }
     if records.len() >= CAPACITY {
-        return Err(format!("粘贴队列最多保留 {CAPACITY} 项"));
+        return Err(crate::language::translate_current_with(
+            "Paste queue holds up to {capacity} items",
+            &[("{capacity}", &CAPACITY.to_string())],
+        ));
     }
     records.insert(entry.index.min(records.len()), entry.record.clone());
     rewrite_records(&transaction, &records)?;
@@ -665,7 +690,9 @@ pub fn reorder(hashes: &[String]) -> Result<(), String> {
         || requested.iter().cloned().collect::<HashSet<_>>()
             != current_hashes.iter().cloned().collect::<HashSet<_>>()
     {
-        return Err("队列顺序已变化，请刷新后重试".to_string());
+        return Err(crate::language::translate_current(
+            "Queue order has changed. Refresh and try again.",
+        ));
     }
     let next = reorder_records(current, &requested);
     rewrite_records(&transaction, &next)?;
@@ -681,7 +708,9 @@ pub fn paste_target(requested_hash: Option<&str>) -> Result<Option<String>, Stri
         Some(hash) if hashes.iter().any(|candidate| candidate == hash) => {
             Ok(Some(hash.to_string()))
         }
-        Some(_) => Err("该项目已不在粘贴队列中".to_string()),
+        Some(_) => Err(crate::language::translate_current(
+            "This item is no longer in the paste queue",
+        )),
         None => Ok(hashes.first().cloned()),
     }
 }
@@ -691,7 +720,8 @@ pub fn item(hash: &str) -> Result<Option<Item>, String> {
 }
 
 pub fn plain_text_content(hash: &str) -> Result<String, String> {
-    let record = record_with_conn(&db(), hash)?.ok_or_else(|| "粘贴项不存在".to_string())?;
+    let record = record_with_conn(&db(), hash)?
+        .ok_or_else(|| crate::language::translate_current("Clipboard item does not exist"))?;
     clipboard::plain_text_from_stored_item(&record.stored)
 }
 
@@ -778,7 +808,9 @@ pub fn consume(hash: &str) -> Result<(), String> {
         .iter()
         .find(|record| record.stored.hash == hash)
         .cloned()
-        .ok_or_else(|| "该项目已不在粘贴队列中".to_string())?;
+        .ok_or_else(|| {
+            crate::language::translate_current("This item is no longer in the paste queue")
+        })?;
     let remaining = records
         .into_iter()
         .filter(|record| record.stored.hash != hash)

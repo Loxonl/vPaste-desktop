@@ -263,14 +263,15 @@ struct PanelOnboardingView: View {
         if model.state.step == 0 { welcome }
         else if narrow {
           ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14 * s) { copy; content; navigation }
+            VStack(alignment: .leading, spacing: 14 * s) { copy; content; navigation(expand: true) }
               .padding(16 * s)
           }
         } else {
           HStack(spacing: 14 * s) {
             copy.frame(width: 190 * s, alignment: .leading)
             content.frame(maxWidth: .infinity)
-            navigation.frame(width: 106 * s)
+            // 宽屏引导主按钮使用最小宽并自适应内容长度，防止西语/葡语等长文案溢出。
+            navigation(expand: false)
           }
           .frame(maxWidth: 1080 * s).padding(.horizontal, 17 * s).padding(.vertical, 7 * s)
         }
@@ -333,8 +334,9 @@ struct PanelOnboardingView: View {
     default: return PanelLanguage.text("Press once to summon vPaste, then again to tuck it away")
     }
   }
-  private var navigation: some View {
-    button(model.state.step == 3 ? PanelLanguage.text("Finish") : PanelLanguage.text("Continue"), primary: true) {
+  private func navigation(expand: Bool) -> some View {
+    button(model.state.step == 3 ? PanelLanguage.text("Finish") : PanelLanguage.text("Continue"),
+      primary: true, expand: expand) {
       model.perform(model.state.step == 3 ? "finish" : "next")
     }
     .opacity(model.copyEntered ? 1 : 0)
@@ -412,10 +414,14 @@ struct PanelOnboardingView: View {
     .offset(y: (model.items[index] ? 0 : distance) + (model.successfulIDs.contains(id) ? model.successLift : 0))
   }
   private func filterTitle(_ index: Int) -> String { model.filterTitle(index) }
-  private func button(_ title: String, primary: Bool, height: CGFloat? = nil, action: @escaping () -> Void) -> some View {
-    Text(title).font(.system(size: 13 * s, weight: .semibold))
+  private func button(_ title: String, primary: Bool, height: CGFloat? = nil, expand: Bool = true, action: @escaping () -> Void) -> some View {
+    let minHeight = (height ?? (primary ? 44 : 32)) * s
+    return Text(title).font(.system(size: 13 * s, weight: .semibold))
+      .lineLimit(1)
       .foregroundColor(primary ? .white : .primary)
-      .frame(maxWidth: .infinity, minHeight: (height ?? (primary ? 44 : 32)) * s)
+      .padding(.horizontal, expand ? 12 * s : 18 * s)
+      .frame(minWidth: expand ? nil : 106 * s, maxWidth: expand ? .infinity : nil, minHeight: minHeight)
+      .fixedSize(horizontal: !expand, vertical: false)
       .background(Capsule().fill(primary ? accent : fill)).opacity(model.busy ? 0.55 : 1)
       .accessibilityHidden(true)
       .overlay(PanelOnboardingClick(label: title, enabled: !model.busy, action: action))

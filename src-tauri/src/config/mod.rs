@@ -50,7 +50,7 @@ pub enum ImageOcrEngine {
 pub struct Config {
     pub startup: bool,
     pub display_tray_icon: bool,
-    #[serde(default = "default_language")]
+    #[serde(default = "default_multilingual")]
     pub multilingual: String,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
@@ -106,7 +106,7 @@ impl Default for Config {
         Config {
             startup: true,
             display_tray_icon: true,
-            multilingual: default_language(),
+            multilingual: default_multilingual(),
             theme_mode: default_theme_mode(),
             storage_history: 0b0,
             auto_cleanup: AutoCleanupPolicy::Disabled,
@@ -153,6 +153,11 @@ fn default_theme_mode() -> String {
     "system".to_string()
 }
 
+/// 新安装或缺失语言配置时默认跟随系统，与主题模式保持一致。
+fn default_multilingual() -> String {
+    "system".to_string()
+}
+
 pub(crate) fn resolve_language(code: &str) -> String {
     match code {
         "system" | "" => default_language(),
@@ -164,6 +169,16 @@ pub(crate) fn resolve_language(code: &str) -> String {
 
 pub(crate) fn default_language() -> String {
     system_language::default_language()
+}
+
+/// 仅从内存缓存读取当前语言偏好；缓存尚未初始化时安全回退 `"system"`，避免在早期错误路径触发目录或磁盘依赖。
+pub(crate) fn current_language_preference() -> String {
+    if let Ok(cache) = CACHE.read() {
+        if let Some(config) = cache.as_ref() {
+            return config.multilingual.clone();
+        }
+    }
+    "system".to_string()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -415,7 +430,16 @@ mod tests {
                 code
             );
         }
+        assert_eq!(Config::default().multilingual, "system");
         assert_eq!(super::resolve_language("system"), super::default_language());
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("multilingual");
+        assert_eq!(
+            serde_json::from_value::<Config>(legacy)
+                .unwrap()
+                .multilingual,
+            "system"
+        );
     }
 
     #[test]

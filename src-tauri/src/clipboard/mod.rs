@@ -1667,7 +1667,9 @@ pub fn set_pin(hash: &str, pinned: bool) -> Result<u64, String> {
         )
         .map_err(|err| err.to_string())?;
     if affected == 0 {
-        return Err("粘贴项不存在".to_string());
+        return Err(crate::language::translate_current(
+            "Clipboard item does not exist",
+        ));
     }
     engine::refresh_stored(hash);
     Ok(pinned_at)
@@ -1694,7 +1696,9 @@ pub fn list_tags() -> Result<Vec<ItemTag>, String> {
 pub fn create_tag(name: &str) -> Result<ItemTag, String> {
     let name = normalize_tag_name(name);
     if name.is_empty() {
-        return Err("标签名称不能为空".to_string());
+        return Err(crate::language::translate_current(
+            "Tag name cannot be empty",
+        ));
     }
     let now = current_timestamp_millis() as i64;
     let conn = db();
@@ -1703,13 +1707,15 @@ pub fn create_tag(name: &str) -> Result<ItemTag, String> {
         rusqlite::params![name, now, now],
     )
     .map_err(|err| err.to_string())?;
-    tag_by_name(&name)?.ok_or_else(|| "标签创建失败".to_string())
+    tag_by_name(&name)?.ok_or_else(|| crate::language::translate_current("Failed to create tag"))
 }
 
 pub fn rename_tag(id: i64, name: &str) -> Result<ItemTag, String> {
     let name = normalize_tag_name(name);
     if name.is_empty() {
-        return Err("标签名称不能为空".to_string());
+        return Err(crate::language::translate_current(
+            "Tag name cannot be empty",
+        ));
     }
     let affected = db()
         .execute(
@@ -1718,9 +1724,9 @@ pub fn rename_tag(id: i64, name: &str) -> Result<ItemTag, String> {
         )
         .map_err(|err| err.to_string())?;
     if affected == 0 {
-        return Err("标签不存在".to_string());
+        return Err(crate::language::translate_current("Tag does not exist"));
     }
-    tag_by_id(id)?.ok_or_else(|| "标签不存在".to_string())
+    tag_by_id(id)?.ok_or_else(|| crate::language::translate_current("Tag does not exist"))
 }
 
 pub fn delete_tag(id: i64) -> Result<usize, String> {
@@ -1737,9 +1743,10 @@ pub fn assign_tag(hash: &str, tag_id: i64) -> Result<(), String> {
     let _cleanup = crate::auto_cleanup::pause();
     let conn = db();
     if tag_by_id(tag_id)?.is_none() {
-        return Err("标签不存在".to_string());
+        return Err(crate::language::translate_current("Tag does not exist"));
     }
-    let clipboard_id = clipboard_id_by_hash(hash)?.ok_or_else(|| "粘贴项不存在".to_string())?;
+    let clipboard_id = clipboard_id_by_hash(hash)?
+        .ok_or_else(|| crate::language::translate_current("Clipboard item does not exist"))?;
     let now = current_timestamp_millis() as i64;
     conn.execute(
         "insert or ignore into clipboard_tags(clipboard_id, tag_id, created_at) values(?1, ?2, ?3)",
@@ -1752,7 +1759,8 @@ pub fn assign_tag(hash: &str, tag_id: i64) -> Result<(), String> {
 pub fn remove_tag(hash: &str, tag_id: i64) -> Result<(), String> {
     let _cleanup = crate::auto_cleanup::pause();
     crate::auto_cleanup::request();
-    let clipboard_id = clipboard_id_by_hash(hash)?.ok_or_else(|| "粘贴项不存在".to_string())?;
+    let clipboard_id = clipboard_id_by_hash(hash)?
+        .ok_or_else(|| crate::language::translate_current("Clipboard item does not exist"))?;
     db().execute(
         "delete from clipboard_tags where clipboard_id = ?1 and tag_id = ?2",
         rusqlite::params![clipboard_id, tag_id],
@@ -2838,7 +2846,7 @@ pub fn plain_text_content(hash: &str) -> Result<String, String> {
         )
         .optional()
         .map_err(|err| err.to_string())?
-        .ok_or_else(|| "粘贴项不存在".to_string())?;
+        .ok_or_else(|| crate::language::translate_current("Clipboard item does not exist"))?;
     plain_text_from_stored_item(&stored)
 }
 
@@ -2851,7 +2859,7 @@ pub fn plain_text_preview(hash: &str) -> Result<crate::clipboard_budget::TextPre
         )
         .optional()
         .map_err(|error| error.to_string())?
-        .ok_or("粘贴项不存在")?;
+        .ok_or_else(|| crate::language::translate_current("Clipboard item does not exist"))?;
     if stored.item_type == "TextFile"
         && (stored.source.is_empty() || is_rich_meta_source(&stored.source))
     {
@@ -2889,7 +2897,12 @@ pub(crate) fn plain_text_from_stored_item(stored: &StoredItem) -> Result<String,
             crate::clipboard_budget::TEXT_CAPTURE_BYTES,
         )
         .and_then(|bytes| String::from_utf8(bytes).map_err(|err| err.to_string()))
-        .map_err(|err| format!("读取文本内容失败：{}", err)),
+        .map_err(|err| {
+            crate::language::translate_current_with(
+                "Failed to read text content: {error}",
+                &[("{error}", &err)],
+            )
+        }),
         ItemType::Link => Ok(LinkContent::parse(&content).url.to_string()),
         _ => {
             if content.len() > crate::clipboard_budget::TEXT_CAPTURE_BYTES {

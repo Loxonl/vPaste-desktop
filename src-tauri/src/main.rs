@@ -252,7 +252,7 @@ const PASTE_FALLBACK_NOTICE_TOP_INSET: f64 = 18.0;
 const PASTE_FALLBACK_NOTICE_DURATION_MS: u64 = 4_000;
 const AUXILIARY_WINDOW_GUTTER: f64 = 8.0;
 #[cfg(not(target_os = "macos"))]
-const TRAY_MENU_WIDTH: i32 = 216;
+const TRAY_MENU_WIDTH: i32 = 276;
 #[cfg(not(target_os = "macos"))]
 const TRAY_MENU_HEIGHT: i32 = 184;
 const TAB_EDITOR_CONTENT_WIDTH: f64 = 286.0;
@@ -3082,7 +3082,10 @@ async fn open_config_window_from_source_monitor(
         let target = target.unwrap_or_default();
         let _ = window.unminimize();
         let _ = window.set_always_on_top(false);
-        let _ = window.set_title("vPaste设置");
+        let _ = window.set_title(&localized_window_title(
+            "config",
+            &config::get().multilingual,
+        ));
         apply_vpaste_window_icon(&window);
         if let Some(source) = source_window.as_ref() {
             center_window_on_source_monitor(&window, source)?;
@@ -3795,7 +3798,10 @@ fn build_preview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewW
         "clipboard/preview"
     };
     let builder = WebviewWindowBuilder::new(app, "clipboardPreview", App(route.into()))
-        .title("vPaste Preview")
+        .title(localized_window_title(
+            "clipboardPreview",
+            &config::get().multilingual,
+        ))
         .visible(false)
         .focused(false)
         .decorations(false)
@@ -5922,11 +5928,13 @@ fn validate_file_item(content: String) -> Result<Vec<String>, String> {
 
 fn containing_folder_from_file_content(content: &str) -> Result<PathBuf, String> {
     let paths = parse_file_clipboard_content(content)?;
-    let first_path = paths.first().ok_or_else(|| "文件路径为空".to_string())?;
+    let first_path = paths
+        .first()
+        .ok_or_else(|| language::translate_current("File path is empty"))?;
     let path = PathBuf::from(first_path);
     path.parent()
         .map(|parent| parent.to_path_buf())
-        .ok_or_else(|| "无法解析所在路径".to_string())
+        .ok_or_else(|| language::translate_current("Could not resolve containing folder"))
 }
 
 #[tauri::command]
@@ -5962,7 +5970,10 @@ fn open_folder_with_default_handler(folder: &Path) -> Result<(), String> {
     if result_code > 32 {
         Ok(())
     } else {
-        Err(format!("系统文件夹处理器返回错误码：{}", result_code))
+        Err(language::translate_current_with(
+            "System folder handler returned error code: {code}",
+            &[("{code}", &result_code.to_string())],
+        ))
     }
 }
 
@@ -5970,33 +5981,44 @@ fn open_folder_with_default_handler(folder: &Path) -> Result<(), String> {
 fn open_containing_folder(content: String) -> Result<(), String> {
     let folder = containing_folder_from_file_content(&content)?;
     if !folder.exists() {
-        return Err(format!("所在路径不存在：{}", folder.to_string_lossy()));
+        return Err(language::translate_current_with(
+            "Folder does not exist: {path}",
+            &[("{path}", &folder.to_string_lossy())],
+        ));
     }
 
     #[cfg(target_os = "windows")]
     {
-        open_folder_with_default_handler(&folder)
-            .map_err(|err| format!("打开所在路径失败：{}", err))
+        open_folder_with_default_handler(&folder).map_err(|err| {
+            language::translate_current_with(
+                "Failed to open containing folder: {error}",
+                &[("{error}", &err)],
+            )
+        })
     }
 
     #[cfg(target_os = "macos")]
     {
         let mut command = std::process::Command::new("open");
         command.arg(&folder);
-        command
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("打开所在路径失败：{}", err))
+        command.spawn().map(|_| ()).map_err(|err| {
+            language::translate_current_with(
+                "Failed to open containing folder: {error}",
+                &[("{error}", &err.to_string())],
+            )
+        })
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let mut command = std::process::Command::new("xdg-open");
         command.arg(&folder);
-        command
-            .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("打开所在路径失败：{}", err))
+        command.spawn().map(|_| ()).map_err(|err| {
+            language::translate_current_with(
+                "Failed to open containing folder: {error}",
+                &[("{error}", &err.to_string())],
+            )
+        })
     }
 }
 
@@ -6004,7 +6026,10 @@ fn open_containing_folder(content: String) -> Result<(), String> {
 fn reveal_file_in_folder(path: String) -> Result<(), String> {
     let file_path = PathBuf::from(path);
     if !file_path.exists() {
-        return Err(format!("文件不存在：{}", file_path.to_string_lossy()));
+        return Err(language::translate_current_with(
+            "File does not exist: {path}",
+            &[("{path}", &file_path.to_string_lossy())],
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -6025,23 +6050,27 @@ fn reveal_file_in_folder(path: String) -> Result<(), String> {
     let mut command = {
         let folder = file_path
             .parent()
-            .ok_or_else(|| "无法解析所在路径".to_string())?;
+            .ok_or_else(|| language::translate_current("Could not resolve containing folder"))?;
         let mut command = std::process::Command::new("xdg-open");
         command.arg(folder);
         command
     };
 
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("定位导出文件失败：{}", err))
+    command.spawn().map(|_| ()).map_err(|err| {
+        language::translate_current_with(
+            "Failed to reveal exported file: {error}",
+            &[("{error}", &err.to_string())],
+        )
+    })
 }
 
 #[tauri::command]
 fn open_url_in_browser(url: String) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|err| err.to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("只支持打开 http/https 链接".to_string());
+        return Err(language::translate_current(
+            "Only http and https links are supported",
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -6065,10 +6094,12 @@ fn open_url_in_browser(url: String) -> Result<(), String> {
         command
     };
 
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("打开链接失败：{}", err))
+    command.spawn().map(|_| ()).map_err(|err| {
+        language::translate_current_with(
+            "Failed to open link: {error}",
+            &[("{error}", &err.to_string())],
+        )
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -6224,7 +6255,12 @@ fn open_macos_settings_candidates(candidates: &[&str]) -> Result<(), String> {
         let status = std::process::Command::new("open")
             .arg(candidate)
             .status()
-            .map_err(|err| format!("打开系统设置失败：{}", err))?;
+            .map_err(|err| {
+                language::translate_current_with(
+                    "Failed to open System Settings: {error}",
+                    &[("{error}", &err.to_string())],
+                )
+            })?;
         if status.success() {
             return Ok(());
         }
@@ -6234,11 +6270,18 @@ fn open_macos_settings_candidates(candidates: &[&str]) -> Result<(), String> {
         .arg("-b")
         .arg("com.apple.systempreferences")
         .status()
-        .map_err(|err| format!("打开系统设置失败：{}", err))?;
+        .map_err(|err| {
+            language::translate_current_with(
+                "Failed to open System Settings: {error}",
+                &[("{error}", &err.to_string())],
+            )
+        })?;
     if fallback.success() {
         Ok(())
     } else {
-        Err("无法打开系统设置".to_string())
+        Err(language::translate_current(
+            "Could not open System Settings",
+        ))
     }
 }
 
@@ -6293,7 +6336,7 @@ fn get_app_version() -> AppVersionInfo {
 fn set_item_favorite(hash: String, favorite: bool) -> Result<(), String> {
     let affected = clipboard::set_favorite(&hash, favorite).map_err(|err| err.to_string())?;
     if affected == 0 {
-        Err("粘贴项不存在".to_string())
+        Err(language::translate_current("Clipboard item does not exist"))
     } else {
         Ok(())
     }
@@ -6381,7 +6424,7 @@ fn rename_item_tag(id: i64, name: String) -> Result<clipboard::item::ItemTag, St
 fn delete_item_tag(id: i64) -> Result<(), String> {
     let affected = clipboard::delete_tag(id)?;
     if affected == 0 {
-        Err("标签不存在".to_string())
+        Err(language::translate_current("Tag does not exist"))
     } else {
         Ok(())
     }
@@ -6420,7 +6463,7 @@ async fn refresh_link_previews(
 fn delete_clipboard_item(app: tauri::AppHandle, hash: String) -> Result<(), String> {
     let affected = clipboard::delete_by_hash(&hash)?;
     if affected == 0 {
-        Err("粘贴项不存在".to_string())
+        Err(language::translate_current("Clipboard item does not exist"))
     } else {
         paste_queue::emit_state(&app);
         Ok(())
@@ -6840,10 +6883,19 @@ fn custom_tabs_path() -> PathBuf {
 /// 校验历史存储目录可创建且可写入，防止将失效或只读路径写入配置。
 fn validate_writable_history_storage_dir(dir: &str) -> Result<(), String> {
     let path = Path::new(dir);
-    runtime_mode::ensure_writable_directory(path)
-        .map_err(|err| format!("存储目录不可写（{}）：{err}", path.display()))?;
-    ensure_history_storage_dirs_at(dir)
-        .map_err(|err| format!("创建历史存储子目录失败（{}）：{err}", path.display()))?;
+    let display = path.display().to_string();
+    runtime_mode::ensure_writable_directory(path).map_err(|err| {
+        language::translate_current_with(
+            "Storage directory is not writable ({path}): {error}",
+            &[("{path}", &display), ("{error}", &err)],
+        )
+    })?;
+    ensure_history_storage_dirs_at(dir).map_err(|err| {
+        language::translate_current_with(
+            "Failed to create history storage subdirectory ({path}): {error}",
+            &[("{path}", &display), ("{error}", &err)],
+        )
+    })?;
     Ok(())
 }
 
@@ -6857,8 +6909,14 @@ fn prepare_startup_history_storage(default_dir: &str) -> Result<Option<String>, 
                 configured, primary_err, default_dir
             );
             ensure_history_storage_dirs_at(default_dir).map_err(|fallback_err| {
-                format!(
-                    "无法访问自定义存储目录（{configured}：{primary_err}），且默认存储目录（{default_dir}）也不可用：{fallback_err}"
+                language::translate_current_with(
+                    "Could not access the custom storage directory ({configured}: {primary}) or the default directory ({default_dir}): {fallback}",
+                    &[
+                        ("{configured}", &configured),
+                        ("{primary}", &primary_err),
+                        ("{default_dir}", default_dir),
+                        ("{fallback}", &fallback_err),
+                    ],
                 )
             })?;
             if let Err(update_err) = config::try_update(|cfg| cfg.storage_dir.clear()) {
@@ -6867,8 +6925,9 @@ fn prepare_startup_history_storage(default_dir: &str) -> Result<Option<String>, 
                 );
                 config::update(|cfg| cfg.storage_dir.clear());
             }
-            return Ok(Some(format!(
-                "无法访问之前配置的存储目录：\n{configured}\n（原因：{primary_err}）\n\nvPaste 已安全回退到默认目录继续运行，原路径中的文件未被修改。"
+            return Ok(Some(language::translate_current_with(
+                "Could not access the previously configured storage directory:\n{configured}\n(Reason: {primary})\n\nvPaste safely fell back to the default directory. Your files in the original path were not modified.",
+                &[("{configured}", &configured), ("{primary}", &primary_err)],
             )));
         }
         return Err(primary_err);
@@ -7459,9 +7518,17 @@ fn parse_shortcut(shortcut: &str, label: &str) -> Result<Shortcut, String> {
         })
         .collect::<Vec<_>>()
         .join("+");
-    normalized
-        .parse::<Shortcut>()
-        .map_err(|err| format!("{}快捷键无效或暂不支持：{} ({})", label, shortcut, err))
+    normalized.parse::<Shortcut>().map_err(|err| {
+        let localized_label = language::translate_current(label);
+        language::translate_current_with(
+            "{label} shortcut is invalid or unsupported: {shortcut} ({error})",
+            &[
+                ("{label}", &localized_label),
+                ("{shortcut}", shortcut),
+                ("{error}", &err.to_string()),
+            ],
+        )
+    })
 }
 
 type Binding = Result<Option<Shortcut>, String>;
@@ -7475,27 +7542,35 @@ fn parse_optional_shortcut(shortcut: Option<&str>, label: &str) -> Binding {
 }
 
 fn validate_main_window_shortcut(shortcut: Option<&str>) -> Binding {
-    let Some(key) = parse_optional_shortcut(shortcut, "唤起主窗口")? else {
+    let Some(key) = parse_optional_shortcut(shortcut, "Open main window")? else {
         return Ok(None);
     };
     if key.mods.is_empty() {
-        return Err("唤起主窗口快捷键至少需要包含一个修饰键".into());
+        return Err(language::translate_current(
+            "Show main window shortcut must include at least one modifier key",
+        ));
     }
     if is_blocked_main_shortcut_for_platform(key, cfg!(target_os = "windows")) {
-        return Err("该唤起主窗口快捷键被系统保留，请换一个快捷键".into());
+        return Err(language::translate_current(
+            "This main window shortcut is reserved by the system. Choose another shortcut.",
+        ));
     }
     if is_reserved_quick_input_shortcut_for_platform(key, cfg!(target_os = "macos")) {
-        return Err("该快捷键已保留给快捷输入，请换一个快捷键".into());
+        return Err(language::translate_current(
+            "This shortcut is reserved for quick input. Choose another shortcut.",
+        ));
     }
     Ok(Some(key))
 }
 
 fn validate_paste_as_text_shortcut(shortcut: Option<&str>) -> Binding {
-    let Some(key) = parse_optional_shortcut(shortcut, "粘贴为文本")? else {
+    let Some(key) = parse_optional_shortcut(shortcut, "Paste as plain text")? else {
         return Ok(None);
     };
     if is_reserved_quick_input_shortcut_for_platform(key, cfg!(target_os = "macos")) {
-        return Err("该快捷键已保留给快捷输入，请换一个快捷键".into());
+        return Err(language::translate_current(
+            "This shortcut is reserved for quick input. Choose another shortcut.",
+        ));
     }
     if matches!(
         key.key,
@@ -7515,25 +7590,33 @@ fn validate_paste_as_text_shortcut(shortcut: Option<&str>) -> Binding {
                         Code::Delete
                     }))
     {
-        return Err("该快捷键已被主窗口操作占用，请换一个快捷键".into());
+        return Err(language::translate_current(
+            "This shortcut is already used by a main window action. Choose another shortcut.",
+        ));
     }
     Ok(Some(key))
 }
 
 fn validate_paste_queue_shortcut(shortcut: Option<&str>) -> Binding {
-    let Some(key) = parse_optional_shortcut(shortcut, "开关粘贴队列")? else {
+    let Some(key) = parse_optional_shortcut(shortcut, "Toggle paste queue")? else {
         return Ok(None);
     };
     if key.mods.is_empty() {
-        return Err("粘贴队列快捷键至少需要包含一个修饰键".into());
+        return Err(language::translate_current(
+            "Paste queue shortcut must include at least one modifier key",
+        ));
     }
     if key.key == Code::KeyV && (key.mods == Modifiers::CONTROL || key.mods == Modifiers::SUPER) {
-        return Err("Ctrl/Command+V 由激活后的粘贴队列自动接管".into());
+        return Err(language::translate_current(
+            "Ctrl/Command+V is automatically handled while the paste queue is active",
+        ));
     }
     if is_blocked_main_shortcut_for_platform(key, cfg!(target_os = "windows"))
         || is_reserved_quick_input_shortcut_for_platform(key, cfg!(target_os = "macos"))
     {
-        return Err("该粘贴队列快捷键被系统或快捷输入占用，请换一个快捷键".into());
+        return Err(language::translate_current(
+            "This paste queue shortcut is reserved by the system or quick input. Choose another shortcut.",
+        ));
     }
     Ok(Some(key))
 }
@@ -7552,7 +7635,9 @@ fn shortcut_bindings(keys: &config::Shortcutkey) -> [Binding; 3] {
                 .enumerate()
                 .any(|(j, other)| i != j && other.as_ref().ok() == Some(&key))
         {
-            return Err("唤起主窗口、粘贴队列和粘贴为文本不能使用同一个快捷键".into());
+            return Err(language::translate_current(
+                "Show main window, paste queue, and paste as plain text cannot use the same shortcut",
+            ));
         }
         Ok(key)
     })
@@ -7588,7 +7673,10 @@ fn replace_shortcuts<T>(
         for (key, enable) in undo.into_iter().rev() {
             if let Err(reason) = change(key, enable) {
                 error!("Shortcut rollback failed for {key:?}: {reason}");
-                err.push_str(&format!("；恢复快捷键失败：{reason}"));
+                err.push_str(&language::translate_current_with(
+                    "; failed to restore shortcut: {error}",
+                    &[("{error}", &reason)],
+                ));
             }
         }
         err
@@ -7655,9 +7743,12 @@ fn unregister_main_window_shortcut(
 
     let manager = app.global_shortcut();
     if manager.is_registered(shortcut) {
-        manager
-            .unregister(shortcut)
-            .map_err(|err| format!("注销快捷键失败：{}", err))?;
+        manager.unregister(shortcut).map_err(|err| {
+            language::translate_current_with(
+                "Failed to unregister shortcut: {error}",
+                &[("{error}", &err.to_string())],
+            )
+        })?;
     }
     Ok(())
 }
@@ -7707,12 +7798,15 @@ fn finish_windows_recording(app: &tauri::AppHandle) {
     }
     let reason = match end_main_shortcut_recording(app.clone()) {
         Ok(info) if !info.conflict => return,
-        Ok(_) => "快捷键已被其他应用占用".to_string(),
+        Ok(_) => language::translate_current("Shortcut is already in use by another app"),
         Err(err) => err,
     };
     error!("Failed to restore main shortcut: {reason}");
     app.dialog()
-        .message(format!("未能恢复全局快捷键：{reason}"))
+        .message(language::translate_current_with(
+            "Failed to restore global shortcut: {error}",
+            &[("{error}", &reason)],
+        ))
         .title("vPaste")
         .kind(MessageDialogKind::Error)
         .show(|_| {});
@@ -7892,7 +7986,9 @@ mod save_config_tests {
         );
         assert_eq!(
             result,
-            Err("无法注册开机启动项，开关已保持关闭".to_string())
+            Err(crate::language::translate_current(
+                "Could not register launch at login; setting kept off"
+            ))
         );
         assert_eq!(calls, ["autostart true", "autostart false"]);
 
@@ -7905,7 +8001,9 @@ mod save_config_tests {
         );
         assert_eq!(
             result,
-            Err("无法移除开机启动项，开关状态未保存".to_string())
+            Err(crate::language::translate_current(
+                "Could not remove launch at login; setting was not saved"
+            ))
         );
     }
 
@@ -7949,8 +8047,14 @@ mod save_config_tests {
         );
         let error = result.unwrap_err();
         assert!(error.starts_with("disk full"));
-        assert!(error.contains("；恢复托盘失败：tray busy"));
-        assert!(error.contains("；恢复自启失败：Ok(true)"));
+        assert!(error.contains(&crate::language::translate_current_with(
+            "; failed to restore tray icon: {error}",
+            &[("{error}", "tray busy")],
+        )));
+        assert!(error.contains(&crate::language::translate_current_with(
+            "; failed to restore launch at login: {error}",
+            &[("{error}", "Ok(true)")],
+        )));
     }
 }
 
@@ -8622,9 +8726,11 @@ fn apply_system_settings<T>(
     let result = (|| {
         if startup.changed() && sync_autostart(startup.next)? != startup.next {
             return Err(if startup.next {
-                "无法注册开机启动项，开关已保持关闭".to_string()
+                language::translate_current("Could not register launch at login; setting kept off")
             } else {
-                "无法移除开机启动项，开关状态未保存".to_string()
+                language::translate_current(
+                    "Could not remove launch at login; setting was not saved",
+                )
             });
         }
         if tray.changed() {
@@ -8635,13 +8741,19 @@ fn apply_system_settings<T>(
     result.map_err(|mut err| {
         if tray.changed() {
             if let Err(reason) = sync_tray(tray.previous) {
-                err.push_str(&format!("；恢复托盘失败：{reason}"));
+                err.push_str(&language::translate_current_with(
+                    "; failed to restore tray icon: {error}",
+                    &[("{error}", &reason)],
+                ));
             }
         }
         if startup.changed() {
             match sync_autostart(startup.previous) {
                 Ok(actual) if actual == startup.previous => (),
-                other => err.push_str(&format!("；恢复自启失败：{other:?}")),
+                other => err.push_str(&language::translate_current_with(
+                    "; failed to restore launch at login: {error}",
+                    &[("{error}", &format!("{other:?}"))],
+                )),
             }
         }
         err
@@ -8682,8 +8794,12 @@ fn persist_settings_config(mut next: Config) -> Result<Config, String> {
 fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo, String> {
     let _cleanup = auto_cleanup::pause();
     let _ocr_storage = image_ocr::storage_guard();
-    let mut config_struct: Config =
-        serde_json::from_str(&config).map_err(|err| format!("配置格式无效，无法保存：{}", err))?;
+    let mut config_struct: Config = serde_json::from_str(&config).map_err(|err| {
+        language::translate_current_with(
+            "Invalid configuration format: {error}",
+            &[("{error}", &err.to_string())],
+        )
+    })?;
     #[cfg(not(target_os = "windows"))]
     if runtime_mode::is_portable() {
         config_struct.startup = false;
@@ -8737,7 +8853,10 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
             return unregister_main_window_shortcut(&app, Some(key));
         }
         if !register_main_window_shortcut(&app, Some(key))?.registered {
-            return Err(format!("快捷键 {key} 已被其他应用占用"));
+            return Err(language::translate_current_with(
+                "Shortcut {key} is already in use by another app",
+                &[("{key}", &key.to_string())],
+            ));
         }
         Ok(())
     };
@@ -8759,7 +8878,10 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         {
             if let Err(reason) = change(key, true) {
                 error!("Failed to restore suspended shortcut {key}: {reason}");
-                err.push_str(&format!("；恢复快捷键失败：{reason}"));
+                err.push_str(&language::translate_current_with(
+                    "; failed to restore shortcut: {error}",
+                    &[("{error}", &reason)],
+                ));
             }
         }
         err
@@ -8789,6 +8911,11 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     } else if previous_config.multilingual != saved_config.multilingual {
         native_panel::refresh_language(&app, &saved_config);
     }
+    if previous_config.multilingual != saved_config.multilingual {
+        // 语言切换后即时同步已打开 WebView 辅助窗的 OS 标题及托盘悬停提示。
+        refresh_open_window_titles(&app, &saved_config.multilingual);
+        update_tray_appearance(&app, CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
+    }
     let _ = app.emit("language-changed", &saved_config.multilingual);
     let _ = app.emit("theme-changed", next_theme_mode);
     let _ = app.emit("clipboard-behavior-config-changed", saved_config);
@@ -8799,7 +8926,7 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
         );
     }
     let saved = SettingsSaveInfo {
-        message: "配置已保存".into(),
+        message: language::translate_current("Settings saved"),
         shortcut_conflict: false,
     };
     if let Err(err) = clipboard::db::try_init() {
@@ -8810,8 +8937,9 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
             {
                 error!("Failed to rollback storage_dir after db::try_init error: {rollback_err}");
             }
-            return Err(format!(
-                "无法打开目标目录的历史数据库，已自动恢复原存储路径：{err}"
+            return Err(language::translate_current_with(
+                "Could not open the history database in the target directory; restored the previous storage path: {error}",
+                &[("{error}", &err.to_string())],
             ));
         }
         app.dialog()
@@ -10288,7 +10416,9 @@ fn require_macos_generation(expected: isize, current: isize) -> Result<(), Strin
     if clipboard::macos::listen::same_snapshot(expected, current) {
         Ok(())
     } else {
-        Err("剪贴板内容已变化，已取消粘贴，请重试".into())
+        Err(language::translate_current(
+            "Clipboard content changed; paste cancelled. Please try again.",
+        ))
     }
 }
 
@@ -10299,7 +10429,9 @@ fn require_macos_write(
     current: isize,
 ) -> Result<(), String> {
     if internal != Some(expected) {
-        return Err("粘贴请求已失效，请重试".into());
+        return Err(language::translate_current(
+            "Paste request expired. Please try again.",
+        ));
     }
     require_macos_generation(expected, current)
 }
@@ -10439,7 +10571,10 @@ fn copy_with_rich_meta(
                 .cloned()
                 .collect();
             if !missing_paths.is_empty() {
-                return Err(format!("源文件不存在：{}", missing_paths.join(", ")));
+                return Err(language::translate_current_with(
+                    "Source file does not exist: {paths}",
+                    &[("{paths}", &missing_paths.join(", "))],
+                ));
             }
             mark_internal();
             let _access = clipboard::windows::lock_clipboard_access();
@@ -10459,7 +10594,10 @@ fn copy_with_rich_meta(
                 .cloned()
                 .collect();
             if !missing_paths.is_empty() {
-                return Err(format!("源文件不存在：{}", missing_paths.join(", ")));
+                return Err(language::translate_current_with(
+                    "Source file does not exist: {paths}",
+                    &[("{paths}", &missing_paths.join(", "))],
+                ));
             }
 
             mark_internal();
@@ -10677,8 +10815,12 @@ fn simulate_paste_shortcut(
 }
 
 #[cfg(target_os = "macos")]
-const MACOS_PASTE_TARGET_LOST: &str =
-    "The original paste app is no longer active / 原粘贴应用已不在前台";
+const MACOS_PASTE_TARGET_LOST: &str = "The original paste app is no longer active";
+
+#[cfg(target_os = "macos")]
+fn macos_paste_target_lost() -> String {
+    language::translate_current(MACOS_PASTE_TARGET_LOST)
+}
 
 #[cfg(target_os = "macos")]
 fn macos_paste_target_matches(
@@ -10695,7 +10837,7 @@ fn require_macos_paste_target(target_pid: i32, allow_own_app: bool) -> Result<()
     if macos_paste_target_matches(target_pid, macos_foreground_app_pid(), allow_own_app) {
         Ok(())
     } else {
-        Err(MACOS_PASTE_TARGET_LOST.into())
+        Err(macos_paste_target_lost())
     }
 }
 
@@ -10710,7 +10852,7 @@ fn dispatch_macos_paste_events(
     wait_hold: impl FnOnce(std::time::Duration),
     post_key_up: impl FnOnce(),
 ) -> Result<(), String> {
-    verify_target(target_pid.ok_or(MACOS_PASTE_TARGET_LOST)?)?;
+    verify_target(target_pid.ok_or_else(macos_paste_target_lost)?)?;
     post_key_down();
     wait_hold(std::time::Duration::from_millis(MACOS_PASTE_KEY_HOLD_MS));
     post_key_up();
@@ -10734,7 +10876,7 @@ fn macos_paste_target_should_activate(
 ) -> Result<bool, String> {
     match foreground_pid {
         Some(pid) if pid == target_pid || pid == own_pid => Ok(true),
-        _ => Err(MACOS_PASTE_TARGET_LOST.into()),
+        _ => Err(macos_paste_target_lost()),
     }
 }
 
@@ -10801,11 +10943,11 @@ fn macos_paste_target_restore_activates_even_when_target_is_already_frontmost() 
     );
     assert_eq!(
         macos_paste_target_should_activate(target, Some(other), own_pid),
-        Err(MACOS_PASTE_TARGET_LOST.to_string())
+        Err(macos_paste_target_lost())
     );
     assert_eq!(
         macos_paste_target_should_activate(target, None, own_pid),
-        Err(MACOS_PASTE_TARGET_LOST.to_string())
+        Err(macos_paste_target_lost())
     );
 }
 
@@ -10927,7 +11069,8 @@ fn simulate_paste_shortcut() -> Result<(), String> {
 }
 
 fn restore_paste_queue_item(app: tauri::AppHandle, hash: &str) -> Result<CopyReceipt, String> {
-    let item = paste_queue::item(hash)?.ok_or_else(|| "粘贴项不存在".to_string())?;
+    let item = paste_queue::item(hash)?
+        .ok_or_else(|| language::translate_current("Clipboard item does not exist"))?;
     let rich_meta = paste_queue::rich_clipboard_meta(hash);
     let (content, item_type) = match item.item_type {
         clipboard::item::ItemType::TextFile => {
@@ -10961,7 +11104,9 @@ fn should_refresh_paste_queue_click_target(
 #[cfg(target_os = "macos")]
 fn require_macos_queue_closed(visible: bool) -> Result<(), String> {
     if visible {
-        return Err("面板关闭超时，粘贴项已保留，请重试".into());
+        return Err(language::translate_current(
+            "Timed out closing the panel; item kept. Please try again.",
+        ));
     }
     Ok(())
 }
@@ -11061,15 +11206,13 @@ fn process_paste_queue_request_inner(app: &tauri::AppHandle, request: PasteQueue
     let result = (|| {
         #[cfg(target_os = "windows")]
         let target = {
-            use windows_paste_focus::{Target, PASTE_TARGET_LOST};
-            let target = request
-                .target
-                .ok_or_else(|| PASTE_TARGET_LOST.to_string())?;
+            use windows_paste_focus::{paste_target_lost, Target};
+            let target = request.target.ok_or_else(paste_target_lost)?;
             if request.origin == PasteQueueRequestOrigin::QueueWindow {
                 if Target::recorded() != Some(target)
                     || Target::external_foreground().is_some_and(|current| current != target)
                 {
-                    return Err(PASTE_TARGET_LOST.into());
+                    return Err(paste_target_lost());
                 }
                 prepare_paste_queue_click_target(app, request.origin, target)?;
             }
@@ -11078,9 +11221,7 @@ fn process_paste_queue_request_inner(app: &tauri::AppHandle, request: PasteQueue
         };
         #[cfg(target_os = "macos")]
         let target_pid = {
-            let target_pid = request
-                .target_pid
-                .ok_or_else(|| MACOS_PASTE_TARGET_LOST.to_string())?;
+            let target_pid = request.target_pid.ok_or_else(macos_paste_target_lost)?;
             require_macos_paste_target(
                 target_pid,
                 request.origin == PasteQueueRequestOrigin::QueueWindow,
@@ -11183,7 +11324,7 @@ fn enqueue_paste_queue_request(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
-        .ok_or_else(|| "粘贴队列执行器尚未就绪".to_string())?;
+        .ok_or_else(|| language::translate_current("Paste queue runner is not ready"))?;
     sender
         .send(PasteQueueRequest {
             hash,
@@ -11749,12 +11890,16 @@ fn run_paste_queue_interceptor() -> Result<(), String> {
             std::ptr::null_mut(),
         );
         if tap.is_null() {
-            return Err("macOS Event Tap 创建失败".to_string());
+            return Err(language::translate_current(
+                "Failed to create macOS Event Tap",
+            ));
         }
         let source = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
         if source.is_null() {
             CFRelease(tap);
-            return Err("macOS Event Tap RunLoop Source 创建失败".to_string());
+            return Err(language::translate_current(
+                "Failed to create macOS Event Tap RunLoop source",
+            ));
         }
         let run_loop = CFRunLoopGetCurrent();
         CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
@@ -11767,7 +11912,9 @@ fn run_paste_queue_interceptor() -> Result<(), String> {
         CFRelease(source);
         CFRelease(tap);
     }
-    Err("macOS Event Tap 已停止或无法恢复".into())
+    Err(language::translate_current(
+        "macOS Event Tap stopped or could not recover",
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -11962,7 +12109,9 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
     if PASTE_QUEUE_INTERCEPTOR_READY.load(Ordering::SeqCst) {
         #[cfg(target_os = "macos")]
         if !check_queue_tap(false) {
-            return Err("macOS Event Tap 无法恢复，请重新开启粘贴队列".into());
+            return Err(language::translate_current(
+                "macOS Event Tap could not recover. Please reopen the paste queue.",
+            ));
         }
         return Ok(());
     }
@@ -11983,7 +12132,10 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
             #[cfg(target_os = "macos")]
             let result = result.map_err(|reason| {
                 error!("Paste queue interceptor failure: {reason}");
-                let message = format!("{reason}。请重新开启粘贴队列，若仍失败请重启 vPaste。");
+                let message = language::translate_current_with(
+                    "{reason}. Please reopen the paste queue, or restart vPaste if the issue persists.",
+                    &[("{reason}", &reason)],
+                );
                 *PASTE_QUEUE_TAP_ERROR.lock().unwrap() = Some(message.clone());
                 if was_ready && paste_queue::is_active() {
                     app.dialog()
@@ -12002,7 +12154,13 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
                     return;
                 }
                 let _ = deactivate_paste_queue_window(&app);
-                paste_queue::set_error(None, format!("无法接管系统粘贴快捷键：{err}"));
+                paste_queue::set_error(
+                    None,
+                    language::translate_current_with(
+                        "Failed to intercept the system paste shortcut: {error}",
+                        &[("{error}", &err)],
+                    ),
+                );
                 paste_queue::emit_state(&app);
             }
         });
@@ -12020,7 +12178,9 @@ fn ensure_paste_queue_interceptor(app: &tauri::AppHandle) -> Result<(), String> 
     if let Some(err) = PASTE_QUEUE_TAP_ERROR.lock().unwrap().clone() {
         return Err(err);
     }
-    Err("无法启动系统粘贴快捷键拦截".to_string())
+    Err(language::translate_current(
+        "Failed to start system paste shortcut interception",
+    ))
 }
 
 fn paste_queue_geometry(bounds: ScreenBounds) -> (f64, f64, f64, f64) {
@@ -12179,7 +12339,9 @@ async fn apply_paste_queue_activation_inner(
                     }
                 });
             }
-            return Err("需要辅助功能权限才能启用粘贴队列".to_string());
+            return Err(language::translate_current(
+                "Accessibility permission is required to enable the paste queue",
+            ));
         }
         if !local_acceptance_no_capture() {
             ensure_paste_queue_interceptor(app)?;
@@ -12406,7 +12568,7 @@ fn clear_paste_queue(app: tauri::AppHandle) -> Result<paste_queue::PasteQueueSta
 #[tauri::command]
 fn paste_queue_item(app: tauri::AppHandle, hash: Option<String>) -> Result<(), String> {
     if !paste_queue::is_active() {
-        return Err("粘贴队列尚未激活".to_string());
+        return Err(language::translate_current("Paste queue is not active"));
     }
     #[cfg(target_os = "macos")]
     let target_pid = match macos_foreground_app_pid() {
@@ -12465,8 +12627,8 @@ fn paste_to_target(
 ) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
     #[cfg(target_os = "windows")]
-    let target =
-        windows_paste_focus::Target::recorded().ok_or(windows_paste_focus::PASTE_TARGET_LOST)?;
+    let target = windows_paste_focus::Target::recorded()
+        .ok_or_else(windows_paste_focus::paste_target_lost)?;
     let restore_alt = restore_alt.unwrap_or(false);
     let trigger_key = trigger_key.as_deref();
     if !hash.is_empty() {
@@ -12500,16 +12662,16 @@ fn paste_to_target(
 
     #[cfg(target_os = "windows")]
     if windows_paste_focus::Target::recorded() != Some(target) {
-        return Err(windows_paste_focus::PASTE_TARGET_LOST.into());
+        return Err(windows_paste_focus::paste_target_lost());
     }
     #[cfg(target_os = "macos")]
     {
-        let pid = receipt.target_pid.ok_or(MACOS_PASTE_TARGET_LOST)?;
+        let pid = receipt.target_pid.ok_or_else(macos_paste_target_lost)?;
         if let Some(session) = session {
             native_panel::require_closed_session(session)?;
         }
         if macos_recorded_paste_target() != Some(pid) {
-            return Err(MACOS_PASTE_TARGET_LOST.into());
+            return Err(macos_paste_target_lost());
         }
         restore_macos_paste_target(pid)?;
     }
@@ -12931,9 +13093,48 @@ fn update_tray_appearance(app: &tauri::AppHandle, paused: bool) {
         if let Err(err) = icon_result {
             error!("failed to update tray icon: {:?}", err);
         }
-        let tooltip = if paused { "vPaste - Paused" } else { "vPaste" };
+        let tooltip = tray_tooltip_copy(paused, &config::get().multilingual);
         if let Err(err) = tray.set_tooltip(Some(tooltip)) {
             error!("failed to update tray tooltip: {:?}", err);
+        }
+    }
+}
+
+/// 根据暂停状态与当前语言生成托盘图标悬停提示文案。
+fn tray_tooltip_copy(paused: bool, language: &str) -> String {
+    if paused {
+        language::translate(language, "vPaste - Paused")
+    } else {
+        "vPaste".to_string()
+    }
+}
+
+/// 辅助 WebView 窗口标签到英文标题键的映射，建窗与切语言时统一复用。
+const LOCALIZED_WINDOW_TITLES: &[(&str, &str)] = &[
+    ("config", "vPaste Settings"),
+    ("clipboardPreview", "vPaste Preview"),
+    ("changelog", "vPaste Release Notes"),
+    ("onboardingPermission", "vPaste Permission Guide"),
+    ("trayMenu", "vPaste Tray"),
+    ("emojiPicker", "vPaste Emoji Picker"),
+    ("tabEditor", "vPaste Tabs"),
+    ("pasteQueue", "Paste Queue"),
+];
+
+/// 按窗口标签和语言偏好查找本地化 OS 窗口标题。
+fn localized_window_title(label: &str, language: &str) -> String {
+    LOCALIZED_WINDOW_TITLES
+        .iter()
+        .find(|(candidate, _)| *candidate == label)
+        .map(|(_, english)| language::translate(language, english))
+        .unwrap_or_else(|| "vPaste".to_string())
+}
+
+/// 语言切换后同步更新所有已打开 WebView 辅助窗口的 OS 标题栏文案。
+fn refresh_open_window_titles(app: &tauri::AppHandle, language: &str) {
+    for &(label, english) in LOCALIZED_WINDOW_TITLES {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.set_title(&language::translate(language, english));
         }
     }
 }
@@ -13199,7 +13400,10 @@ fn build_auxiliary_window(
                 url
             };
             WebviewWindowBuilder::new(handle, kind.label(), url)
-                .title("vPaste Release Notes")
+                .title(localized_window_title(
+                    kind.label(),
+                    &config::get().multilingual,
+                ))
                 .visible(false)
                 .focused(false)
                 .decorations(false)
@@ -13235,7 +13439,10 @@ fn build_auxiliary_window(
             "onboardingPermission",
             App("onboarding-permission".into()),
         )
-        .title("vPaste Permission Guide")
+        .title(localized_window_title(
+            "onboardingPermission",
+            &config::get().multilingual,
+        ))
         .visible(false)
         .focused(false)
         .decorations(false)
@@ -13250,7 +13457,10 @@ fn build_auxiliary_window(
         #[cfg(not(target_os = "macos"))]
         WindowKind::TrayMenu => {
             WebviewWindowBuilder::new(handle, "trayMenu", App("tray-menu".into()))
-                .title("vPaste Tray")
+                .title(localized_window_title(
+                    "trayMenu",
+                    &config::get().multilingual,
+                ))
                 .visible(false)
                 .focused(false)
                 .decorations(false)
@@ -13268,7 +13478,10 @@ fn build_auxiliary_window(
         }
         WindowKind::EmojiPicker => {
             WebviewWindowBuilder::new(handle, "emojiPicker", App("emoji-picker".into()))
-                .title("vPaste Emoji Picker")
+                .title(localized_window_title(
+                    "emojiPicker",
+                    &config::get().multilingual,
+                ))
                 .visible(false)
                 .focused(false)
                 .decorations(false)
@@ -13285,7 +13498,10 @@ fn build_auxiliary_window(
         }
         WindowKind::TabEditor => {
             WebviewWindowBuilder::new(handle, "tabEditor", App("tab-editor".into()))
-                .title("vPaste Tabs")
+                .title(localized_window_title(
+                    "tabEditor",
+                    &config::get().multilingual,
+                ))
                 .visible(false)
                 .focused(false)
                 .decorations(false)
@@ -13340,7 +13556,10 @@ fn build_config_window(handle: &tauri::AppHandle) -> tauri::Result<tauri::Webvie
         url
     };
     let builder = WebviewWindowBuilder::new(handle, "config", url)
-        .title("vPaste设置")
+        .title(localized_window_title(
+            "config",
+            &config::get().multilingual,
+        ))
         .visible(false)
         .fullscreen(false)
         .focused(false)
@@ -13613,7 +13832,10 @@ fn build_paste_queue_window(handle: &tauri::AppHandle) -> tauri::Result<tauri::W
 
     let text_scale = ui_text_scale::current();
     let window = WebviewWindowBuilder::new(handle, "pasteQueue", App("paste-queue".into()))
-        .title("Paste Queue")
+        .title(localized_window_title(
+            "pasteQueue",
+            &config::get().multilingual,
+        ))
         .visible(false)
         .focused(false)
         .focusable(false)
@@ -14040,6 +14262,28 @@ mod winui_default_startup_tests {
         let (en_title, en_body) = winui_fallback_notification_copy("English");
         assert!(en_title.contains("WebView"));
         assert!(en_body.contains("Windows App Runtime 2.6.5 (x64)"));
+    }
+
+    #[test]
+    fn localized_window_titles_and_tray_tooltips_follow_all_built_in_languages() {
+        for language in ["English", "Chinese", "zh-Hant", "ja", "es", "pt"] {
+            assert_eq!(super::tray_tooltip_copy(false, language), "vPaste");
+            let paused = super::tray_tooltip_copy(true, language);
+            assert!(paused.starts_with("vPaste - "), "{language}: {paused}");
+            if language != "English" {
+                assert_ne!(paused, "vPaste - Paused", "{language}");
+            }
+            for &(label, english) in super::LOCALIZED_WINDOW_TITLES {
+                let title = super::localized_window_title(label, language);
+                assert!(!title.trim().is_empty(), "{language}/{label}");
+                assert_ne!(title, "vPaste设置", "{language}/{label}");
+                if language == "English" {
+                    assert_eq!(title, english);
+                } else {
+                    assert_ne!(title, english, "{language}/{label}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -14635,7 +14879,11 @@ fn main() {
                     root.to_path_buf()
                 } else {
                     app.path().app_local_data_dir().map_err(|err| {
-                        let msg = format!("无法定位应用数据目录：{err}");
+                        let msg = language::translate_with(
+                            &config::default_language(),
+                            "Failed to locate the application data directory: {error}",
+                            &[("{error}", &err.to_string())],
+                        );
                         eprintln!("{msg}");
                         io::Error::new(io::ErrorKind::NotFound, msg)
                     })?
@@ -14643,7 +14891,11 @@ fn main() {
                 #[cfg(not(debug_assertions))]
                 {
                     app.path().app_local_data_dir().map_err(|err| {
-                        let msg = format!("无法定位应用数据目录：{err}");
+                        let msg = language::translate_with(
+                            &config::default_language(),
+                            "Failed to locate the application data directory: {error}",
+                            &[("{error}", &err.to_string())],
+                        );
                         eprintln!("{msg}");
                         io::Error::new(io::ErrorKind::NotFound, msg)
                     })?
@@ -14657,9 +14909,11 @@ fn main() {
             };
             if !app_local_data_dir.exists() {
                 if let Err(e) = fs::create_dir_all(&app_local_data_dir) {
-                    let message = format!(
-                        "无法创建应用数据目录 {}：{e}",
-                        app_local_data_dir.display()
+                    let path_display = app_local_data_dir.display().to_string();
+                    let message = language::translate_with(
+                        &config::default_language(),
+                        "Failed to create the application data directory {path}: {error}",
+                        &[("{path}", &path_display), ("{error}", &e.to_string())],
                     );
                     eprintln!("{message}");
                     if !local_acceptance_no_capture() && !memory_profile_active() {
@@ -14706,8 +14960,10 @@ fn main() {
                     error!("Failed to prepare history storage directories at startup: {err}");
                     let handle = app.handle().clone();
                     app.dialog()
-                        .message(format!(
-                            "无法创建或访问 vPaste 历史存储目录：\n{err}\n\n请检查磁盘权限后重试，原数据未被修改。"
+                        .message(language::translate_with(
+                            &config.multilingual,
+                            "Could not create or access the vPaste history storage directory:\n{error}\n\nCheck disk permissions and try again. Your existing data was not modified.",
+                            &[("{error}", &err)],
                         ))
                         .title("vPaste")
                         .kind(MessageDialogKind::Error)

@@ -21,7 +21,49 @@ const rustFiles = (name: string) => readdirSync(`src-tauri/src/${name}`).filter(
 const errors = (sources: string[]) => sources.flatMap(source => matches(source,
     String.raw`(?:Err\(\s*|ok_or\(\s*|\|\| |"message":|"error":|const (?:INVALID|NAME): &str =)\s*"([^"{}]* [^"{}]*)"`)).filter(label => !diagnostic.test(label));
 
-// The WebView also shows this one unlocalized, so it stays bilingual at the source.
+// 扫描 Rust 后端面向用户的 translate / translate_current / 窗口标题键，确保 6 语言全部覆盖。
+const rustLocalizedSources = [
+    "src-tauri/src/main.rs",
+    "src-tauri/src/paste_queue.rs",
+    "src-tauri/src/clipboard/mod.rs",
+    "src-tauri/src/clipboard/native_removal.rs",
+    "src-tauri/src/clipboard/windows/listen.rs",
+    "src-tauri/src/clipboard_budget.rs",
+    "src-tauri/src/image_export.rs",
+    "src-tauri/src/windows_main_shortcut.rs",
+    "src-tauri/src/windows_paste_focus.rs",
+];
+const stripRustTests = (source: string) => {
+    const lines = uncomment(source).split(/\r?\n/);
+    const out: string[] = [];
+    let inTest = false;
+    let depth = 0;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("#[cfg(test)]") || trimmed.startsWith("#[cfg(all(test,")) {
+            inTest = true;
+            depth = 0;
+            continue;
+        }
+        if (inTest) {
+            for (const ch of line) {
+                if (ch === "{") depth++;
+                else if (ch === "}") depth--;
+            }
+            if (depth <= 0 && trimmed.includes("}")) inTest = false;
+            continue;
+        }
+        out.push(line);
+    }
+    return out.join("\n");
+};
+const backendProdSources = Object.fromEntries(rustLocalizedSources.map(file => [file, stripRustTests(read(file))]));
+const backendLabels = Object.values(backendProdSources).flatMap(source => [
+    ...matches(source, String.raw`language::translate(?:_current)?(?:_with)?\(\s*(?:[^,"]+,\s*)?${literal}`),
+    ...matches(source, String.raw`\(\s*"(?:config|clipboardPreview|changelog|onboardingPermission|trayMenu|emojiPicker|tabEditor|pasteQueue)",\s*${literal}\)`),
+    ...matches(source, String.raw`(?:const\s+(?:LIMIT_ERROR_KEY|CAPTURE_LIMIT_ERROR_KEY)\s*:\s*&str\s*=\s*)${literal}`),
+    ...matches(source, String.raw`parse_optional_shortcut\([^,]+,\s*${literal}\)`),
+]);
 const pasteTargetLost = (file: string) => matches(read(`src-tauri/src/${file}.rs`), String.raw`PASTE_TARGET_LOST: &str =\s*${literal}`);
 
 const tables = (simplified: Record<string, string>): Record<string, Record<string, string>> => Object.fromEntries([
@@ -49,6 +91,7 @@ const windowsLabels = [
     ...matches(windowsCode.match(/TypeOption TypeOptions\[\] = \{([\s\S]*?)\n\};/)?.[1] ?? "", String.raw`, L${literal}\}`),
     ...errors(windowsRust),
     ...pasteTargetLost("windows_paste_focus"),
+    ...backendLabels,
     ...matches(read("src-tauri/src/app_updater.rs"), String.raw`Err\(${literal}\.into\(\)\)`).filter(label => label.startsWith("Update changed")),
 ];
 
@@ -100,12 +143,28 @@ describe("native language choices", () => {
             /\b\w*english\w*\s*\?|English\(\w+\)\s*\?/, /english \? (?:Translations\{\} : chinese|1 : 0|english : key)/)).toEqual([]);
     });
     it("selects macOS text only through the shared table", () => {
-        // Simplified Chinese joins "recent 2 weeks" without spaces; everything else is a lookup.
+        // 移除所有二元语言判断后，macOS 原生代码仅允许通过共享查表获取译文。
         expect(residue(Object.fromEntries(Object.entries(swift).map(([file, source]) => [file, uncomment(source)])),
-            /\b\w*(?:chinese|english)\w*\s*\?(?!\?)|== "Chinese"/i, /relativeAmount/)).toEqual([]);
+            /\b\w*(?:chinese|english)\w*\s*\?(?!\?)|== "Chinese"/i, /(?!)/)).toEqual([]);
     });
     it("keeps bilingual text out of the native Rust bridges", () => {
         expect([...windowsRust, ...macRust].flatMap(source => source.split("\n")).filter(line => cjk.test(line))).toEqual([]);
+    });
+    it("keeps hardcoded Chinese user-facing errors out of Rust backend modules", () => {
+        // 仅允许日志宏、旧历史查询兼容字面量（个人收藏）及剪贴板占位符识别词（文件/文件夹）与安全限制兼容关键字。
+        const allowed = /(?:info!|warn!|error!|debug!|trace!|eprintln!)\(|"个人收藏"|"文件"\s*\|\s*"File"|"安全大小限制"|vPaste 测试间|测试间只在带 --dev-mode/;
+        const leaks = Object.entries(backendProdSources).flatMap(([file, source]) =>
+            source.split(/\r?\n/)
+                .filter(line => cjk.test(line) && !allowed.test(line))
+                .map(line => `${file}: ${line.trim()}`),
+        );
+        expect(leaks).toEqual([]);
+    });
+    it("runs Rust and macOS checks in CI when src/lang changes", () => {
+        const prChecks = read(".github/workflows/pr-checks.yml");
+        expect(prChecks).toContain("src/lang/*) code=true; rust=true ;;");
+        expect(prChecks.indexOf("src/lang/*)")).toBeLessThan(prChecks.indexOf("src/*|tests/*"));
+        expect(prChecks).toContain("run: npm run check:languages");
     });
     it("names tab icons with the same words that search matches", () => {
         expect(emojiNames.length).toBeGreaterThan(100);

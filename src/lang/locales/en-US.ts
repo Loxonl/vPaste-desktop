@@ -361,6 +361,7 @@ const enUS: LanguagePack = {
         "settings.trayIcon": "Show tray icon",
         "settings.language": "Language",
         "settings.language.system": "Follow system",
+        "settings.language.systemWithCurrent": "Follow system ({language})",
         "settings.themeMode": "Theme mode",
         "settings.theme.system": "Follow system",
         "settings.theme.light": "Light mode",

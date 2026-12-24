@@ -27,9 +27,14 @@ body {
 }
 
 .shortcut-recorder {
-    width: 148px;
-    min-width: 148px;
+    min-width: 168px;
+    max-width: 240px;
+    width: auto;
     height: 32px;
+    padding: 0 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     border: 1px solid var(--ui-border);
     border-radius: var(--ui-radius-pill);
     background: var(--ui-surface-control);
@@ -80,8 +85,10 @@ body {
 }
 
 .shortcut-control {
-    width: 148px;
+    min-width: 168px;
+    max-width: 240px;
     display: grid;
+    justify-items: end;
     gap: var(--ui-space-1);
 }
 
@@ -92,9 +99,10 @@ body {
 }
 
 .shortcut-static {
-    width: 148px;
-    min-width: 148px;
+    min-width: 168px;
+    max-width: 240px;
     min-height: 32px;
+    padding: 0 12px;
     display: inline-flex;
     align-items: center;
     justify-content: center;

@@ -85,16 +85,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Keep this matrix and the Cargo cache paths in sync with ci-cache.yml.
         include:
           - platform: Windows
             os: windows-2022
+            cache: windows
+          - platform: Windows WinUI
+            os: windows-2022
+            cache: windows-winui
           - platform: macOS
             os: macos-15
+            cache: macos
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
         shell: bash
+    env:
+      # PR-only build speed. The release workflows keep Cargo.toml's lto/codegen-units.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - name: Check out the PR merge commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,19 +119,20 @@ jobs:
         run: |
           rustup toolchain install 1.91.1 --profile minimal --component rustfmt
           rustup default 1.91.1
-      - name: Cache Cargo dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restore only: main's ci-cache.yml saves dependency-only Cargo caches that every PR can read.
+      - name: Restore Cargo dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
             tools/verify-updater-manifest/target
-          key: pr-cargo-${{ runner.os }}-${{ runner.arch }}-1.91.1-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
           restore-keys: |
-            pr-cargo-${{ runner.os }}-${{ runner.arch }}-1.91.1-
+            cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-
       - name: Cache Windows App SDK NuGet packages
-        if: matrix.platform == 'Windows'
+        if: matrix.platform == 'Windows WinUI'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
@@ -131,23 +142,26 @@ jobs:
       - name: Install frontend dependencies and build assets
         run: npm ci && npm run build
       - name: Check Rust formatting
+        if: matrix.platform != 'Windows WinUI'
         run: |
           cargo fmt --all --check --manifest-path src-tauri/Cargo.toml
           cargo fmt --check --manifest-path tools/verify-updater-manifest/Cargo.toml
       - name: Check Rust compilation
+        if: matrix.platform != 'Windows WinUI'
         run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
       - name: Run Rust tests
+        if: matrix.platform != 'Windows WinUI'
         run: |
           cargo test --locked --all-targets --manifest-path src-tauri/Cargo.toml
           cargo test --locked --manifest-path tools/verify-updater-manifest/Cargo.toml
       - name: Check Windows WinUI Release compilation
-        if: matrix.platform == 'Windows'
+        if: matrix.platform == 'Windows WinUI'
         run: cargo check --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml
       - name: Run Windows WinUI Rust tests
-        if: matrix.platform == 'Windows'
+        if: matrix.platform == 'Windows WinUI'
         run: cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml
       - name: Run Windows App Runtime installer tests
-        if: matrix.platform == 'Windows'
+        if: matrix.platform == 'Windows WinUI'
         run: npx vitest run tests/unit/scripts/winUiRuntimeInstaller.test.ts
 
   required:

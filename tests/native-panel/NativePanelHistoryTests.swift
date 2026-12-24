@@ -276,7 +276,7 @@ final class NativePanelHistoryTests: XCTestCase {
       }
 
       // After 150ms idle debounce, exactly one authoritative history-sync fires.
-      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
+      runMainLoop(atLeast: 0.22) { !historyRequests(op: "history-sync").isEmpty }
       XCTAssertEqual(historyRequests(op: "history-sync").count, 1)
 
       // Pressing Cmd+Z restores ONLY the latest deleted record (D, token 104).
@@ -404,7 +404,7 @@ final class NativePanelHistoryTests: XCTestCase {
       replyHistory(controller, deleteB, data: ["removalUndo": 402, "removedHash": "B"])
 
       // After idle debounce, one authoritative sync fires and applies external addition D.
-      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
+      runMainLoop(atLeast: 0.22) { historyRequests(op: "history-sync").count >= 2 }
       XCTAssertEqual(historyRequests(op: "history-sync").count, 2)
       let freshSync = try XCTUnwrap(historyRequests(op: "history-sync").last)
       let freshCheckpoint = try XCTUnwrap(freshSync["checkpoint"] as? [String: Any])
@@ -558,7 +558,7 @@ final class NativePanelHistoryTests: XCTestCase {
       replyHistory(controller, delete2, data: ["removalUndo": 703, "removedHash": "p2"])
 
       // Trailing authoritative sync restores true knownCount=97 and hasMore=true (98 with tail slot).
-      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.22))
+      runMainLoop(atLeast: 0.22) { !historyRequests(op: "history-sync").isEmpty }
       let sync = try XCTUnwrap(historyRequests(op: "history-sync").last)
       let checkpoint = try XCTUnwrap(sync["checkpoint"] as? [String: Any])
       let nextHashes = (3..<39).map { "p\($0)" }
@@ -868,7 +868,7 @@ final class NativePanelHistoryTests: XCTestCase {
   }
 
   private func loadCards(_ controller: NativePanelController, hashes: [String]) {
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    runMainLoop(atLeast: 0.05) { historyRequests(op: "cards").last != nil }
     if let cardsReq = historyRequests(op: "cards").last {
       replyHistory(controller, cardsReq, data: ["cards": hashes.map(cardDict)])
     }

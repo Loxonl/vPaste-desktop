@@ -538,6 +538,9 @@ final class NativePanelToolbarTests: XCTestCase {
     window.backgroundColor = .clear
     window.contentView = toolbar
     toolbar.configure(scale: 1, search: NSSearchField())
+    // Reduce Transparency correctly paints an opaque fallback; pin the setting so the
+    // result does not depend on the host (hosted macOS runners enable it).
+    toolbar.displayOptions = PanelDisplayOptions(reducedTransparency: false, increasedContrast: false)
     defer { toolbar.releaseContent(); window.contentView = nil }
     toolbar.layoutSubtreeIfNeeded()
     let bitmap = try XCTUnwrap(toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds))
@@ -868,7 +871,7 @@ final class NativePanelToolbarTests: XCTestCase {
     XCTAssertTrue(shortcut.isHidden)
     toolbar.endEmptySearch()
     XCTAssertTrue(shortcut.isHidden)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+    runMainLoop(atLeast: 0.3) { !shortcut.isHidden }
     XCTAssertFalse(shortcut.isHidden)
   }
 
@@ -1078,6 +1081,17 @@ final class NativePanelToolbarTests: XCTestCase {
           toolbar.layoutSubtreeIfNeeded()
           RunLoop.main.run(until: Date(timeIntervalSinceNow: searchTransition ? 0.45 : 0.02))
           toolbar.layoutSubtreeIfNeeded()
+          // SwiftUI applies the measured tab width on a later main-queue turn. Wait until
+          // the toolbar's layout stays unchanged for several turns before asserting it.
+          var previous: [NSRect] = []
+          var stableTurns = 0
+          runMainLoop {
+            toolbar.layoutSubtreeIfNeeded()
+            let frames = descendants(of: toolbar).map { $0.frame }
+            stableTurns = frames == previous ? stableTurns + 1 : 0
+            previous = frames
+            return stableTurns >= 5
+          }
         }
         settle()
         let scroll = try XCTUnwrap(filterScroll(in: toolbar))
@@ -1088,6 +1102,9 @@ final class NativePanelToolbarTests: XCTestCase {
           developer.convert(developer.bounds, to: toolbar).minX
             - scroll.convert(scroll.bounds, to: toolbar).minX - 54 * scale
         }
+        // limit() subtracts two SwiftUI frames that are each snapped to the device pixel
+        // grid, so it can differ from the laid-out width by one device pixel (1 pt at 1x).
+        let limitAccuracy = max(0.5, 1 / window.backingScaleFactor) + 1e-9
         XCTAssertEqual(scroll.frame.width, naturalWidth(), accuracy: 0.5,
           "With few tabs, Add must follow the actual native tab extent")
         let fixedWidth = scroll.frame.width
@@ -1105,11 +1122,13 @@ final class NativePanelToolbarTests: XCTestCase {
         })
         toolbar.setSelection(25)
         settle()
-        XCTAssertEqual(scroll.frame.width, limit(), accuracy: 0.5, "Overflow must stop Add at its existing right limit")
+        XCTAssertEqual(scroll.frame.width, limit(), accuracy: limitAccuracy,
+          "Overflow must stop Add at its existing right limit (scale \(scale), \(language), backing \(window.backingScaleFactor)x)")
         XCTAssertGreaterThan(naturalWidth(), scroll.frame.width)
         toolbar.beginSearch()
         settle(searchTransition: true)
-        XCTAssertEqual(scroll.frame.width, limit(), accuracy: 0.5, "Search must preserve the right limit")
+        XCTAssertEqual(scroll.frame.width, limit(), accuracy: limitAccuracy,
+          "Search must preserve the right limit (scale \(scale), \(language), backing \(window.backingScaleFactor)x)")
         let selected = control.convert(try XCTUnwrap(control.tabFrames.last), to: scroll.documentView)
         XCTAssertTrue(scroll.documentVisibleRect.insetBy(dx: -1, dy: -1).contains(selected))
         toolbar.endEmptySearch()
@@ -1342,8 +1361,10 @@ final class NativePanelToolbarTests: XCTestCase {
       XCTAssertEqual(search.controlSize, .regular)
       XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
       XCTAssertEqual(capsule.bounds.height, 30 * scale, accuracy: 0.5)
+      // At 1x backing AppKit snaps both controls to whole pixels, so an odd height leaves
+      // exactly half a point; the epsilon only absorbs floating-point noise on that 0.5.
       XCTAssertEqual(search.convert(search.bounds, to: toolbar).midY,
-        tab.convert(tab.bounds, to: toolbar).midY, accuracy: 0.5)
+        tab.convert(tab.bounds, to: toolbar).midY, accuracy: 0.5 + 1e-9)
     }
   }
 

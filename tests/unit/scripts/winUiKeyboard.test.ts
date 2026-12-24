@@ -4,12 +4,6 @@ import { describe, expect, it } from "vitest";
 describe("WinUI keyboard and show-preference wiring", () => {
     const native = "src-tauri/native-demo/windows/winui/";
     it("builds one keyboard policy and synchronously applies existing settings", () => {
-        const project = readFileSync(`${native}WinUiPanel.vcxproj`, "utf8");
-        const build = readFileSync("src-tauri/build.rs", "utf8");
-        for (const file of ["WinUiKeyboard.cpp", "WinUiKeyboard.h"]) {
-            expect(project).toContain(file);
-            expect(build).toContain(file);
-        }
         const bridge = readFileSync("src-tauri/src/winui_panel.rs", "utf8");
         expect(bridge).toContain("vpaste_winui_set_behavior");
         expect(bridge).toContain("behavior::from_config(&crate::config::get())");

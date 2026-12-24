@@ -22,10 +22,6 @@ describe("native card content feedback", () => {
         expect(read("src-tauri/src/winui_panel.rs").includes('"highlightTerms"')).toBe(true);
     });
     it("builds the shared card policy and keeps retry in the native request path", () => {
-        for (const file of ["WinUiCardContent.h", "WinUiCardContent.cpp"]) {
-            expect(read(`${directory}WinUiPanel.vcxproj`).includes(file)).toBe(true);
-            expect(read("src-tauri/build.rs").includes(file)).toBe(true);
-        }
         const panel = read(`${directory}WinUiPanel.cpp`);
         expect(panel.includes('Text(L"Retry preview")')).toBe(true);
         expect(panel.includes("RequestCardDetails(")).toBe(true);

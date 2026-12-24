@@ -2920,86 +2920,19 @@ mod tests {
 
     #[test]
     fn winui_startup_coordinator_and_runtime_floor_match_2_6_5_0() {
-        use crate::main_panel_mode::{MainUi, ModeState, Selection, WinUiStartupOutcome};
-
-        // 验证 Windows App Runtime 下限精确锁定 2.6.5.0 (0x0002_0006_0005_0000)。
+        // The startup state machine itself is covered by
+        // main_panel_mode::tests::production_state_machine_coordinates_default_fallback_explicit_failure_and_webview_guard.
+        // This keeps the WinUI-specific runtime floor and bootstrap error text.
         assert_eq!(super::RUNTIME_MAJOR_MINOR, 0x0002_0006);
         assert_eq!(super::RUNTIME_MIN_VERSION, 0x0002_0006_0005_0000);
         assert_eq!(super::package_version(2, 6, 5, 0), 562_975_723_552_768);
 
-        // 1. 显式 --main-ui=webview 绝不触碰 WinUI / Runtime 初始化。
-        let mut webview_state = ModeState::from_selection(Selection {
-            mode: MainUi::Webview,
-            explicit: true,
-        });
-        let mut init_calls = 0usize;
-        let outcome = webview_state
-            .coordinate_winui_startup(|| {
-                init_calls += 1;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(outcome, WinUiStartupOutcome::Webview);
-        assert_eq!(init_calls, 0);
-
-        // 2. 默认 WinUI 在缺少/不兼容 Windows App Runtime 2.6.5 时安全回退 WebView。
-        for simulated_error in [
-            super::format_bootstrap_error(
-                "WinUI runtime initialization failed (HRESULT 0x80040010)",
-            ),
-            "failed to load Windows App SDK bootstrap Microsoft.WindowsAppRuntime.Bootstrap.dll"
-                .to_string(),
-            "failed to load WinUI panel library VPasteWinUiPanel.dll".to_string(),
-            "WinUI bridge version 7 is incompatible with 8; rebuild the native app".to_string(),
-        ] {
-            let mut state = ModeState::from_selection(Selection {
-                mode: MainUi::WinUi,
-                explicit: false,
-            });
-            let mut calls = 0usize;
-            let outcome = state
-                .coordinate_winui_startup(|| {
-                    calls += 1;
-                    Err(simulated_error.clone())
-                })
-                .unwrap();
-            assert_eq!(calls, 1);
-            assert_eq!(
-                outcome,
-                WinUiStartupOutcome::FallbackToWebview {
-                    reason: simulated_error,
-                }
-            );
-            assert_eq!(state.effective_mode(), MainUi::Webview);
-            assert!(state.allows_main_webview());
-        }
-
-        // 3. 显式 --main-ui=winui 在 Runtime 缺失时必须返回清晰可操作的非零错误，不静默回退。
+        // 显式 --main-ui=winui 在 Runtime 缺失时必须返回清晰可操作的错误。
         let runtime_error = super::format_bootstrap_error(
             "WinUI runtime initialization failed (HRESULT 0x80070490)",
         );
         assert!(runtime_error.contains("Windows App Runtime 2.6.5 (x64)"));
         assert!(runtime_error.contains("--main-ui=webview"));
-        let mut explicit_state = ModeState::from_selection(Selection {
-            mode: MainUi::WinUi,
-            explicit: true,
-        });
-        let explicit_error = explicit_state
-            .coordinate_winui_startup(|| Err(runtime_error.clone()))
-            .unwrap_err();
-        assert_eq!(explicit_error, runtime_error);
-        assert!(!explicit_state.allows_main_webview());
-
-        // 4. 默认 WinUI 在 Runtime 可用时正常进入 WinUI。
-        let mut ready_state = ModeState::from_selection(Selection {
-            mode: MainUi::WinUi,
-            explicit: false,
-        });
-        assert_eq!(
-            ready_state.coordinate_winui_startup(|| Ok(())).unwrap(),
-            WinUiStartupOutcome::WinUiReady
-        );
-        assert!(!ready_state.allows_main_webview());
     }
 
     #[test]

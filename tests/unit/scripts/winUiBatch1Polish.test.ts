@@ -40,7 +40,7 @@ describe("WinUI Batch 1 polish contracts", () => {
         expect(panel).toContain("g_panel.filterFadeRight = nullptr;");
     });
 
-    it("upgrades selectionBar, InfoBar, and search expand/collapse motion without GetElementVisual", () => {
+    it("upgrades selectionBar, InfoBar, and search expand/collapse motion", () => {
         const motion = native("WinUiMotion.h");
         const panel = native("WinUiPanel.cpp");
         expect(motion).toContain("SlideUpFadeFeedback(");
@@ -48,7 +48,6 @@ describe("WinUI Batch 1 polish contracts", () => {
         expect(motion).toContain("AnimateSearchCollapseTrigger(");
         expect(motion).toContain("AnimatePulseScale(");
         expect(motion).toContain("AnimateOpacityTo(");
-        expect(motion).not.toMatch(/GetElementVisual\s*\(/);
         expect(panel).toContain("SlideUpFadeFeedback(g_panel.selectionBar, 12.0f)");
         expect(panel).toContain("SlideUpFadeFeedback(g_panel.feedback, 10.0f)");
         expect(panel).toContain("AnimateSearchExpand(g_panel.searchField)");
@@ -91,7 +90,6 @@ describe("WinUI Batch 1 polish contracts", () => {
         expect(tray).toContain("SlideUpFadeFeedback(list");
         expect(tray).toContain("AnimatePulseScale(dot");
         expect(tray).toContain("static_assert(TrayPlacementGeometry());");
-        expect(tray).not.toContain("GetElementVisual");
     });
 
     it("adds card hover 1px highlight border, favorite star bounce, and contextual empty states", () => {

@@ -277,86 +277,13 @@ fn build_winui_panel() {
     }
 
     const PROJECT: &str = "native-demo/windows/winui/WinUiPanel.vcxproj";
-    const SOURCE: &str = "native-demo/windows/winui/WinUiPanel.cpp";
-    const QUEUE_SOURCE: &str = "native-demo/windows/winui/WinUiQueueView.cpp";
-    const QUEUE_HEADER: &str = "native-demo/windows/winui/WinUiQueueView.h";
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiPanelSelfTests.inc");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiQueueWindow.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiQueueWindow.h");
-    const TAG_MANAGER_SOURCE: &str = "native-demo/windows/winui/WinUiTagManager.cpp";
-    const TAG_MANAGER_HEADER: &str = "native-demo/windows/winui/WinUiTagManager.h";
-    const APPEARANCE_HEADER: &str = "native-demo/windows/winui/WinUiAppearance.h";
-    const RICH_SOURCE: &str = "native-demo/windows/winui/WinUiRichContent.cpp";
-    const RICH_HEADER: &str = "native-demo/windows/winui/WinUiRichContent.h";
-    const DRAG_SOURCE: &str = "native-demo/windows/winui/WinUiDrag.cpp";
-    const DRAG_HEADER: &str = "native-demo/windows/winui/WinUiDrag.h";
-    const FILTER_SOURCE: &str = "native-demo/windows/winui/WinUiFilterEditor.cpp";
-    const FILTER_HEADER: &str = "native-demo/windows/winui/WinUiFilterEditor.h";
-    println!("cargo:rerun-if-changed={PROJECT}");
-    println!("cargo:rerun-if-changed={SOURCE}");
-    println!("cargo:rerun-if-changed={QUEUE_SOURCE}");
-    println!("cargo:rerun-if-changed={QUEUE_HEADER}");
-    println!("cargo:rerun-if-changed={TAG_MANAGER_SOURCE}");
-    println!("cargo:rerun-if-changed={TAG_MANAGER_HEADER}");
-    println!("cargo:rerun-if-changed={APPEARANCE_HEADER}");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiLanguage.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiBackdrop.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMaterialRecipe.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMenuFocus.h");
-    println!("cargo:rerun-if-changed={RICH_SOURCE}");
-    println!("cargo:rerun-if-changed={RICH_HEADER}");
-    println!("cargo:rerun-if-changed={DRAG_SOURCE}");
-    println!("cargo:rerun-if-changed={DRAG_HEADER}");
-    println!("cargo:rerun-if-changed={FILTER_SOURCE}");
-    println!("cargo:rerun-if-changed={FILTER_HEADER}");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiNameEmoji.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardActions.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardArtwork.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/icons/card-icons.json");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiKeyboard.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHistoryViewport.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHistoryViewport.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiRecordTagEditor.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiRecordTagEditor.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiEditorKeys.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardContent.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardPreview.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiCardContent.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiAppActions.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiAppActions.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHeaderArtwork.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHoverPreview.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiHoverPreview.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiReader.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiReader.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiOnboarding.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiOnboarding.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiOnboarding.rc");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiOnboardingStyles.xaml");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiTrayWindow.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiTrayWindow.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiAcrylicTuner.cpp");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiAcrylicTuner.h");
+    rerun_if_winui_sources_change();
     println!("cargo:rerun-if-changed=icons/128x128@2x.png");
     println!("cargo:rerun-if-changed=../src/assets/tutorial/shortcut-popover.svg");
     println!("cargo:rerun-if-changed=../src/assets/tutorial/permission-background.svg");
     println!("cargo:rerun-if-changed=../src/assets/tutorial/permission-paste.svg");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMotion.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiDockMotion.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiTabIndicator.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiIconMotion.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiGeometry.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiMotion.rc");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiBridge.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiDiagnostics.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiResourceProbe.h");
     println!("cargo:rerun-if-changed=../src/ui/motion/tokens.json");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiNameEmoji.h");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiNameEmoji.rc");
     println!("cargo:rerun-if-changed=../src/clipboard/name-prefix-emojis.json");
-    println!("cargo:rerun-if-changed=native-demo/windows/winui/WinUiLanguage.rc");
     println!("cargo:rerun-if-changed=../src/lang/nativeChinese.json");
     println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-env-changed=NUGET_PACKAGES");
@@ -704,4 +631,32 @@ fn main() {
     build_swift_macos();
     build_winui_panel();
     tauri_build::build()
+}
+
+/// Tracks every WinUI source and resource file. A new compiled file also
+/// changes the tracked project file. Local MSBuild output directories are
+/// skipped so that they cannot trigger a rebuild on every build.
+fn rerun_if_winui_sources_change() {
+    const ROOT: &str = "native-demo/windows/winui";
+    const OUTPUT_DIRS: &[&str] = &["obj", "x64", "WinUiPanel"];
+    let mut pending = vec![PathBuf::from(ROOT)];
+    while let Some(directory) = pending.pop() {
+        let mut entries = fs::read_dir(&directory)
+            .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
+            .map(|entry| entry.expect("read WinUI source entry").path())
+            .collect::<Vec<_>>();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                let name = path.file_name().and_then(|name| name.to_str());
+                let output = directory == Path::new(ROOT)
+                    && name.is_some_and(|name| OUTPUT_DIRS.contains(&name));
+                if !output {
+                    pending.push(path);
+                }
+            } else {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
 }

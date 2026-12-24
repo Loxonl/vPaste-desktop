@@ -12,10 +12,6 @@ describe("WinUI in-place record tags", () => {
         expect(editor).toContain("ShouldConstrainToRootBounds(false)");
         for (const forbidden of ["CreateWindow", "SetWindowPos", "SetClipboardData", "WebView"])
             expect(editor).not.toContain(forbidden);
-        for (const file of ["WinUiRecordTagEditor.cpp", "WinUiRecordTagEditor.h"]) {
-            expect(read(`${directory}WinUiPanel.vcxproj`)).toContain(file);
-            expect(read("src-tauri/build.rs")).toContain(file);
-        }
     });
     it("routes isolated editor responses and releases the editor on its XAML apartment", () => {
         const host = read(`${directory}WinUiPanel.cpp`);

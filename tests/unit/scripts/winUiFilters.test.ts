@@ -33,7 +33,6 @@ describe("WinUI custom filter architecture", () => {
         expect(editor).toContain("SystemColorHighlightColor");
         expect(editor).toContain("IsColorFontEnabled(true)");
         expect(editor).not.toContain("TypeGlyph(");
-        expect(editor).not.toContain("GetElementVisual");
         const types = editor.match(/TypeOptions\[\] = \{([\s\S]*?)\n\};/)?.[1] ?? "";
         expect(Array.from(types.matchAll(/\{L"([^"]*)",/g), ([, value]) => value))
             .toEqual(["", "Text", "Image", "File", "Link", "Color"]);

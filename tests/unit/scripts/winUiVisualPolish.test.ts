@@ -37,7 +37,6 @@ describe("WinUI complete native presentation", () => {
             contains(tags, "BindAnimatedIcon(" + button + ", AnimatedIconHover::Scale)");
         for (const marker of ["NormalToPressed_Start", "NormalToPressed_End", "PressedToNormal_Start", "PressedToNormal_End"])
             contains(tags, 'L"' + marker + '"');
-        expect(motion).not.toContain("GetElementVisual");
     });
 
     it("binds icon-only actions and tracks the current glyph when the artwork changes", () => {

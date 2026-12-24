@@ -174,6 +174,13 @@ final class PanelTabButton: PanelPointerButton {
   var scale: CGFloat = 1
   var emoji = ""
   var symbol = "" { didSet { updateImage() } }
+  var showsShortcutHint = false {
+    didSet { if showsShortcutHint != oldValue { needsDisplay = true } }
+  }
+  var shortcutHint: String? { showsShortcutHint ? choice.shortcutHint : nil }
+  var increasedContrast = false {
+    didSet { if increasedContrast != oldValue { needsDisplay = true } }
+  }
   var selected = false {
     didSet {
       guard oldValue != selected else { return }
@@ -221,7 +228,7 @@ final class PanelTabButton: PanelPointerButton {
   }
   override func draw(_ dirtyRect: NSRect) {
     choice.drawLabel(in: self, scale: scale, selected: selected, hovering: isEnabled && hovering,
-      glass: false, image: image)
+      glass: false, image: image, shortcutHint: shortcutHint, increasedContrast: increasedContrast)
   }
 }
 
@@ -376,6 +383,8 @@ final class PanelLegacyToolbar: NSView {
   var onDeveloper: ((String) -> Void)?
   private let fixedTabHost = PanelLegacyFixedTabHost()
   private let tabDivider = PanelTabDividerView()
+  private var shortcutHintsVisible = false
+  private var increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
   private let tabScroll = PanelTabScroll()
   private let underline = PanelTabUnderline()
   private weak var underlineHost: NSView?
@@ -499,6 +508,8 @@ final class PanelLegacyToolbar: NSView {
       }
     }
     button.isEnabled = !navigationLocked
+    button.showsShortcutHint = shortcutHintsVisible
+    button.increasedContrast = increasedContrast
     tabs.append(button)
     if id.isEmpty {
       fixedTabHost.addSubview(button)
@@ -651,6 +662,8 @@ final class PanelLegacyToolbar: NSView {
   func setSearchMaterial(_ options: PanelDisplayOptions, liquidGlass: Bool) {
     searchCapsule.setMaterial(options, glass: false)
     tabDivider.increasedContrast = options.increasedContrast
+    increasedContrast = options.increasedContrast
+    for tab in tabs { tab.increasedContrast = options.increasedContrast }
     for button in [searchButton, addButton, undoButton, queueButton, updateButton, settingsButton] {
       button?.increasedContrast = options.increasedContrast
     }
@@ -708,6 +721,10 @@ final class PanelLegacyToolbar: NSView {
   }
   func cancelInteraction() { tabStrip.cancelInteraction() }
   func setInfoVisible(_ visible: Bool) { developer?.infoVisible = visible }
+  func setShortcutHintsVisible(_ visible: Bool) {
+    shortcutHintsVisible = visible
+    for tab in tabs { tab.showsShortcutHint = visible }
+  }
   func setQueueActive(_ active: Bool) {
     queueButton?.active = active
     queueButton?.symbol = PanelToolbarIcon.queueSymbol(active: active)

@@ -193,6 +193,8 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
 
   func testPlainTextFadeFollowsZoomAndOnlyMasksUnreadTextAcrossReuse() throws {
     let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 198, height: 207))
+    // The hover scroll is a motion; with Reduce Motion (on hosted runners) it never runs.
+    view.updateDisplayOptions(increasedContrast: false, reduceMotion: false)
     let media = PanelMedia()
     func configure(_ card: PanelCard) {
       view.configure(card, placeholder: "", media: media, scale: 0.9,
@@ -226,7 +228,7 @@ final class NativePanelWindowBehaviorTests: XCTestCase {
     view.mouseEntered(with: event)
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.20))
     XCTAssertNotNil(scroll.layer?.mask, "Hover must wait before running the scroll step")
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.26))
+    runMainLoop(atLeast: 0.26) { scroll.layer?.mask == nil }
     XCTAssertNil(scroll.layer?.mask, "The bottom of the existing hover scroll has no hidden line")
     view.mouseExited(with: event)
     XCTAssertNotNil(scroll.layer?.mask)

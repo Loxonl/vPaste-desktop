@@ -538,6 +538,9 @@ final class NativePanelToolbarTests: XCTestCase {
     window.backgroundColor = .clear
     window.contentView = toolbar
     toolbar.configure(scale: 1, search: NSSearchField())
+    // Reduce Transparency correctly paints an opaque fallback; pin the setting so the
+    // result does not depend on the host (hosted macOS runners enable it).
+    toolbar.displayOptions = PanelDisplayOptions(reducedTransparency: false, increasedContrast: false)
     defer { toolbar.releaseContent(); window.contentView = nil }
     toolbar.layoutSubtreeIfNeeded()
     let bitmap = try XCTUnwrap(toolbar.bitmapImageRepForCachingDisplay(in: toolbar.bounds))
@@ -868,7 +871,7 @@ final class NativePanelToolbarTests: XCTestCase {
     XCTAssertTrue(shortcut.isHidden)
     toolbar.endEmptySearch()
     XCTAssertTrue(shortcut.isHidden)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.3))
+    runMainLoop(atLeast: 0.3) { !shortcut.isHidden }
     XCTAssertFalse(shortcut.isHidden)
   }
 
@@ -1078,6 +1081,17 @@ final class NativePanelToolbarTests: XCTestCase {
           toolbar.layoutSubtreeIfNeeded()
           RunLoop.main.run(until: Date(timeIntervalSinceNow: searchTransition ? 0.45 : 0.02))
           toolbar.layoutSubtreeIfNeeded()
+          // SwiftUI applies the measured tab width on a later main-queue turn. Wait until
+          // the toolbar's layout stays unchanged for several turns before asserting it.
+          var previous: [NSRect] = []
+          var stableTurns = 0
+          runMainLoop {
+            toolbar.layoutSubtreeIfNeeded()
+            let frames = descendants(of: toolbar).map { $0.frame }
+            stableTurns = frames == previous ? stableTurns + 1 : 0
+            previous = frames
+            return stableTurns >= 5
+          }
         }
         settle()
         let scroll = try XCTUnwrap(filterScroll(in: toolbar))
@@ -1088,6 +1102,9 @@ final class NativePanelToolbarTests: XCTestCase {
           developer.convert(developer.bounds, to: toolbar).minX
             - scroll.convert(scroll.bounds, to: toolbar).minX - 54 * scale
         }
+        // limit() subtracts two SwiftUI frames that are each snapped to the device pixel
+        // grid, so it can differ from the laid-out width by one device pixel (1 pt at 1x).
+        let limitAccuracy = max(0.5, 1 / window.backingScaleFactor) + 1e-9
         XCTAssertEqual(scroll.frame.width, naturalWidth(), accuracy: 0.5,
           "With few tabs, Add must follow the actual native tab extent")
         let fixedWidth = scroll.frame.width
@@ -1105,11 +1122,13 @@ final class NativePanelToolbarTests: XCTestCase {
         })
         toolbar.setSelection(25)
         settle()
-        XCTAssertEqual(scroll.frame.width, limit(), accuracy: 0.5, "Overflow must stop Add at its existing right limit")
+        XCTAssertEqual(scroll.frame.width, limit(), accuracy: limitAccuracy,
+          "Overflow must stop Add at its existing right limit (scale \(scale), \(language), backing \(window.backingScaleFactor)x)")
         XCTAssertGreaterThan(naturalWidth(), scroll.frame.width)
         toolbar.beginSearch()
         settle(searchTransition: true)
-        XCTAssertEqual(scroll.frame.width, limit(), accuracy: 0.5, "Search must preserve the right limit")
+        XCTAssertEqual(scroll.frame.width, limit(), accuracy: limitAccuracy,
+          "Search must preserve the right limit (scale \(scale), \(language), backing \(window.backingScaleFactor)x)")
         let selected = control.convert(try XCTUnwrap(control.tabFrames.last), to: scroll.documentView)
         XCTAssertTrue(scroll.documentVisibleRect.insetBy(dx: -1, dy: -1).contains(selected))
         toolbar.endEmptySearch()
@@ -1178,6 +1197,131 @@ final class NativePanelToolbarTests: XCTestCase {
     return view.subviews.lazy.compactMap { self.filterScroll(in: $0) }.first
   }
 
+  @available(macOS 12.0, *)
+  func testOptionHintsReplaceFixedTabIconsInPlaceForBothSwiftUIMaterials() throws {
+    // compatibilityMaterial false is the macOS 26 Liquid Glass strip when the SDK and OS
+    // provide it, and the macOS 12–15 strip otherwise; true forces the 12–15 strip.
+    for compatibility in [false, true] {
+      let state = PanelToolbarState(scale: 1, search: NSSearchField(), compatibilityMaterial: compatibility)
+      state.setTabs([PanelTab(id: "a", name: "📝 Text", label: "Text", record: false)])
+      let control = PanelFilterControl(state: state)
+      defer { control.releaseContent(); state.close() }
+      let frames = control.tabFrames
+      let labels = control.buttons.map { $0.cell?.accessibilityLabel() }
+      XCTAssertEqual(control.buttons.map(\.shortcutHint), [nil, nil, nil])
+
+      state.shortcutHintsVisible = true
+      control.update()
+      XCTAssertEqual(control.buttons.map(\.shortcutHint), ["A", "F", nil], "glass=\(state.liquidGlass)")
+      XCTAssertEqual(control.tabFrames, frames, "Hints must not change tab geometry")
+      XCTAssertEqual(control.buttons.map { $0.cell?.accessibilityLabel() }, labels)
+      XCTAssertEqual(control.buttons.map(\.title), ["All", "Favorites", "📝 Text"])
+
+      var chosen: [Int] = []
+      state.onFilter = { chosen.append($0) }
+      sendFilterAction(1, in: control)
+      XCTAssertEqual(chosen, [1], "Hints must not block clicks")
+      control.update()
+      XCTAssertEqual(control.buttons[1].shortcutHint, "F", "Selected tab keeps its hint")
+
+      // Rebuilding the tabs keeps the current hint state on the new buttons.
+      state.setTabs([PanelTab(id: "b", name: "Code", label: "Code", record: false)])
+      control.update()
+      XCTAssertEqual(control.buttons.map(\.shortcutHint), ["A", "F", nil])
+
+      state.shortcutHintsVisible = false
+      control.update()
+      XCTAssertEqual(control.buttons.map(\.shortcutHint), [nil, nil, nil])
+      state.setTabs([])
+      control.update()
+      XCTAssertEqual(control.buttons.map(\.shortcutHint), [nil, nil])
+    }
+  }
+
+  func testLegacyToolbarOptionHintsReplaceOnlyFixedIconsAndSurviveTabRebuilds() throws {
+    _ = NSApplication.shared
+    let toolbar = PanelLegacyToolbar(frame: NSRect(x: 0, y: 0, width: 1000, height: 48))
+    toolbar.configure(scale: 1, search: NSSearchField(), developerTools: false)
+    defer { toolbar.releaseContent() }
+    toolbar.setTabs([PanelTab(id: "a", name: "📝 Text", label: "Text", record: false)])
+    toolbar.layoutSubtreeIfNeeded()
+    func tabs() -> [PanelTabButton] {
+      descendants(of: toolbar).compactMap { $0 as? PanelTabButton }.sorted { $0.tag < $1.tag }
+    }
+    let frames = tabs().map { toolbar.convert($0.bounds, from: $0) }
+    let labels = tabs().map { $0.accessibilityLabel() }
+    XCTAssertEqual(tabs().map(\.shortcutHint), [nil, nil, nil])
+
+    toolbar.setShortcutHintsVisible(true)
+    toolbar.layoutSubtreeIfNeeded()
+    XCTAssertEqual(tabs().map(\.shortcutHint), ["A", "F", nil])
+    XCTAssertEqual(tabs().map { toolbar.convert($0.bounds, from: $0) }, frames)
+    XCTAssertEqual(tabs().map { $0.accessibilityLabel() }, labels)
+
+    toolbar.setTabs([PanelTab(id: "b", name: "Code", label: "Code", record: false)])
+    XCTAssertEqual(tabs().map(\.shortcutHint), ["A", "F", nil])
+    toolbar.setShortcutHintsVisible(false)
+    XCTAssertEqual(tabs().map(\.shortcutHint), [nil, nil, nil])
+  }
+
+  func testOptionHintPaintsOnlyTheIconSlotWithoutTheSelectionAccent() throws {
+    for dark in [false, true] {
+      let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+      let button = PanelTabButton(frame: .zero)
+      button.appearance = appearance
+      button.title = "Favorites"
+      button.symbol = "star"
+      button.selected = true
+      button.frame = NSRect(x: 0, y: 0, width: button.preferredWidth, height: 48)
+      let plain = try pixels(of: button)
+      button.showsShortcutHint = true
+      let hinted = try pixels(of: button)
+      var changed: [Int] = []
+      for x in 0..<plain.width {
+        for y in 0..<plain.height where plain.color(x, y) != hinted.color(x, y) {
+          changed.append(x)
+          break
+        }
+      }
+      let first = try XCTUnwrap(changed.first, "The hint must be visible")
+      let last = try XCTUnwrap(changed.last)
+      // Only the 16 pt badge over the 12.5 pt icon slot changes; the label is untouched.
+      XCTAssertLessThanOrEqual(last - first + 1, 17)
+      let accent = try XCTUnwrap(PanelStyle.accent(button).usingColorSpace(.deviceRGB))
+      let accented = (first...last).flatMap { x in (0..<hinted.height).map { (x, $0) } }.filter {
+        let c = hinted.color($0.0, $0.1)
+        return c.a > 0 && abs(c.r - Int(accent.redComponent * 255))
+          + abs(c.g - Int(accent.greenComponent * 255)) + abs(c.b - Int(accent.blueComponent * 255)) < 90
+      }
+      XCTAssertTrue(accented.isEmpty, "Hint uses the selection accent (dark=\(dark)): \(accented.prefix(3))")
+      for increased in [false, true] {
+        let colors = PanelFilterChoice.shortcutHintColors(dark: dark, increasedContrast: increased)
+        XCTAssertGreaterThan(colors.text.alphaComponent, increased ? 0.9 : 0.6)
+      }
+    }
+  }
+
+  private struct Pixels {
+    let rep: NSBitmapImageRep
+    var width: Int { rep.pixelsWide }
+    var height: Int { rep.pixelsHigh }
+    func color(_ x: Int, _ y: Int) -> (r: Int, g: Int, b: Int, a: Int) {
+      var p = [Int](repeating: 0, count: 4)
+      rep.getPixel(&p, atX: x, y: y)
+      return (p[0], p[1], p[2], p[3])
+    }
+  }
+
+  private func pixels(of view: NSView) throws -> Pixels {
+    let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
+      pixelsWide: Int(view.bounds.width), pixelsHigh: Int(view.bounds.height), bitsPerSample: 8,
+      samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+      bytesPerRow: 0, bitsPerPixel: 0))
+    rep.size = view.bounds.size
+    view.cacheDisplay(in: view.bounds, to: rep)
+    return Pixels(rep: rep)
+  }
+
   func testCJKFallbackUsesTheWebViewBaseWeight() {
     // PingFang ignores the CT variation axis, so the base weight decides the
     // CJK face: 590 must not fall back to PingFang Semibold.
@@ -1217,8 +1361,10 @@ final class NativePanelToolbarTests: XCTestCase {
       XCTAssertEqual(search.controlSize, .regular)
       XCTAssertFalse(search.isHiddenOrHasHiddenAncestor)
       XCTAssertEqual(capsule.bounds.height, 30 * scale, accuracy: 0.5)
+      // At 1x backing AppKit snaps both controls to whole pixels, so an odd height leaves
+      // exactly half a point; the epsilon only absorbs floating-point noise on that 0.5.
       XCTAssertEqual(search.convert(search.bounds, to: toolbar).midY,
-        tab.convert(tab.bounds, to: toolbar).midY, accuracy: 0.5)
+        tab.convert(tab.bounds, to: toolbar).midY, accuracy: 0.5 + 1e-9)
     }
   }
 

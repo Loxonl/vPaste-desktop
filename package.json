@@ -41,6 +41,7 @@
     "test": "vitest",
     "test:unit": "vitest run",
     "test:unit:coverage": "vitest run --coverage",
+    "test:native-panel": "bash scripts/run-native-panel-tests.sh",
     "test:visual": "playwright test",
     "test:visual:update": "playwright test --update-snapshots",
     "test:office": "node scripts/run-office-checks.mjs logic",

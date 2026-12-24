@@ -64,7 +64,7 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - name: Set up Rust for license inventory
-        run: rustup toolchain install 1.91.1 --profile minimal && rustup default 1.91.1
+        uses: ./.github/actions/setup-rust
       - name: Install dependencies
         run: npm ci
       - name: Check styles
@@ -116,9 +116,10 @@ jobs:
           node-version-file: .node-version
           cache: npm
       - name: Set up Rust
-        run: |
-          rustup toolchain install 1.91.1 --profile minimal --component rustfmt
-          rustup default 1.91.1
+        id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
       # Restore only: main's ci-cache.yml saves dependency-only Cargo caches that every PR can read.
       - name: Restore Cargo dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -128,9 +129,9 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             tools/verify-updater-manifest/target
-          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
+          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
           restore-keys: |
-            cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-
+            cargo-${{ matrix.cache }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-
       - name: Cache Windows App SDK NuGet packages
         if: matrix.platform == 'Windows WinUI'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -164,9 +165,34 @@ jobs:
         if: matrix.platform == 'Windows WinUI'
         run: npx vitest run tests/unit/scripts/winUiRuntimeInstaller.test.ts
 
+  native-panel:
+    name: macOS native panel tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    # The XCTest suite asserts AppKit/SwiftUI layout, hit testing and focus. It runs on
+    # the newest hosted macOS, which also builds the Liquid Glass branches.
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Check out the PR merge commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show display and accessibility settings
+        # Several native panel tests depend on pixel snapping and motion/transparency settings.
+        run: |
+          osascript -l JavaScript -e 'ObjC.import("AppKit"); "backingScaleFactor=" + $.NSScreen.screens.js.map(s => s.backingScaleFactor).join(",")' || true
+          for key in reduceMotion reduceTransparency increaseContrast; do
+            echo "$key=$(defaults read com.apple.universalaccess "$key" 2>/dev/null || echo unset)"
+          done
+      - name: Build and run the native panel XCTest suite
+        env:
+          NATIVE_PANEL_TEST_DIR: ${{ runner.temp }}/native-panel-tests
+        run: bash scripts/run-native-panel-tests.sh
+
   required:
     name: PR checks passed
-    needs: [changes, frontend, rust]
+    needs: [changes, frontend, rust, native-panel]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -179,18 +205,22 @@ jobs:
           RUST_CHANGED: ${{ needs.changes.outputs.rust }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
           RUST_RESULT: ${{ needs.rust.result }}
+          NATIVE_PANEL_RESULT: ${{ needs.native-panel.result }}
         run: |
           test "$CHANGES_RESULT" = success
           if [ "$CODE_CHANGED" = false ]; then
             test "$FRONTEND_RESULT" = skipped
             test "$RUST_RESULT" = skipped
+            test "$NATIVE_PANEL_RESULT" = skipped
           else
             test "$CODE_CHANGED" = true
             test "$FRONTEND_RESULT" = success
             if [ "$RUST_CHANGED" = false ]; then
               test "$RUST_RESULT" = skipped
+              test "$NATIVE_PANEL_RESULT" = skipped
             else
               test "$RUST_CHANGED" = true
               test "$RUST_RESULT" = success
+              test "$NATIVE_PANEL_RESULT" = success
             fi
           fi

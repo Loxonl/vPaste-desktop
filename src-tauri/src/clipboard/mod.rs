@@ -1476,56 +1476,6 @@ fn parse_search_filter(label: &str) -> SearchFilter {
     }
 }
 
-#[allow(dead_code)]
-fn append_link_cache_search_results(
-    items: &mut Vec<Item>,
-    seen_hashes: &mut HashSet<String>,
-    keywords: &str,
-    last_id: u64,
-    last_time: u64,
-    limit: usize,
-    filter: &SearchFilter,
-) -> Result<(), String> {
-    let pattern = format!("%{}%", keywords.trim());
-    let stored_items = {
-        let conn = db();
-        let mut statement = conn
-            .prepare(
-                "select * from clipboard
-                 where item_type = ?1
-                   and content like ?2
-                   and (time < ?3 or (time = ?4 and id < ?5))
-                 order by time desc, id desc
-                 limit ?6",
-            )
-            .map_err(|err| err.to_string())?;
-        let collected = statement
-            .query_map(
-                rusqlite::params![
-                    ItemType::Link.to_string(),
-                    pattern,
-                    last_time as i64,
-                    last_time as i64,
-                    last_id as i64,
-                    limit as i64
-                ],
-                read_stored_item,
-            )
-            .map_err(|err| err.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|err| err.to_string())?;
-        collected
-    };
-
-    for stored in stored_items {
-        let item = materialize_item(stored);
-        if item_matches_filter(&item, filter) && seen_hashes.insert(item.hash.clone()) {
-            items.push(item);
-        }
-    }
-    Ok(())
-}
-
 fn relative_unit_millis(unit: &str) -> Option<u64> {
     match unit {
         "minute" | "minutes" => Some(60 * 1000),
@@ -1696,70 +1646,6 @@ fn apply_filter_clauses(filter: &SearchFilter, clauses: &mut Vec<String>, params
             params.push(Value::Integer(tag_id));
         }
     }
-}
-
-#[allow(dead_code)]
-fn item_matches_filter(item: &Item, filter: &SearchFilter) -> bool {
-    if filter.mode.as_deref() == Some("favorite") || filter.favorite == Some(true) {
-        if item.label != 1 {
-            return false;
-        }
-    } else if filter.favorite == Some(false) && item.label == 1 {
-        return false;
-    }
-
-    if let Some(item_type) = filter
-        .item_type
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        let current = item.item_type.to_string();
-        let (primary_type, compatible_type) = item_types_for_filter(item_type);
-        if current != primary_type && compatible_type != Some(current.as_str()) {
-            return false;
-        }
-    }
-
-    let app_sources = filter_app_sources(filter);
-    if !app_sources.is_empty() && !app_sources.iter().any(|source| item.app_source == *source) {
-        return false;
-    }
-
-    if let (Some(amount), Some(unit)) = (filter.relative_amount, filter.relative_unit.as_deref()) {
-        if amount > 0 {
-            if let Some(unit_ms) = relative_unit_millis(unit) {
-                let cutoff = (Utc::now().timestamp_millis() as u64)
-                    .saturating_sub(amount.saturating_mul(unit_ms));
-                if item.time < cutoff {
-                    return false;
-                }
-            }
-        }
-    }
-
-    let tag_names = tag_names_from_filter(filter);
-    if !tag_names.is_empty()
-        && !tag_names.iter().all(|tag_name| {
-            item.tags
-                .iter()
-                .any(|tag| tag.name.eq_ignore_ascii_case(tag_name))
-        })
-    {
-        return false;
-    }
-
-    if let Some(tag_ids) = filter.record_tag_ids.as_ref() {
-        if !tag_ids
-            .iter()
-            .copied()
-            .filter(|id| *id > 0)
-            .all(|tag_id| item.tags.iter().any(|tag| tag.id == tag_id))
-        {
-            return false;
-        }
-    }
-
-    true
 }
 
 pub fn set_favorite(hash: &str, favorite: bool) -> Result<usize, Error> {
@@ -3798,16 +3684,6 @@ fn insert_text_from_app_impl(
 }
 
 #[allow(dead_code)]
-pub fn insert_image(content: &Vec<u8>) {
-    insert_image_with_text(content, "");
-}
-
-#[allow(dead_code)]
-pub fn insert_image_with_text(content: &Vec<u8>, text_content: &str) {
-    insert_image_with_text_and_app(content, text_content, "", "");
-}
-
-#[allow(dead_code)]
 pub fn insert_image_with_text_and_app(
     content: &Vec<u8>,
     text_content: &str,
@@ -3892,20 +3768,6 @@ fn insert_image_with_text_and_app_impl(
         crate::image_ocr::captured(&hash);
     }
     saved.then_some(hash)
-}
-
-#[allow(dead_code)]
-pub fn insert_file(content: &Vec<String>) {
-    let _ = insert_file_from_app(content, "", "");
-}
-
-#[allow(dead_code)]
-pub fn insert_file_from_app(
-    content: &Vec<String>,
-    app_source: &str,
-    app_icon_path: &str,
-) -> Option<String> {
-    insert_file_from_app_impl(content, app_source, app_icon_path, false.into())
 }
 
 pub fn capture_file_from_app(
@@ -6984,40 +6846,6 @@ mod tests {
         assert!(!file_params.contains(&Value::Text("TextFile".to_string())));
         assert!(text_params.contains(&Value::Text("Text".to_string())));
         assert!(text_params.contains(&Value::Text("TextFile".to_string())));
-    }
-
-    #[test]
-    fn in_memory_filters_treat_disk_backed_long_text_as_text_only() {
-        let item = Item {
-            id: 1,
-            content: String::new(),
-            preview_content: String::new(),
-            text_content: String::new(),
-            rich_html: String::new(),
-            app_source: String::new(),
-            source_metadata: SourceMetadata::default(),
-            app_icon_path: String::new(),
-            hash: "disk-backed-long-text".to_string(),
-            title_color: String::new(),
-            item_type: ItemType::TextFile,
-            time: 1,
-            search_index: 1,
-            label: 0,
-            pinned: false,
-            pinned_at: 0,
-            tags: Vec::new(),
-        };
-        let file_filter = SearchFilter {
-            item_type: Some("File".to_string()),
-            ..Default::default()
-        };
-        let text_filter = SearchFilter {
-            item_type: Some("Text".to_string()),
-            ..Default::default()
-        };
-
-        assert!(!item_matches_filter(&item, &file_filter));
-        assert!(item_matches_filter(&item, &text_filter));
 
         // The shipping query categorizes by stored identity, independently
         // of the single-image File card's visual header.
@@ -7025,13 +6853,6 @@ mod tests {
             item_type: Some("Image".into()),
             ..Default::default()
         };
-        let image_file = Item {
-            item_type: ItemType::File,
-            content: r#"["photo.png"]"#.into(),
-            ..item
-        };
-        assert!(item_matches_filter(&image_file, &file_filter));
-        assert!(!item_matches_filter(&image_file, &image_filter));
         let (_, image_params) = build_filter_query(&image_filter, HistoryCursor::default(), 36);
         assert!(image_params.contains(&Value::Text("Image".into())));
         assert!(!image_params.contains(&Value::Text("File".into())));
@@ -7695,25 +7516,6 @@ mod tests {
         engine::shutdown_runtime_for_tests();
         *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
     }
-}
-
-#[allow(dead_code)]
-pub fn get_on_disk(_path: String) -> Vec<u8> {
-    Vec::new()
-}
-
-#[allow(dead_code)]
-pub fn get_text_preview_on_disk(path: String, search_word: String) -> String {
-    let bytes =
-        history_store::read_file(&path).unwrap_or_else(|_| fs::read(&path).unwrap_or_default());
-    let content = String::from_utf8_lossy(&bytes).to_string();
-    if search_word.is_empty() {
-        return content;
-    }
-    content
-        .find(search_word.as_str())
-        .map(|index| content[index..].chars().take(4096).collect())
-        .unwrap_or_else(|| content.chars().take(4096).collect())
 }
 
 #[allow(dead_code)]

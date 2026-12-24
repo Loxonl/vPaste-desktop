@@ -2003,6 +2003,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let show = held && (config.quickInputEnabled ?? true) && onboarding == nil && window.attachedSheet == nil
     guard showingQuickHints != show else { return }
     showingQuickHints = show
+    toolbar.setShortcutHintsVisible(show)
     for path in list.indexPathsForVisibleItems() {
       (list.item(at: path) as? PanelCardItem)?.cardView.setQuickHint(show ? path.item : nil)
     }

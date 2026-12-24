@@ -25,6 +25,7 @@ protocol PanelToolbarContent: AnyObject {
   func setInfoVisible(_ visible: Bool)
   func setHistoryUndoAvailable(_ available: Bool, enabled: Bool)
   func setQueueActive(_ active: Bool)
+  func setShortcutHintsVisible(_ visible: Bool)
   func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool)
   func setNavigationLocked(_ locked: Bool)
   func cancelInteraction()
@@ -144,6 +145,7 @@ final class PanelToolbar: NSView {
     content?.setHistoryUndoAvailable(available, enabled: enabled)
   }
   func setQueueActive(_ active: Bool) { content?.setQueueActive(active) }
+  func setShortcutHintsVisible(_ visible: Bool) { content?.setShortcutHintsVisible(visible) }
   func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
     content?.setUpdateAction(action, enabled: enabled)
   }
@@ -182,6 +184,8 @@ struct PanelFilterChoice: Equatable {
   var id = ""
   var isFixed: Bool { !symbol.isEmpty }
   var label: String { emoji.isEmpty ? title : "\(emoji) \(title)" }
+  // Option-A and Option-F select the fixed tabs; dynamic tabs have no shortcut.
+  var shortcutHint: String? { !isFixed ? nil : symbol == "star" ? "F" : "A" }
   // Only the macOS 11–15 non-glass strip retains WebView-compatible sizing.
   func width(scale: CGFloat, selected: Bool = false) -> CGFloat {
     let text = (label as NSString).size(withAttributes: [
@@ -210,7 +214,7 @@ extension PanelFilterChoice {
 
   @MainActor
   func drawLabel(in view: NSView, scale: CGFloat, selected: Bool, hovering: Bool,
-    glass: Bool, image: NSImage?) {
+    glass: Bool, image: NSImage?, shortcutHint: String? = nil, increasedContrast: Bool = false) {
     let bounds = view.bounds
     let dark = PanelStyle.dark(view)
     if hovering && !selected {
@@ -230,7 +234,12 @@ extension PanelFilterChoice {
     let iconSpace = image == nil ? 0 : iconSize + 5 * scale
     let textWidth = min(ceil(size.width), max(0, bounds.width - 12 * scale - iconSpace))
     let left = bounds.midX - (iconSpace + textWidth) / 2
-    if let image, let context = NSGraphicsContext.current?.cgContext, image.size.width > 0, image.size.height > 0 {
+    if image != nil, let shortcutHint {
+      // The hint replaces the icon in its slot, so the label and width stay put.
+      Self.drawShortcutHint(shortcutHint, centeredAt: NSPoint(x: left + iconSize / 2, y: bounds.midY),
+        scale: scale, dark: dark, increasedContrast: increasedContrast)
+    } else if let image, let context = NSGraphicsContext.current?.cgContext,
+      image.size.width > 0, image.size.height > 0 {
       let ratio = iconSize / max(image.size.width, image.size.height)
       let width = image.size.width * ratio
       let height = image.size.height * ratio
@@ -248,6 +257,43 @@ extension PanelFilterChoice {
       width: textWidth, height: ceil(size.height)), withAttributes: [
         .font: font, .foregroundColor: color, .paragraphStyle: paragraph
       ])
+  }
+
+  // Muted 16x16 keycap matching the WebView `.alt-tab-hint`. It never uses the
+  // selection accent so a selected tab shows the same hint as an unselected one.
+  @MainActor
+  static func shortcutHintColors(dark: Bool, increasedContrast: Bool)
+    -> (text: NSColor, surface: NSColor, border: NSColor) {
+    dark
+      ? (PanelStyle.rgb(0xdde2eb, increasedContrast ? 0.95 : 0.72),
+        PanelStyle.rgb(0x222730, increasedContrast ? 0.85 : 0.44),
+        NSColor.white.withAlphaComponent(increasedContrast ? 0.55 : 0.16))
+      : (PanelStyle.rgb(0x2c3431, increasedContrast ? 0.92 : 0.62),
+        NSColor.white.withAlphaComponent(increasedContrast ? 0.92 : 0.56),
+        PanelStyle.rgb(0x282d2b, increasedContrast ? 0.5 : 0.12))
+  }
+
+  @MainActor
+  static func drawShortcutHint(_ hint: String, centeredAt center: NSPoint, scale: CGFloat,
+    dark: Bool, increasedContrast: Bool) {
+    let colors = shortcutHintColors(dark: dark, increasedContrast: increasedContrast)
+    let side = 16 * scale
+    let rect = NSRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+    let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5 * scale, dy: 0.5 * scale),
+      xRadius: 4 * scale, yRadius: 4 * scale)
+    colors.surface.setFill()
+    path.fill()
+    colors.border.setStroke()
+    path.lineWidth = scale
+    path.stroke()
+    let attributes: [NSAttributedString.Key: Any] = [
+      .font: NSFont.systemFont(ofSize: 10.5 * scale, weight: .regular),
+      .foregroundColor: colors.text,
+    ]
+    let text = hint as NSString
+    let size = text.size(withAttributes: attributes)
+    text.draw(at: NSPoint(x: center.x - size.width / 2, y: center.y - size.height / 2),
+      withAttributes: attributes)
   }
 }
 
@@ -361,6 +407,7 @@ final class PanelToolbarState: ObservableObject {
   @Published var updateAction: PanelUpdateAction?
   @Published var updateEnabled = true
   @Published var queueActive = false
+  @Published var shortcutHintsVisible = false
   @Published private(set) var navigationLocked = false
   @Published private(set) var searchOpen = false
   let scale: CGFloat
@@ -567,6 +614,9 @@ final class PanelSwiftUIToolbarHost: PanelToolbarHostingView<PanelToolbarView>, 
     state.historyUndoEnabled = available && enabled
   }
   func setQueueActive(_ active: Bool) { state.queueActive = active }
+  func setShortcutHintsVisible(_ visible: Bool) {
+    if state.shortcutHintsVisible != visible { state.shortcutHintsVisible = visible }
+  }
   func setUpdateAction(_ action: PanelUpdateAction?, enabled: Bool) {
     if state.updateAction != action { state.updateAction = action }
     if state.updateEnabled != enabled { state.updateEnabled = enabled }
@@ -855,6 +905,12 @@ final class PanelFilterButton: PanelPointerButton {
   var onContextMenu: ((NSPoint) -> Void)?
   var choice: PanelFilterChoice?
   var usesGlass = false
+  var shortcutHint: String? {
+    didSet { if shortcutHint != oldValue { needsDisplay = true } }
+  }
+  var increasedContrast = false {
+    didSet { if increasedContrast != oldValue { needsDisplay = true } }
+  }
   private var hovering = false
   private var tracking: NSTrackingArea?
 
@@ -875,7 +931,8 @@ final class PanelFilterButton: PanelPointerButton {
   }
   override func draw(_ dirtyRect: NSRect) {
     choice?.drawLabel(in: self, scale: 1, selected: state == .on,
-      hovering: isEnabled && hovering, glass: usesGlass, image: image)
+      hovering: isEnabled && hovering, glass: usesGlass, image: image,
+      shortcutHint: shortcutHint, increasedContrast: increasedContrast)
   }
   override var acceptsFirstResponder: Bool { false }
   override var canBecomeKeyView: Bool { false }
@@ -982,6 +1039,8 @@ final class PanelFilterControl: NSView {
         button.needsDisplay = true
       }
       button.isEnabled = !state.navigationLocked
+      button.shortcutHint = state.shortcutHintsVisible ? choices[index].shortcutHint : nil
+      button.increasedContrast = state.displayOptions.increasedContrast
     }
     let suppressed = !state.draggingTabID.isEmpty
     if rebuilt || alignImmediately || indicatedIndex != state.selected || indicatorSuppressed != suppressed {

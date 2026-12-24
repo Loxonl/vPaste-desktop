@@ -54,7 +54,7 @@ DEV `"tutorial-mac"` action isolated as an in-memory preview. Switching back to
 | --- | --- |
 | Search | ⌘F and Control-F focus search. Restoring a query reveals the field without requesting focus. Switching categories preserves an active editor. Down stays in the field. Marked text retains candidate selection, confirmation and cancellation. |
 | Conflicting paste binding | Standard text editing wins in the field. List copy and undo retain ⌘C and ⌘Z. Return pastes the selected card and the configured plain-text shortcut defaults to Shift-Return. |
-| Quick input enabled | Hold Option to see positions 1–9 in place of card ages. Option-A and Option-F select All and Favorites. Option-digits wait for the current search and cancel on query change or focus loss. During initial history restoration or background sync, AppKit retains the keystroke. |
+| Quick input enabled | Hold Option to see positions 1–9 in place of card ages and muted A / F keycaps in place of the All and Favorites icons. Option-A and Option-F select All and Favorites. Option-digits wait for the current search and cancel on query change or focus loss. During initial history restoration or background sync, AppKit retains the keystroke. |
 | Card actions | F2 opens editable text. Delete and Backspace require a bare, non-repeated press outside an editor. |
 | Floating queue | Click a reorder grip and use Up or Down to move the item. Opening the queue alone leaves the previous window focused. |
 
@@ -1373,3 +1373,33 @@ clears.
 | S | The revision was prepared on Windows. All 9 review items were traced against the WebView reference, AppKit/SwiftUI toolbars, and shared Rust updater guard. |
 | U | Local Windows checks (`cargo fmt --check`, `cargo check --locked --all-targets`, `npm run check:styles`, and `tests/unit/scripts/nativePanelBuild.test.ts`) and GitHub Actions `Rust checks (macOS)` Swift 5 / macOS 11.0 deployment-target production build passed. A temporary `macos-15` CI XCTest run verified the revised native panel tests (updater confirmation/retry, search collapse transition, card fade/high-contrast border, and context-menu shortcut/highlight behavior) and exposed two fixture issues (`testUpdateControlInLegacyToolbarOccupiesOneSlotRightOfSettings` width clamping and `testEmptySearchWithoutCancelButtonStillLaysOutTheFieldEditor` non-editable replacement cell / non-key window), both now fixed; the temporary CI workflow modification and script were reverted to keep the repository's original CI configuration. |
 | A/M | Re-running the two fixed XCTest fixtures locally on macOS, live updater installation, App Store launch, macOS 11 runtime behavior, and macOS 26 Liquid Glass rendering, focus, and motion require a Mac. |
+
+### Option hints on the All and Favorites tabs
+
+#535 added the muted A / F hints to WebView and WinUI. The macOS panel now
+matches: while Option is held, the All and Favorites icons are replaced in
+their own slot by a 16 pt keycap with a regular 10.5 pt letter. The colours are
+the WebView `.alt-tab-hint` tokens, with stronger text and border in increased
+contrast, and never the selection accent. Tab widths, label positions, the
+underline or glass selection, accessibility labels and clicks do not change.
+The hints use the same state as the card 1–9 hints, so quick input off,
+onboarding, an attached sheet, another modifier and focus loss (including
+hide and close) clear both together. Rebuilding the tab list keeps the
+current state. All three toolbars draw the hint through the shared
+`PanelFilterChoice.drawLabel`: macOS 26 Liquid Glass, the macOS 12–15 strip
+and the macOS 11 AppKit fallback. In Liquid Glass, All and Favorites still
+scroll with the other tabs.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | Traced `.alt-tab-hint` in the WebView and `showQuickHints` in the controller. |
+| X | XCTest covers show/hide, unchanged tab frames, accessibility labels, clicks, tab rebuilds for both SwiftUI materials and the AppKit fallback, the quick-input opt-out, modifier and focus-loss clearing through the real panel window, and pixels that change only inside the icon slot without the accent colour in light and dark. |
+| A | XCTest-hosted panel windows on macOS 27 (Liquid Glass and the compatibility strip, light and dark) and the AppKit fallback toolbar were captured with `screencapture`; the hint sits in the icon slot and labels stay in place. |
+| M | Physical Option key presses, macOS 11–15 hosts, 1× displays and system-wide increased contrast remain unverified. |
+
+The 1×16 divider between Favorites and the first custom tab is in #535 and
+later builds. No published release contains it yet: v2.1.1 predates #535. In the
+Liquid Glass capture above it measured 157 against a 178 glass surface in
+light mode and 113 against 74 in dark mode (8-bit sRGB, 2 px at 2×), so it is
+present but faint on light glass.
+

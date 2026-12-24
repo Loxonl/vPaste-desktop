@@ -189,10 +189,49 @@ final class NativePanelHistoryTests: XCTestCase {
           characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 58)))
         let labels = allHistoryViews(list).compactMap { ($0 as? NSTextField)?.stringValue }
         XCTAssertEqual(labels.contains("⌥2"), flags == .option)
+        XCTAssertEqual(fixedTabHints(in: window), flags == .option ? ["A", "F"] : [nil, nil])
       }
       window.sendEvent(try key(120, characters: "\u{f705}", window: window, flags: .function))
       XCTAssertEqual(historyRequests(op: "edit").last?["hash"] as? String, "A")
     }
+  }
+
+  func testOptionTabHintsFollowTheCardHintConditions() throws {
+    for quickInput in [true, false] {
+      try withHistoryPanel(hashes: ["A"], quickInputEnabled: quickInput) { controller, list, _ in
+        loadCards(controller, hashes: ["A"])
+        let window = try XCTUnwrap(list.window)
+        func option(_ flags: NSEvent.ModifierFlags) throws {
+          window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+            modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 58)))
+        }
+        try option(.option)
+        let cardHint = allHistoryViews(list).contains { ($0 as? NSTextField)?.stringValue == "⌥1" }
+        XCTAssertEqual(cardHint, quickInput)
+        XCTAssertEqual(fixedTabHints(in: window), quickInput ? ["A", "F"] : [nil, nil])
+        // Option with another modifier, then focus loss, clear the hints like the cards.
+        try option([.option, .command])
+        XCTAssertEqual(fixedTabHints(in: window), [nil, nil])
+        try option(.option)
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        XCTAssertEqual(fixedTabHints(in: window), [nil, nil])
+        XCTAssertFalse(allHistoryViews(list).contains { ($0 as? NSTextField)?.stringValue == "⌥1" })
+      }
+    }
+  }
+
+  private func fixedTabHints(in window: NSWindow) -> [String?] {
+    guard let root = window.contentView else { return [] }
+    let views = allHistoryViews(root)
+    if #available(macOS 12.0, *) {
+      for control in views.compactMap({ $0 as? PanelFilterControl }) {
+        control.update()
+        return control.buttons.prefix(2).map(\.shortcutHint)
+      }
+    }
+    return views.compactMap { $0 as? PanelTabButton }.filter(\.tabID.isEmpty).sorted { $0.tag < $1.tag }
+      .map(\.shortcutHint)
   }
 
   func testRapidSequentialDeletionsRemoveImmediatelyAndDrainInOrderWithOneTrailingSync() throws {
@@ -853,6 +892,7 @@ final class NativePanelHistoryTests: XCTestCase {
   private func withHistoryPanel(
     hashes: [String], width: Double = 1280, hideDuration: Double = 0,
     shortcut: PanelMenuShortcut = PanelMenuShortcut(key: "\r", shift: true),
+    quickInputEnabled: Bool? = nil,
     _ body: (NativePanelController, PanelList, PanelScroll) throws -> Void
   ) throws {
     _ = NSApplication.shared
@@ -864,6 +904,7 @@ final class NativePanelHistoryTests: XCTestCase {
        "showCurve":[],"hideCurve":[],"developerReconfigure":true}
       """.utf8))
     config.plainTextShortcut = shortcut
+    config.quickInputEnabled = quickInputEnabled
     historyPanelRequests = []
     let callbacks = VPastePanelCallbacks(abi_version: 1, request: { bytes, count in
       guard let bytes, let value = try? JSONSerialization.jsonObject(with: Data(bytes: bytes, count: count))

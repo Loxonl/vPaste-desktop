@@ -1,0 +1,128 @@
+name: Warm CI caches
+
+# Saves dependency-only Cargo caches from main. Caches saved by a pull_request run are
+# scoped to that PR, so without this every new PR compiled all dependencies cold.
+# PR checks restore these caches and never save their own.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - ".github/workflows/ci-cache.yml"
+      - ".github/workflows/pr-checks.yml"
+  schedule:
+    # GitHub evicts caches unused for 7 days; rebuild only if one is missing.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cache
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    name: Warm Cargo cache (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep in sync with the rust job matrix in pr-checks.yml.
+        include:
+          - platform: Windows
+            os: windows-2022
+            cache: windows
+          - platform: Windows WinUI
+            os: windows-2022
+            cache: windows-winui
+          - platform: macOS
+            os: macos-15
+            cache: macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Must match pr-checks.yml so the cached dependency artifacts are reused.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look up the current cache
+        id: lookup
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            tools/verify-updater-manifest/target
+          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
+          lookup-only: true
+      - name: Set up Node.js
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - name: Set up Rust
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup default 1.91.1
+      - name: Restore Windows App SDK NuGet packages
+        if: steps.lookup.outputs.cache-hit != 'true' && matrix.platform == 'Windows WinUI'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: pr-nuget-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src-tauri/native-demo/windows/winui/WinUiPanel.vcxproj') }}
+          restore-keys: |
+            pr-nuget-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build frontend assets
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: npm ci && npm run build
+      - name: Build the PR check targets
+        if: steps.lookup.outputs.cache-hit != 'true'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          if [ "$PLATFORM" = "Windows WinUI" ]; then
+            cargo check --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml
+            cargo test --release --locked --features winui --bin vPaste --no-run --manifest-path src-tauri/Cargo.toml
+          else
+            cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
+            cargo test --locked --all-targets --no-run --manifest-path src-tauri/Cargo.toml
+            cargo test --locked --no-run --manifest-path tools/verify-updater-manifest/Cargo.toml
+          fi
+      - name: Keep only dependency artifacts
+        if: steps.lookup.outputs.cache-hit != 'true'
+        # Checkout resets source mtimes, so the workspace crates and their build-script
+        # outputs (WinUI MSBuild, Swift) are rebuilt by every PR anyway.
+        run: |
+          for profile in src-tauri/target/debug src-tauri/target/release tools/verify-updater-manifest/target/debug; do
+            [ -d "$profile" ] || continue
+            rm -rf "$profile/incremental" "$profile/bundle" "$profile"/vPaste* "$profile"/ocr_worker* "$profile"/vpaste*
+            for dir in deps .fingerprint build; do
+              rm -rf "$profile/$dir"/vPaste-* "$profile/$dir"/vpaste_desktop-* "$profile/$dir"/vpaste-desktop-* \
+                "$profile/$dir"/ocr_worker-* "$profile/$dir"/vpaste_updater_manifest_verifier-* \
+                "$profile/$dir"/vpaste-updater-manifest-verifier-*
+            done
+          done
+          du -sh src-tauri/target tools/verify-updater-manifest/target 2>/dev/null || true
+      - name: Save Cargo dependencies
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            tools/verify-updater-manifest/target
+          key: ${{ steps.lookup.outputs.cache-primary-key }}

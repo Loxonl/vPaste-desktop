@@ -65,7 +65,7 @@ describe("private WinUI transport and shared motion source", () => {
         expect(buildRs).toContain("/p:WindowsTargetPlatformVersion={sdk_version}");
         expect(vcxproj).toContain("Condition=\"'$(WindowsTargetPlatformVersion)' == ''\"");
 
-        expect(prChecks).toContain("if: matrix.platform == 'Windows'");
+        expect(prChecks).toContain("if: matrix.platform == 'Windows WinUI'");
         expect(prChecks).toContain("cargo check --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml");
         // Every non-ignored WinUI-feature test runs; a test-name filter would silently skip new modules.
         expect(prChecks).toContain("run: cargo test --release --locked --features winui --bin vPaste --manifest-path src-tauri/Cargo.toml\n");

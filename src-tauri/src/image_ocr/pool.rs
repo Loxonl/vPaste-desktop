@@ -165,7 +165,7 @@ pub(super) fn serve(root: &Path) {
             if engine.is_none() {
                 engine = Some(super::ppocr::Engine::new(root)?);
             }
-            let image = worker::prepare_image(Path::new(&path))?;
+            let image = worker::prepare_ppocr_image(Path::new(&path))?;
             let text = engine.as_mut().unwrap().recognize(&image)?;
             if text.len() > worker::MAX_TEXT_BYTES {
                 return Err(OcrError::ResourceLimit);

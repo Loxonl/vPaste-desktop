@@ -18,12 +18,32 @@ pub(super) const WORKER_ARG: &str = "--vpaste-image-ocr-worker";
 pub(super) const MAX_TEXT_BYTES: usize = 128 * 1024;
 const MAX_OCR_SIDE: u32 = 3200;
 const MAX_OCR_PIXELS: u64 = 4_000_000;
+/// PP-OCRv5 支持高分屏原图采样与超长纵向图分片检测，适当放宽预处理分辨率上限，
+/// 恰好无损覆盖 4K（3840x2160）及常见超长纵向截图，同时仍受 clipboard_budget 安全预算约束。
+#[cfg(any(windows, target_os = "macos"))]
+const PPOCR_MAX_SIDE: u32 = 12_000;
+#[cfg(any(windows, target_os = "macos"))]
+const PPOCR_MAX_PIXELS: u64 = 8_500_000;
 // macOS Vision AOT-compiles ANE/E5RT model bundles cold (~22s per OS build /
 // shape bucket) before writing e5bundlecache; keep Windows at 15s.
 pub(super) const TIMEOUT: Duration =
     Duration::from_secs(if cfg!(target_os = "macos") { 60 } else { 15 });
 
 pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
+    prepare_image_with_limits(path, MAX_OCR_SIDE, MAX_OCR_PIXELS)
+}
+
+/// 为 PP-OCRv5 准备图像：复用相同的安全解码与透明背景展平逻辑，保留更高分辨率供分片与裁剪采样。
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn prepare_ppocr_image(path: &Path) -> Result<RgbaImage, OcrError> {
+    prepare_image_with_limits(path, PPOCR_MAX_SIDE, PPOCR_MAX_PIXELS)
+}
+
+fn prepare_image_with_limits(
+    path: &Path,
+    max_side: u32,
+    max_pixels: u64,
+) -> Result<RgbaImage, OcrError> {
     let bytes = crate::clipboard_budget::read_file_limited(
         path,
         crate::clipboard_budget::IMAGE_SOURCE_BYTES,
@@ -47,7 +67,7 @@ pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
         }
     })?;
     drop(bytes);
-    let (width, height) = recognition_dimensions(source.width(), source.height());
+    let (width, height) = bounded_dimensions(source.width(), source.height(), max_side, max_pixels);
     let mut image = if (width, height) == (source.width(), source.height()) {
         source.into_rgba8()
     } else {
@@ -71,9 +91,15 @@ pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
     Ok(image)
 }
 
+#[cfg(test)]
 fn recognition_dimensions(width: u32, height: u32) -> (u32, u32) {
-    let scale = (MAX_OCR_SIDE as f64 / width.max(height) as f64)
-        .min((MAX_OCR_PIXELS as f64 / (width as f64 * height as f64)).sqrt())
+    bounded_dimensions(width, height, MAX_OCR_SIDE, MAX_OCR_PIXELS)
+}
+
+/// 在单边上限与总像素上限内等比缩放图像尺寸，避免溢出或退化为 0。
+fn bounded_dimensions(width: u32, height: u32, max_side: u32, max_pixels: u64) -> (u32, u32) {
+    let scale = (max_side as f64 / width.max(height) as f64)
+        .min((max_pixels as f64 / (width as f64 * height as f64)).sqrt())
         .min(1.0);
     (
         ((width as f64 * scale).floor() as u32).max(1),
@@ -232,6 +258,26 @@ mod tests {
             assert!(w <= MAX_OCR_SIDE && h <= MAX_OCR_SIDE);
             assert!(u64::from(w) * u64::from(h) <= MAX_OCR_PIXELS);
             assert!((w as f64 / h as f64 - width as f64 / height as f64).abs() < 0.01);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn ppocr_dimensions_preserve_4k_and_long_vertical_images_within_budget() {
+        // 4K 截图与典型超长纵向截图应无损保留原始分辨率供分片检测与原图采样
+        assert_eq!(
+            bounded_dimensions(3840, 2160, PPOCR_MAX_SIDE, PPOCR_MAX_PIXELS),
+            (3840, 2160)
+        );
+        assert_eq!(
+            bounded_dimensions(1000, 4800, PPOCR_MAX_SIDE, PPOCR_MAX_PIXELS),
+            (1000, 4800)
+        );
+        // 超出上限的极端尺寸仍被等比收紧至安全边界内
+        for (width, height) in [(4000, 4000), (1000, 16000)] {
+            let (w, h) = bounded_dimensions(width, height, PPOCR_MAX_SIDE, PPOCR_MAX_PIXELS);
+            assert!(w <= PPOCR_MAX_SIDE && h <= PPOCR_MAX_SIDE);
+            assert!(u64::from(w) * u64::from(h) <= PPOCR_MAX_PIXELS);
         }
     }
 

@@ -11,6 +11,7 @@ on:
       - "**/Cargo.toml"
       - ".github/workflows/ci-cache.yml"
       - ".github/workflows/pr-checks.yml"
+      - ".github/actions/setup-rust/action.yml"
   schedule:
     # GitHub evicts caches unused for 7 days; rebuild only if one is missing.
     - cron: "17 3 * * 1"
@@ -54,6 +55,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Set up Rust
+        id: rust
+        uses: ./.github/actions/setup-rust
       - name: Look up the current cache
         id: lookup
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -63,7 +67,7 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             tools/verify-updater-manifest/target
-          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-1.91.1-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
+          key: cargo-${{ matrix.cache }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('**/Cargo.lock', '.github/workflows/ci-cache.yml') }}
           lookup-only: true
       - name: Set up Node.js
         if: steps.lookup.outputs.cache-hit != 'true'
@@ -71,11 +75,6 @@ jobs:
         with:
           node-version-file: .node-version
           cache: npm
-      - name: Set up Rust
-        if: steps.lookup.outputs.cache-hit != 'true'
-        run: |
-          rustup toolchain install 1.91.1 --profile minimal
-          rustup default 1.91.1
       - name: Restore Windows App SDK NuGet packages
         if: steps.lookup.outputs.cache-hit != 'true' && matrix.platform == 'Windows WinUI'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

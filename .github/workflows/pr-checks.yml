@@ -105,7 +105,6 @@ jobs:
       # PR-only build speed. The release workflows keep Cargo.toml's lto/codegen-units.
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-      CARGO_INCREMENTAL: "0"
     steps:
       - name: Check out the PR merge commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -3866,9 +3866,12 @@ mod tests {
             ..Default::default()
         };
         buffer_snapshot(make_snapshot(), &sender, &bytes).unwrap();
-        assert!(buffer_snapshot(make_snapshot(), &sender, &bytes)
-            .unwrap_err()
-            .contains("缓冲区已满"));
+        assert_eq!(
+            buffer_snapshot(make_snapshot(), &sender, &bytes).unwrap_err(),
+            crate::language::translate_current(
+                "Clipboard processing buffer is full. Try copying again shortly."
+            )
+        );
         assert_eq!(*bytes.lock().unwrap(), 8);
         drop(receiver.recv().unwrap());
         assert_eq!(*bytes.lock().unwrap(), 0);

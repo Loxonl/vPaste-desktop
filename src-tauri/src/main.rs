@@ -7986,7 +7986,9 @@ mod save_config_tests {
         );
         assert_eq!(
             result,
-            Err("无法注册开机启动项，开关已保持关闭".to_string())
+            Err(crate::language::translate_current(
+                "Could not register launch at login; setting kept off"
+            ))
         );
         assert_eq!(calls, ["autostart true", "autostart false"]);
 
@@ -7999,7 +8001,9 @@ mod save_config_tests {
         );
         assert_eq!(
             result,
-            Err("无法移除开机启动项，开关状态未保存".to_string())
+            Err(crate::language::translate_current(
+                "Could not remove launch at login; setting was not saved"
+            ))
         );
     }
 
@@ -8043,8 +8047,14 @@ mod save_config_tests {
         );
         let error = result.unwrap_err();
         assert!(error.starts_with("disk full"));
-        assert!(error.contains("；恢复托盘失败：tray busy"));
-        assert!(error.contains("；恢复自启失败：Ok(true)"));
+        assert!(error.contains(&crate::language::translate_current_with(
+            "; failed to restore tray icon: {error}",
+            &[("{error}", "tray busy")],
+        )));
+        assert!(error.contains(&crate::language::translate_current_with(
+            "; failed to restore launch at login: {error}",
+            &[("{error}", "Ok(true)")],
+        )));
     }
 }
 

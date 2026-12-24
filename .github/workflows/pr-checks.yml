@@ -180,7 +180,7 @@ jobs:
       - name: Show display and accessibility settings
         # Several native panel tests depend on pixel snapping and motion/transparency settings.
         run: |
-          system_profiler SPDisplaysDataType | grep -E "Resolution|Retina|UI Looks like" || true
+          osascript -l JavaScript -e 'ObjC.import("AppKit"); "backingScaleFactor=" + $.NSScreen.screens.js.map(s => s.backingScaleFactor).join(",")' || true
           for key in reduceMotion reduceTransparency increaseContrast; do
             echo "$key=$(defaults read com.apple.universalaccess "$key" 2>/dev/null || echo unset)"
           done

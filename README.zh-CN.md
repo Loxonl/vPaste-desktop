@@ -94,7 +94,7 @@ vPaste 会自动记录支持的剪贴板内容，以卡片形式显示，并附�
 
 ### 界面设置
 
-- **外观与语言：** 跟随系统或选择浅色、深色主题，界面语言可跟随系统，也可选简体中文、English、繁體中文、日本語、Español 或 Português。
+- **外观与语言：** 跟随系统或选择浅色、深色主题；界面语言支持自动跟随系统，内置 6 种语言（English、简体中文、繁體中文、日本語、Español、Português）。如需其他语言，可使用外部语言包或参考[语言包指南](docs/open-source/language-packs.md)提交母语翻译 PR。
 - **面板布局与行为：** 支持三档主面板高度实时预览，在设置中调整开机启动、托盘与后台运行选项，可在「设置 → 关于 → 更新日志」查看应用内版本日志，并可按需记住搜索内容、选中的标签页和滚动位置。
 
 ### 本地存储与隐私
@@ -180,7 +180,7 @@ npm run dev:debug -- --main-ui=webview
 
 - **反馈问题或建议：** 提交 [Issue](https://github.com/Loxonl/vPaste-desktop/issues)，附上应用版本、操作系统和复现步骤，使用示例剪贴板内容。
 - **提交改动：** 请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和[行为准则](CODE_OF_CONDUCT.md)。
-- **参与翻译：** 修改 `src/lang/locales/` 下的语言包，运行 `npm run check:languages`，再按[语言包指南](docs/open-source/language-packs.md)验收界面并提交翻译 PR。
+- **参与翻译：** 欢迎提交 PR 贡献新的母语翻译或改进现有译文——在 `src/lang/locales/` 下新增或修改语言包，运行 `npm run check:languages`，并按[语言包指南](docs/open-source/language-packs.md)完成检查（指南也包含外部语言包使用说明）。
 - **报告安全问题：** 按 [SECURITY.md](SECURITY.md) 中的方式反馈，不要在公开 Issue 中披露敏感细节。
 
 ## 许可证

@@ -32,6 +32,68 @@ pub(crate) mod native_removal;
 pub mod color;
 pub(crate) mod db;
 pub(crate) mod editor;
+mod excel;
+
+#[cfg(any(test, target_os = "macos"))]
+fn select_file_paths(
+    modern: Vec<Option<String>>,
+    legacy: Vec<String>,
+) -> Result<Vec<String>, String> {
+    // A failed file declaration occupies one slot. Non-file items never enter this list.
+    if legacy.len() > modern.len() || modern.iter().any(Option::is_none) {
+        let mut remaining = legacy.iter();
+        for path in modern {
+            let found = match path {
+                Some(path) => remaining.any(|candidate| candidate == &path),
+                None => remaining.next().is_some(),
+            };
+            if !found {
+                return Err("Incomplete or conflicting pasteboard file list".into());
+            }
+        }
+        return Ok(legacy);
+    }
+    let paths: Vec<_> = modern.into_iter().flatten().collect();
+    let mut remaining = paths.iter();
+    if !legacy
+        .iter()
+        .all(|path| remaining.any(|candidate| candidate == path))
+    {
+        return Err("Conflicting pasteboard file list".into());
+    }
+    Ok(paths)
+}
+
+#[cfg(test)]
+#[test]
+fn mac_file_selection_preserves_complete_order() {
+    let a = "/a/x %#".to_owned();
+    let b = "/b/x %#".to_owned();
+    let all = vec![a.clone(), b.clone(), a.clone()];
+    for modern in [
+        vec![Some(a.clone())],
+        vec![Some(a.clone()), None, Some(a.clone())],
+        vec![],
+    ] {
+        assert_eq!(select_file_paths(modern, all.clone()).unwrap(), all);
+    }
+    assert_eq!(
+        select_file_paths(all.clone().into_iter().map(Some).collect(), vec![a.clone()]).unwrap(),
+        all
+    );
+    assert!(select_file_paths(vec![Some(a.clone()), None], vec![b.clone(), a.clone()]).is_err());
+    assert!(select_file_paths(vec![Some(a.clone()), None], vec![]).is_err());
+    assert!(select_file_paths(
+        vec![Some(a.clone()), Some(b.clone())],
+        vec![b.clone(), a.clone()]
+    )
+    .is_err());
+    assert_eq!(
+        select_file_paths(vec![Some(a.clone()), None], vec![a.clone(), b.clone()]).unwrap(),
+        vec![a, b]
+    );
+}
+
 pub(crate) mod item;
 mod link_preview;
 pub(crate) use link_preview::*;
@@ -1108,13 +1170,61 @@ pub(crate) fn history_filter_deadline(
         .min()
 }
 
-fn stored_history_item(hash: &str) -> Result<StoredItem, String> {
-    db().query_row(
-        "select * from clipboard where hash = ?1",
-        [hash],
-        read_stored_item,
-    )
-    .map_err(|err| err.to_string())
+pub(crate) fn restore_meta(source: &str, plain: bool) -> Result<Option<RichClipboardMeta>, String> {
+    if plain || !is_rich_meta_source(source) {
+        return Ok(None);
+    }
+    let meta = rich_meta_from_source(source)
+        .filter(|m| m.version == 1)
+        .ok_or("Invalid rich clipboard metadata")?;
+    Ok(Some(meta))
+}
+
+pub(crate) fn copy_meta(hash: Option<&str>) -> Result<Option<RichClipboardMeta>, String> {
+    let Some(hash) = hash.filter(|hash| !hash.is_empty()) else {
+        return Ok(None);
+    };
+    let source: Option<String> = db::try_db()
+        .map_err(|err| err.to_string())?
+        .query_row(
+            "SELECT source FROM clipboard WHERE hash=?1",
+            [hash],
+            |row| row.get(0),
+        )
+        .map_err(|err| err.to_string())?;
+    restore_meta(source.as_deref().unwrap_or_default(), false)
+}
+
+pub(crate) fn stored_history_item(hash: &str) -> Result<StoredItem, String> {
+    db::try_db()
+        .map_err(|e| e.to_string())?
+        .query_row(
+            "select * from clipboard where hash = ?1",
+            [hash],
+            read_stored_item,
+        )
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) fn restore_item(
+    stored: StoredItem,
+    plain: bool,
+) -> Result<(Item, Option<RichClipboardMeta>), String> {
+    let meta = restore_meta(&stored.source, plain)?;
+    let text = if stored.item_type == "TextFile"
+        || (stored.item_type == "Text"
+            && is_rich_meta_source(&stored.source)
+            && stored.content.len() > LARGE_TEXT_THRESHOLD_BYTES)
+    {
+        Some(plain_text_from_stored_item(&stored)?)
+    } else {
+        None
+    };
+    let mut item = materialize_item_with_rich(stored, Vec::new(), String::new());
+    if let Some(text) = text {
+        item.content = text;
+    }
+    Ok((item, meta))
 }
 
 pub(crate) fn history_action_item(hash: &str) -> Result<Item, String> {
@@ -2396,13 +2506,7 @@ pub fn rich_clipboard_meta(hash: &str) -> Option<RichClipboardMeta> {
             |row| row.get(0),
         )
         .ok()?;
-    rich_clipboard_meta_from_stored_source(&source)
-}
-
-pub(crate) fn rich_clipboard_meta_from_stored_source(
-    stored_source: &str,
-) -> Option<RichClipboardMeta> {
-    rich_meta_from_source(stored_source)
+    rich_meta_from_source(&source)
 }
 
 pub fn delete_by_hash(hash: &str) -> Result<usize, String> {
@@ -3250,11 +3354,27 @@ fn rich_text_history_hash(
     rtf: Option<&[u8]>,
     png: Option<&[u8]>,
 ) -> String {
-    // Windows table separators can be the only difference between a symbol and an empty cell.
-    if should_hash_rich_text_by_plain_text(plain_text)
-        && !(cfg!(target_os = "windows") && plain_text.contains(['\t', '\r', '\n']))
-    {
-        return calculate_xxhash64(plain_text.trim().as_bytes());
+    // Preserve volatile image-backed symbols only for simple unstyled wrappers.
+    if let Some(image) = png.filter(|_| {
+        should_hash_rich_text_by_plain_text(plain_text)
+            && rtf.is_none()
+            && html.is_none_or(|bytes| {
+                let html = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+                html.starts_with("<span ")
+                    && !html.contains("style")
+                    && !html.contains("class")
+                    && html.matches('<').count() == 2
+            })
+            && !(cfg!(target_os = "windows") && plain_text.contains(['\t', '\r', '\n']))
+    }) {
+        // Legacy plain keys can already own differently styled HTML. Only
+        // ignore volatile wrapper attributes when the image itself is identical.
+        let mut key = XxHash64::with_seed(0);
+        key.write(b"rich-symbol-v1");
+        key.write(&(plain_text.len() as u64).to_le_bytes());
+        key.write(plain_text.as_bytes());
+        key.write(image);
+        return format!("{:016x}", key.finish());
     }
 
     let mut hasher = XxHash64::with_seed(0);
@@ -3295,11 +3415,7 @@ fn compatible_rich_capture(
     html: &[u8],
     rtf: Option<&[u8]>,
 ) -> Option<(String, Option<Vec<u8>>)> {
-    if html.is_empty()
-        || is_semantically_blank_text(text)
-        || should_hash_rich_text_by_plain_text(text)
-        || try_count_by_hash(hash).ok()? != 0
-    {
+    if html.is_empty() || is_semantically_blank_text(text) || try_count_by_hash(hash).ok()? != 0 {
         return None;
     }
     let conn = db::try_db().ok()?;
@@ -4212,11 +4328,165 @@ mod tests {
     }
 
     #[test]
+    fn rich_styles_keep_distinct_history_and_queue_attachments() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+        let tag = create_tag("star").unwrap();
+        for order in [[0, 1], [1, 0]] {
+            let html = [
+                format!("<b style='color:red' id='{}'>★</b>", order[0]),
+                format!("<a href='https://example.org/{}'>★</a>", order[0]),
+            ];
+            let capture = |i: usize, queue| {
+                capture_rich_text_from_app(
+                    "★".into(),
+                    Some(html[i].as_bytes().to_vec()),
+                    None,
+                    None,
+                    "",
+                    "",
+                    queue,
+                )
+                .unwrap()
+            };
+            let first = capture(order[0], false);
+            set_favorite(&first, true).unwrap();
+            set_pin(&first, true).unwrap();
+            assign_tag(&first, tag.id).unwrap();
+            let second = capture(order[1], false);
+            assert_ne!(first, second);
+            assert_eq!(capture(order[0], false), first);
+            assert_eq!(capture(order[1], false), second);
+            assert_ne!(first, calculate_xxhash64("★".as_bytes()));
+            let row = try_get_by_hash(&first).unwrap();
+            assert!(row.pinned && row.label == 1 && row.tags[0].id == tag.id);
+            assert!(!try_get_by_hash(&second).unwrap().pinned);
+            for (key, i) in [(&first, order[0]), (&second, order[1])] {
+                let meta = rich_clipboard_meta(key).unwrap();
+                assert_eq!(
+                    crate::prepare_rich_formats("★", &meta).unwrap()[0].1,
+                    html[i].as_bytes()
+                );
+                assert!(try_get_by_hash(key).unwrap().rich_html.contains(if i == 0 {
+                    "color:red"
+                } else {
+                    "example.org"
+                }));
+            }
+            crate::paste_queue::set_active(true);
+            for i in order {
+                let key = capture(i, true);
+                assert_eq!(&key, if i == order[0] { &first } else { &second });
+                let meta = crate::paste_queue::rich_clipboard_meta(&key).unwrap();
+                assert_eq!(
+                    history_store::read_file(meta.html_path).unwrap(),
+                    html[i].as_bytes()
+                );
+            }
+            crate::paste_queue::set_active(false);
+            for (key, i) in [(&first, order[0]), (&second, order[1])] {
+                let meta = rich_clipboard_meta(key).unwrap();
+                assert_eq!(
+                    history_store::read_file(meta.html_path).unwrap(),
+                    html[i].as_bytes()
+                );
+            }
+        }
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn rich_styles_legacy_symbol_and_distinct_pixels() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(temp.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: temp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+        let old = calculate_xxhash64("★".as_bytes());
+        let bold = "<b>★</b>".as_bytes();
+        insert_test_room_rich_text(old.clone(), "★".into(), bold.to_vec(), "", 1);
+        let mut meta = rich_clipboard_meta(&old).unwrap();
+        meta.html_path = save_rich_format_to_disk(bold, &old, "cf_html");
+        db().execute(
+            "UPDATE clipboard SET source=?1 WHERE hash=?2",
+            rusqlite::params![
+                format!(
+                    "{RICH_META_PREFIX}{}",
+                    serde_json::to_string(&meta).unwrap()
+                ),
+                old
+            ],
+        )
+        .unwrap();
+        let tag = create_tag("legacy").unwrap();
+        set_favorite(&old, true).unwrap();
+        set_pin(&old, true).unwrap();
+        assign_tag(&old, tag.id).unwrap();
+        let html = "<span data-copy-id='1'>★</span>".as_bytes();
+        let mut keys = vec![];
+        for color in [1u8, 200] {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([color, 0, 0, 255]))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let bytes = png.into_inner();
+            for queue in [false, true] {
+                crate::paste_queue::set_active(queue);
+                let key = capture_rich_text_from_app(
+                    "★".into(),
+                    Some(html.to_vec()),
+                    None,
+                    Some(bytes.clone()),
+                    "",
+                    "",
+                    queue,
+                )
+                .unwrap();
+                let current = if queue {
+                    crate::paste_queue::rich_clipboard_meta(&key)
+                } else {
+                    rich_clipboard_meta(&key)
+                }
+                .unwrap();
+                let formats = crate::prepare_rich_formats("★", &current).unwrap();
+                assert_eq!(formats[0].1, html);
+                assert_eq!(formats[1].1, bytes);
+                assert_ne!(key, old);
+                if queue {
+                    assert_eq!(keys.last(), Some(&key));
+                } else {
+                    keys.push(key);
+                }
+            }
+        }
+        assert_ne!(keys[0], keys[1]);
+        let row = try_get_by_hash(&old).unwrap();
+        assert!(row.pinned && row.label == 1 && row.tags[0].id == tag.id);
+        assert_eq!(
+            crate::prepare_rich_formats("★", &rich_clipboard_meta(&old).unwrap()).unwrap()[0].1,
+            bold
+        );
+        crate::paste_queue::set_active(false);
+        reset_test_storage_config();
+    }
+
+    #[test]
     fn rich_text_symbol_hash_ignores_volatile_payload() {
         let first_html = b"<span data-copy-id=\"1\">&#10067;</span>".to_vec();
         let second_html = b"<span data-copy-id=\"2\">&#10067;</span>".to_vec();
-        let first_png = vec![1, 2, 3, 4];
-        let second_png = vec![4, 3, 2, 1];
+        let first_png = include_bytes!("../../icons/32x32.png").to_vec();
+        let second_png = first_png.clone();
 
         let first = rich_text_history_hash("❓", Some(&first_html), None, Some(&first_png));
         let second = rich_text_history_hash("❓", Some(&second_html), None, Some(&second_png));
@@ -5110,6 +5380,13 @@ mod tests {
         let stored = try_get_by_hash(&hash).unwrap();
         assert_eq!(stored.item_type, ItemType::TextFile);
         assert!(Path::new(&stored.content).is_file());
+        assert_eq!(
+            restore_item(stored_history_item(&hash).unwrap(), true)
+                .unwrap()
+                .0
+                .content,
+            content
+        );
         #[cfg(target_os = "windows")]
         assert!(
             !stored.content.contains('/'),
@@ -5146,6 +5423,38 @@ mod tests {
 
         delete_by_hash(&hash).unwrap();
         crate::config::save(crate::config::Config::default());
+    }
+
+    #[test]
+    fn ordered_file_list_round_trips_duplicate_and_special_paths() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+        let paths = vec![
+            "/a/同名 %#.txt".to_string(),
+            "/b/同名 %#.txt".to_string(),
+            "/a/同名 %#.txt".to_string(),
+            "/b/尾空格  ".to_string(),
+        ];
+        let hash = capture_file_from_app(&paths, "Finder", "", false).unwrap();
+        let item = history_action_item(&hash).unwrap();
+        assert_eq!(
+            crate::parse_file_clipboard_content(&item.content).unwrap(),
+            paths
+        );
+        let mut reordered = paths.clone();
+        reordered.swap(0, 1);
+        assert_ne!(
+            capture_file_from_app(&reordered, "Finder", "", false).unwrap(),
+            hash
+        );
+        reset_test_storage_config();
     }
 
     #[test]

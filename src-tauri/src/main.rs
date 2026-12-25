@@ -8064,10 +8064,10 @@ mod shortcut_policy_tests {
 
     #[test]
     fn normal_paste_command_exposes_failures_to_tauri() {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         type PasteCommand =
             fn(&str, Option<bool>, Option<String>, CopyReceipt) -> Result<(), String>;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         type PasteCommand = fn(&str, Option<bool>, Option<String>) -> Result<(), String>;
         let _: PasteCommand = paste;
     }
@@ -9147,7 +9147,7 @@ fn cached_or_load_png_bytes(path: &str, dib_cache_path: &Path) -> Result<Option<
 }
 
 #[cfg(target_os = "windows")]
-fn copy_image_to_clipboard_fast(path: &str) -> Result<(), String> {
+fn copy_image_to_clipboard_fast(path: &str) -> Result<u32, String> {
     use clipboard_win::{
         formats::{FileList, CF_DIB, CF_DIBV5},
         Clipboard, Setter,
@@ -9179,12 +9179,12 @@ fn copy_image_to_clipboard_fast(path: &str) -> Result<(), String> {
             let convert_start = Instant::now();
             let image_bytes =
                 clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)?;
-            if copy_gif_bytes_to_clipboard_as_file(path, &image_bytes)? {
+            if let Some(sequence) = copy_gif_bytes_to_clipboard_as_file(path, &image_bytes)? {
                 info!(
                     "Copied GIF image as file list in {}ms",
                     start.elapsed().as_millis()
                 );
-                return Ok(());
+                return Ok(sequence);
             }
             let dib = clipboard::windows::image_convert::convert_image_bytes_to_dib(&image_bytes)?;
             if let Some(bytes) = png_clipboard_bytes_from_image_bytes(image_bytes) {
@@ -9203,12 +9203,12 @@ fn copy_image_to_clipboard_fast(path: &str) -> Result<(), String> {
     } else {
         let image_bytes =
             clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)?;
-        if copy_gif_bytes_to_clipboard_as_file(path, &image_bytes)? {
+        if let Some(sequence) = copy_gif_bytes_to_clipboard_as_file(path, &image_bytes)? {
             info!(
                 "Copied GIF image as file list in {}ms",
                 start.elapsed().as_millis()
             );
-            return Ok(());
+            return Ok(sequence);
         }
         let dib = clipboard::windows::image_convert::convert_image_bytes_to_dib(&image_bytes)?;
         if let Some(bytes) = png_clipboard_bytes_from_image_bytes(image_bytes) {
@@ -9301,11 +9301,11 @@ fn copy_image_to_clipboard_fast(path: &str) -> Result<(), String> {
         has_png_format,
         has_file_drop_format
     );
-    Ok(())
+    Ok(clipboard::windows::listen::clipboard_sequence_number())
 }
 
 #[cfg(target_os = "windows")]
-fn copy_gif_bytes_to_clipboard_as_file(path: &str, bytes: &[u8]) -> Result<bool, String> {
+fn copy_gif_bytes_to_clipboard_as_file(path: &str, bytes: &[u8]) -> Result<Option<u32>, String> {
     use clipboard_win::{formats::FileList, Clipboard, Setter};
     use sha2::{Digest, Sha256};
 
@@ -9313,7 +9313,7 @@ fn copy_gif_bytes_to_clipboard_as_file(path: &str, bytes: &[u8]) -> Result<bool,
         .map(|kind| kind.mime_type() == "image/gif")
         .unwrap_or_else(|| path.to_ascii_lowercase().ends_with(".gif"));
     if !is_gif {
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut hasher = Sha256::new();
@@ -9339,7 +9339,7 @@ fn copy_gif_bytes_to_clipboard_as_file(path: &str, bytes: &[u8]) -> Result<bool,
         format!("{:?}", err)
     })?;
     write_internal_clipboard_marker_without_open();
-    Ok(true)
+    Ok(Some(clipboard::windows::listen::clipboard_sequence_number()))
 }
 
 #[cfg(target_os = "windows")]
@@ -9431,7 +9431,7 @@ fn registered_clipboard_format(name: &str) -> Option<u32> {
 }
 
 #[cfg(target_os = "windows")]
-fn copy_text_to_windows_clipboard(text: &str) -> Result<(), String> {
+fn copy_text_to_windows_clipboard(text: &str) -> Result<u32, String> {
     let _access = clipboard::windows::lock_clipboard_access();
     // Preserve arboard's previous short retries when another app owns the clipboard.
     let mut opened = clipboard_win::Clipboard::new();
@@ -9447,20 +9447,53 @@ fn copy_text_to_windows_clipboard(text: &str) -> Result<(), String> {
     // Publish the payload and origin marker in the same clipboard transaction.
     // Otherwise the listener can enqueue our own text between the two writes.
     write_internal_clipboard_marker_without_open();
-    Ok(())
+    Ok(clipboard::windows::listen::clipboard_sequence_number())
 }
 
 #[cfg(target_os = "windows")]
-fn write_internal_clipboard_marker() {
-    let _clipboard = match clipboard_win::Clipboard::new_attempts(10) {
-        Ok(clipboard) => clipboard,
-        Err(err) => {
-            error!("Failed to open clipboard for internal marker: {:?}", err);
-            return;
-        }
-    };
+fn publish_fallback<G>(
+    write: impl FnOnce() -> Result<G, String>,
+    mark: impl FnOnce() -> u32,
+) -> Result<u32, String> {
+    let _held = write()?;
+    Ok(mark())
+}
 
-    write_internal_clipboard_marker_without_open();
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_receipt_fallback_keeps_owner_until_sampling() {
+    use std::cell::Cell;
+    struct Hold<'a>(&'a Cell<u32>);
+    impl Drop for Hold<'_> {
+        fn drop(&mut self) {
+            self.0.set(9); // external B on unlock
+        }
+    }
+    let current = Cell::new(7);
+    let marked = Cell::new(None);
+    let sequence = publish_fallback(
+        || Ok(Hold(&current)),
+        || {
+            marked.set(Some(current.get()));
+            current.get()
+        },
+    )
+    .unwrap();
+    let receipt = CopyReceipt {
+        sequence,
+        target: None,
+    };
+    assert_eq!(marked.get(), Some(7));
+    let mut sent = false;
+    let mut consumed = false;
+    let result = receipt
+        .require_sequence(current.get())
+        .map(|()| sent = true);
+    if result.is_ok() {
+        consumed = true;
+    }
+    assert!(!sent && !consumed);
+    assert!(publish_fallback(|| Err::<(), _>("write failed".into()), || panic!()).is_err());
 }
 
 #[cfg(target_os = "windows")]
@@ -10086,47 +10119,109 @@ async fn history_file_data_url(path: String) -> Result<String, String> {
     .map_err(|err| err.to_string())?
 }
 
-#[cfg(target_os = "windows")]
-fn write_registered_clipboard_file(format_name: &str, path: &str) -> Result<(), String> {
-    if path.is_empty() {
-        return Ok(());
+type RichFormats = Vec<(&'static str, Vec<u8>)>;
+
+fn prepare_rich_formats(
+    text: &str,
+    meta: &clipboard::RichClipboardMeta,
+) -> Result<RichFormats, String> {
+    if text.len() > clipboard_budget::TEXT_CAPTURE_BYTES {
+        return Err(clipboard_budget::limit_error());
     }
-    if !PathBuf::from(path).exists() {
-        info!(
-            "Skip missing rich clipboard format {}: {}",
-            format_name, path
-        );
-        return Ok(());
+    let mut remaining = clipboard_budget::RICH_CAPTURE_BYTES - text.len();
+    #[cfg(target_os = "macos")]
+    let names = ["public.html", "public.rtf", "public.png"];
+    #[cfg(not(target_os = "macos"))]
+    let names = ["HTML Format", "Rich Text Format", "PNG"];
+    let mut formats = Vec::new();
+    for (name, path) in names
+        .into_iter()
+        .zip([&meta.html_path, &meta.rtf_path, &meta.png_path])
+    {
+        if path.is_empty() {
+            continue;
+        }
+        if remaining == 0 {
+            return Err(clipboard_budget::limit_error());
+        }
+        let bytes = clipboard_budget::read_file_limited(path, remaining)?;
+        if bytes.is_empty() {
+            return Err(format!("{name} rich clipboard file is empty"));
+        }
+        remaining -= bytes.len();
+        formats.push((name, bytes));
     }
-    let format = registered_clipboard_format(format_name)
-        .ok_or_else(|| format!("register clipboard format failed: {}", format_name))?;
-    let bytes = clipboard_budget::read_file_limited(path, clipboard_budget::RICH_CAPTURE_BYTES)
-        .map_err(|err| format!("read {} failed: {}", format_name, err))?;
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    clipboard_win::raw::set_without_clear(format, &bytes)
-        .map_err(|err| format!("write {} failed: {:?}", format_name, err))
+    Ok(formats)
 }
 
 #[cfg(target_os = "windows")]
-fn copy_rich_to_clipboard(text: &str, meta: &clipboard::RichClipboardMeta) -> Result<(), String> {
+fn publish_rich_write(
+    write_text: impl FnOnce() -> Result<(), String>,
+    formats: Vec<(u32, Vec<u8>)>,
+    mut append: impl FnMut(u32, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    write_text()?;
+    for (code, bytes) in formats {
+        append(code, &bytes)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn rich_write_stops_at_first_failure() {
+    for fail in 0..=3 {
+        let writes = std::cell::RefCell::new(Vec::new());
+        let attempt = |code| {
+            if code == fail {
+                return Err("write failed".to_string());
+            }
+            writes.borrow_mut().push(code);
+            Ok(())
+        };
+        let result = publish_rich_write(
+            || attempt(0),
+            vec![(1, vec![1]), (2, vec![2])],
+            |code, _| attempt(code),
+        );
+        assert_eq!(result.is_ok(), fail == 3);
+        assert_eq!(*writes.borrow(), (0..fail).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn copy_rich_to_clipboard(text: &str, formats: RichFormats, previous: u32) -> Result<u32, String> {
     use clipboard_win::Clipboard;
 
+    let formats = formats
+        .into_iter()
+        .map(|(name, bytes)| {
+            registered_clipboard_format(name)
+                .map(|code| (code, bytes))
+                .ok_or_else(|| format!("register clipboard format failed: {name}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let _access = clipboard::windows::lock_clipboard_access();
     let _clipboard = Clipboard::new_attempts(10).map_err(|err| format!("{:?}", err))?;
-    clipboard_win::raw::set_string(text).map_err(|err| format!("{:?}", err))?;
-    for (format_name, path) in [
-        ("HTML Format", meta.html_path.as_str()),
-        ("Rich Text Format", meta.rtf_path.as_str()),
-        ("PNG", meta.png_path.as_str()),
-    ] {
-        if let Err(err) = write_registered_clipboard_file(format_name, path) {
-            error!("{}", err);
-        }
+    if previous != clipboard::windows::listen::clipboard_sequence_number() {
+        return Err(language::translate_current(
+            "Clipboard content changed; paste cancelled. Please try again.",
+        ));
     }
-    write_internal_clipboard_marker_without_open();
-    Ok(())
+    mark_next_clipboard_change_as_internal();
+    publish_rich_write(
+        || {
+            clipboard_win::raw::set_string(text).map_err(|err| format!("{err:?}"))?;
+            write_internal_clipboard_marker_without_open();
+            Ok(())
+        },
+        formats,
+        |code, bytes| {
+            clipboard_win::raw::set_without_clear(code, bytes)
+                .map_err(|err| format!("write format {code} failed: {err:?}"))
+        },
+    )?;
+    Ok(clipboard::windows::listen::clipboard_sequence_number())
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -10145,7 +10240,7 @@ mod macos_rich_restore_tests {
                 .into_owned(),
             ..Default::default()
         };
-        assert!(prepare_macos_rich_formats(&meta).is_err());
+        assert!(prepare_rich_formats("", &meta).is_err());
     }
 
     #[test]
@@ -10162,34 +10257,13 @@ mod macos_rich_restore_tests {
             ..Default::default()
         };
         assert_eq!(
-            prepare_macos_rich_formats(&meta).unwrap(),
+            prepare_rich_formats("", &meta).unwrap(),
             vec![
                 ("public.html", b"<b>Hello</b>".to_vec()),
                 ("public.rtf", br"{\rtf1 Hello}".to_vec()),
             ]
         );
     }
-}
-
-#[cfg(target_os = "macos")]
-fn prepare_macos_rich_formats(
-    meta: &clipboard::RichClipboardMeta,
-) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
-    [
-        ("public.html", meta.html_path.as_str()),
-        ("public.rtf", meta.rtf_path.as_str()),
-    ]
-    .into_iter()
-    .filter(|(_, path)| !path.is_empty())
-    .map(|(pasteboard_type, path)| {
-        let bytes = clipboard_budget::read_file_limited(path, clipboard_budget::RICH_CAPTURE_BYTES)
-            .map_err(|err| format!("read {pasteboard_type} rich clipboard file failed: {err}"))?;
-        if bytes.is_empty() {
-            return Err(format!("{pasteboard_type} rich clipboard file is empty"));
-        }
-        Ok((pasteboard_type, bytes))
-    })
-    .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -10219,8 +10293,7 @@ fn write_macos_pasteboard_data(
 }
 
 #[cfg(target_os = "macos")]
-fn copy_rich_to_clipboard(text: &str, meta: &clipboard::RichClipboardMeta) -> Result<(), String> {
-    let formats = prepare_macos_rich_formats(meta)?;
+fn copy_rich_to_clipboard(text: &str, formats: RichFormats, previous: isize) -> Result<(), String> {
     unsafe {
         use cocoa::base::{id, nil};
         use cocoa::foundation::NSString;
@@ -10231,7 +10304,9 @@ fn copy_rich_to_clipboard(text: &str, meta: &clipboard::RichClipboardMeta) -> Re
             return Err("macOS pasteboard is not available".to_string());
         }
 
-        let _: isize = msg_send![pasteboard, clearContents];
+        require_macos_generation(previous, msg_send![pasteboard, changeCount])?;
+        let cleared: isize = msg_send![pasteboard, clearContents];
+        require_macos_generation(previous + 1, cleared)?;
 
         let text_type = NSString::alloc(nil).init_str("public.utf8-plain-text");
         let text_value = NSString::alloc(nil).init_str(text);
@@ -10243,6 +10318,7 @@ fn copy_rich_to_clipboard(text: &str, meta: &clipboard::RichClipboardMeta) -> Re
         }
 
         for (pasteboard_type, bytes) in formats {
+            require_macos_generation(cleared, msg_send![pasteboard, changeCount])?;
             write_macos_pasteboard_data(pasteboard, pasteboard_type, &bytes)?;
         }
     }
@@ -10371,7 +10447,7 @@ fn copy(
     hash: Option<String>,
 ) -> Result<CopyReceipt, String> {
     let _cleanup = auto_cleanup::pause();
-    let rich_meta = hash.as_deref().and_then(clipboard::rich_clipboard_meta);
+    let rich_meta = clipboard::copy_meta(hash.as_deref())?;
     let receipt = copy_with_rich_meta(app, item, item_type, rich_meta)?;
     if let Some(hash) = hash {
         if let Err(err) = clipboard::touch(&hash) {
@@ -10400,7 +10476,75 @@ fn validate_rich_restore_budget(
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(test)]
+#[test]
+fn rich_declared_files_fail_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file");
+    let mut meta = clipboard::RichClipboardMeta::default();
+    assert!(prepare_rich_formats("abc", &meta).is_ok());
+    meta.html_path = path.to_string_lossy().into_owned();
+    assert!(prepare_rich_formats("abc", &meta).is_err());
+    std::fs::write(&path, []).unwrap();
+    assert!(prepare_rich_formats("abc", &meta).is_err());
+    std::fs::write(&path, b"valid").unwrap();
+    assert!(prepare_rich_formats("abc", &meta).is_ok());
+    let large = root.path().join("large");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len((clipboard_budget::RICH_CAPTURE_BYTES - 3) as u64)
+        .unwrap();
+    meta.rtf_path = large.to_string_lossy().into_owned();
+    assert!(prepare_rich_formats("abc", &meta).is_err());
+    meta.rtf_path.clear();
+    meta.png_path = root.path().to_string_lossy().into_owned();
+    assert!(prepare_rich_formats("abc", &meta).is_err());
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_receipt_binds_generation() {
+    let receipt = CopyReceipt {
+        sequence: 7,
+        target: None,
+    };
+    assert!(receipt.matches_sequence(7));
+    assert!(!receipt.matches_sequence(8));
+    assert!(!CopyReceipt {
+        sequence: 0,
+        target: None
+    }
+    .matches_sequence(0));
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Serialize, serde::Deserialize)]
+struct CopyReceipt {
+    sequence: u32,
+    target: Option<windows_paste_focus::Target>,
+}
+
+#[cfg(target_os = "windows")]
+impl CopyReceipt {
+    fn matches_sequence(&self, current: u32) -> bool {
+        self.sequence != 0 && self.sequence == current
+    }
+
+    fn require_current(&self) -> Result<(), String> {
+        self.require_sequence(clipboard::windows::listen::clipboard_sequence_number())
+    }
+
+    fn require_sequence(&self, current: u32) -> Result<(), String> {
+        if self.matches_sequence(current) {
+            return Ok(());
+        }
+        Err(language::translate_current(
+            "Clipboard content changed; paste cancelled. Please try again.",
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 type CopyReceipt = ();
 
 #[cfg(target_os = "macos")]
@@ -10457,9 +10601,17 @@ fn copy_with_rich_meta(
     item_type: String,
     rich_meta: Option<clipboard::RichClipboardMeta>,
 ) -> Result<CopyReceipt, String> {
+    #[cfg(target_os = "windows")]
+    let _ = &app;
+    #[cfg(not(target_os = "windows"))]
     use tauri_plugin_clipboard_manager::ClipboardExt;
     #[cfg(target_os = "macos")]
     let target_pid = macos_recorded_paste_target();
+
+    #[cfg(target_os = "windows")]
+    let target = windows_paste_focus::Target::recorded();
+    #[cfg(target_os = "windows")]
+    let sequence;
 
     info!("Attempting to copy item of type: {}", item_type);
 
@@ -10488,7 +10640,7 @@ fn copy_with_rich_meta(
         info!("Copying image from path: {}", item);
         #[cfg(target_os = "windows")]
         {
-            if let Err(err) = copy_image_to_clipboard_fast(&item) {
+            sequence = copy_image_to_clipboard_fast(&item).or_else(|err| {
                 if clipboard_budget::is_limit_error(&err) {
                     return Err(err);
                 }
@@ -10499,22 +10651,38 @@ fn copy_with_rich_meta(
                     e.to_string()
                 })?;
                 let rgba = img.into_rgba8();
-                let width = rgba.width();
-                let height = rgba.height();
-                let bytes = rgba.into_vec();
-                let image = tauri::image::Image::new(&bytes, width, height);
-                mark_internal();
+                let dib = clipboard::windows::image_convert::convert_rgba_image_to_dibv5(&rgba)?;
+                let mut png = std::io::Cursor::new(Vec::new());
+                rgba.write_to(&mut png, image::ImageFormat::Png)
+                    .map_err(|e| e.to_string())?;
+                let format = registered_clipboard_format("PNG").ok_or("Cannot register PNG")?;
                 let _access = clipboard::windows::lock_clipboard_access();
-                app.clipboard().write_image(&image).map_err(|e| {
-                    error!("Failed to set image: {}", e);
-                    e.to_string()
-                })?;
-                write_internal_clipboard_marker();
+                let sequence = publish_fallback(
+                    || {
+                        let held = clipboard_win::Clipboard::new_attempts(10)
+                            .map_err(|e| e.to_string())?;
+                        mark_internal();
+                        clipboard_win::raw::empty().map_err(|e| e.to_string())?;
+                        clipboard_win::raw::set_without_clear(format, png.get_ref())
+                            .map_err(|e| e.to_string())?;
+                        clipboard_win::raw::set_without_clear(
+                            clipboard_win::formats::CF_DIBV5,
+                            &dib,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        Ok(held)
+                    },
+                    || {
+                        write_internal_clipboard_marker_without_open();
+                        clipboard::windows::listen::clipboard_sequence_number()
+                    },
+                )?;
                 info!(
                     "Fallback image clipboard copy consumed {}ms",
                     fallback_start.elapsed().as_millis()
                 );
-            }
+                Ok::<_, String>(sequence)
+            })?;
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -10584,6 +10752,7 @@ fn copy_with_rich_meta(
                 format!("{:?}", e)
             })?;
             write_internal_clipboard_marker_without_open();
+            sequence = clipboard::windows::listen::clipboard_sequence_number();
         }
         #[cfg(target_os = "macos")]
         {
@@ -10612,14 +10781,22 @@ fn copy_with_rich_meta(
     } else {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(meta) = rich_meta.as_ref() {
-            validate_rich_restore_budget(&item, meta)?;
+            #[cfg(target_os = "windows")]
+            let previous = clipboard::windows::listen::clipboard_sequence_number();
+            #[cfg(target_os = "macos")]
+            let previous = clipboard::macos::listen::pasteboard_change_count();
+            let formats = prepare_rich_formats(&item, meta)?;
             info!("Copying rich text formats");
+            #[cfg(target_os = "macos")]
             mark_internal();
-            copy_rich_to_clipboard(&item, meta)?;
+            let _written = copy_rich_to_clipboard(&item, formats, previous)?;
             #[cfg(target_os = "macos")]
             return finish_macos_write(write, target_pid);
             #[cfg(target_os = "windows")]
-            return Ok(());
+            return Ok(CopyReceipt {
+                sequence: _written,
+                target,
+            });
         }
         if item.len() > clipboard_budget::TEXT_CAPTURE_BYTES {
             return Err(clipboard_budget::limit_error());
@@ -10627,7 +10804,9 @@ fn copy_with_rich_meta(
         info!("Copying text payload: {} bytes", item.len());
         mark_internal();
         #[cfg(target_os = "windows")]
-        copy_text_to_windows_clipboard(&item)?;
+        {
+            sequence = copy_text_to_windows_clipboard(&item)?;
+        }
         #[cfg(not(target_os = "windows"))]
         app.clipboard().write_text(item).map_err(|e| {
             error!("Failed to set text: {}", e);
@@ -10637,7 +10816,9 @@ fn copy_with_rich_meta(
     info!("Copy successful");
     #[cfg(target_os = "macos")]
     return finish_macos_write(write, target_pid);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    return Ok(CopyReceipt { sequence, target });
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     Ok(())
 }
 
@@ -10674,12 +10855,13 @@ async fn copy_history_record(
 ) -> Result<CopyReceipt, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cleanup = auto_cleanup::pause();
-        let item = clipboard::history_action_item(&hash)?;
+        let (item, rich) =
+            clipboard::restore_item(clipboard::stored_history_item(&hash)?, plain_text)?;
         let should_touch = !plain_text || item.item_type == clipboard::item::ItemType::TextFile;
         let mut item_type = item.item_type.to_string();
         let content = if item.item_type == clipboard::item::ItemType::TextFile {
             item_type = "Text".into();
-            clipboard::plain_text_content(&hash)?
+            item.content
         } else if plain_text && !item.text_content.is_empty() {
             item_type = "Text".into();
             item.text_content
@@ -10690,11 +10872,6 @@ async fn copy_history_record(
                 .to_string()
         } else {
             item.content
-        };
-        let rich = if plain_text {
-            None
-        } else {
-            clipboard::rich_clipboard_meta(&hash)
         };
         let receipt = copy_with_rich_meta(app, content, item_type, rich)?;
         if should_touch {
@@ -10751,12 +10928,9 @@ async fn copy_history_item(
 ) -> Result<CopyReceipt, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cleanup = auto_cleanup::pause();
-        let text = clipboard::plain_text_content(&hash)?;
-        let rich_meta = if plain_text {
-            None
-        } else {
-            clipboard::rich_clipboard_meta(&hash)
-        };
+        let stored = clipboard::stored_history_item(&hash)?;
+        let rich_meta = clipboard::restore_meta(&stored.source, plain_text)?;
+        let text = clipboard::plain_text_from_stored_item(&stored)?;
         let receipt = copy_with_rich_meta(app, text, "Text".to_string(), rich_meta)?;
         if let Err(err) = clipboard::touch(&hash) {
             error!("Failed to update clipboard item recency: {err}");
@@ -10802,6 +10976,9 @@ fn simulate_paste_shortcut(
     dispatch_macos_paste_events(
         target_pid,
         |pid| {
+            if !is_process_trusted_with_prompt(false) {
+                return Err("Accessibility permission is required to paste".into());
+            }
             require_macos_paste_target(pid, false)?;
             if let Some(session) = session {
                 native_panel::require_closed_session(session)?;
@@ -11040,12 +11217,17 @@ fn paste_shortcut_inputs(
 }
 
 #[cfg(target_os = "windows")]
-fn simulate_paste_shortcut() -> Result<(), String> {
+fn simulate_paste_shortcut(
+    receipt: &CopyReceipt,
+    target: windows_paste_focus::Target,
+) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
 
     let inputs = paste_shortcut_inputs(virtual_key_pressed(
         windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
     ));
+    target.require_foreground()?;
+    receipt.require_current()?;
     let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
     if sent != inputs.len() as u32 {
         return Err(format!(
@@ -11069,13 +11251,9 @@ fn simulate_paste_shortcut() -> Result<(), String> {
 }
 
 fn restore_paste_queue_item(app: tauri::AppHandle, hash: &str) -> Result<CopyReceipt, String> {
-    let item = paste_queue::item(hash)?
-        .ok_or_else(|| language::translate_current("Clipboard item does not exist"))?;
-    let rich_meta = paste_queue::rich_clipboard_meta(hash);
+    let (item, rich_meta) = paste_queue::restore_item(hash)?;
     let (content, item_type) = match item.item_type {
-        clipboard::item::ItemType::TextFile => {
-            (paste_queue::plain_text_content(hash)?, "Text".to_string())
-        }
+        clipboard::item::ItemType::TextFile => (item.content, "Text".to_string()),
         clipboard::item::ItemType::Link => (
             clipboard::item::LinkContent::parse(&item.content)
                 .url
@@ -11240,6 +11418,10 @@ fn process_paste_queue_request_inner(app: &tauri::AppHandle, request: PasteQueue
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         PASTE_QUEUE_INTERNAL_PASTE.store(true, Ordering::SeqCst);
         let result = simulate_paste_shortcut(
+            #[cfg(target_os = "windows")]
+            &_receipt,
+            #[cfg(target_os = "windows")]
+            target,
             #[cfg(target_os = "macos")]
             Some(target_pid),
             #[cfg(target_os = "macos")]
@@ -12614,20 +12796,30 @@ fn paste(
     _hash: &str,
     restore_alt: Option<bool>,
     trigger_key: Option<String>,
+    #[cfg(target_os = "windows")] receipt: CopyReceipt,
 ) -> Result<(), String> {
-    paste_to_target(_hash, restore_alt, trigger_key)
+    paste_to_target(
+        _hash,
+        restore_alt,
+        trigger_key,
+        #[cfg(target_os = "windows")]
+        receipt,
+    )
 }
 
 fn paste_to_target(
     hash: &str,
     restore_alt: Option<bool>,
     trigger_key: Option<String>,
-    #[cfg(target_os = "macos")] receipt: CopyReceipt,
+    #[cfg(any(target_os = "macos", target_os = "windows"))] receipt: CopyReceipt,
     #[cfg(target_os = "macos")] session: Option<u64>,
 ) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
     #[cfg(target_os = "windows")]
-    let target = windows_paste_focus::Target::recorded()
+    receipt.require_current()?;
+    #[cfg(target_os = "windows")]
+    let target = receipt
+        .target
         .ok_or_else(windows_paste_focus::paste_target_lost)?;
     let restore_alt = restore_alt.unwrap_or(false);
     let trigger_key = trigger_key.as_deref();
@@ -12676,7 +12868,14 @@ fn paste_to_target(
         restore_macos_paste_target(pid)?;
     }
     #[cfg(not(target_os = "macos"))]
-    restore_foreground_app_before_paste();
+    {
+        #[cfg(target_os = "windows")]
+        if windows_paste_focus::Target::external_foreground().is_some_and(|active| active != target)
+        {
+            return Err(windows_paste_focus::paste_target_lost());
+        }
+        restore_foreground_app_before_paste();
+    }
     if restore_alt {
         release_quick_input_keys(trigger_key);
         std::thread::sleep(std::time::Duration::from_millis(80));
@@ -12690,6 +12889,10 @@ fn paste_to_target(
     }
 
     if let Err(err) = simulate_paste_shortcut(
+        #[cfg(target_os = "windows")]
+        &receipt,
+        #[cfg(target_os = "windows")]
+        target,
         #[cfg(target_os = "macos")]
         receipt.target_pid,
         #[cfg(target_os = "macos")]

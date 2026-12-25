@@ -169,10 +169,21 @@ fn channel(value: u32, mask: u32) -> u8 {
     ((raw * 255 + max / 2) / max) as u8
 }
 
-fn convert_bitmap_to_rgba_image(
+struct BitmapLayout {
+    header: BitmapInfoHeader,
+    masks: Option<[u32; 4]>,
+    stride: usize,
+    pixel_data_offset: usize,
+}
+
+pub(super) fn validate_capture_bitmap(data: &[u8]) -> Result<(), String> {
+    bitmap_layout(data, crate::clipboard_budget::ImageOperation::Automatic).map(|_| ())
+}
+
+fn bitmap_layout(
     data: &[u8],
     operation: crate::clipboard_budget::ImageOperation,
-) -> Result<RgbaImage, String> {
+) -> Result<BitmapLayout, String> {
     let header = parse_bitmap_info_header(data)?;
     let width = header.bi_width as u32;
     let height = header.bi_height.unsigned_abs();
@@ -189,12 +200,6 @@ fn convert_bitmap_to_rgba_image(
         return Err(crate::clipboard_budget::limit_error());
     }
     let masks = channel_masks(data, header)?;
-    // Our restore DIB comes from convert_dynamic_image_to_dib and contains real
-    // BGRA even though its intermediate BI_RGB header has no alpha mask.
-    let preserve_alpha = masks.is_some_and(|m| m[3] != 0)
-        || (matches!(operation, crate::clipboard_budget::ImageOperation::Restore)
-            && header.bi_compression == BI_RGB);
-    let custom_masks = masks.filter(|m| !matches!(*m, [0xff0000, 0xff00, 0xff, 0 | 0xff000000]));
     let bytes_per_pixel = (header.bi_bit_count / 8) as usize;
     let row_bytes = width as usize * bytes_per_pixel;
     let stride = (row_bytes + 3) & !3;
@@ -216,6 +221,33 @@ fn convert_bitmap_to_rgba_image(
         ));
     }
 
+    Ok(BitmapLayout {
+        header,
+        masks,
+        stride,
+        pixel_data_offset,
+    })
+}
+
+fn convert_bitmap_to_rgba_image(
+    data: &[u8],
+    operation: crate::clipboard_budget::ImageOperation,
+) -> Result<RgbaImage, String> {
+    let BitmapLayout {
+        header,
+        masks,
+        stride,
+        pixel_data_offset,
+    } = bitmap_layout(data, operation)?;
+    let width = header.bi_width as u32;
+    let height = header.bi_height.unsigned_abs();
+    // Our restore DIB comes from convert_dynamic_image_to_dib and contains real
+    // BGRA even though its intermediate BI_RGB header has no alpha mask.
+    let preserve_alpha = masks.is_some_and(|m| m[3] != 0)
+        || (matches!(operation, crate::clipboard_budget::ImageOperation::Restore)
+            && header.bi_compression == BI_RGB);
+    let custom_masks = masks.filter(|m| !matches!(*m, [0xff0000, 0xff00, 0xff, 0 | 0xff000000]));
+    let bytes_per_pixel = (header.bi_bit_count / 8) as usize;
     let top_down = header.bi_height < 0;
     let mut img = RgbaImage::new(width, height);
     let mut has_nonzero_alpha = false;
@@ -331,7 +363,7 @@ fn append_i32(buffer: &mut Vec<u8>, value: i32) {
     buffer.extend_from_slice(&value.to_le_bytes());
 }
 
-fn convert_rgba_image_to_dibv5(rgba: &RgbaImage) -> Result<Vec<u8>, String> {
+pub(crate) fn convert_rgba_image_to_dibv5(rgba: &RgbaImage) -> Result<Vec<u8>, String> {
     let width = rgba.width();
     let height = rgba.height();
     let pixel_size = width

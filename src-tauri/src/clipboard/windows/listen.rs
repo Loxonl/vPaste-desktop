@@ -706,7 +706,11 @@ fn read_snapshot(
         read_snapshot_registered_format("PNG", &mut remaining_bytes, trace)?
     };
     let dib_v5 = read_snapshot_raw_format(CF_DIBV5, &mut remaining_bytes, trace, "CF_DIBV5")?;
-    let dib = if dib_v5.is_none() {
+    // Only reserve another bitmap when V5 cannot be decoded. Do not decode under the board lock.
+    let dib = if dib_v5.as_deref().is_none_or(|v5| {
+        image_convert::validate_capture_bitmap(v5)
+            .is_err_and(|err| !crate::clipboard_budget::is_limit_error(&err))
+    }) {
         read_snapshot_raw_format(CF_DIB, &mut remaining_bytes, trace, "CF_DIB")?
     } else {
         None
@@ -900,7 +904,14 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
             .clone()
             .filter(|text| !clipboard::is_semantically_blank_text(text));
         let html_text = if clipboard_text.is_none() {
-            html.as_deref().and_then(html_body_text)
+            html.as_deref().and_then(|bytes| {
+                if app_source.name.eq_ignore_ascii_case("EXCEL") {
+                    if let Some(tsv) = clipboard::excel::table_text(&cf_html_fragment(bytes)) {
+                        return Some(tsv);
+                    }
+                }
+                html_body_text(bytes)
+            })
         } else {
             rich_preview_text(html.as_deref(), None)
         };
@@ -971,20 +982,8 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
             local_images.len(),
             has_local_gif,
         ) {
-            if let Some(raw) = snapshot.dib_v5.take() {
-                return read_bitmap(raw, "CF_DIBV5", None, app_source, context);
-            }
-            if let Some(raw) = snapshot.dib.take() {
-                return read_bitmap(raw, "CF_DIB", None, app_source, context);
-            }
-            if let Some(png) = png.as_ref() {
-                return Ok(clipboard::capture_image_with_text_and_app(
-                    png,
-                    "",
-                    &app_source.name,
-                    &app_source.icon_path,
-                    context,
-                ));
+            if snapshot.dib_v5.is_some() || snapshot.dib.is_some() || png.is_some() {
+                return capture_bitmap(snapshot, png, None, app_source, context);
             }
         }
 
@@ -1042,28 +1041,8 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
         }
     }
 
-    if let Some(raw) = snapshot.dib_v5.take() {
-        return read_bitmap(
-            raw,
-            "CF_DIBV5",
-            text_content.as_deref(),
-            &app_source,
-            context,
-        );
-    }
-
-    if let Some(raw) = snapshot.dib.take() {
-        return read_bitmap(raw, "CF_DIB", text_content.as_deref(), &app_source, context);
-    }
-
-    if let Some(png) = png {
-        return Ok(clipboard::capture_image_with_text_and_app(
-            &png,
-            text_content.as_deref().unwrap_or(""),
-            &app_source.name,
-            &app_source.icon_path,
-            context,
-        ));
+    if snapshot.dib_v5.is_some() || snapshot.dib.is_some() || png.is_some() {
+        return capture_bitmap(snapshot, png, text_content.as_deref(), app_source, context);
     }
 
     if let Some(files) = snapshot.files.take() {
@@ -1180,6 +1159,7 @@ fn html_body_text(bytes: &[u8]) -> Option<String> {
         if let Some(element) = node.value().as_element() {
             let name = element.name();
             match name {
+                name if clipboard::excel::non_body(name) => continue,
                 "tr" => {
                     if seen_row || !output.is_empty() {
                         output.push_str("\r\n");
@@ -1221,9 +1201,7 @@ fn rich_preview_text(html: Option<&[u8]>, rtf: Option<&[u8]>) -> Option<String> 
     if let Some(html) = html {
         let fragment = cf_html_fragment(html);
         let document = scraper::Html::parse_fragment(&fragment);
-        let text = document
-            .root_element()
-            .text()
+        let text = clipboard::excel::body_text(document.root_element())
             .collect::<Vec<_>>()
             .join(" ")
             .split_whitespace()
@@ -1659,17 +1637,50 @@ fn is_probable_file_clipboard_placeholder(text: &str) -> bool {
     matches!(text.trim(), "文件" | "File" | "Files" | "Folder" | "文件夹")
 }
 
-fn read_bitmap(
-    raw: Vec<u8>,
-    name: &str,
+fn capture_bitmap(
+    snapshot: &mut ClipboardSnapshot,
+    png: Option<Vec<u8>>,
     text_content: Option<&str>,
     app_source: &AppSource,
     context: clipboard::CaptureContext,
 ) -> Result<Option<String>, String> {
     let png = {
         let _decode_guard = crate::image_preview::decode_lock()?;
-        image_convert::convert_bitmap_to_png(raw.as_slice())
-            .map_err(|err| format!("convert {} bitmap failed: {}", name, err))?
+        let mut bitmap = None;
+        for bytes in [snapshot.dib_v5.take(), snapshot.dib.take()]
+            .into_iter()
+            .flatten()
+        {
+            let result = image_convert::convert_bitmap_to_png(&bytes);
+            match result {
+                Err(err) if crate::clipboard_budget::is_limit_error(&err) => return Err(err),
+                Ok(_) => {
+                    bitmap = Some(result);
+                    break;
+                }
+                Err(_) => bitmap = Some(result),
+            }
+        }
+        match bitmap {
+            Some(Ok(bytes)) => bytes,
+            // A standalone PNG can be archived even when it exceeds the thumbnail budget.
+            None => png.ok_or("Missing bitmap")?,
+            Some(Err(err)) => {
+                let bytes = png.ok_or(err)?;
+                // Windows global memory can include zero padding after the final chunk.
+                let end = bytes
+                    .iter()
+                    .rposition(|byte| *byte != 0)
+                    .map_or(0, |n| n + 1);
+                if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    || !bytes[..end].ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
+                {
+                    return Err("Invalid clipboard PNG".into());
+                }
+                crate::image_preview::decode_card_image(&bytes)?;
+                bytes
+            }
+        }
     };
 
     // Capture prepares a thumbnail, which acquires the same decode lock.
@@ -1683,7 +1694,7 @@ fn read_bitmap(
 }
 
 #[cfg(target_os = "windows")]
-fn clipboard_sequence_number() -> u32 {
+pub(crate) fn clipboard_sequence_number() -> u32 {
     #[link(name = "user32")]
     extern "system" {
         fn GetClipboardSequenceNumber() -> u32;
@@ -2624,6 +2635,75 @@ mod tests {
             .unwrap();
             clipboard::plain_text_content(&hash).unwrap()
         };
+        let excel = r#"<table><tr><td rowspan="2">001</td><td colspan="2"><a href="https://example.org">Link</a></td></tr><tr><td>A<br>B</td><td>007</td></tr></table>"#;
+        let header = |start: usize, end: usize| {
+            format!(
+            "Version:1.0\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\n<html>前<!--StartFragment-->"
+        )
+        };
+        let start = header(0, 0).len();
+        let excel = format!(
+            "{}{excel}<!--EndFragment-->后</html>\0",
+            header(start, start + excel.len())
+        );
+        let tsv = "001\tLink\t\r\n\t\"A\r\nB\"\t007";
+        let native = "001\tLink\t\r\n\t\"A\nB\"\t007\r\n";
+        for supplied in [Some(native), None] {
+            let hash = parse_snapshot(&mut ClipboardSnapshot {
+                context: Some(false.into()),
+                app_source: AppSource {
+                    name: "EXCEL".into(),
+                    ..Default::default()
+                },
+                html: Some(excel.as_bytes().to_vec()),
+                rtf: Some(rtf.to_vec()),
+                text: supplied.map(str::to_owned),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            let expected = supplied.unwrap_or(tsv);
+            assert_eq!(clipboard::plain_text_content(&hash).unwrap(), expected);
+            let meta = clipboard::rich_clipboard_meta(&hash).unwrap();
+            let formats = crate::prepare_rich_formats(expected, &meta).unwrap();
+            assert_eq!(formats[0].1, excel.as_bytes());
+            assert_eq!(formats[1].1, rtf);
+            std::fs::remove_file(&meta.html_path).unwrap();
+            assert!(crate::prepare_rich_formats(expected, &meta).is_err());
+            assert_eq!(clipboard::plain_text_content(&hash).unwrap(), expected);
+        }
+        let styled = concat!(
+            "<html><head><style>td{color:red}</style></head><body>",
+            "<table><tr><td> </td><td>02</td></tr></table></body></html>"
+        );
+        for (supplied, expected) in [
+            (None, " \t02"),
+            (Some(" \r\n"), " \t02"),
+            (Some(" \t007\r\n"), " \t007\r\n"),
+        ] {
+            let hash = parse_snapshot(&mut ClipboardSnapshot {
+                context: Some(false.into()),
+                app_source: AppSource {
+                    name: "EXCEL".into(),
+                    ..Default::default()
+                },
+                html: Some(styled.as_bytes().to_vec()),
+                text: supplied.map(str::to_owned),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(clipboard::plain_text_content(&hash).unwrap(), expected);
+            assert_eq!(
+                crate::prepare_rich_formats(
+                    expected,
+                    &clipboard::rich_clipboard_meta(&hash).unwrap()
+                )
+                .unwrap()[0]
+                    .1,
+                styled.as_bytes()
+            );
+        }
         let table = "中\t\tB\r\n\t7\r\n行\t";
         let original = "来源\tA\r\nB";
         assert_eq!(
@@ -2817,9 +2897,12 @@ mod tests {
             header[12..14].copy_from_slice(&1_u16.to_le_bytes());
             header[14..16].copy_from_slice(&32_u16.to_le_bytes());
             for invalid in [vec![0], header] {
-                assert!(read_bitmap(
-                    invalid,
-                    "CF_DIB",
+                assert!(capture_bitmap(
+                    &mut ClipboardSnapshot {
+                        dib: Some(invalid),
+                        ..Default::default()
+                    },
+                    None,
                     None,
                     &AppSource::default(),
                     clipboard::CaptureContext::from(queue),
@@ -2857,9 +2940,12 @@ mod tests {
             assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (240, 180));
 
             assert_eq!(
-                read_bitmap(
-                    image_convert::convert_image_bytes_to_dib(&stored).unwrap(),
-                    "CF_DIB",
+                capture_bitmap(
+                    &mut ClipboardSnapshot {
+                        dib: Some(image_convert::convert_image_bytes_to_dib(&stored).unwrap()),
+                        ..Default::default()
+                    },
+                    None,
                     None,
                     &AppSource::default(),
                     clipboard::CaptureContext::from(queue),
@@ -2898,6 +2984,76 @@ mod tests {
                 .unwrap(),
             captured.len()
         );
+
+        let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([21, 85, 170, 128]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let dib = image_convert::convert_image_bytes_to_dib(&png).unwrap();
+        let v5 = image_convert::convert_bitmap_to_dibv5(&dib).unwrap();
+        let mut other = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut other, image::ImageFormat::Png)
+            .unwrap();
+        let mut large = v5.clone();
+        large[4..8].copy_from_slice(&5000_i32.to_le_bytes());
+        large[8..12].copy_from_slice(&5000_i32.to_le_bytes());
+        assert!(crate::clipboard_budget::is_limit_error(
+            &parse_snapshot(&mut ClipboardSnapshot {
+                context: Some(false.into()),
+                dib_v5: Some(large),
+                dib: Some(dib.clone()),
+                png: Some(png.clone()),
+                ..Default::default()
+            })
+            .unwrap_err()
+        ));
+        assert!(image_convert::validate_capture_bitmap(&v5).is_ok());
+        assert!(image_convert::validate_capture_bitmap(&[0]).is_err());
+        let alternate = image_convert::convert_image_bytes_to_dib(other.get_ref()).unwrap();
+        for (primary, secondary, candidate) in [
+            (v5.clone(), alternate, Some(vec![0])),
+            (vec![0], dib.clone(), None),
+            (vec![0], dib.clone(), Some(vec![0])),
+        ] {
+            let hash = parse_snapshot(&mut ClipboardSnapshot {
+                context: Some(false.into()),
+                dib_v5: Some(primary),
+                dib: Some(secondary),
+                png: candidate,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            let item = clipboard::try_get_by_hash(&hash).unwrap();
+            let stored = crate::history_store::read_file(&item.content).unwrap();
+            assert_eq!(image::load_from_memory(&stored).unwrap().to_rgba8(), pixels);
+        }
+        for (bitmap, candidate) in [
+            (vec![0], png.clone()),
+            (vec![0], [png.as_slice(), &[0; 4]].concat()),
+            (v5.clone(), vec![0]),
+            (v5.clone(), other.into_inner()),
+        ] {
+            let hash = parse_snapshot(&mut ClipboardSnapshot {
+                context: Some(false.into()),
+                dib_v5: Some(bitmap),
+                png: Some(candidate),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            let item = clipboard::try_get_by_hash(&hash).unwrap();
+            let stored = crate::history_store::read_file(&item.content).unwrap();
+            assert_eq!(image::load_from_memory(&stored).unwrap().to_rgba8(), pixels);
+        }
+        assert!(parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(false.into()),
+            dib: Some(vec![0]),
+            png: Some(png[..png.len() - 12].to_vec()),
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[test]

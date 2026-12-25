@@ -2330,7 +2330,7 @@ async fn run_history_action(
     if let Some(path) = info.missing_paths.first() {
         return Err(format!("Source file is missing: {path}"));
     }
-    crate::copy_history_record(app.clone(), hash.clone(), plain_text).await?;
+    let receipt = crate::copy_history_record(app.clone(), hash.clone(), plain_text).await?;
     if paste {
         match winui_paste_permission_flow(crate::check_paste_accessibility_permission().granted) {
             WinUiPastePermissionFlow::FallbackCopyWithNotice => {
@@ -2346,7 +2346,12 @@ async fn run_history_action(
                 // 粘贴隐藏必须立即退出屏幕并释放 WS_EX_TOPMOST，避免与 120ms 后的 Ctrl+V 发生动画竞争。
                 hide_for_queue_paste()?;
                 let result = tauri::async_runtime::spawn_blocking(move || {
-                    crate::paste(&hash, quick_trigger.as_ref().map(|_| true), quick_trigger)
+                    crate::paste(
+                        &hash,
+                        quick_trigger.as_ref().map(|_| true),
+                        quick_trigger,
+                        receipt,
+                    )
                 })
                 .await
                 .map_err(|error| error.to_string())?;

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, LinearProgress, MenuItem, Select } from "@mui/material";
 import { SettingsRow } from "../../ui/settings/SettingsPrimitives";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -20,17 +20,17 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
     const [saving, setSaving] = useState(false);
     const [confirmed, setConfirmed] = useState(false);
 
-    const currentConfig = useRef<ConfigData | null>(config);
-    useEffect(() => {
-        currentConfig.current = config;
-        return () => { currentConfig.current = null; };
-    }, [config]);
-
     const mac = isMacPlatform();
     const unsupported = state?.stage === "unsupported";
     const local = config.image_ocr_engine === "local_ppocr_v5";
     const ready = state?.stage === "ready";
     const busy = Boolean(state && ["downloading", "verifying", "extracting"].includes(state.stage));
+    const systemTitle = t(mac ? "ocr.engineMac" : "ocr.engineWindows");
+    const systemDesc = t(mac ? "ocr.engineMacDesc" : "ocr.engineWindowsDesc");
+    const ppocrTitle = t("ocr.enginePpocr");
+    const ppocrDesc = unsupported
+        ? t("ocr.macUnavailableDesc")
+        : t(mac ? "ocr.enginePpocrMacDesc" : "ocr.enginePpocrWinDesc");
 
     useEffect(() => {
         let disposed = false;
@@ -77,16 +77,14 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
         setConfirmDownload(false);
         setConfirmed(true);
         void run(async () => {
+            // 后端下载、校验并安装完成后会原子持久化 LocalPpocrV5 并广播 ocr-engine-changed，
+            // 前端无需再二次调用 onSave 回放可能过期的设置快照。
             await bridge.invoke("download_ocr_model");
             setState(current => ({
                 stage: "ready",
                 downloadedBytes: current?.totalBytes ?? 0,
                 totalBytes: current?.totalBytes ?? 0,
             }));
-            // Rust already saved the engine. Never replay an outdated settings snapshot.
-            if (currentConfig.current === config) {
-                await onSave({ ...config, image_ocr_engine: "local_ppocr_v5" });
-            }
         });
     };
 
@@ -124,14 +122,25 @@ export default function OcrSettings({ bridge, config, t, onSave }: SettingsSecti
                     <div className={styles.control}>
                         <Select
                             size="small"
+                            className={styles.select}
                             value={unsupported ? "system" : config.image_ocr_engine}
                             disabled={saving || busy || (mac && !state)}
                             SelectDisplayProps={{ "aria-labelledby": "ocr-engine" }}
-                            sx={{ minWidth: 160 }}
+                            renderValue={value => (value === "local_ppocr_v5" ? ppocrTitle : systemTitle)}
                             onChange={event => handleEngineChange(event.target.value as ConfigData["image_ocr_engine"])}
                         >
-                            <MenuItem value="system">{mac ? "Apple Vision" : t("ocr.system")}</MenuItem>
-                            <MenuItem value="local_ppocr_v5" disabled={unsupported}>{unsupported ? t("ocr.macUnavailable") : mac ? "PP-OCRv5 Mobile" : t("ocr.local")}</MenuItem>
+                            <MenuItem value="system">
+                                <div className={styles.option}>
+                                    <div className={styles.optionTitle}>{systemTitle}</div>
+                                    <div className={styles.optionDesc}>{systemDesc}</div>
+                                </div>
+                            </MenuItem>
+                            <MenuItem value="local_ppocr_v5" disabled={unsupported}>
+                                <div className={styles.option}>
+                                    <div className={styles.optionTitle}>{ppocrTitle}</div>
+                                    <div className={styles.optionDesc}>{ppocrDesc}</div>
+                                </div>
+                            </MenuItem>
                         </Select>
                         {busy && state && (
                             <div className={styles.progress}>

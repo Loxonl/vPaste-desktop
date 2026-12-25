@@ -49,6 +49,29 @@ describe("built-in languages", () => {
         expect(resolvedLanguage("system", "ja")).toBe("ja");
         expect(resolvedLanguage("es", "ja")).toBe("es");
     });
+    it("unifies six-language OCR engine names, subtitles, and fixed wording", () => {
+        const expected: Record<string, [string, string, string]> = {
+            "Chinese": ["Windows 内置模型", "macOS 内置模型", "PP-OCRv5 模型"],
+            "zh-Hant": ["Windows 內建模型", "macOS 內建模型", "PP-OCRv5 模型"],
+            "English": ["Windows built-in", "macOS built-in", "PP-OCRv5"],
+            "ja": ["Windows 内蔵モデル", "macOS 内蔵モデル", "PP-OCRv5 モデル"],
+            "es": ["Integrado en Windows", "Integrado en macOS", "PP-OCRv5"],
+            "pt": ["Integrado ao Windows", "Integrado ao macOS", "PP-OCRv5"],
+        };
+        for (const [code, [win, mac, ppocr]] of Object.entries(expected)) {
+            const pack = getLanguagePack(code);
+            expect(translateWithPack(pack, "ocr.engineWindows"), code).toBe(win);
+            expect(translateWithPack(pack, "ocr.engineMac"), code).toBe(mac);
+            expect(translateWithPack(pack, "ocr.enginePpocr"), code).toBe(ppocr);
+            expect(translateWithPack(pack, "ocr.downloadConfirmDesc"), code).toContain("PP-OCRv5 Mobile");
+            expect(translateWithPack(pack, "ocr.downloadConfirmDesc"), code).toContain("26–34 MB");
+        }
+        expect(translateWithPack(getLanguagePack("es"), "ocr.model_unavailable")).not.toContain("desaparecido");
+        expect(translateWithPack(getLanguagePack("es"), "ocr.downloading", { percent: 50 })).toBe("Descargando 50%");
+        expect(translateWithPack(getLanguagePack("ja"), "ocr.recognizing")).toBe("テキストを認識中…");
+        expect(translateWithPack(getLanguagePack("ja"), "ocr.macUnavailable")).not.toContain("モバイル");
+        expect(translateWithPack(getLanguagePack("pt"), "ocr.downloadConfirmTitle")).toBe("Baixar modelo offline PP-OCRv5");
+    });
     it("restores the native system choice and responds to language changes", async () => {
         let change!: (event: { payload: string }) => void;
         const bridge = {

@@ -66,7 +66,12 @@ describe("General settings accessibility", () => {
     it.each(["Win32", "MacIntel"])("renders a single OCR engine row on %s, prompts to download when missing, auto-enables after download, and omits disk/delete UI", async platform => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
         const mac = platform === "MacIntel";
-        const option = mac ? "PP-OCRv5 Mobile" : "ocr.local";
+        const systemOptionName = mac
+            ? "ocr.engineMac ocr.engineMacDesc"
+            : "ocr.engineWindows ocr.engineWindowsDesc";
+        const localOptionName = mac
+            ? "ocr.enginePpocr ocr.enginePpocrMacDesc"
+            : "ocr.enginePpocr ocr.enginePpocrWinDesc";
         let notify: (event: unknown) => void = () => undefined;
         let finishDownload!: () => void;
         let failDownload!: (reason?: unknown) => void;
@@ -101,15 +106,18 @@ describe("General settings accessibility", () => {
             </AppThemeProvider>,
         );
 
-        // 仅展示单行识别引擎设置，不渲染删除按钮与空间占用信息。
+        // 仅展示单行识别引擎设置，不渲染删除按钮与空间占用信息；选中态只显示主名不显示副标。
         const select = await screen.findByRole("combobox", { name: "ocr.engine" });
+        expect(select).toHaveTextContent(mac ? "ocr.engineMac" : "ocr.engineWindows");
+        expect(select).not.toHaveTextContent(mac ? "ocr.engineMacDesc" : "ocr.engineWindowsDesc");
         expect(screen.queryByRole("button", { name: "ocr.remove" })).not.toBeInTheDocument();
         expect(screen.queryByRole("button", { name: "ocr.download" })).not.toBeInTheDocument();
         expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
 
-        // 两个选项始终可选；未就绪时选择高精度模型弹出确认框，点取消保持系统默认。
+        // 两个选项展开态包含主名+能力副标；未就绪时选择高精度模型弹出确认框，点取消保持系统默认。
         await user.click(select);
-        const localOption = screen.getByRole("option", { name: option });
+        expect(screen.getByRole("option", { name: systemOptionName })).toBeVisible();
+        const localOption = screen.getByRole("option", { name: localOptionName });
         expect(localOption).not.toHaveAttribute("aria-disabled", "true");
         await user.click(localOption);
         expect(await screen.findByText("ocr.downloadConfirmTitle")).toBeVisible();
@@ -121,7 +129,7 @@ describe("General settings accessibility", () => {
 
         // 再次选择并确认「下载并启用」，展示简洁进度条且不含镜像名/文件计数/磁盘占用；取消后回退原引擎。
         await user.click(select);
-        await user.click(screen.getByRole("option", { name: option }));
+        await user.click(screen.getByRole("option", { name: localOptionName }));
         await user.click(await screen.findByRole("button", { name: "ocr.download" }));
         await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
         expect(invoke).toHaveBeenCalledWith("download_ocr_model");
@@ -152,9 +160,9 @@ describe("General settings accessibility", () => {
         expect(onSave).not.toHaveBeenCalled();
         expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
-        // 下载失败时显示简洁错误提示与重试按钮；重试成功后自动保存切换为 local_ppocr_v5。
+        // 下载失败时显示简洁错误提示与重试按钮；重试成功后由后端原子持久化并广播，不再触发冗余二次 onSave。
         await user.click(select);
-        await user.click(screen.getByRole("option", { name: option }));
+        await user.click(screen.getByRole("option", { name: localOptionName }));
         await user.click(await screen.findByRole("button", { name: "ocr.download" }));
         await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
         await act(async () => {
@@ -169,7 +177,8 @@ describe("General settings accessibility", () => {
             notify({ payload: { stage: "ready", downloadedBytes: 10, totalBytes: 10, diskBytes: 33_866_974 } });
             finishDownload();
         });
-        await waitFor(() => expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, image_ocr_engine: "local_ppocr_v5" }));
+        await waitFor(() => expect(screen.queryByRole("progressbar")).not.toBeInTheDocument());
+        expect(onSave).not.toHaveBeenCalled();
         expect(screen.queryByRole("button", { name: "ocr.remove" })).not.toBeInTheDocument();
         expect(screen.queryByText(/MB/)).not.toBeInTheDocument();
     });
@@ -190,14 +199,14 @@ describe("General settings accessibility", () => {
         /></MotionTestProvider></AppThemeProvider>;
         const { rerender } = render(view(true));
         await userEvent.click(await screen.findByRole("combobox", { name: "ocr.engine" }));
-        await userEvent.click(screen.getByRole("option", { name: "PP-OCRv5 Mobile" }));
+        await userEvent.click(screen.getByRole("option", { name: "ocr.enginePpocr ocr.enginePpocrMacDesc" }));
         await userEvent.click(await screen.findByRole("button", { name: "ocr.download" }));
         rerender(view(false));
         await act(async () => finish());
         expect(onSave).not.toHaveBeenCalled();
     });
 
-    it("keeps Vision on unsupported macOS versions even with a saved local preference", async () => {
+    it("keeps macOS built-in engine on unsupported macOS versions even with a saved local preference", async () => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
         const invoke = vi.fn(async (command: string) => command === "ocr_model_status"
             ? { stage: "unsupported" } : bridge.invoke(command));
@@ -207,9 +216,9 @@ describe("General settings accessibility", () => {
             languages={[]} t={key => key} onSave={vi.fn()}
         /></MotionTestProvider></AppThemeProvider>);
         const select = await screen.findByRole("combobox", { name: "ocr.engine" });
-        await waitFor(() => expect(select).toHaveTextContent("Apple Vision"));
+        await waitFor(() => expect(select).toHaveTextContent("ocr.engineMac"));
         await userEvent.click(select);
-        expect(screen.getByRole("option", { name: "ocr.macUnavailable" })).toHaveAttribute("aria-disabled", "true");
+        expect(screen.getByRole("option", { name: "ocr.enginePpocr ocr.macUnavailableDesc" })).toHaveAttribute("aria-disabled", "true");
         expect(invoke).not.toHaveBeenCalledWith("download_ocr_model");
     });
 

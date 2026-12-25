@@ -896,11 +896,22 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
     }
 
     if html.is_some() || rtf.is_some() {
-        let html_text = rich_preview_text(html.as_deref(), None);
-        let rtf_text = rich_preview_text(None, rtf.as_deref());
         let clipboard_text = text_content
             .clone()
             .filter(|text| !clipboard::is_semantically_blank_text(text));
+        let html_text = if clipboard_text.is_none() {
+            html.as_deref().and_then(html_body_text)
+        } else {
+            rich_preview_text(html.as_deref(), None)
+        };
+        let rtf_text = if clipboard_text.is_none() && !has_visible_text(html_text.as_deref()) {
+            rtf.as_deref()
+                .map(|bytes| extract_rtf_text(bytes, false))
+                .transpose()?
+                .flatten()
+        } else {
+            rich_preview_text(None, rtf.as_deref())
+        };
         let plain_text =
             preferred_rich_plain_text(clipboard_text.clone(), html_text.clone(), rtf_text.clone());
         let rich_bytes = plain_text
@@ -911,7 +922,7 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
         if plain_text.len() > crate::clipboard_budget::TEXT_CAPTURE_BYTES
             || rich_bytes > crate::clipboard_budget::RICH_CAPTURE_BYTES
         {
-            return Err(crate::clipboard_budget::limit_error());
+            return Err(crate::clipboard_budget::capture_limit_error());
         }
         let local_images = html
             .as_deref()
@@ -1144,6 +1155,68 @@ fn serialized_dword_is_zero(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().all(|byte| *byte == 0)
 }
 
+fn html_body_text(bytes: &[u8]) -> Option<String> {
+    let document = scraper::Html::parse_fragment(&cf_html_fragment(bytes));
+    let mut output = String::new();
+    let mut seen_row = false;
+    let mut cell_depth = 0;
+    let mut pending_break = false;
+    // Visit closing tags too. A following paragraph must not fill an empty last cell.
+    let mut stack = vec![(document.root_element().children(), "", false)];
+    while let Some((children, tag, seen_cell)) = stack.last_mut() {
+        let Some(node) = children.next() else {
+            match *tag {
+                "td" | "th" => {
+                    cell_depth -= 1;
+                    pending_break = false;
+                }
+                "table" => pending_break = seen_row,
+                "p" | "div" if cell_depth > 0 => pending_break = true,
+                _ => {}
+            }
+            stack.pop();
+            continue;
+        };
+        if let Some(element) = node.value().as_element() {
+            let name = element.name();
+            match name {
+                "tr" => {
+                    if seen_row || !output.is_empty() {
+                        output.push_str("\r\n");
+                    }
+                    seen_row = true;
+                    pending_break = false;
+                }
+                "th" | "td" => {
+                    if *seen_cell {
+                        output.push('\t');
+                    }
+                    *seen_cell = true;
+                    cell_depth += 1;
+                    pending_break = false;
+                }
+                "br" => {
+                    output.push_str("\r\n");
+                    pending_break = false;
+                }
+                _ => {}
+            }
+            stack.push((node.children(), name, false));
+        } else if let Some(text) = node.value().as_text() {
+            for word in text.split_whitespace() {
+                if pending_break {
+                    output.push_str("\r\n");
+                    pending_break = false;
+                } else if !output.is_empty() && !output.ends_with(['\t', '\n']) {
+                    output.push(' ');
+                }
+                output.push_str(word);
+            }
+        }
+    }
+    (!output.is_empty()).then_some(output)
+}
+
 fn rich_preview_text(html: Option<&[u8]>, rtf: Option<&[u8]>) -> Option<String> {
     if let Some(html) = html {
         let fragment = cf_html_fragment(html);
@@ -1221,6 +1294,15 @@ fn should_prefer_bitmap_for_rich_content(
 }
 
 fn rtf_plain_text(bytes: &[u8]) -> Option<String> {
+    extract_rtf_text(bytes, true).ok().flatten()
+}
+
+fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, String> {
+    let bytes = if preview {
+        bytes
+    } else {
+        &bytes[..bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)]
+    };
     #[derive(Clone, Copy)]
     struct State {
         skip_destination: bool,
@@ -1257,9 +1339,16 @@ fn rtf_plain_text(bytes: &[u8]) -> Option<String> {
     let mut output = String::new();
     let mut index = 0;
     let mut unicode_fallback_remaining = 0;
+    let mut row_end = None;
 
     while index < bytes.len() {
-        if output.len() >= 8 * 1024 {
+        // A final cell and row can temporarily add a separator before normalization.
+        if output.len() > crate::clipboard_budget::TEXT_CAPTURE_BYTES + 2
+            || (!preview && states.len() > 4096)
+        {
+            return Err(crate::clipboard_budget::capture_limit_error());
+        }
+        if preview && output.len() >= 8 * 1024 {
             break;
         }
         match bytes[index] {
@@ -1360,7 +1449,15 @@ fn rtf_plain_text(bytes: &[u8]) -> Option<String> {
                                     unicode_fallback_remaining = state.unicode_fallback_len;
                                 }
                             }
-                            "par" | "line" => output.push('\n'),
+                            "par" | "line" => output.push_str("\r\n"),
+                            "row" if !preview => {
+                                // The last cell terminator ends the row, not another column.
+                                if output.ends_with('\t') {
+                                    output.pop();
+                                }
+                                output.push_str("\r\n");
+                                row_end = Some(output.len());
+                            }
                             "tab" | "cell" => output.push('\t'),
                             "emdash" => output.push('—'),
                             "endash" => output.push('–'),
@@ -1385,12 +1482,21 @@ fn rtf_plain_text(bytes: &[u8]) -> Option<String> {
         }
     }
 
+    if !preview {
+        if row_end == Some(output.len()) {
+            output.truncate(output.len() - 2);
+        }
+        if output.len() > crate::clipboard_budget::TEXT_CAPTURE_BYTES {
+            return Err(crate::clipboard_budget::capture_limit_error());
+        }
+        return Ok((!output.is_empty()).then_some(output));
+    }
     let normalized = output
         .split_whitespace()
         .take(80)
         .collect::<Vec<_>>()
         .join(" ");
-    (!normalized.is_empty()).then_some(normalized)
+    Ok((!normalized.is_empty()).then_some(normalized))
 }
 
 fn local_images_from_html(html: &[u8]) -> Vec<PathBuf> {
@@ -2365,6 +2471,171 @@ fn is_vpaste_exe(exe_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_symbol_table_keeps_its_rtf_identity() {
+        let bold = br"{\rtf1\ansi\b !}";
+        let table = b"{\\rtf1\\ansi\\trowd\\cellx1200\\cellx2400\\intbl\\i !\\cell\\cell\\row}\0";
+        let key = |rtf: &[u8]| {
+            let body = extract_rtf_text(rtf, false).unwrap().unwrap();
+            clipboard::rich_text_history_hash(&body, None, Some(rtf), None)
+        };
+        assert_ne!(key(bold), key(table));
+        assert_ne!(
+            clipboard::rich_text_history_hash("!", Some(b"<b>!</b>"), None, None),
+            clipboard::rich_text_history_hash(
+                "!\t",
+                Some(b"<table><tr><td>!</td><td></td></tr></table>"),
+                None,
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn rich_body_keeps_text_outside_the_final_empty_cell() {
+        let html = b"<table><tr><td><p>K</p><p>L</p></td><td>R<br>S</td></tr><tr><td>T</td><td></td></tr></table><p>after</p>";
+        assert_eq!(
+            html_body_text(html).as_deref(),
+            Some("K\r\nL\tR\r\nS\r\nT\t\r\nafter")
+        );
+        let nested = b"<table><tr><td>A<table><tr><td>B</td><td>C</td></tr></table>D</td><td>E</td></tr></table>";
+        assert_eq!(html_body_text(nested).as_deref(), Some("A\r\nB\tC\r\nD\tE"));
+        assert_eq!(
+            html_body_text(
+                b"<table><tr><td></td><td></td></tr><tr><td>X</td><td></td></tr></table>"
+            )
+            .as_deref(),
+            Some("\t\r\nX\t")
+        );
+        assert_eq!(
+            html_body_text(b"<p>front</p><p>back</p>").as_deref(),
+            Some("front back")
+        );
+    }
+
+    #[test]
+    fn rich_body_rejection_reports_unsaved_without_content() {
+        let expected = crate::language::translate_current(
+            "Copied content exceeds the safe size limit and was not saved",
+        );
+        let mut html = b"<b>A</b><br>B".to_vec();
+        html.resize(crate::clipboard_budget::RICH_CAPTURE_BYTES - 3, 0);
+        let mut snapshot = ClipboardSnapshot {
+            context: Some(false.into()),
+            html: Some(html),
+            ..Default::default()
+        };
+        let err = parse_snapshot(&mut snapshot).unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&err));
+        assert_eq!(err, expected);
+    }
+
+    #[test]
+    fn rich_body_accepts_exact_limit_before_final_row_marker() {
+        let expected = crate::language::translate_current(
+            "Copied content exceeds the safe size limit and was not saved",
+        );
+        let limit = crate::clipboard_budget::TEXT_CAPTURE_BYTES;
+        let mut rtf = br"{\rtf1 ".to_vec();
+        rtf.resize(rtf.len() + limit, b'x');
+        rtf.extend_from_slice(br"\cell\row}");
+        assert_eq!(extract_rtf_text(&rtf, false).unwrap().unwrap().len(), limit);
+        rtf.insert(7, b'y');
+        assert_eq!(extract_rtf_text(&rtf, false).unwrap_err(), expected);
+    }
+
+    #[test]
+    fn rich_body_keeps_preview_separate_and_enforces_budget() {
+        for count in [79, 80, 81] {
+            let body = "word ".repeat(count) + "tail";
+            assert_eq!(
+                rtf_plain_text(body.as_bytes())
+                    .unwrap()
+                    .split_whitespace()
+                    .count(),
+                80
+            );
+            assert_eq!(
+                extract_rtf_text(body.as_bytes(), false).unwrap(),
+                Some(body)
+            );
+        }
+        let limit = crate::clipboard_budget::TEXT_CAPTURE_BYTES;
+        let data = vec![b'x'; limit + 1];
+        assert_eq!(
+            extract_rtf_text(&data[..limit], false)
+                .unwrap()
+                .unwrap()
+                .len(),
+            limit
+        );
+        assert!(extract_rtf_text(&data, false).is_err());
+        assert!(extract_rtf_text(&[b'{'; 4097], false).is_err());
+        assert_eq!(extract_rtf_text(b"\0\0", false).unwrap(), None);
+        assert_eq!(
+            extract_rtf_text(br"{\rtf1 A\par B\line C\", false)
+                .unwrap()
+                .as_deref(),
+            Some("A\r\nB\r\nC")
+        );
+        assert_eq!(
+            html_body_text("<p>普通 <b>text</b><br>行</p>".as_bytes()).as_deref(),
+            Some("普通 text\r\n行")
+        );
+        assert_eq!(
+            html_body_text(b"<table><tr><td>A<td><td>B").as_deref(),
+            Some("A\t\tB")
+        );
+    }
+
+    #[test]
+    fn rich_body_persists_table_boundaries_and_tail() {
+        const CHILD: &str = "VPASTE_TEST_RICH_BODY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "clipboard::windows::listen::tests::rich_body_persists_table_boundaries_and_tail"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        let mut cfg = config::Config::default();
+        cfg.storage_dir = root.path().to_string_lossy().into_owned();
+        cfg.image_ocr_enabled = false;
+        config::save(cfg);
+        clipboard::db::try_init().unwrap();
+        let html = "<table><tr><th>中</th><th></th><th>B</th></tr><tr><td></td><td>7<br>行</td><td></td></tr></table>";
+        let rtf = b"{\\rtf1\\trowd\\u20013?\\cell\\cell B\\cell\\row\\trowd\\cell 7\\line\\u34892?\\cell\\cell\\row}\0\0";
+        let tail = format!("{}tail", "word ".repeat(85));
+        let long = format!("{{\\rtf1 {tail}}}");
+        let capture = |html: Option<&str>, rtf: Option<&[u8]>, text: Option<&str>| {
+            let hash = parse_snapshot(&mut ClipboardSnapshot {
+                context: Some(false.into()),
+                html: html.map(|s| s.as_bytes().to_vec()),
+                rtf: rtf.map(Vec::from),
+                text: text.map(String::from),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+            clipboard::plain_text_content(&hash).unwrap()
+        };
+        let table = "中\t\tB\r\n\t7\r\n行\t";
+        let original = "来源\tA\r\nB";
+        assert_eq!(
+            [
+                capture(Some(html), None, None),
+                capture(None, Some(rtf), None),
+                capture(None, Some(long.as_bytes()), None),
+                capture(Some(html), Some(rtf), Some(original)),
+            ],
+            [table, table, &tail, original]
+        );
+    }
 
     fn source_icon_legacy_cache_fixture(exe: &Path, root: &Path) -> String {
         use sha2::{Digest, Sha256};

@@ -50,6 +50,11 @@ pub fn limit_error() -> String {
     crate::language::translate_current(LIMIT_ERROR_KEY)
 }
 
+#[cfg(target_os = "windows")]
+pub fn capture_limit_error() -> String {
+    crate::language::translate_current(CAPTURE_LIMIT_ERROR_KEY)
+}
+
 pub fn is_limit_error(error: &str) -> bool {
     // 同时识别全部内置语言的超限文案与历史简中关键字，避免切语言后误判。
     error.contains("安全大小限制")

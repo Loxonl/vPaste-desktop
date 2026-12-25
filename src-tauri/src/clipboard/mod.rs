@@ -3250,7 +3250,10 @@ fn rich_text_history_hash(
     rtf: Option<&[u8]>,
     png: Option<&[u8]>,
 ) -> String {
-    if should_hash_rich_text_by_plain_text(plain_text) {
+    // Windows table separators can be the only difference between a symbol and an empty cell.
+    if should_hash_rich_text_by_plain_text(plain_text)
+        && !(cfg!(target_os = "windows") && plain_text.contains(['\t', '\r', '\n']))
+    {
         return calculate_xxhash64(plain_text.trim().as_bytes());
     }
 

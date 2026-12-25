@@ -80,10 +80,16 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
     const [dir, setDir] = React.useState("");
     const [config, setConfig] = React.useState<ConfigData>(DEFAULT_CONFIG);
     React.useEffect(() => {
-        const listener = bridge.listen<ConfigData["image_ocr_engine"]>("ocr-engine-changed", ({ payload }) => {
+        const engineListener = bridge.listen<ConfigData["image_ocr_engine"]>("ocr-engine-changed", ({ payload }) => {
             setConfig(current => ({ ...current, image_ocr_engine: payload }));
         });
-        return () => { void listener.then(stop => stop()).catch(e => error(String(e))); };
+        const hintListener = bridge.listen<boolean>("ocr-upgrade-hint-dismissed", ({ payload }) => {
+            setConfig(current => ({ ...current, ocr_upgrade_hint_dismissed: payload === true }));
+        });
+        return () => {
+            void engineListener.then(stop => stop()).catch(e => error(String(e)));
+            void hintListener.then(stop => stop()).catch(e => error(String(e)));
+        };
     }, [bridge]);
     const [storagePaths, setStoragePaths] = React.useState<StoragePaths | null>(null);
     const [blockingOperation, setBlockingOperation] = React.useState<SettingsBlockingOperation | null>(null);

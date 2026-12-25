@@ -589,6 +589,31 @@ pub(crate) fn initialize(app: AppHandle) -> Result<(), String> {
             refresh();
         }
     });
+    app.listen_any("ocr-model-progress", move |event| {
+        if let Ok(progress) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+            send_response(0, "nativeOcrModelProgress", Ok(progress));
+        }
+    });
+    app.listen_any("ocr-engine-changed", move |event| {
+        if let Ok(engine) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+            send_response(
+                0,
+                "nativeOcrEngineChanged",
+                Ok(json!({
+                    "engine": engine,
+                    "localSupported": crate::image_ocr::models::supported(),
+                    "hintDismissed": crate::config::get().ocr_upgrade_hint_dismissed,
+                })),
+            );
+        }
+    });
+    app.listen_any("ocr-upgrade-hint-dismissed", move |_| {
+        send_response(
+            0,
+            "nativeOcrHintDismissed",
+            Ok(json!({"hintDismissed": true})),
+        );
+    });
     // 后端所有 history-reset 均通过全局 app.emit 广播，沿用 app.listen 以匹配呈现契约
     app.listen("history-reset", move |_| {
         preview::owner_hidden();
@@ -1574,7 +1599,10 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 }
             }
             "imageText" => ocr::open(app.clone(), request.hash, preview_request.unwrap()).await,
-            "nativeOcrRetry" => ocr::retry(&request.argument),
+            "nativeOcrRetry" => ocr::retry(app.clone(), &request.argument),
+            "nativeOcrSwitchLocal" => ocr::switch_local(app.clone(), &request.argument).await,
+            "nativeOcrCancelDownload" => ocr::cancel_download(),
+            "nativeOcrDismissHint" => ocr::dismiss_hint(app.clone()),
             "nativeOcrCopy" => ocr::copy(app.clone(), payload).await,
             "nativeReaderCopy" => reader::copy_image(app.clone(), &request.argument).await,
             "openFolder" | "copyFolder" | "copyColor" | "clearTags" | "exportPrepare"
@@ -3196,8 +3224,8 @@ mod tests {
     }
 
     #[test]
-    fn winui_bridge_v15_pin_summary_and_cursor_pagination() {
-        assert_eq!(super::bridge::PROTOCOL_VERSION, 15);
+    fn winui_bridge_v16_pin_summary_and_ocr_inline_switch() {
+        assert_eq!(super::bridge::PROTOCOL_VERSION, 16);
         let parsed: super::bridge::Request = serde_json::from_str(
             r#"{"id":9,"op":"pin","hash":"pin-h","pinned":true,"lastPinned":true,"lastPinnedAt":4444,"lastTime":3333,"lastId":22}"#,
         )
@@ -3208,6 +3236,18 @@ mod tests {
         assert_eq!(parsed.last_pinned_at, 4444);
         assert_eq!(parsed.last_time, 3333);
         assert_eq!(parsed.last_id, 22);
+
+        for op in [
+            "nativeOcrSwitchLocal",
+            "nativeOcrCancelDownload",
+            "nativeOcrDismissHint",
+        ] {
+            let ocr_req: super::bridge::Request =
+                serde_json::from_str(&format!(r#"{{"id":10,"op":"{op}","argument":"42"}}"#))
+                    .unwrap();
+            assert_eq!(ocr_req.op, op);
+            assert_eq!(ocr_req.argument, "42");
+        }
 
         let pinned_ref = crate::history_views::HistoryRef {
             id: 50,

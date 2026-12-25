@@ -139,7 +139,7 @@ fn err(e: impl std::fmt::Display) -> String {
 fn size(path: &Path) -> u64 {
     path.metadata().map(|m| m.len()).unwrap_or(0)
 }
-pub(super) fn supported() -> bool {
+pub(crate) fn supported() -> bool {
     #[cfg(target_os = "macos")]
     {
         use cocoa::{
@@ -194,12 +194,15 @@ fn disk(dir: &Path) -> u64 {
         .map(|e| size(&e.path()))
         .sum()
 }
-#[tauri::command]
-pub(crate) async fn ocr_model_status(app: AppHandle) -> Result<Progress, String> {
+pub(crate) fn is_downloading() -> bool {
+    ACTIVE.lock().unwrap().is_some()
+}
+
+pub(crate) fn status_snapshot(app: &AppHandle) -> Result<Progress, String> {
     if let Some((state, _)) = &*ACTIVE.lock().unwrap() {
         return Ok(state.clone());
     }
-    let dir = root(&app)?;
+    let dir = root(app)?;
     Ok(Progress {
         stage: if !supported() {
             "unsupported"
@@ -211,6 +214,69 @@ pub(crate) async fn ocr_model_status(app: AppHandle) -> Result<Progress, String>
         disk_bytes: disk(&dir),
         ..Progress::default()
     })
+}
+
+pub(crate) fn is_ready(app: &AppHandle) -> Result<bool, String> {
+    if !supported() {
+        return Ok(false);
+    }
+    Ok(verified(&root(app)?))
+}
+
+#[tauri::command]
+pub(crate) async fn ocr_model_status(app: AppHandle) -> Result<Progress, String> {
+    status_snapshot(&app)
+}
+
+fn validate_engine_switch(
+    dir: &Path,
+    engine: crate::config::ImageOcrEngine,
+    is_supported: bool,
+    downloading: bool,
+) -> Result<(), String> {
+    if downloading {
+        return Err("Download in progress".into());
+    }
+    if engine == crate::config::ImageOcrEngine::LocalPpocrV5 {
+        if !is_supported {
+            return Err("Unsupported macOS version".into());
+        }
+        if !verified(dir) {
+            return Err("The local OCR model is missing or damaged".into());
+        }
+    }
+    Ok(())
+}
+
+fn apply_engine_switch_in_dir(
+    dir: &Path,
+    engine: crate::config::ImageOcrEngine,
+    is_supported: bool,
+    downloading: bool,
+) -> Result<crate::config::Config, String> {
+    validate_engine_switch(dir, engine, is_supported, downloading)?;
+    let _guard = super::storage_guard();
+    let config = crate::config::try_update(|c| c.image_ocr_engine = engine)?;
+    super::settings_changed();
+    Ok(config)
+}
+
+/// 轻量切换图片 OCR 识别引擎：切至 PP-OCRv5 前强校验本地模型完整可用，避免写入无效配置。
+#[tauri::command]
+pub(crate) async fn set_image_ocr_engine(
+    app: AppHandle,
+    engine: crate::config::ImageOcrEngine,
+) -> Result<(), String> {
+    let dir = root(&app)?;
+    let downloading = is_downloading();
+    let config = tauri::async_runtime::spawn_blocking(move || {
+        apply_engine_switch_in_dir(&dir, engine, supported(), downloading)
+    })
+    .await
+    .map_err(err)??;
+    let _ = app.emit("ocr-engine-changed", engine);
+    let _ = app.emit("clipboard-behavior-config-changed", config);
+    Ok(())
 }
 fn publish(app: &AppHandle, state: &Progress) {
     if let Some((current, _)) = &mut *ACTIVE.lock().unwrap() {
@@ -619,6 +685,117 @@ mod tests {
             super::super::ppocr::initialize(dir),
             Err(super::super::OcrError::ModelUnavailable)
         ));
+    }
+
+    #[test]
+    fn set_engine_rejects_missing_or_corrupted_model_without_mutating_config() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config::default());
+
+        let model_dir = tempfile::tempdir().unwrap();
+        // 模型目录为空：必须拒绝且配置保持 System。
+        let missing = apply_engine_switch_in_dir(
+            model_dir.path(),
+            crate::config::ImageOcrEngine::LocalPpocrV5,
+            true,
+            false,
+        );
+        assert!(missing.is_err());
+        assert_eq!(
+            crate::config::get().image_ocr_engine,
+            crate::config::ImageOcrEngine::System
+        );
+
+        // 仅有占位文件但 SHA-256 损坏：必须拒绝且配置保持 System。
+        fs::write(model_dir.path().join(MARKER), RELEASE).unwrap();
+        for (name, len) in [
+            (DET, FILES[0][0].bytes),
+            (REC, FILES[1][0].bytes),
+            #[cfg(windows)]
+            (DLL, GH_DLL_BYTES),
+            #[cfg(target_os = "macos")]
+            (DLL, MAC_DLL_BYTES),
+        ] {
+            fs::File::create(model_dir.path().join(name))
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+        }
+        let corrupted = apply_engine_switch_in_dir(
+            model_dir.path(),
+            crate::config::ImageOcrEngine::LocalPpocrV5,
+            true,
+            false,
+        );
+        assert!(corrupted.is_err());
+        assert_eq!(
+            crate::config::get().image_ocr_engine,
+            crate::config::ImageOcrEngine::System
+        );
+
+        // 下载进行中禁止切换引擎，避免并发竞态。
+        let busy = apply_engine_switch_in_dir(
+            model_dir.path(),
+            crate::config::ImageOcrEngine::System,
+            true,
+            true,
+        );
+        assert_eq!(busy.unwrap_err(), "Download in progress");
+
+        // 平台不支持时拒绝切换至 LocalPpocrV5。
+        let unsupported = apply_engine_switch_in_dir(
+            model_dir.path(),
+            crate::config::ImageOcrEngine::LocalPpocrV5,
+            false,
+            false,
+        );
+        assert!(unsupported.is_err());
+
+        // 切回 System 始终允许（不在下载中时）。
+        let back = apply_engine_switch_in_dir(
+            model_dir.path(),
+            crate::config::ImageOcrEngine::System,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(back.image_ocr_engine, crate::config::ImageOcrEngine::System);
+        crate::config::save(crate::config::Config::default());
+    }
+
+    #[tokio::test]
+    async fn download_failure_keeps_system_engine_unchanged() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config::default());
+
+        // 模拟网络失败（不可达本地端口）：install 失败后不得修改已保存的 System 引擎。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let prev_mirror = std::env::var_os("VPASTE_OCR_MODEL_MIRROR_BASE");
+        std::env::set_var(
+            "VPASTE_OCR_MODEL_MIRROR_BASE",
+            format!("http://{closed_addr}"),
+        );
+        let model_dir = tempfile::tempdir().unwrap();
+        let mut state = Progress::default();
+        let install_result = install(model_dir.path(), &mut state, |_| {}, false).await;
+        match prev_mirror {
+            Some(val) => std::env::set_var("VPASTE_OCR_MODEL_MIRROR_BASE", val),
+            None => std::env::remove_var("VPASTE_OCR_MODEL_MIRROR_BASE"),
+        }
+        assert!(install_result.is_err());
+        assert!(!verified(model_dir.path()));
+        assert_eq!(
+            crate::config::get().image_ocr_engine,
+            crate::config::ImageOcrEngine::System
+        );
     }
 
     #[tokio::test]

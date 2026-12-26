@@ -23,10 +23,17 @@ mod ppocr;
 mod tests;
 pub(crate) mod worker;
 
-fn version() -> i64 {
+pub(crate) fn effective_engine() -> config::ImageOcrEngine {
     #[cfg(any(windows, target_os = "macos"))]
     if config::get().image_ocr_engine == config::ImageOcrEngine::LocalPpocrV5 && models::supported()
     {
+        return config::ImageOcrEngine::LocalPpocrV5;
+    }
+    config::ImageOcrEngine::System
+}
+
+fn version() -> i64 {
+    if effective_engine() == config::ImageOcrEngine::LocalPpocrV5 {
         return 100;
     }
     ENGINE_VERSION
@@ -70,6 +77,8 @@ pub(crate) struct OcrRecord {
     pub status: String,
     pub text: String,
     pub error: Option<OcrError>,
+    pub engine: config::ImageOcrEngine,
+    pub record_engine: config::ImageOcrEngine,
 }
 
 struct Job {
@@ -119,6 +128,7 @@ pub(crate) fn init_schema(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
+    let engine = effective_engine();
     connection
         .query_row(
             "SELECT o.status, o.text, o.error, COALESCE(o.engine_version,0) FROM clipboard c LEFT JOIN image_ocr o
@@ -133,6 +143,8 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
                         status: "unrecognized".into(),
                         text: String::new(),
                         error: None,
+                        engine,
+                        record_engine: engine,
                     });
                 }
                 let error: Option<String> = row.get(2)?;
@@ -140,6 +152,11 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
                 let status = raw_status
                     .clone()
                     .unwrap_or_else(|| "unrecognized".into());
+                let record_engine = match raw_status.as_deref() {
+                    Some(_) if stored_version >= 100 => config::ImageOcrEngine::LocalPpocrV5,
+                    Some(_) => config::ImageOcrEngine::System,
+                    None => engine,
+                };
                 // 旧引擎缓存正在用当前引擎重新识别时，完成前不把过期旧文本直接暴露为识别结果，
                 // 同时数据库中的旧文本仍保留至新识别成功（失败时可保留历史搜索与回退）。
                 let text = if stale && matches!(status.as_str(), "pending" | "running") {
@@ -152,6 +169,8 @@ fn record(connection: &Connection, hash: &str) -> Result<OcrRecord, String> {
                     status,
                     text,
                     error: error.and_then(|value| serde_json::from_str(&value).ok()),
+                    engine,
+                    record_engine,
                 })
             },
         )
@@ -332,6 +351,16 @@ pub(crate) async fn recognize_image_text(hash: String, force: bool) -> Result<Oc
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// 持久化关闭识图页高精度模型升级提示，并广播配置变更保持设置页与原生视图同步。
+#[tauri::command]
+pub(crate) fn dismiss_ocr_upgrade_hint(app: AppHandle) -> Result<(), String> {
+    let _storage = storage_guard();
+    let config = config::try_update(|c| c.ocr_upgrade_hint_dismissed = true)?;
+    let _ = app.emit("ocr-upgrade-hint-dismissed", true);
+    let _ = app.emit("clipboard-behavior-config-changed", config);
+    Ok(())
 }
 
 fn take_job(connection: &mut Connection, automatic: bool) -> Result<Option<Job>, String> {

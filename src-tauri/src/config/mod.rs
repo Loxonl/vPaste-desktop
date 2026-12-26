@@ -72,6 +72,8 @@ pub struct Config {
     #[serde(default)]
     pub image_ocr_engine: ImageOcrEngine,
     #[serde(default)]
+    pub ocr_upgrade_hint_dismissed: bool,
+    #[serde(default)]
     pub mouse_paste_mode: MousePasteMode,
     // None follows the target screen; Some is a manual override, including Large.
     #[serde(default)]
@@ -117,6 +119,7 @@ impl Default for Config {
             link_auto_preview: true,
             image_ocr_enabled: true,
             image_ocr_engine: ImageOcrEngine::System,
+            ocr_upgrade_hint_dismissed: false,
             mouse_paste_mode: MousePasteMode::Single,
             clipboard_panel_size: None,
             winui_panel_transparency: None,
@@ -566,6 +569,24 @@ mod tests {
         assert_eq!(saved["winui_panel_transparency"], 75);
         let round_trip: Config = serde_json::from_value(saved).unwrap();
         assert_eq!(round_trip.winui_panel_transparency, Some(75));
+    }
+
+    #[test]
+    fn ocr_upgrade_hint_dismissed_preserves_legacy_configs_and_round_trips() {
+        assert!(!Config::default().ocr_upgrade_hint_dismissed);
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("ocr_upgrade_hint_dismissed");
+        let mut restored: Config = serde_json::from_value(legacy).unwrap();
+        assert!(!restored.ocr_upgrade_hint_dismissed);
+
+        restored.ocr_upgrade_hint_dismissed = true;
+        let saved = serde_json::to_value(&restored).unwrap();
+        assert_eq!(saved["ocr_upgrade_hint_dismissed"], true);
+        let round_trip: Config = serde_json::from_value(saved).unwrap();
+        assert!(round_trip.ocr_upgrade_hint_dismissed);
     }
 
     #[test]

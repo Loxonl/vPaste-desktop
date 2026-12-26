@@ -4,6 +4,28 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tauri::Emitter;
 
+fn metadata(app: &tauri::AppHandle) -> Value {
+    let engine = crate::image_ocr::effective_engine();
+    let local_supported = crate::image_ocr::models::supported();
+    let hint_dismissed = crate::config::get().ocr_upgrade_hint_dismissed;
+    let model_status = crate::image_ocr::models::status_snapshot(app)
+        .ok()
+        .and_then(|status| serde_json::to_value(status).ok())
+        .unwrap_or_else(|| {
+            json!({
+                "stage": if local_supported { "missing" } else { "unsupported" },
+                "downloadedBytes": 0,
+                "totalBytes": 0,
+            })
+        });
+    json!({
+        "engine": engine,
+        "localSupported": local_supported,
+        "hintDismissed": hint_dismissed,
+        "modelStatus": model_status,
+    })
+}
+
 pub(super) async fn open(
     app: tauri::AppHandle,
     hash: String,
@@ -73,27 +95,74 @@ pub(super) async fn open(
             );
         }
     });
-    tauri::async_runtime::spawn(poll(hash, generation, false));
+    tauri::async_runtime::spawn(poll(app, hash, generation, false));
     Ok(json!({}))
 }
 
-pub(super) fn retry(argument: &str) -> Result<Value, String> {
+pub(super) fn retry(app: tauri::AppHandle, argument: &str) -> Result<Value, String> {
     if let Some((generation, hash)) = super::reader::image_ocr_target(argument) {
-        tauri::async_runtime::spawn(poll(hash, generation, true));
+        tauri::async_runtime::spawn(poll(app, hash, generation, true));
     }
     Ok(Value::Null)
 }
 
-async fn poll(hash: String, generation: u64, force: bool) {
+pub(super) async fn switch_local(app: tauri::AppHandle, argument: &str) -> Result<Value, String> {
+    let target = super::reader::image_ocr_target(argument);
+    let generation = target.as_ref().map_or(0, |(generation, _)| *generation);
+    if crate::image_ocr::models::is_downloading() {
+        if let Ok(status) = crate::image_ocr::models::status_snapshot(&app) {
+            if let Ok(value) = serde_json::to_value(status) {
+                super::send_response(0, "nativeOcrModelProgress", Ok(value));
+            }
+        }
+        return Ok(json!({"generation": generation, "action": "downloading"}));
+    }
+    let ready = crate::image_ocr::models::is_ready(&app).unwrap_or(false);
+    if ready {
+        crate::image_ocr::models::set_image_ocr_engine(
+            app.clone(),
+            crate::config::ImageOcrEngine::LocalPpocrV5,
+        )
+        .await?;
+        if let Some((generation, hash)) = target {
+            tauri::async_runtime::spawn(poll(app, hash, generation, true));
+        }
+        return Ok(json!({"generation": generation, "action": "switched"}));
+    }
+    // 后台执行模型下载：即便用户中途关闭识图窗，下载任务也会继续完成并在校验通过后自动切换默认引擎生效。
+    let download_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = crate::image_ocr::models::download_ocr_model(download_app).await;
+    });
+    Ok(json!({"generation": generation, "action": "downloading"}))
+}
+
+pub(super) fn cancel_download() -> Result<Value, String> {
+    crate::image_ocr::models::cancel_ocr_model()?;
+    Ok(Value::Null)
+}
+
+pub(super) fn dismiss_hint(app: tauri::AppHandle) -> Result<Value, String> {
+    crate::image_ocr::dismiss_ocr_upgrade_hint(app)?;
+    Ok(Value::Null)
+}
+
+async fn poll(app: tauri::AppHandle, hash: String, generation: u64, force: bool) {
     let mut record = crate::image_ocr::recognize_image_text(hash.clone(), force).await;
     while super::reader::current(generation) {
-        let (state, busy) = match record {
+        let meta = metadata(&app);
+        let (mut state, busy) = match record {
             Ok(record) => {
                 let busy = matches!(record.status.as_str(), "pending" | "running");
                 (json!({"generation":generation, "record":record}), busy)
             }
             Err(error) => (json!({"generation":generation, "loadError":error}), false),
         };
+        if let (Some(dest), Some(src)) = (state.as_object_mut(), meta.as_object()) {
+            for (key, value) in src {
+                dest.insert(key.clone(), value.clone());
+            }
+        }
         super::send_response(0, "nativeOcrState", Ok(state));
         if !busy {
             break;

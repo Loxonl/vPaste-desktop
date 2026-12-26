@@ -502,6 +502,8 @@ fn engine_switch_preserves_search_and_only_updates_requested_images() {
     assert_eq!(updated.status, "complete");
     assert_eq!(updated.text, "ppocr fresh text");
     assert!(!updated.stale_engine);
+    assert_eq!(updated.engine, config::ImageOcrEngine::LocalPpocrV5);
+    assert_eq!(updated.record_engine, config::ImageOcrEngine::LocalPpocrV5);
     assert!(clipboard::search("original needle", 0, 0, 36, "__all")
         .unwrap()
         .list

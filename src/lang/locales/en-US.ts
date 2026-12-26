@@ -108,6 +108,7 @@ const enUS: LanguagePack = {
         "pasteQueue.reverse": "Reverse order",
         "pasteQueue.more": "More queue actions",
         "pasteQueue.clear": "Clear queue",
+        "pasteQueue.clearFull": "Clear queue",
         "pasteQueue.clearConfirm": "Clear every queued item? Queue mode will remain active.",
         "pasteQueue.empty": "Queue is empty",
         "pasteQueue.emptyIntercepting": "Copy new content, then press {shortcut} to paste from the queue.",

@@ -12,6 +12,9 @@ static PACKS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
         include_str!("../../src/lang/locales/ja.json"),
         include_str!("../../src/lang/locales/es.json"),
         include_str!("../../src/lang/locales/pt.json"),
+        include_str!("../../src/lang/locales/ko.json"),
+        include_str!("../../src/lang/locales/fr.json"),
+        include_str!("../../src/lang/locales/de.json"),
     ]
     .into_iter()
     .map(|source| {
@@ -98,7 +101,7 @@ mod tests {
 
     #[test]
     fn native_labels_reuse_webview_translations() {
-        for code in ["Chinese", "zh-Hant", "ja", "es", "pt"] {
+        for code in ["Chinese", "zh-Hant", "ja", "es", "pt", "ko", "fr", "de"] {
             if code != "Chinese" {
                 assert_eq!(
                     labels(code)["Settings"],
@@ -142,5 +145,32 @@ mod tests {
     fn native_singular_ages_use_pack_wording() {
         assert_eq!(labels("es")["1mo ago"], "hace 1 mes");
         assert_eq!(labels("pt")["1y ago"], "há 1 ano");
+        assert_eq!(labels("ko")["1mo ago"], "1개월 전");
+        assert_eq!(labels("fr")["1y ago"], "Il y a 1 an");
+        assert_eq!(labels("de")["1y ago"], "Vor 1 J.");
+    }
+
+    #[test]
+    fn new_languages_resolve_regions_and_keep_native_fallbacks() {
+        for (locale, code, settings) in [
+            ("ko-KR", "ko", "vPaste 설정"),
+            ("fr-CA", "fr", "Paramètres de vPaste"),
+            ("de_CH.UTF-8", "de", "vPaste-Einstellungen"),
+        ] {
+            assert_eq!(native_code(locale), code);
+            assert_eq!(translate(locale, "vPaste Settings"), settings);
+            assert_eq!(
+                translate(locale, "Unlisted runtime error"),
+                "Unlisted runtime error"
+            );
+            let formatted = translate_with(
+                locale,
+                "Paste queue holds up to {capacity} items",
+                &[("{capacity}", "20")],
+            );
+            assert!(formatted.contains("20"));
+            assert!(!formatted.contains("{capacity}"));
+        }
+        assert_eq!(translate("it-IT", "vPaste Settings"), "vPaste Settings");
     }
 }

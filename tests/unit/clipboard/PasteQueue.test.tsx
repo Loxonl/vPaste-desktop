@@ -6,13 +6,22 @@ import PasteQueue from "../../../src/clipboard/PasteQueue";
 import { ItemType } from "../../../src/clipboard/Item";
 import { MotionTestProvider } from "../../../src/ui/motion/MotionTestProvider";
 
+import type { LanguagePack } from "../../../src/lang/types";
+
 const render = (ui: ReactElement) => renderUi(<MotionTestProvider>{ui}</MotionTestProvider>);
+
+const defaultTranslate = (key: string, params?: Record<string, string | number>) => key === "pasteQueue.emptyIntercepting"
+    ? `Paste from queue with ${params?.shortcut}` : key;
 
 const tauri = vi.hoisted(() => ({
     invoke: vi.fn(),
     listen: vi.fn(async () => () => undefined),
     listeners: new Map<string, (event: { payload: unknown }) => void>(),
     startDragging: vi.fn(),
+    languageState: null as null | {
+        pack?: LanguagePack;
+        t: (key: string, params?: Record<string, string | number>) => string;
+    },
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -31,10 +40,9 @@ vi.mock("@mui/icons-material/MoreHorizRounded", () => ({ default: () => <span />
 vi.mock("@mui/icons-material/SwapVertRounded", () => ({ default: () => <span /> }));
 vi.mock("@mui/icons-material/UndoRounded", () => ({ default: () => <span /> }));
 vi.mock("../../../src/lang", () => ({
-    useLanguage: () => ({
-        t: (key: string, params?: Record<string, string | number>) => key === "pasteQueue.emptyIntercepting"
-            ? `Paste from queue with ${params?.shortcut}` : key,
-    }),
+    useLanguage: () => tauri.languageState ?? {
+        t: defaultTranslate,
+    },
 }));
 
 const items = [
@@ -82,6 +90,7 @@ function state(error: null | { hash: string; message: string } = null) {
 }
 
 beforeEach(() => {
+    tauri.languageState = null;
     Object.assign(window, { __TAURI_INTERNALS__: {} });
     tauri.invoke.mockReset().mockImplementation(async (command: string) => {
         if (command === "get_paste_queue_state") return state();
@@ -470,5 +479,97 @@ describe("PasteQueue", () => {
         expect(screen.getByRole("button", { name: "pasteQueue.retry" })).toBeDisabled();
         expect(screen.getByRole("button", { name: "pasteQueue.deleteFailed" })).toBeDisabled();
         expect(screen.getByRole("button", { name: "pasteQueue.undo" })).toBeDisabled();
+    });
+
+    it("applies clearFull accessibility attributes only when the active pack explicitly differs from clear", async () => {
+        const langActual = await vi.importActual<typeof import("../../../src/lang")>("../../../src/lang");
+        const customItalian: LanguagePack = {
+            code: "it",
+            name: "Italiano",
+            nativeName: "Italiano",
+            translations: {
+                "pasteQueue.more": "Altre azioni coda",
+                "pasteQueue.clear": "Svuota coda",
+            },
+        };
+        const overriddenGerman = langActual.getLanguagePack(
+            "de",
+            langActual.mergeExternalLanguagePacks([
+                { code: "de", name: "Deutsch", translations: { "pasteQueue.clear": "Liste leeren" } },
+            ]),
+        );
+
+        for (const scenario of [
+            {
+                pack: langActual.getLanguagePack("de"),
+                visible: "Leeren",
+                accessible: "Warteschlange leeren",
+                expectsAttributes: true,
+            },
+            {
+                pack: langActual.getLanguagePack("en-US"),
+                visible: "Clear queue",
+                accessible: "Clear queue",
+                expectsAttributes: false,
+            },
+            {
+                pack: langActual.getLanguagePack("fr"),
+                visible: "Vider la file",
+                accessible: "Vider la file",
+                expectsAttributes: false,
+            },
+            {
+                pack: langActual.getLanguagePack("ko"),
+                visible: "대기열 비우기",
+                accessible: "대기열 비우기",
+                expectsAttributes: false,
+            },
+            {
+                pack: customItalian,
+                visible: "Svuota coda",
+                accessible: "Svuota coda",
+                expectsAttributes: false,
+            },
+            {
+                pack: overriddenGerman,
+                visible: "Liste leeren",
+                accessible: "Liste leeren",
+                expectsAttributes: false,
+            },
+        ]) {
+            cleanup();
+            tauri.languageState = {
+                pack: scenario.pack,
+                t: (key, params) => langActual.translateWithPack(scenario.pack, key, params),
+            };
+            const user = userEvent.setup();
+            render(<PasteQueue />);
+
+            await screen.findByText("First queued value");
+            await user.click(screen.getByRole("button", {
+                name: langActual.translateWithPack(scenario.pack, "pasteQueue.more"),
+            }));
+            const clearItem = screen.getByRole("menuitem", { name: scenario.accessible });
+            expect(clearItem).toHaveTextContent(scenario.visible);
+            if (scenario.expectsAttributes) {
+                expect(clearItem).toHaveAttribute("aria-label", scenario.accessible);
+                expect(clearItem).toHaveAttribute("title", scenario.accessible);
+            } else {
+                expect(clearItem).not.toHaveAttribute("aria-label");
+                expect(clearItem).not.toHaveAttribute("title");
+            }
+
+            await user.click(clearItem);
+            const dialog = screen.getByRole("alertdialog");
+            const confirmButton = within(dialog).getByRole("button", { name: scenario.accessible });
+            expect(confirmButton).toHaveTextContent(scenario.visible);
+            if (scenario.expectsAttributes) {
+                expect(confirmButton).toHaveAttribute("aria-label", scenario.accessible);
+                expect(confirmButton).toHaveAttribute("title", scenario.accessible);
+            } else {
+                expect(confirmButton).not.toHaveAttribute("aria-label");
+                expect(confirmButton).not.toHaveAttribute("title");
+            }
+        }
     });
 });

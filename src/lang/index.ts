@@ -8,9 +8,12 @@ import traditional from "./locales/zh-Hant.json";
 import japanese from "./locales/ja.json";
 import spanish from "./locales/es.json";
 import portuguese from "./locales/pt.json";
+import korean from "./locales/ko.json";
+import french from "./locales/fr.json";
+import german from "./locales/de.json";
 import type { LanguageCode, LanguagePack } from "./types";
 
-export const LANGUAGE_PACKS: LanguagePack[] = [enUS, zhCN, traditional, japanese, spanish, portuguese];
+export const LANGUAGE_PACKS: LanguagePack[] = [enUS, zhCN, traditional, japanese, korean, french, german, spanish, portuguese];
 export const FALLBACK_LANGUAGE = "English";
 
 export function localeCode(locale = "") {
@@ -57,6 +60,32 @@ function normalizeExternalPack(pack: ExternalLanguagePack): LanguagePack {
         nativeName: pack.nativeName || pack.native_name || pack.name || pack.code,
         translations: pack.translations || {},
     };
+}
+
+export function mergeExternalLanguagePacks(
+    externalPacks: readonly ExternalLanguagePack[],
+    builtInPacks: readonly LanguagePack[] = LANGUAGE_PACKS,
+): LanguagePack[] {
+    const merged = new Map(builtInPacks.map(pack => [pack.code, pack]));
+    externalPacks.map(normalizeExternalPack).forEach(pack => {
+        const builtIn = merged.get(pack.code);
+        const translations = {
+            ...(builtIn?.translations || {}),
+            ...pack.translations,
+        };
+        if (
+            Object.prototype.hasOwnProperty.call(pack.translations, "pasteQueue.clear")
+            && !Object.prototype.hasOwnProperty.call(pack.translations, "pasteQueue.clearFull")
+        ) {
+            translations["pasteQueue.clearFull"] = pack.translations["pasteQueue.clear"];
+        }
+        merged.set(pack.code, {
+            ...builtIn,
+            ...pack,
+            translations,
+        });
+    });
+    return Array.from(merged.values());
 }
 
 function packMap(packs: LanguagePack[]) {
@@ -119,19 +148,7 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
 
         bridge.invoke<ExternalLanguagePack[]>("list_language_packs")
             .then(externalPacks => {
-                const merged = new Map(LANGUAGE_PACKS.map(pack => [pack.code, pack]));
-                externalPacks.map(normalizeExternalPack).forEach(pack => {
-                    const builtIn = merged.get(pack.code);
-                    merged.set(pack.code, {
-                        ...builtIn,
-                        ...pack,
-                        translations: {
-                            ...(builtIn?.translations || {}),
-                            ...pack.translations,
-                        },
-                    });
-                });
-                setPacks(Array.from(merged.values()));
+                setPacks(mergeExternalLanguagePacks(externalPacks));
             })
             .catch(e => error(`Failed to load language packs: ${e}`));
 

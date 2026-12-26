@@ -108,6 +108,7 @@ const zhCN: LanguagePack = {
         "pasteQueue.reverse": "反转顺序",
         "pasteQueue.more": "更多队列操作",
         "pasteQueue.clear": "清空队列",
+        "pasteQueue.clearFull": "清空队列",
         "pasteQueue.clearConfirm": "清空全部待粘贴项目？队列模式会保持激活。",
         "pasteQueue.empty": "队列为空",
         "pasteQueue.emptyIntercepting": "复制新内容后，按 {shortcut} 从队列粘贴。",

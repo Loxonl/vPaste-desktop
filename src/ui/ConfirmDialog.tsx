@@ -14,6 +14,8 @@ export type ConfirmDialogProps = {
     warning?: string;
     cancelLabel: string;
     confirmLabel: string;
+    confirmAriaLabel?: string;
+    confirmTitle?: string;
     backdropClassName?: string;
     cancelDisabled?: boolean;
     confirmDisabled?: boolean;
@@ -32,6 +34,8 @@ export function ConfirmDialog({
     warning,
     cancelLabel,
     confirmLabel,
+    confirmAriaLabel,
+    confirmTitle,
     backdropClassName,
     cancelDisabled = false,
     confirmDisabled = false,
@@ -78,6 +82,8 @@ export function ConfirmDialog({
                     variant="contained"
                     color={destructive ? "error" : "primary"}
                     disabled={confirmDisabled}
+                    aria-label={confirmAriaLabel}
+                    title={confirmTitle}
                     onClick={onConfirm}
                 >
                     {confirmLabel}

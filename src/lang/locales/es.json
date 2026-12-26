@@ -103,6 +103,7 @@
     "pasteQueue.reverse": "Invertir orden",
     "pasteQueue.more": "Más acciones de la cola",
     "pasteQueue.clear": "Vaciar cola",
+    "pasteQueue.clearFull": "Vaciar cola",
     "pasteQueue.clearConfirm": "¿Vaciar la cola? El modo de cola seguirá activo.",
     "pasteQueue.empty": "La cola está vacía",
     "pasteQueue.emptyIntercepting": "Copiar nuevo contenido, luego presione {shortcut} para pegar de la cola.",

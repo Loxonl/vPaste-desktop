@@ -8,12 +8,17 @@ In Settings → General → Language, choose **Follow system** or a language by 
 | 简体中文 | `Chinese` |
 | 繁體中文 | `zh-Hant` |
 | 日本語 | `ja` |
+| 한국어 | `ko` |
+| Français | `fr` |
+| Deutsch | `de` |
 | Español | `es` |
 | Português | `pt` |
 
 New installations default to **Follow system** (`system`), matching theme mode. With **Follow system**, vPaste checks the system language preferences at startup.
 For Chinese, an explicit script tag takes priority. `zh-Hans` selects 简体中文 and `zh-Hant` selects 繁體中文.
 The first supported system preference wins. Unsupported system preferences and missing WebView strings fall back to English.
+Korean, French and German match their primary language subtag, including regional preferences
+such as `ko-KR`, `fr-CA`, `fr-CH`, `de-AT` and `de-CH`, and POSIX forms such as `de_CH.UTF-8`.
 Previously saved choices stay selected. Release descriptions use the published Chinese or English notes.
 
 ## Update a translation
@@ -41,8 +46,8 @@ English uses an empty table, and a missing key shows its English text.
 
 ## Add a built-in language
 
-Copy `src/lang/locales/es.json` to a stable language code such as `fr.json`.
-Set `code` to `fr`, set `name` and `nativeName` to `Français`, then translate both dictionaries.
+Copy `src/lang/locales/es.json` to a new stable language code such as `it.json`.
+Set `code` to `it`, set `name` and `nativeName` to `Italiano`, then translate both dictionaries.
 Keep the name free of flags and region suffixes. Distinguish scripts where needed.
 Import the file in [src/lang/index.ts](../../src/lang/index.ts) and add it to `LANGUAGE_PACKS`.
 Include the file in [language.rs](../../src-tauri/src/language.rs) and add its primary subtag to

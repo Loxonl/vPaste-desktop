@@ -71,6 +71,9 @@ test.describe("localized layout", () => {
         ["ja", "保護対象のアプリを管理", "その他のキュー操作", "キューを空にする"],
         ["es", "Gestionar apps protegidas", "Más acciones de la cola", "Vaciar cola"],
         ["pt", "Gerenciar apps protegidos", "Mais ações da fila", "Esvaziar fila"],
+        ["ko", "보호할 앱 관리", "대기열 추가 작업", "대기열 비우기"],
+        ["fr", "Gérer les apps protégées", "Autres actions de la file", "Vider la file"],
+        ["de", "Geschützte Apps verwalten", "Weitere Warteschlangenaktionen", "Warteschlange leeren"],
     ]) {
         test(`${lang} settings controls fit at the minimum window size`, async ({ page }, testInfo) => {
             await page.setViewportSize({ width: 640, height: 520 });
@@ -93,7 +96,7 @@ test.describe("localized layout", () => {
                 Object.defineProperty(navigator, "languages", { configurable: true, value: [locale] });
             }, lang);
             const surfaces = [
-                { path: "/tray-menu", width: 216, height: 184, ready: "nav" },
+                { path: "/tray-menu", width: 280, height: 184, ready: "nav" },
                 { path: "/tab-editor", width: 302, height: 416, ready: "button" },
                 { path: "/paste-fallback-notice", width: 560, height: 76, ready: "[role='status']" },
                 { path: "/onboarding-permission?permission=background", width: 720, height: 560, ready: "button" },
@@ -107,10 +110,29 @@ test.describe("localized layout", () => {
                 await expectControlLabelsToFit(page);
             }
             await page.getByRole("button", { name: more }).click();
-            await expect(page.getByRole("menuitem", { name: clear })).toBeVisible();
+            const clearItem = page.getByRole("menuitem", { name: clear });
+            await expect(clearItem).toBeVisible();
+            if (lang === "de") {
+                await expect(clearItem).toHaveText("Leeren");
+                await expect(clearItem).toHaveAttribute("aria-label", "Warteschlange leeren");
+                await expect(clearItem).toHaveAttribute("title", "Warteschlange leeren");
+            } else {
+                await expect(clearItem).not.toHaveAttribute("aria-label");
+                await expect(clearItem).not.toHaveAttribute("title");
+            }
             await expectControlLabelsToFit(page);
-            await page.getByRole("menuitem", { name: clear }).click();
-            await expect(page.getByRole("alertdialog")).toBeVisible();
+            await clearItem.click();
+            const clearDialog = page.getByRole("alertdialog");
+            await expect(clearDialog).toBeVisible();
+            const confirmButton = clearDialog.getByRole("button", { name: clear });
+            if (lang === "de") {
+                await expect(confirmButton).toHaveText("Leeren");
+                await expect(confirmButton).toHaveAttribute("aria-label", "Warteschlange leeren");
+                await expect(confirmButton).toHaveAttribute("title", "Warteschlange leeren");
+            } else {
+                await expect(confirmButton).not.toHaveAttribute("aria-label");
+                await expect(confirmButton).not.toHaveAttribute("title");
+            }
             await expectControlLabelsToFit(page);
         });
     }

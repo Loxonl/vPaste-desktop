@@ -159,7 +159,10 @@ test("settings show the platform deletion key without a recorder", async ({ page
     }
 });
 
-for (const [code, label] of [["zh-Hant", "刪除紀錄"], ["ja", "履歴から削除"], ["es", "Eliminar entrada"], ["pt", "Excluir registro"]]) {
+for (const [code, label] of [
+    ["zh-Hant", "刪除紀錄"], ["ja", "履歴から削除"], ["es", "Eliminar entrada"], ["pt", "Excluir registro"],
+    ["ko", "기록 삭제"], ["fr", "Supprimer l’entrée"], ["de", "Eintrag löschen"],
+]) {
     test(`localized card menu ${code}`, async ({ page }, testInfo) => {
         await page.setViewportSize({ width: 640, height: 520 });
         await openClipboard(page, false, false, false, code);

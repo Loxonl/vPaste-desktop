@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn language_preference_round_trips_without_resolving_system_or_custom_codes() {
         for code in [
-            "Chinese", "English", "system", "zh-Hant", "ja", "es", "pt", "custom",
+            "Chinese", "English", "system", "zh-Hant", "ja", "es", "pt", "ko", "fr", "de", "custom",
         ] {
             let config = Config {
                 multilingual: code.into(),

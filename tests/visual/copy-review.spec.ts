@@ -5,6 +5,9 @@ import traditional from "../../src/lang/locales/zh-Hant.json" with { type: "json
 import japanese from "../../src/lang/locales/ja.json" with { type: "json" };
 import spanish from "../../src/lang/locales/es.json" with { type: "json" };
 import portuguese from "../../src/lang/locales/pt.json" with { type: "json" };
+import korean from "../../src/lang/locales/ko.json" with { type: "json" };
+import french from "../../src/lang/locales/fr.json" with { type: "json" };
+import german from "../../src/lang/locales/de.json" with { type: "json" };
 
 async function expectDialogFits(page: Page, dialog: Locator) {
     const viewport = page.viewportSize()!;
@@ -27,8 +30,12 @@ for (const variant of [
     { lang: "ja", theme: "dark", motion: "reduce", pack: japanese },
     { lang: "es", theme: "light", motion: "no-preference", pack: spanish },
     { lang: "pt", theme: "dark", motion: "reduce", pack: portuguese },
+    ...[korean, french, german].flatMap(pack => [
+        { lang: pack.code, theme: "light", motion: "no-preference", pack } as const,
+        { lang: pack.code, theme: "dark", motion: "reduce", pack } as const,
+    ]),
 ] as const) {
-    test(`approved copy fits existing settings and cleanup dialogs (${variant.lang})`, async ({ page }, testInfo) => {
+    test(`approved copy fits existing settings and cleanup dialogs (${variant.lang}, ${variant.theme})`, async ({ page }, testInfo) => {
         const translations: Record<string, string> = variant.pack.translations;
         const t = (key: string) => translations[key];
         await page.setViewportSize({ width: 640, height: 520 });
@@ -43,7 +50,7 @@ for (const variant of [
         expect(await page.locator("[class*=sidebarBrand] span").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
         await page.screenshot({ path: testInfo.outputPath("general.png"), animations: "disabled" });
         await page.locator(".MuiSelect-select").first().click();
-        await expect(page.getByRole("option")).toHaveCount(7);
+        await expect(page.getByRole("option")).toHaveCount(10);
         await expect(page.locator(".MuiMenu-paper")).toHaveCSS("opacity", "1");
         await page.screenshot({ path: testInfo.outputPath("languages.png"), animations: "disabled" });
         await page.keyboard.press("Escape");
@@ -70,14 +77,20 @@ for (const variant of [
         await expect(manual.getByRole("listitem")).toHaveCount(3);
         await expectDialogFits(page, manual);
         await manual.screenshot({ path: testInfo.outputPath("manual-cleanup.png"), animations: "disabled" });
+        await page.setViewportSize({ width: 720, height: 700 });
+        await expectDialogFits(page, manual);
+        await page.keyboard.press("Escape");
+        expect(await page.locator("[class*=sidebarBrand] span").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     });
 }
 
 test("switch languages and return to the system preference", async ({ page }) => {
     await page.goto("/__settings-preview?lang=en-US");
     for (const [label, heading] of [
-        ["繁體中文", "通用"], ["日本語", "一般"], ["Español", "General"],
-        ["Português", "Geral"], ["Seguir o sistema", "通用"], ["English", "General"],
+        ["繁體中文", "一般"], ["日本語", "一般"], ["Español", "General"],
+        ["Português", "Geral"], ["Seguir o sistema (简体中文)", "通用"], ["English", "General"],
+        ["한국어", "일반"], ["Français", "Général"], ["Deutsch", "Allgemein"],
+        ["Systemsprache (简体中文)", "通用"], ["English", "General"],
     ]) {
         await page.locator(".MuiSelect-select").first().click();
         await page.getByRole("option", { name: label, exact: true }).click();

@@ -68,7 +68,7 @@ function a11yProps(index: number) {
 }
 
 export default function Config({ bridge = tauriSettingsBridge }: { bridge?: SettingsBridge }) {
-    const { t, languages, setLanguageCode } = useLanguage(bridge);
+    const { t, languages, languageCode, setLanguageCode } = useLanguage(bridge);
     const [value, setValue] = React.useState(0);
     const previousValueRef = React.useRef(value);
     const panelMotionName = value < previousValueRef.current
@@ -211,7 +211,7 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
     return (
         <>
             <div
-                className={`${layout.container} ${nativeWindowsSurface ? layout.nativeWindowsSurface : ""} ${windowsControlsHoverReady ? layout.windowsControlsHoverReady : ""}`}
+                className={`${layout.container} ${languageCode === "de" || languageCode === "fr" ? layout.containerWide : ""} ${nativeWindowsSurface ? layout.nativeWindowsSurface : ""} ${windowsControlsHoverReady ? layout.windowsControlsHoverReady : ""}`}
                 data-testid="settings-root"
                 onMouseMoveCapture={() => {
                     if (!windowsControlsHoverReady) {
@@ -225,7 +225,7 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
                     <div className={layout.sidebarDragRegion} onMouseDown={nativeWindowsSurface ? undefined : event => startConfigWindowDrag(event, bridge)} />
                     <div className={layout.sidebarBrand} aria-label={t("common.settings")}>
                         <img src={logoUrl} alt="" />
-                        <span>{t("common.settings")}</span>
+                        <span title={t("common.settings")}>{t("common.settings")}</span>
                     </div>
                     <Tabs
                         orientation="vertical"

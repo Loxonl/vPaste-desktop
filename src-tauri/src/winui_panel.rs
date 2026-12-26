@@ -2471,7 +2471,7 @@ fn bounded_card_display_text(
 mod tests {
     #[test]
     fn pack_languages_refresh_once_through_labels() {
-        for code in ["zh-Hant", "ja", "es", "pt"] {
+        for code in ["zh-Hant", "ja", "ko", "fr", "de", "es", "pt"] {
             assert_eq!(super::bilingual_flag(code), None, "{code}");
         }
         assert_eq!(super::bilingual_flag("English"), Some(true));

@@ -222,6 +222,24 @@
   white-space: nowrap;
 }
 
+.containerWide {
+  background: linear-gradient(to right, var(--settings-sidebar-bg) 180px, var(--settings-bg) 180px);
+}
+
+.containerWide .sidebar {
+  flex: 0 0 180px;
+  width: 180px;
+}
+
+.containerWide .sidebarDragRegion {
+  width: 180px;
+}
+
+.containerWide .sidebarBrand {
+  right: var(--ui-space-2);
+  font-size: 15px;
+}
+
 .sidebarMac {
   padding-top: 98px;
 }

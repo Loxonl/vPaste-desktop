@@ -71,6 +71,9 @@ test.describe("localized layout", () => {
         ["ja", "保護対象のアプリを管理", "その他のキュー操作", "キューを空にする"],
         ["es", "Gestionar apps protegidas", "Más acciones de la cola", "Vaciar cola"],
         ["pt", "Gerenciar apps protegidos", "Mais ações da fila", "Esvaziar fila"],
+        ["ko", "보호할 앱 관리", "대기열 추가 작업", "대기열 비우기"],
+        ["fr", "Gérer les apps protégées", "Autres actions de la file", "Vider la file"],
+        ["de", "Geschützte Apps verwalten", "Weitere Warteschlangenaktionen", "Leeren"],
     ]) {
         test(`${lang} settings controls fit at the minimum window size`, async ({ page }, testInfo) => {
             await page.setViewportSize({ width: 640, height: 520 });
@@ -93,7 +96,7 @@ test.describe("localized layout", () => {
                 Object.defineProperty(navigator, "languages", { configurable: true, value: [locale] });
             }, lang);
             const surfaces = [
-                { path: "/tray-menu", width: 216, height: 184, ready: "nav" },
+                { path: "/tray-menu", width: 280, height: 184, ready: "nav" },
                 { path: "/tab-editor", width: 302, height: 416, ready: "button" },
                 { path: "/paste-fallback-notice", width: 560, height: 76, ready: "[role='status']" },
                 { path: "/onboarding-permission?permission=background", width: 720, height: 560, ready: "button" },

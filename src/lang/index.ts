@@ -8,9 +8,12 @@ import traditional from "./locales/zh-Hant.json";
 import japanese from "./locales/ja.json";
 import spanish from "./locales/es.json";
 import portuguese from "./locales/pt.json";
+import korean from "./locales/ko.json";
+import french from "./locales/fr.json";
+import german from "./locales/de.json";
 import type { LanguageCode, LanguagePack } from "./types";
 
-export const LANGUAGE_PACKS: LanguagePack[] = [enUS, zhCN, traditional, japanese, spanish, portuguese];
+export const LANGUAGE_PACKS: LanguagePack[] = [enUS, zhCN, traditional, japanese, korean, french, german, spanish, portuguese];
 export const FALLBACK_LANGUAGE = "English";
 
 export function localeCode(locale = "") {

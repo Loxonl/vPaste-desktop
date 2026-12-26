@@ -14469,7 +14469,9 @@ mod winui_default_startup_tests {
 
     #[test]
     fn localized_window_titles_and_tray_tooltips_follow_all_built_in_languages() {
-        for language in ["English", "Chinese", "zh-Hant", "ja", "es", "pt"] {
+        for language in [
+            "English", "Chinese", "zh-Hant", "ja", "ko", "fr", "de", "es", "pt",
+        ] {
             assert_eq!(super::tray_tooltip_copy(false, language), "vPaste");
             let paused = super::tray_tooltip_copy(true, language);
             assert!(paused.starts_with("vPaste - "), "{language}: {paused}");

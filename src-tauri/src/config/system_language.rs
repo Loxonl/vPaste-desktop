@@ -16,7 +16,7 @@ pub fn default_language() -> String {
 /// Matching uses the primary language subtag (`ja-JP`, `pt_BR.UTF-8` ...).
 /// Chinese honors an explicit `Hant`/`Hans` script first, then treats TW/HK/MO
 /// regions as Traditional. Unsupported entries are skipped so that, for example,
-/// `["fr-FR", "zh-Hans-CN"]` selects Chinese rather than English.
+/// `["it-IT", "zh-Hans-CN"]` selects Chinese rather than English.
 /// Keep in sync with `localeCode` in `src/lang/index.ts`.
 pub fn language_for_locales<I, S>(locales: I) -> Option<&'static str>
 where
@@ -39,6 +39,9 @@ where
             "ja" => Some("ja"),
             "es" => Some("es"),
             "pt" => Some("pt"),
+            "ko" => Some("ko"),
+            "fr" => Some("fr"),
+            "de" => Some("de"),
             "en" => Some(ENGLISH),
             _ => None,
         }
@@ -177,12 +180,12 @@ mod tests {
 
     #[test]
     fn windows_prefers_display_languages_over_regional_format() {
-        let ui: Vec<u16> = "ja-JP\0fr-FR\0\0".encode_utf16().collect();
+        let ui: Vec<u16> = "ja-JP\0it-IT\0\0".encode_utf16().collect();
         let locales = windows_locales(&ui, Some("en-US".into()));
-        assert_eq!(locales, ["ja-JP", "fr-FR", "en-US"]);
+        assert_eq!(locales, ["ja-JP", "it-IT", "en-US"]);
         assert_eq!(language_for_locales(&locales), Some("ja"));
         // Unsupported display languages still fall back to the regional format.
-        let ui: Vec<u16> = "fr-FR\0\0".encode_utf16().collect();
+        let ui: Vec<u16> = "it-IT\0\0".encode_utf16().collect();
         assert_eq!(
             language_for_locales(windows_locales(&ui, Some("zh-TW".into()))),
             Some("zh-Hant")
@@ -202,20 +205,43 @@ mod tests {
         );
         assert_eq!(language_for_locales(["zh-Hans-HK"]), Some(CHINESE));
         assert_eq!(language_for_locales(["zh-MO"]), Some("zh-Hant"));
-        assert_eq!(language_for_locales(["fr", "pt_BR"]), Some("pt"));
+        assert_eq!(language_for_locales(["it", "pt_BR"]), Some("pt"));
         assert_eq!(language_for_locales(["es-MX"]), Some("es"));
         assert_eq!(language_for_locales(["zh_TW.UTF-8"]), Some("zh-Hant"));
         assert_eq!(
-            language_for_locales(["fr-FR", "zh-Hant-TW", "en"]),
+            language_for_locales(["it-IT", "zh-Hant-TW", "en"]),
             Some("zh-Hant")
         );
         assert_eq!(language_for_locales(["ja-JP", "en-JP"]), Some("ja"));
     }
 
     #[test]
+    fn new_language_regions_follow_preference_order() {
+        for (code, locales) in [
+            ("ko", ["ko-KR", "ko_KR.UTF-8", "KO"]),
+            ("fr", ["fr-FR", "fr-CA", "fr_CH.UTF-8"]),
+            ("de", ["de-DE", "de-AT", "de_CH.UTF-8@euro"]),
+        ] {
+            for locale in locales {
+                assert_eq!(language_for_locales(["it-IT", locale, "en-US"]), Some(code));
+                assert_eq!(language_for_locales(["ja-JP", locale]), Some("ja"));
+                let posix = env_preferred_locales(|name| {
+                    (name == "LANGUAGE").then(|| format!("C:it_IT:{locale}:en_US"))
+                });
+                assert_eq!(language_for_locales(posix), Some(code));
+                let ui: Vec<u16> = format!("{locale}\0\0").encode_utf16().collect();
+                assert_eq!(
+                    language_for_locales(windows_locales(&ui, Some("en-US".into()))),
+                    Some(code)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_or_empty_preferences_make_no_decision() {
         assert_eq!(language_for_locales(["zha", "eng"]), None);
-        assert_eq!(language_for_locales(["fr-FR", "", "C.UTF-8"]), None);
+        assert_eq!(language_for_locales(["it-IT", "", "C.UTF-8"]), None);
         assert_eq!(language_for_locales(Vec::<String>::new()), None);
     }
 
@@ -249,20 +275,20 @@ mod tests {
         // LC_ALL overrides LANG even when only LANG names a supported language.
         assert_eq!(
             first_env_locale(lookup(&[
-                ("LC_ALL", "fr_FR.UTF-8"),
+                ("LC_ALL", "it_IT.UTF-8"),
                 ("LANG", "zh_CN.UTF-8")
             ])),
-            Some("fr_FR.UTF-8".to_string())
+            Some("it_IT.UTF-8".to_string())
         );
     }
 
     #[test]
     fn posix_language_list_takes_priority_and_skips_c_and_empty_entries() {
         let locales = env_preferred_locales(lookup(&[
-            ("LANGUAGE", ":C:POSIX:fr_FR:zh_TW:en_US"),
+            ("LANGUAGE", ":C:POSIX:it_IT:zh_TW:en_US"),
             ("LANG", "zh_CN.UTF-8"),
         ]));
-        assert_eq!(locales, ["fr_FR", "zh_TW", "en_US", "zh_CN.UTF-8"]);
+        assert_eq!(locales, ["it_IT", "zh_TW", "en_US", "zh_CN.UTF-8"]);
         assert_eq!(language_for_locales(&locales), Some("zh-Hant"));
 
         let fallback = env_preferred_locales(lookup(&[

@@ -46,6 +46,9 @@ final class NativePanelLanguageTests: XCTestCase {
       "Chinese": ("置顶", "前往 App Store 更新", "手动添加到粘贴项"),
       "zh-Hant": ("置頂", "前往 App Store 更新", nil),
       "ja": (nil, "App Store で更新", nil), "es": (nil, nil, nil), "pt": (nil, nil, nil),
+      "ko": ("고정", "App Store에서 업데이트", "항목에 수동 추가"),
+      "fr": ("Épingler", "Mettre à jour sur l’App Store", "Ajout manuel aux éléments"),
+      "de": ("Anheften", "Im App Store aktualisieren", "Manuell zu Einträgen hinzugefügt"),
     ] as [String: (String?, String?, String?)]
     for (code, text) in expected {
       try withLanguage(code) {
@@ -69,7 +72,7 @@ final class NativePanelLanguageTests: XCTestCase {
   }
 
   func testRelativeAgesFollowEveryLanguage() throws {
-    let locales = ["English": "en_US", "Chinese": "zh_CN", "zh-Hant": "zh-Hant", "ja": "ja", "es": "es", "pt": "pt"]
+    let locales = ["English": "en_US", "Chinese": "zh_CN", "zh-Hant": "zh-Hant", "ja": "ja", "es": "es", "pt": "pt", "ko": "ko", "fr": "fr", "de": "de"]
     for (code, identifier) in locales {
       try withLanguage(code) { XCTAssertEqual(PanelLanguage.locale.identifier, identifier) }
     }

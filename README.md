@@ -94,7 +94,7 @@ The deletion key is fixed and only acts in the panel, outside text editing and d
 
 ### Interface settings
 
-- **Appearance and language:** follow the system theme or choose light or dark mode; follow the system language automatically or choose from 6 built-in languages (English, 简体中文, 繁體中文, 日本語, Español, and Português). Need another language? You can use an external language pack or contribute a translation via the [language packs guide](docs/open-source/language-packs.md).
+- **Appearance and language:** follow the system theme or choose light or dark mode; follow the system language automatically or choose from 9 built-in languages (English, 简体中文, 繁體中文, 日本語, 한국어, Français, Deutsch, Español, and Português). Need another language? You can use an external language pack or contribute a translation via the [language packs guide](docs/open-source/language-packs.md).
 - **Panel layout and behavior:** adjust the three-step panel height slider with live preview, configure startup/tray/background options, view the in-app release changelog under **Settings → About → Changelog**, and optionally remember your search, selected tab, and scroll position when reopening the panel.
 
 ### Local storage and privacy

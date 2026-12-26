@@ -121,7 +121,7 @@ describe.each([
         const missing = Object.entries(languages).flatMap(([language, table]) =>
             labels.filter(label => !table[label]?.trim()).map(label => `${language}: ${label}`));
         expect(missing).toEqual([]);
-        expect(Object.keys(languages).sort()).toEqual(["Chinese", "es", "ja", "pt", "zh-Hant"]);
+        expect(Object.keys(languages).sort()).toEqual(["Chinese", "de", "es", "fr", "ja", "ko", "pt", "zh-Hant"]);
     });
     it("keeps keys and placeholders aligned across languages", () => {
         const params = (text: string) => text.match(/\{\w+\}|Ctrl[ +]*[A-Z]|⌘|\n/g)?.sort() ?? [];

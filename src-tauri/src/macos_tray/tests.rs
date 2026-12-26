@@ -226,6 +226,9 @@ fn tray_language_follows_preview_settings_and_reloaded_config() {
         ("ja", "メインパネルを表示"),
         ("es", "Mostrar panel principal"),
         ("pt", "Mostrar painel principal"),
+        ("ko", "메인 패널 표시"),
+        ("fr", "Afficher le panneau principal"),
+        ("de", "Hauptfenster anzeigen"),
         ("English", "Show Main Panel"),
     ] {
         let mut settings = config::get();

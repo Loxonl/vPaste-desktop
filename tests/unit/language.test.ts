@@ -1,7 +1,7 @@
 import nativeKeys from "../../src/lang/nativeKeys.json";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { getLanguagePack, languageForLocales, languageOptions, LANGUAGE_PACKS, resolvedLanguage, translateWithPack, useLanguage, type LanguageBridge } from "../../src/lang";
+import { getLanguagePack, languageForLocales, languageOptions, LANGUAGE_PACKS, mergeExternalLanguagePacks, resolvedLanguage, translateWithPack, useLanguage, type LanguageBridge } from "../../src/lang";
 
 describe("built-in languages", () => {
     it("keeps names independent of the current language", () => {
@@ -76,9 +76,23 @@ describe("built-in languages", () => {
         expect(translateWithPack(de, "settings.language.system")).toBe("Systemsprache");
         expect(translateWithPack(de, "settings.theme.system")).toBe("Systemeinstellung");
         expect(translateWithPack(de, "clipboard.pinRemoved")).toBe("Nicht mehr angeheftet");
+        expect(translateWithPack(de, "pasteQueue.clear")).toBe("Leeren");
+        expect(translateWithPack(de, "pasteQueue.clearFull")).toBe("Warteschlange leeren");
         expect(translateWithPack(de, "time.daysAgo", { count: 3 })).toBe("Vor 3 Tg.");
         expect(de.native?.["Clear filters"]).toBe("Filter aufheben");
         expect(de.native?.["Delete filter"]).toBe("Filter löschen");
+        for (const pack of LANGUAGE_PACKS.filter(candidate => candidate.code !== "de")) {
+            expect(pack.translations["pasteQueue.clearFull"], pack.code).toBe(pack.translations["pasteQueue.clear"]);
+        }
+
+        const merged = mergeExternalLanguagePacks([
+            { code: "it", name: "Italiano", translations: { "pasteQueue.clear": "Svuota coda" } },
+            { code: "nl", name: "Nederlands", translations: { "common.search": "Zoeken" } },
+            { code: "de", name: "Deutsch", translations: { "pasteQueue.clear": "Liste leeren" } },
+        ]);
+        expect(getLanguagePack("it", merged).translations["pasteQueue.clearFull"]).toBe("Svuota coda");
+        expect(Object.prototype.hasOwnProperty.call(getLanguagePack("nl", merged).translations, "pasteQueue.clearFull")).toBe(false);
+        expect(getLanguagePack("de", merged).translations["pasteQueue.clearFull"]).toBe("Liste leeren");
 
         const ko = getLanguagePack("ko");
         expect(translateWithPack(ko, "clipboard.multipleFiles")).toBe("외 여러 파일");

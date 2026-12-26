@@ -1,5 +1,5 @@
 .container {
-  --settings-sidebar-width: 148px;
+  --config-sidebar-width: 148px;
   position: relative;
   box-sizing: border-box;
   display: flex;
@@ -11,8 +11,8 @@
     linear-gradient(
       90deg,
       var(--settings-sidebar-bg) 0,
-      var(--settings-sidebar-bg) var(--settings-sidebar-width),
-      var(--settings-bg) var(--settings-sidebar-width),
+      var(--settings-sidebar-bg) var(--config-sidebar-width),
+      var(--settings-bg) var(--config-sidebar-width),
       var(--settings-bg) 100%
     ),
     var(--settings-bg);
@@ -181,9 +181,9 @@
   z-index: 3;
   box-sizing: border-box;
   display: flex;
-  flex: 0 0 var(--settings-sidebar-width);
+  flex: 0 0 var(--config-sidebar-width);
   flex-direction: column;
-  width: var(--settings-sidebar-width);
+  width: var(--config-sidebar-width);
   padding: 78px var(--ui-space-2) 0;
   min-height: 0;
   overflow-x: hidden;
@@ -224,7 +224,7 @@
 }
 
 .containerWide {
-  --settings-sidebar-width: 180px;
+  --config-sidebar-width: 180px;
 }
 
 .containerWide .sidebarBrand {
@@ -244,7 +244,7 @@
   position: absolute;
   top: 0;
   left: 0;
-  width: var(--settings-sidebar-width);
+  width: var(--config-sidebar-width);
   height: 52px;
 }
 

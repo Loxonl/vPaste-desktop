@@ -103,6 +103,7 @@
     "pasteQueue.reverse": "Inverter ordem",
     "pasteQueue.more": "Mais ações da fila",
     "pasteQueue.clear": "Esvaziar fila",
+    "pasteQueue.clearFull": "Esvaziar fila",
     "pasteQueue.clearConfirm": "Esvaziar a fila? O modo de fila continuará ativo.",
     "pasteQueue.empty": "A fila está vazia",
     "pasteQueue.emptyIntercepting": "Copie o conteúdo novo e, em seguida, pressione {shortcut} para colar da fila.",

@@ -62,6 +62,32 @@ function normalizeExternalPack(pack: ExternalLanguagePack): LanguagePack {
     };
 }
 
+export function mergeExternalLanguagePacks(
+    externalPacks: readonly ExternalLanguagePack[],
+    builtInPacks: readonly LanguagePack[] = LANGUAGE_PACKS,
+): LanguagePack[] {
+    const merged = new Map(builtInPacks.map(pack => [pack.code, pack]));
+    externalPacks.map(normalizeExternalPack).forEach(pack => {
+        const builtIn = merged.get(pack.code);
+        const translations = {
+            ...(builtIn?.translations || {}),
+            ...pack.translations,
+        };
+        if (
+            Object.prototype.hasOwnProperty.call(pack.translations, "pasteQueue.clear")
+            && !Object.prototype.hasOwnProperty.call(pack.translations, "pasteQueue.clearFull")
+        ) {
+            translations["pasteQueue.clearFull"] = pack.translations["pasteQueue.clear"];
+        }
+        merged.set(pack.code, {
+            ...builtIn,
+            ...pack,
+            translations,
+        });
+    });
+    return Array.from(merged.values());
+}
+
 function packMap(packs: LanguagePack[]) {
     return new Map(packs.map(pack => [pack.code, pack]));
 }
@@ -122,19 +148,7 @@ export function useLanguage(bridge: LanguageBridge = tauriLanguageBridge) {
 
         bridge.invoke<ExternalLanguagePack[]>("list_language_packs")
             .then(externalPacks => {
-                const merged = new Map(LANGUAGE_PACKS.map(pack => [pack.code, pack]));
-                externalPacks.map(normalizeExternalPack).forEach(pack => {
-                    const builtIn = merged.get(pack.code);
-                    merged.set(pack.code, {
-                        ...builtIn,
-                        ...pack,
-                        translations: {
-                            ...(builtIn?.translations || {}),
-                            ...pack.translations,
-                        },
-                    });
-                });
-                setPacks(Array.from(merged.values()));
+                setPacks(mergeExternalLanguagePacks(externalPacks));
             })
             .catch(e => error(`Failed to load language packs: ${e}`));
 

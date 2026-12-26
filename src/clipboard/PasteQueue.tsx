@@ -174,10 +174,13 @@ function QueuePreview({ item }: { item: Item }) {
 }
 
 export default function PasteQueue() {
-    const { languageCode, t } = useLanguage();
+    const { pack, t } = useLanguage();
     const clearLabel = t("pasteQueue.clear");
-    const clearAccessibleLabel = languageCode === "de" && clearLabel === "Leeren"
-        ? "Warteschlange leeren"
+    const clearFull = pack?.translations && Object.prototype.hasOwnProperty.call(pack.translations, "pasteQueue.clearFull")
+        ? pack.translations["pasteQueue.clearFull"].trim()
+        : undefined;
+    const clearAccessibleLabel = clearFull && clearFull !== clearLabel
+        ? clearFull
         : undefined;
     const fadeMotion = useMotionPreset("fade");
     const listItemMotion = useMotionPreset("listItem");

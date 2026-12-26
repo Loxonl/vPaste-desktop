@@ -103,6 +103,7 @@
     "pasteQueue.reverse": "Reihenfolge umkehren",
     "pasteQueue.more": "Weitere Warteschlangenaktionen",
     "pasteQueue.clear": "Leeren",
+    "pasteQueue.clearFull": "Warteschlange leeren",
     "pasteQueue.clearConfirm": "Alle Einträge leeren? Der Warteschlangenmodus bleibt aktiv.",
     "pasteQueue.empty": "Die Warteschlange ist leer",
     "pasteQueue.emptyIntercepting": "Kopieren Sie neue Inhalte und drücken Sie {shortcut}, um aus der Warteschlange einzufügen.",

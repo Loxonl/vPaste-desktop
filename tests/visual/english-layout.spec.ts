@@ -114,16 +114,24 @@ test.describe("localized layout", () => {
             await expect(clearItem).toBeVisible();
             if (lang === "de") {
                 await expect(clearItem).toHaveText("Leeren");
+                await expect(clearItem).toHaveAttribute("aria-label", "Warteschlange leeren");
                 await expect(clearItem).toHaveAttribute("title", "Warteschlange leeren");
+            } else {
+                await expect(clearItem).not.toHaveAttribute("aria-label");
+                await expect(clearItem).not.toHaveAttribute("title");
             }
             await expectControlLabelsToFit(page);
             await clearItem.click();
             const clearDialog = page.getByRole("alertdialog");
             await expect(clearDialog).toBeVisible();
+            const confirmButton = clearDialog.getByRole("button", { name: clear });
             if (lang === "de") {
-                const confirmButton = clearDialog.getByRole("button", { name: "Warteschlange leeren" });
                 await expect(confirmButton).toHaveText("Leeren");
+                await expect(confirmButton).toHaveAttribute("aria-label", "Warteschlange leeren");
                 await expect(confirmButton).toHaveAttribute("title", "Warteschlange leeren");
+            } else {
+                await expect(confirmButton).not.toHaveAttribute("aria-label");
+                await expect(confirmButton).not.toHaveAttribute("title");
             }
             await expectControlLabelsToFit(page);
         });

@@ -103,6 +103,7 @@
     "pasteQueue.reverse": "順序を反転",
     "pasteQueue.more": "その他のキュー操作",
     "pasteQueue.clear": "キューを空にする",
+    "pasteQueue.clearFull": "キューを空にする",
     "pasteQueue.clearConfirm": "すべての項目を削除しますか？キューモードは有効なままです。",
     "pasteQueue.empty": "キューは空です",
     "pasteQueue.emptyIntercepting": "新しいコンテンツをコピーし、{shortcut}を押してキューから貼り付けます。",

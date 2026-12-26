@@ -103,6 +103,7 @@
     "pasteQueue.reverse": "역순 정렬",
     "pasteQueue.more": "대기열 추가 작업",
     "pasteQueue.clear": "대기열 비우기",
+    "pasteQueue.clearFull": "대기열 비우기",
     "pasteQueue.clearConfirm": "대기열의 모든 항목을 비울까요? 대기열 모드는 유지됩니다.",
     "pasteQueue.empty": "대기열이 비어 있습니다",
     "pasteQueue.emptyIntercepting": "새 내용을 복사한 후 {shortcut} 키를 눌러 대기열에서 붙여넣으세요.",

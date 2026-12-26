@@ -103,6 +103,7 @@
     "pasteQueue.reverse": "Inverser l’ordre",
     "pasteQueue.more": "Autres actions de la file",
     "pasteQueue.clear": "Vider la file",
+    "pasteQueue.clearFull": "Vider la file",
     "pasteQueue.clearConfirm": "Vider tous les éléments ? Le mode file restera actif.",
     "pasteQueue.empty": "La file est vide",
     "pasteQueue.emptyIntercepting": "Copiez du contenu, puis appuyez sur {shortcut} pour le coller depuis la file.",

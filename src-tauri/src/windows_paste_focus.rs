@@ -24,7 +24,7 @@ pub(crate) fn paste_target_lost() -> String {
     crate::language::translate_current(PASTE_TARGET_LOST)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Target {
     window: usize,
     process: u32,

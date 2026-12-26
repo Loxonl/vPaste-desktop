@@ -13,7 +13,10 @@ type PasteAccessibilityPermissionStatus = {
     needs_settings: boolean;
 };
 
-type CopyReceipt = { changeCount: number; targetPid: number | null } | null;
+type CopyReceipt =
+    | { changeCount: number; targetPid: number | null }
+    | { sequence: number; target: { window: number; process: number } | null }
+    | null;
 
 type PasteCommandArgs = {
     hash: string;

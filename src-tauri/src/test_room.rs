@@ -1676,7 +1676,7 @@ pub fn copy_test_room_item_to_clipboard(
             "RichText" | "Excel" => (
                 stored.content,
                 "Text".to_string(),
-                clipboard::rich_clipboard_meta(&hash),
+                clipboard::copy_meta(Some(&hash))?,
             ),
             "Image" => (stored.content, "Image".to_string(), None),
             "File" => (stored.content, "File".to_string(), None),

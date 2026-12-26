@@ -211,18 +211,23 @@ fn parse(
         .any(|pasteboard_type| pasteboard_contains_type(pasteboard_type))
         || pasteboard_contains_type("public.utf8-plain-text")
         || pasteboard_contains_type("public.utf16-external-plain-text");
-    if should_capture_raster_image_before_file(
-        &app_source.name,
-        pasteboard_contains_type("public.file-url"),
-        pasteboard_contains_type("public.png") || pasteboard_contains_type("public.tiff"),
-        has_rich_or_text,
-    ) {
+    let mut legacy = Vec::new();
+    read_file_paths_from_legacy_filenames(&mut legacy)?;
+    if !has_multiple_items()
+        && legacy.len() <= 1
+        && should_capture_raster_image_before_file(
+            &app_source.name,
+            pasteboard_contains_type("public.file-url"),
+            pasteboard_contains_type("public.png") || pasteboard_contains_type("public.tiff"),
+            has_rich_or_text,
+        )
+    {
         if let Some(hash) = insert_image_if_present(&app_source, queue_only, snapshot)? {
             return Ok(Some(hash));
         }
     }
 
-    if let Some(hash) = insert_file_if_present(&app_source, queue_only, snapshot) {
+    if let Some(hash) = insert_file_if_present(&app_source, queue_only, snapshot, legacy)? {
         return Ok(Some(hash));
     }
 
@@ -457,21 +462,21 @@ fn insert_file_if_present(
     app_source: &AppSource,
     queue_only: bool,
     snapshot: isize,
-) -> Option<String> {
-    let Some(files) = read_file_paths_from_pasteboard() else {
-        return None;
-    };
-
-    if !same_snapshot(snapshot, pasteboard_change_count()) {
-        return None;
+    legacy: Vec<String>,
+) -> Result<Option<String>, String> {
+    let mut modern = Vec::new();
+    read_file_paths_from_pasteboard_items(&mut modern);
+    let files = clipboard::select_file_paths(modern, legacy)?;
+    if files.is_empty() || !same_snapshot(snapshot, pasteboard_change_count()) {
+        return Ok(None);
     }
     info!("New file clipboard content detected");
-    clipboard::capture_file_from_app(
+    Ok(clipboard::capture_file_from_app(
         &files,
         &app_source.name,
         &app_source.icon_path,
         app_source.capture_request(queue_only),
-    )
+    ))
 }
 
 fn read_text_content() -> Result<Option<String>, String> {
@@ -520,7 +525,18 @@ fn insert_rich_text_if_present(
         return Ok(None);
     }
 
-    let html_text = rich_preview_text(html.as_deref(), None);
+    let excel = ["Excel", "Microsoft Excel"]
+        .iter()
+        .any(|name| app_source.name.eq_ignore_ascii_case(name));
+    let text_content =
+        text_content.filter(|text| !excel || !clipboard::is_semantically_blank_text(text));
+    let html_text = if text_content.is_none() && excel {
+        html.as_deref()
+            .and_then(|bytes| clipboard::excel::table_text(&String::from_utf8_lossy(bytes)))
+    } else {
+        None
+    }
+    .or_else(|| rich_preview_text(html.as_deref(), None));
     let rtf_text = rich_preview_text(None, rtf.as_deref());
     let clipboard_text = text_content
         .filter(|text| !text.is_empty())
@@ -835,18 +851,16 @@ fn clean_app_source(name: &str) -> String {
         .to_string()
 }
 
-fn read_file_paths_from_pasteboard() -> Option<Vec<String>> {
-    let mut paths = Vec::new();
-    read_file_paths_from_pasteboard_items(&mut paths);
-    read_file_paths_from_legacy_filenames(&mut paths);
-    if paths.is_empty() {
-        None
-    } else {
-        Some(paths)
+fn has_multiple_items() -> bool {
+    unsafe {
+        let pasteboard: id = msg_send![class!(NSPasteboard), generalPasteboard];
+        let items: id = msg_send![pasteboard, pasteboardItems];
+        let count: usize = msg_send![items, count];
+        count > 1
     }
 }
 
-fn read_file_paths_from_pasteboard_items(paths: &mut Vec<String>) {
+fn read_file_paths_from_pasteboard_items(paths: &mut Vec<Option<String>>) {
     unsafe {
         let pasteboard: id = msg_send![class!(NSPasteboard), generalPasteboard];
         if pasteboard == nil {
@@ -865,6 +879,10 @@ fn read_file_paths_from_pasteboard_items(paths: &mut Vec<String>) {
                 continue;
             }
 
+            let types: id = msg_send![item, types];
+            let declared = nsstring_array_contains(types, "public.file-url")
+                || nsstring_array_contains(types, "com.apple.pasteboard.promised-file-url");
+            let mut selected = None;
             for pasteboard_type in [
                 "public.file-url",
                 "com.apple.pasteboard.promised-file-url",
@@ -872,60 +890,70 @@ fn read_file_paths_from_pasteboard_items(paths: &mut Vec<String>) {
             ] {
                 let ns_type = NSString::alloc(nil).init_str(pasteboard_type);
                 let value: id = msg_send![item, stringForType:ns_type];
-                if let Some(raw) = nsstring_to_string(value) {
-                    push_file_path(paths, &raw);
-                }
-
-                let data: id = msg_send![item, dataForType:ns_type];
-                if let Some(raw) = nsdata_to_string(data) {
-                    push_file_path(paths, &raw);
-                }
+                let path = nsstring_to_string(value)
+                    .and_then(|raw| pasteboard_file_value_to_path(&raw))
+                    .or_else(|| {
+                        let data: id = msg_send![item, dataForType:ns_type];
+                        nsdata_to_string(data).and_then(|raw| pasteboard_file_value_to_path(&raw))
+                    });
                 let _: () = msg_send![ns_type, release];
+                // Multiple representations of one item are aliases. A repeated item is real.
+                if let Some(path) = path {
+                    selected = Some(path);
+                    break;
+                }
+            }
+            if declared || selected.is_some() {
+                paths.push(selected);
             }
         }
     }
 }
 
-fn read_file_paths_from_legacy_filenames(paths: &mut Vec<String>) {
+fn read_file_paths_from_legacy_filenames(paths: &mut Vec<String>) -> Result<(), String> {
     unsafe {
         let pasteboard: id = msg_send![class!(NSPasteboard), generalPasteboard];
         if pasteboard == nil {
-            return;
+            return Ok(());
         }
 
         let ns_type = NSString::alloc(nil).init_str("NSFilenamesPboardType");
         let property_list: id = msg_send![pasteboard, propertyListForType:ns_type];
         let _: () = msg_send![ns_type, release];
         if property_list == nil {
-            return;
+            return Ok(());
         }
 
         let count: usize = msg_send![property_list, count];
         for index in 0..count {
             let value: id = msg_send![property_list, objectAtIndex:index];
-            if let Some(raw) = nsstring_to_string(value) {
-                push_file_path(paths, &raw);
-            }
+            let raw = nsstring_to_string(value).ok_or("Invalid legacy filename")?;
+            push_file_path(paths, &raw)?;
         }
     }
+    Ok(())
 }
 
-fn push_file_path(paths: &mut Vec<String>, raw: &str) {
-    let Some(path) = pasteboard_file_value_to_path(raw) else {
-        return;
-    };
-    if !paths.iter().any(|existing| existing == &path) {
-        paths.push(path);
-    }
+fn push_file_path(paths: &mut Vec<String>, raw: &str) -> Result<(), String> {
+    paths.push(pasteboard_file_value_to_path(raw).ok_or("Invalid legacy file path")?);
+    Ok(())
 }
 
 fn pasteboard_file_value_to_path(raw: &str) -> Option<String> {
-    let value = raw.trim().trim_matches('\0').trim();
+    let raw = raw.trim_matches('\0');
+    let value = if raw.starts_with('/') {
+        raw
+    } else {
+        raw.trim()
+    };
     if value.is_empty() {
         return None;
     }
 
     if value.to_ascii_lowercase().starts_with("file:") {
+        if !value[5..].starts_with('/') {
+            return None;
+        }
         return file_url_to_path_with_nsurl(value)
             .or_else(|| {
                 reqwest::Url::parse(value)
@@ -934,7 +962,11 @@ fn pasteboard_file_value_to_path(raw: &str) -> Option<String> {
                     .map(path_to_string)
             })
             .filter(|path| !is_macos_file_reference_path(path))
-            .or_else(|| file_url_to_path_fallback(value).map(path_to_string))
+            .or_else(|| {
+                file_url_to_path_fallback(value)
+                    .filter(|path| path.is_absolute())
+                    .map(path_to_string)
+            })
             .filter(|path| !is_macos_file_reference_path(path));
     }
 
@@ -965,7 +997,7 @@ fn file_url_to_path_with_nsurl(value: &str) -> Option<String> {
 
         let path: id = msg_send![file_path_url, path];
         nsstring_to_string(path)
-            .map(|path| path.trim().trim_matches('\0').to_string())
+            .map(|path| path.trim_matches('\0').to_string())
             .filter(|path| PathBuf::from(path).is_absolute())
     }
 }
@@ -1077,7 +1109,16 @@ fn read_pasteboard_data_for_type(
         }
 
         let ns_type = NSString::alloc(nil).init_str(pasteboard_type);
-        let data: id = msg_send![pasteboard, dataForType: ns_type];
+        // NSPasteboard can return the first match for each type from different items.
+        // History has one text/image payload, so scope all its formats to the first item.
+        let items: id = msg_send![pasteboard, pasteboardItems];
+        let count: usize = msg_send![items, count];
+        let source: id = if count > 1 {
+            msg_send![items, firstObject]
+        } else {
+            pasteboard
+        };
+        let data: id = msg_send![source, dataForType: ns_type];
         let _: () = msg_send![ns_type, release];
         if data == nil {
             return Ok(None);
@@ -1102,9 +1143,7 @@ fn rich_preview_text(html: Option<&[u8]>, rtf: Option<&[u8]>) -> Option<String> 
     if let Some(html) = html {
         let raw = String::from_utf8_lossy(html).trim_matches('\0').to_string();
         let document = Html::parse_fragment(&raw);
-        let text = document
-            .root_element()
-            .text()
+        let text = clipboard::excel::body_text(document.root_element())
             .collect::<Vec<_>>()
             .join(" ")
             .split_whitespace()
@@ -1300,6 +1339,7 @@ mod tests {
 
     #[test]
     fn ignores_non_file_urls() {
+        assert!(pasteboard_file_value_to_path("file:relative").is_none());
         assert!(pasteboard_file_value_to_path("https://example.com/file.txt").is_none());
     }
 
@@ -1539,10 +1579,30 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_paths_from_multiple_pasteboard_formats() {
+    fn preserves_legacy_path_spaces_and_percent() {
+        assert_eq!(
+            pasteboard_file_value_to_path("file:///tmp/100%25%20%23%20%20"),
+            Some("/tmp/100% #  ".into())
+        );
+        assert_eq!(
+            pasteboard_file_value_to_path("/tmp/100% #  "),
+            Some("/tmp/100% #  ".into())
+        );
+    }
+
+    #[test]
+    fn preserves_order_and_repeated_items_in_legacy_list() {
         let mut paths = Vec::new();
-        push_file_path(&mut paths, "file:///Users/test/demo.txt");
-        push_file_path(&mut paths, "/Users/test/demo.txt");
-        assert_eq!(paths, vec!["/Users/test/demo.txt"]);
+        push_file_path(&mut paths, "file:///Users/a/demo%20%25%23.txt").unwrap();
+        push_file_path(&mut paths, "/Users/b/demo %#.txt").unwrap();
+        push_file_path(&mut paths, "/Users/a/demo %#.txt").unwrap();
+        assert_eq!(
+            paths,
+            [
+                "/Users/a/demo %#.txt",
+                "/Users/b/demo %#.txt",
+                "/Users/a/demo %#.txt"
+            ]
+        );
     }
 }

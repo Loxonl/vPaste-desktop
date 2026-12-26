@@ -67,6 +67,29 @@ describe("clipboard paste runtime", () => {
         expect(tauri.invoke).not.toHaveBeenCalledWith("copy", expect.anything());
     });
 
+    it.each(["copy failed", "permission failed", "success"])("gates Windows paste on %s", async outcome => {
+        const target = item();
+        const receipt = { sequence: 9, target: { window: 10, process: 20 } };
+        tauri.invoke.mockImplementation(async (command: string) => {
+            if (command === "check_paste_accessibility_permission") {
+                if (outcome === "permission failed") throw new Error("denied");
+                return { granted: true };
+            }
+            if (command === "history_item_action_info") return { itemType: "Text", missingPaths: [] };
+            if (command === "copy_history_record") {
+                if (outcome === "copy failed") throw new Error("attachment unavailable");
+                return receipt;
+            }
+        });
+        const runtime = createClipboardPasteRuntime({ ...options([target]), nativeHistory: () => true });
+        await runtime.pasteItem(target.getHash());
+        if (outcome === "success") {
+            expect(tauri.invoke).toHaveBeenCalledWith("paste", expect.objectContaining({ receipt }));
+        } else {
+            expect(tauri.invoke).not.toHaveBeenCalledWith("paste", expect.anything());
+        }
+    });
+
     beforeEach(() => {
         tauri.invoke.mockReset();
         logger.error.mockReset();

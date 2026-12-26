@@ -47,7 +47,9 @@ pub(super) async fn copy_image(app: tauri::AppHandle, argument: &str) -> Result<
     let target = image_target(generation).ok_or("The image preview is no longer current")?;
     let _guard = super::ClipboardActionGuard::acquire()?;
     match target {
-        ImageTarget::History(hash) => crate::copy_history_record(app, hash, false).await?,
+        ImageTarget::History(hash) => {
+            crate::copy_history_record(app, hash, false).await?;
+        }
         ImageTarget::File(path) => {
             tauri::async_runtime::spawn_blocking(move || {
                 crate::copy(app, path, "Image".into(), None)

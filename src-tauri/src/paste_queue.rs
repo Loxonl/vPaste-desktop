@@ -715,19 +715,27 @@ pub fn paste_target(requested_hash: Option<&str>) -> Result<Option<String>, Stri
     }
 }
 
+pub(crate) fn restore_item(hash: &str) -> Result<(Item, Option<RichClipboardMeta>), String> {
+    let record = record_with_conn(&*clipboard::db::try_db().map_err(|e| e.to_string())?, hash)?
+        .ok_or_else(|| crate::language::translate_current("Clipboard item does not exist"))?;
+    clipboard::restore_item(record.stored, false)
+}
+
+#[cfg(test)]
 pub fn item(hash: &str) -> Result<Option<Item>, String> {
     Ok(record_with_conn(&db(), hash)?.map(|record| clipboard::materialize_item(record.stored)))
 }
 
+#[cfg(test)]
 pub fn plain_text_content(hash: &str) -> Result<String, String> {
     let record = record_with_conn(&db(), hash)?
         .ok_or_else(|| crate::language::translate_current("Clipboard item does not exist"))?;
     clipboard::plain_text_from_stored_item(&record.stored)
 }
 
+#[cfg(test)]
 pub fn rich_clipboard_meta(hash: &str) -> Option<RichClipboardMeta> {
-    let record = record_with_conn(&db(), hash).ok().flatten()?;
-    clipboard::rich_clipboard_meta_from_stored_source(&record.stored.source)
+    restore_item(hash).unwrap().1
 }
 
 pub fn touch(hash: &str) -> Result<usize, String> {
@@ -1443,6 +1451,84 @@ mod tests {
     }
 
     #[test]
+    fn rich_restore_rejects_broken_history_and_queue_declarations() {
+        with_test_database(|| {
+            set_active(true);
+            let hash = clipboard::capture_rich_text_from_app(
+                "body".into(),
+                Some(b"<b>body</b>".to_vec()),
+                None,
+                None,
+                "",
+                "",
+                true,
+            )
+            .unwrap();
+            for bad in [
+                r#"vpaste-rich:{"version":1,"html_path":"missing.html"}"#,
+                "vpaste-rich:{",
+                r#"vpaste-rich:{"version":2,"html_path":"a","rtf_path":"","png_path":""}"#,
+            ] {
+                for table in ["clipboard", "paste_queue"] {
+                    db().execute(
+                        &format!("UPDATE {table} SET source=?1 WHERE hash=?2"),
+                        params![bad, hash],
+                    )
+                    .unwrap();
+                }
+                assert!(clipboard::copy_meta(Some(&hash)).is_err());
+                assert!(clipboard::copy_meta(None).unwrap().is_none());
+                assert!(clipboard::copy_meta(Some("")).unwrap().is_none());
+                assert!(restore_item(&hash).is_err());
+                let stored = clipboard::stored_history_item(&hash).unwrap();
+                assert!(clipboard::restore_item(stored.clone(), false).is_err());
+                assert_eq!(
+                    clipboard::restore_item(stored, true).unwrap().0.content,
+                    "body"
+                );
+                for stored in [
+                    history_record_with_conn(&db(), &hash)
+                        .unwrap()
+                        .unwrap()
+                        .stored,
+                    record_with_conn(&db(), &hash).unwrap().unwrap().stored,
+                ] {
+                    assert!(clipboard::restore_meta(&stored.source, false).is_err());
+                    assert!(clipboard::restore_meta(&stored.source, true)
+                        .unwrap()
+                        .is_none());
+                    assert_eq!(
+                        clipboard::plain_text_from_stored_item(&stored).unwrap(),
+                        "body"
+                    );
+                }
+            }
+            // A SQLite text decoding error must not silently become an absent declaration.
+            for table in ["clipboard", "paste_queue"] {
+                db().execute(
+                    &format!("UPDATE {table} SET source=CAST(X'FF' AS TEXT) WHERE hash=?1"),
+                    [&hash],
+                )
+                .unwrap();
+            }
+            assert!(clipboard::copy_meta(Some(&hash)).is_err());
+            assert!(clipboard::stored_history_item(&hash).is_err());
+            assert!(restore_item(&hash).is_err());
+            for table in ["clipboard", "paste_queue"] {
+                db().execute(
+                    &format!("UPDATE {table} SET source='' WHERE hash=?1"),
+                    [&hash],
+                )
+                .unwrap();
+            }
+            assert!(clipboard::copy_meta(Some("missing")).is_err());
+            assert!(clipboard::stored_history_item("missing").is_err());
+            assert!(restore_item("missing").is_err());
+            assert!(clipboard::restore_meta("", false).unwrap().is_none());
+        });
+    }
+
+    #[test]
     fn queued_image_and_rich_text_are_also_saved_to_history() {
         with_test_database(|| {
             set_active(true);
@@ -1478,14 +1564,15 @@ mod tests {
     #[test]
     fn queued_rich_capture_updates_history_and_queue_formats_together() {
         with_test_database(|| {
+            // Only volatile copies of the same unstyled image-backed symbol share a key.
             let plain_text = "→".to_string();
-            let history_html = b"<b>history</b>".to_vec();
-            let queue_html = b"<i>queue</i>".to_vec();
+            let history_html = "<span data-copy-id='history'>→</span>".as_bytes().to_vec();
+            let queue_html = "<span data-copy-id='queue'>→</span>".as_bytes().to_vec();
             let hash = clipboard::insert_rich_text_from_app(
                 plain_text.clone(),
                 Some(history_html.clone()),
                 None,
-                None,
+                Some(vec![1, 2, 3]),
                 "HistoryApp",
                 "",
             )
@@ -1502,7 +1589,7 @@ mod tests {
                     plain_text,
                     Some(queue_html.clone()),
                     None,
-                    None,
+                    Some(vec![1, 2, 3]),
                     "QueueApp",
                     "",
                     true,
@@ -1520,13 +1607,15 @@ mod tests {
                 queue_html
             );
 
-            let replacement_html = b"<u>replacement</u>".to_vec();
+            let replacement_html = "<span data-copy-id='replacement'>→</span>"
+                .as_bytes()
+                .to_vec();
             assert_eq!(
                 clipboard::capture_rich_text_from_app(
                     "→".to_string(),
                     Some(replacement_html.clone()),
                     None,
-                    None,
+                    Some(vec![1, 2, 3]),
                     "QueueApp",
                     "",
                     true,

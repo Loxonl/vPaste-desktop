@@ -15177,6 +15177,9 @@ fn main() {
             image_ocr::models::cancel_ocr_model,
             #[cfg(any(windows, target_os = "macos"))]
             image_ocr::models::delete_ocr_model,
+            #[cfg(any(windows, target_os = "macos"))]
+            image_ocr::models::set_image_ocr_engine,
+            image_ocr::dismiss_ocr_upgrade_hint,
             image_ocr::get_image_ocr,
             image_ocr::recognize_image_text,
             show_image_text_window,

@@ -4286,7 +4286,10 @@ void ApplyResponse(const std::string &bytes) {
         }
         if (operation == L"nativeReaderBegin" || operation == L"nativeReader" ||
             operation == L"nativeReaderHide" || operation == L"nativeReaderFocus" ||
-            operation == L"nativeOcrState" || operation == L"nativeOcrImage" || operation == L"nativeOcrCopy") {
+            operation == L"nativeOcrState" || operation == L"nativeOcrImage" || operation == L"nativeOcrCopy" ||
+            operation == L"nativeOcrModelProgress" || operation == L"nativeOcrEngineChanged" ||
+            operation == L"nativeOcrHintDismissed" || operation == L"nativeOcrSwitchLocal" ||
+            operation == L"nativeOcrCancelDownload" || operation == L"nativeOcrDismissHint") {
             if (g_queuePreviewFocus && (operation == L"nativeReaderBegin" || operation == L"nativeReaderHide")) {
                 const auto generation = static_cast<std::uint64_t>(response.GetNamedObject(L"data").GetNamedNumber(L"generation"));
                 if (operation == L"nativeReaderBegin" && !g_queuePreviewFocus->ready) {

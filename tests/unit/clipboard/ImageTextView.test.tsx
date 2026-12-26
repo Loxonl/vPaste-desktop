@@ -6,11 +6,12 @@ import AppThemeProvider from "../../../src/ui/AppThemeProvider";
 import { MotionTestProvider } from "../../../src/ui/motion/MotionTestProvider";
 import { clipboardKeyDownAction } from "../../../src/clipboard/clipboardKeyboard";
 
-const { invoke, emitTo } = vi.hoisted(() => ({ invoke: vi.fn(), emitTo: vi.fn() }));
+const { invoke, emitTo, listen } = vi.hoisted(() => ({ invoke: vi.fn(), emitTo: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke, convertFileSrc: (path: string) => `asset://${path}` }));
-vi.mock("@tauri-apps/api/event", () => ({ emitTo }));
+vi.mock("@tauri-apps/api/event", () => ({ emitTo, listen }));
 
-const t = (key: string) => key;
+const t = (key: string, params?: Record<string, string | number>) =>
+    params?.percent !== undefined ? `${key}:${params.percent}` : key;
 const complete = { status: "complete", text: "发票 invoice 2048", error: null };
 const pending = { status: "pending", text: "", error: null };
 
@@ -18,8 +19,19 @@ function show(hash = "image", onClose = vi.fn(), imagePath = "") {
     return render(<AppThemeProvider><MotionTestProvider><ImageTextView hash={hash} imagePath={imagePath} t={t} onClose={onClose} /></MotionTestProvider></AppThemeProvider>);
 }
 
-beforeEach(() => { invoke.mockReset(); emitTo.mockReset().mockResolvedValue(undefined); });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+const listeners = new Map<string, (event: { payload: unknown }) => void>();
+const emitEvent = (name: string, payload: unknown) => act(() => { listeners.get(name)?.({ payload }); });
+
+beforeEach(() => {
+    listeners.clear();
+    invoke.mockReset();
+    emitTo.mockReset().mockResolvedValue(undefined);
+    listen.mockReset().mockImplementation(async (name: string, handler: (event: { payload: unknown }) => void) => {
+        listeners.set(name, handler);
+        return () => { listeners.delete(name); };
+    });
+});
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("Image text view in the shared preview window", () => {
     it("loads the comparison image through the existing bounded preview pipeline", async () => {
@@ -239,5 +251,215 @@ describe("Image text view in the shared preview window", () => {
     it("does not start reading OCR while the preview layer is inactive", () => {
         render(<MotionTestProvider><ImageTextView hash="image" imagePath="" t={t} onClose={vi.fn()} active={false} /></MotionTestProvider>);
         expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it.each(["Win32", "MacIntel"])("shows engine badge and dismissible upgrade hint consistently on %s, switches immediately when model is ready", async platform => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
+        const mac = platform === "MacIntel";
+        let currentEngine: "system" | "local_ppocr_v5" = "system";
+        invoke.mockImplementation(async (command: string, args?: { force?: boolean; engine?: "system" | "local_ppocr_v5" }) => {
+            if (command === "ocr_model_status") return { stage: "ready", downloadedBytes: 100, totalBytes: 100 };
+            if (command === "get_config") return JSON.stringify({ image_ocr_engine: currentEngine, ocr_upgrade_hint_dismissed: false });
+            if (command === "set_image_ocr_engine") {
+                currentEngine = args?.engine ?? "local_ppocr_v5";
+                return undefined;
+            }
+            if (command === "recognize_image_text") {
+                return {
+                    status: "complete",
+                    text: args?.force ? "PP-OCRv5 高精度结果" : "系统默认结果",
+                    error: null,
+                    stale_engine: false,
+                    engine: currentEngine,
+                    record_engine: currentEngine,
+                };
+            }
+            return undefined;
+        });
+
+        show();
+        expect(await screen.findByTestId("ocr-engine-badge")).toHaveTextContent(mac ? "ocr.engineMac" : "ocr.engineWindows");
+        expect(await screen.findByTestId("ocr-inline-upgrade-hint")).toBeVisible();
+        const switchBtn = screen.getByRole("button", { name: "ocr.switchAndRetry" });
+
+        // 模型已就绪：点击零弹窗直接切换设置并 force=true 重新识别，随后自动隐藏引导条并刷新引擎标签。
+        await userEvent.click(switchBtn);
+        expect(screen.queryByRole("dialog", { name: "ocr.downloadConfirmTitle" })).not.toBeInTheDocument();
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith("set_image_ocr_engine", { engine: "local_ppocr_v5" }));
+        await waitFor(() => expect(invoke).toHaveBeenCalledWith("recognize_image_text", { hash: "image", force: true }));
+        await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue("PP-OCRv5 高精度结果"));
+        expect(screen.getByTestId("ocr-engine-badge")).toHaveTextContent("ocr.enginePpocr");
+        expect(screen.queryByTestId("ocr-inline-upgrade-hint")).not.toBeInTheDocument();
+    });
+
+    it("handles confirm -> inline download -> cancel/retry -> auto re-recognize and keeps background download alive on unmount", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        let resolveDownload!: () => void;
+        let rejectDownload!: (reason?: unknown) => void;
+        let currentEngine: "system" | "local_ppocr_v5" = "system";
+
+        invoke.mockImplementation(async (command: string, args?: { force?: boolean }) => {
+            if (command === "ocr_model_status") return { stage: "missing", downloadedBytes: 0, totalBytes: 0 };
+            if (command === "get_config") return JSON.stringify({ image_ocr_engine: currentEngine, ocr_upgrade_hint_dismissed: false });
+            if (command === "download_ocr_model") {
+                return new Promise<void>((resolve, reject) => {
+                    resolveDownload = resolve;
+                    rejectDownload = reject;
+                });
+            }
+            if (command === "cancel_ocr_model") return undefined;
+            if (command === "recognize_image_text") {
+                return {
+                    status: "complete",
+                    text: args?.force ? "PP-OCRv5 结果" : "Windows 内置结果",
+                    error: null,
+                    stale_engine: false,
+                    engine: currentEngine,
+                    record_engine: currentEngine,
+                };
+            }
+            return undefined;
+        });
+
+        const view = show();
+        const useBtn = await screen.findByRole("button", { name: "ocr.usePpocr" });
+        await userEvent.click(useBtn);
+
+        // 1 步轻确认弹窗，明确说明体积与自动切换。
+        expect(await screen.findByText("ocr.downloadConfirmTitle")).toBeVisible();
+        expect(screen.getByText("ocr.inlineDownloadConfirmDesc")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { name: "ocr.downloadAndSwitch" }));
+        await waitFor(() => expect(screen.queryByText("ocr.downloadConfirmTitle")).not.toBeInTheDocument());
+
+        // 原地变形为行内进度条 + 取消按钮；正文与复制按钮始终可用。
+        expect(invoke).toHaveBeenCalledWith("download_ocr_model");
+        emitEvent("ocr-model-progress", { stage: "downloading", downloadedBytes: 64, totalBytes: 100 });
+        expect(await screen.findByRole("progressbar")).toHaveAttribute("aria-valuenow", "64");
+        expect(screen.getByText("ocr.inlineDownloading:64")).toBeVisible();
+        expect(screen.getByRole("button", { name: "ocr.copy" })).toBeEnabled();
+
+        // 取消下载不改设置并回到引导态。
+        await userEvent.click(screen.getByRole("button", { name: "common.cancel" }));
+        expect(invoke).toHaveBeenCalledWith("cancel_ocr_model");
+        await act(async () => {
+            emitEvent("ocr-model-progress", { stage: "cancelled", downloadedBytes: 64, totalBytes: 100 });
+            rejectDownload("cancelled");
+        });
+        expect(await screen.findByRole("button", { name: "ocr.usePpocr" })).toBeVisible();
+        expect(screen.getByTestId("ocr-engine-badge")).toHaveTextContent("ocr.engineWindows");
+
+        // 再次发起并模拟网络失败 -> 点击重试不再弹出确认框 -> 下载完成自动切换并重识。
+        await userEvent.click(screen.getByRole("button", { name: "ocr.usePpocr" }));
+        await userEvent.click(await screen.findByRole("button", { name: "ocr.downloadAndSwitch" }));
+        await waitFor(() => expect(screen.queryByText("ocr.downloadConfirmTitle")).not.toBeInTheDocument());
+        await act(async () => {
+            emitEvent("ocr-model-progress", { stage: "error", downloadedBytes: 10, totalBytes: 100, error: "network down" });
+            rejectDownload("network down");
+        });
+        expect(await screen.findByTestId("ocr-inline-download-error")).toHaveTextContent("network down");
+        await userEvent.click(screen.getByRole("button", { name: "common.retry" }));
+        expect(screen.queryByText("ocr.downloadConfirmTitle")).not.toBeInTheDocument();
+
+        currentEngine = "local_ppocr_v5";
+        await act(async () => {
+            emitEvent("ocr-model-progress", { stage: "ready", downloadedBytes: 100, totalBytes: 100 });
+            emitEvent("ocr-engine-changed", "local_ppocr_v5");
+            resolveDownload();
+        });
+        await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue("PP-OCRv5 结果"));
+        expect(screen.getByTestId("ocr-engine-badge")).toHaveTextContent("ocr.enginePpocr");
+
+        // 验证中途关闭窗口绝不调用 cancel_ocr_model。
+        invoke.mockClear();
+        view.unmount();
+        expect(invoke).not.toHaveBeenCalledWith("cancel_ocr_model");
+    });
+
+    it("protects drafts both before switching and when edited mid-download", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        let resolveDownload!: () => void;
+        invoke.mockImplementation(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "missing", downloadedBytes: 0, totalBytes: 0 };
+            if (command === "get_config") return JSON.stringify({ image_ocr_engine: "system", ocr_upgrade_hint_dismissed: false });
+            if (command === "download_ocr_model") return new Promise<void>(resolve => { resolveDownload = resolve; });
+            if (command === "recognize_image_text") return { ...complete, engine: "system", record_engine: "system" };
+            return undefined;
+        });
+
+        show();
+        const field = await screen.findByRole("textbox");
+        fireEvent.change(field, { target: { value: "手改草稿" } });
+        await userEvent.click(await screen.findByRole("button", { name: "ocr.usePpocr" }));
+        // 切换前存在手改草稿：先弹覆盖确认框。
+        expect(await screen.findByText("ocr.overwriteDraftTitle")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { name: "ocr.overwriteAndRetry" }));
+        // 确认后进入下载轻确认框。
+        expect(await screen.findByText("ocr.downloadConfirmTitle")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { name: "ocr.downloadAndSwitch" }));
+
+        // 下载中途用户再次编辑文本：下载完成后引擎切至 PP-OCRv5，但不覆盖草稿且展示温和提示。
+        fireEvent.change(field, { target: { value: "下载途中新编辑" } });
+        await act(async () => {
+            emitEvent("ocr-model-progress", { stage: "ready", downloadedBytes: 100, totalBytes: 100 });
+            emitEvent("ocr-engine-changed", "local_ppocr_v5");
+            resolveDownload();
+        });
+        expect(await screen.findByTestId("ocr-draft-kept-notice")).toHaveTextContent("ocr.draftKeptNotice");
+        expect(field).toHaveValue("下载途中新编辑");
+        expect(invoke).not.toHaveBeenCalledWith("recognize_image_text", { hash: "image", force: true });
+    });
+
+    it("persists hint dismissal for normal results while always showing rescue hint on empty/language_unavailable and hides on unsupported macOS", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        invoke.mockImplementation(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "missing", downloadedBytes: 0, totalBytes: 0 };
+            if (command === "get_config") return JSON.stringify({ image_ocr_engine: "system", ocr_upgrade_hint_dismissed: false });
+            if (command === "dismiss_ocr_upgrade_hint") return undefined;
+            if (command === "recognize_image_text") return { ...complete, engine: "system", record_engine: "system" };
+            return undefined;
+        });
+
+        show();
+        expect(await screen.findByTestId("ocr-inline-upgrade-hint")).toBeVisible();
+        await userEvent.click(screen.getByRole("button", { name: "ocr.dismissHint" }));
+        expect(invoke).toHaveBeenCalledWith("dismiss_ocr_upgrade_hint");
+        expect(screen.queryByTestId("ocr-inline-upgrade-hint")).not.toBeInTheDocument();
+
+        // 已关闭常规提示后，空结果依然展示急救引导。
+        cleanup();
+        invoke.mockImplementation(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "missing", downloadedBytes: 0, totalBytes: 0 };
+            if (command === "get_config") return JSON.stringify({ image_ocr_engine: "system", ocr_upgrade_hint_dismissed: true });
+            if (command === "recognize_image_text") return { status: "empty", text: "", error: null, stale_engine: false, engine: "system", record_engine: "system" };
+            return undefined;
+        });
+        show();
+        expect(await screen.findByTestId("ocr-inline-upgrade-hint")).toHaveTextContent("ocr.inlineHintRescue");
+
+        // model_unavailable 允许就地重新下载。
+        cleanup();
+        invoke.mockImplementation(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "missing", downloadedBytes: 0, totalBytes: 0 };
+            if (command === "get_config") return JSON.stringify({ image_ocr_engine: "local_ppocr_v5", ocr_upgrade_hint_dismissed: true });
+            if (command === "recognize_image_text") return { status: "failed", text: "", error: "model_unavailable", stale_engine: false, engine: "local_ppocr_v5", record_engine: "local_ppocr_v5" };
+            return undefined;
+        });
+        show();
+        expect(await screen.findByTestId("ocr-inline-repair-hint")).toBeVisible();
+        expect(screen.getByRole("button", { name: "ocr.redownload" })).toBeVisible();
+
+        // macOS < 13.3（unsupported）隐藏升级条。
+        cleanup();
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        invoke.mockImplementation(async (command: string) => {
+            if (command === "ocr_model_status") return { stage: "unsupported", downloadedBytes: 0, totalBytes: 0 };
+            if (command === "get_config") return JSON.stringify({ image_ocr_engine: "system", ocr_upgrade_hint_dismissed: false });
+            if (command === "recognize_image_text") return { ...complete, engine: "system", record_engine: "system" };
+            return undefined;
+        });
+        show();
+        await screen.findByRole("textbox");
+        expect(screen.getByTestId("ocr-engine-badge")).toHaveTextContent("ocr.engineMac");
+        expect(screen.queryByTestId("ocr-inline-upgrade-hint")).not.toBeInTheDocument();
     });
 });

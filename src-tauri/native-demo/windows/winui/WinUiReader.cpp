@@ -327,12 +327,23 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         Image image{nullptr};
         ProgressRing imageProgress{nullptr}, work{nullptr};
         TextBlock imageTitle{nullptr}, resultTitle{nullptr}, imageMessage{nullptr}, workLabel{nullptr};
+        Border engineBadge{nullptr};
+        TextBlock engineLabel{nullptr};
+        Border upgradeBanner{nullptr};
+        StackPanel upgradeStack{nullptr}, upgradeControls{nullptr};
+        Grid upgradeRow{nullptr};
+        TextBlock upgradeText{nullptr};
+        Button upgradeAction{nullptr}, upgradeDismiss{nullptr};
+        ProgressBar downloadProgress{nullptr};
         StackPanel workStatus{nullptr};
         ContentDialog discard{nullptr};
         ReaderCopyButton copyContent;
         winrt::hstring original, statusKey;
+        winrt::hstring engine = L"system", modelStage = L"missing", modelError, recordStatus;
+        double downloadedBytes = 0, totalBytes = 0;
         std::uint64_t action = 0, copyAll = 0;
         bool edited = false, initializing = false, composing = false, imageMissing = false, hasRecord = false;
+        bool localSupported = true, hintDismissed = false, sawDownloading = false, draftKeptNotice = false, switching = false;
     };
     // 记录静态预览正文中的本地化文本节点，切换语言时由 ApplyAppearance 同步刷新。
     struct PreviewLabels {
@@ -770,6 +781,8 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 Automation::AutomationProperties::SetName(form->image, Text(L"Image"));
                 form->imageMessage.Text(form->imageMissing ? Message(L"image_missing") : Text(L"Image"));
                 form->copyError.Message(Text(L"Copy failed. Try again."));
+                UpdateOcrEngineBadge(dark != FALSE, contrast);
+                UpdateOcrUpgradeUi(dark != FALSE, contrast);
             }
             ApplyFormStatus();
         }
@@ -1093,9 +1106,244 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         if (key == L"language_unavailable") return Text(L"No OCR language is installed. Add text recognition in your system language settings.");
         if (key == L"unsupported") return Text(L"Image text recognition is unavailable on this system");
         if (key == L"resource_limit") return Text(L"This image exceeds the recognition size limit");
-        if (key == L"model_unavailable") return Text(L"Download the OCR model again in Settings.");
+        if (key == L"model_unavailable") return Text(L"The local model is missing or damaged. Download it again.");
         if (key == L"timeout") return Text(L"Recognition timed out");
         return Text(L"Recognition failed");
+    }
+
+    static bool IsModelBusyStage(winrt::hstring const &stage) {
+        return stage == L"downloading" || stage == L"verifying" || stage == L"extracting";
+    }
+
+    void UpdateOcrEngineBadge(bool dark, bool contrast) const {
+        if (!form || editorWindow || !form->engineBadge || !form->engineLabel) return;
+        const bool isPpocr = form->localSupported && form->engine == L"local_ppocr_v5";
+        const auto label = isPpocr ? Text(L"PP-OCRv5") : Text(L"Windows built-in");
+        form->engineLabel.Text(label);
+        Automation::AutomationProperties::SetName(form->engineBadge, label);
+        if (contrast) {
+            form->engineBadge.ClearValue(Border::BackgroundProperty());
+            form->engineBadge.ClearValue(Border::BorderBrushProperty());
+            form->engineLabel.ClearValue(TextBlock::ForegroundProperty());
+        } else {
+            form->engineBadge.Background(SolidColorBrush{dark
+                ? Color{36, 255, 255, 255}
+                : Color{18, 26, 35, 46}});
+            form->engineBadge.BorderBrush(SolidColorBrush{dark
+                ? Color{46, 255, 255, 255}
+                : Color{32, 26, 35, 46}});
+            form->engineLabel.Foreground(SolidColorBrush{dark
+                ? Color{200, 232, 236, 240}
+                : Color{210, 92, 100, 110}});
+        }
+    }
+
+    void UpdateOcrUpgradeUi(bool dark, bool contrast) const {
+        if (!form || editorWindow || !form->upgradeBanner) return;
+        const bool busy = form->statusKey == L"recognizing";
+        const bool modelBusy = form->localSupported && IsModelBusyStage(form->modelStage);
+        const bool modelError = form->localSupported && !modelBusy && form->modelStage == L"error";
+        const bool repair = form->localSupported && !modelBusy && !modelError && !busy && !form->imageMissing &&
+            form->statusKey == L"model_unavailable";
+        const bool rescue = form->localSupported && !modelBusy && !modelError && !repair && !form->draftKeptNotice &&
+            !busy && !form->imageMissing && form->hasRecord && form->engine == L"system" &&
+            (form->recordStatus == L"empty" || form->statusKey == L"language_unavailable");
+        const bool normalHint = form->localSupported && !modelBusy && !modelError && !repair && !rescue &&
+            !form->draftKeptNotice && !busy && !form->imageMissing && form->hasRecord &&
+            form->engine == L"system" && form->recordStatus == L"complete" && form->statusKey.empty() &&
+            !form->hintDismissed;
+        const bool draftKept = form->draftKeptNotice && !modelBusy && !modelError;
+
+        if (!modelBusy && !modelError && !draftKept && !repair && !rescue && !normalHint) {
+            form->upgradeBanner.Visibility(Visibility::Collapsed);
+            return;
+        }
+
+        form->upgradeBanner.Visibility(Visibility::Visible);
+        if (contrast) {
+            form->upgradeBanner.ClearValue(Border::BackgroundProperty());
+            form->upgradeBanner.ClearValue(Border::BorderBrushProperty());
+            form->upgradeText.ClearValue(TextBlock::ForegroundProperty());
+        } else if (modelError) {
+            form->upgradeBanner.Background(SolidColorBrush{dark
+                ? Color{48, 217, 48, 37}
+                : Color{26, 217, 48, 37}});
+            form->upgradeBanner.BorderBrush(SolidColorBrush{dark
+                ? Color{150, 242, 116, 107}
+                : Color{140, 217, 48, 37}});
+            form->upgradeText.Foreground(SolidColorBrush{dark
+                ? Color{255, 255, 179, 174}
+                : Color{255, 179, 38, 30}});
+        } else {
+            form->upgradeBanner.Background(SolidColorBrush{dark
+                ? Color{28, 255, 255, 255}
+                : Color{14, 26, 35, 46}});
+            form->upgradeBanner.BorderBrush(SolidColorBrush{dark
+                ? Color{42, 255, 255, 255}
+                : Color{28, 26, 35, 46}});
+            form->upgradeText.ClearValue(TextBlock::ForegroundProperty());
+        }
+
+        if (modelBusy) {
+            const int percent = form->totalBytes > 0
+                ? std::clamp(static_cast<int>(std::lround((100.0 * form->downloadedBytes) / form->totalBytes)), 0, 100)
+                : 0;
+            if (form->modelStage == L"verifying") form->upgradeText.Text(Text(L"Verifying"));
+            else if (form->modelStage == L"extracting") form->upgradeText.Text(Text(L"Extracting"));
+            else form->upgradeText.Text(winrt::hstring{FormatLabel(
+                L"Downloading PP-OCRv5 ({percent}%)", L"{percent}", std::to_wstring(percent))});
+            form->downloadProgress.Visibility(Visibility::Visible);
+            form->downloadProgress.IsIndeterminate(form->totalBytes <= 0 && form->modelStage == L"downloading");
+            form->downloadProgress.Value(form->modelStage == L"downloading" ? static_cast<double>(percent) : 100.0);
+            form->upgradeAction.Visibility(Visibility::Visible);
+            form->upgradeAction.IsEnabled(true);
+            form->upgradeAction.Content(winrt::box_value(Text(L"Cancel")));
+            form->upgradeDismiss.Visibility(Visibility::Collapsed);
+            return;
+        }
+
+        form->downloadProgress.Visibility(Visibility::Collapsed);
+        form->downloadProgress.IsIndeterminate(false);
+
+        if (modelError) {
+            form->upgradeText.Text(form->modelError.empty() ? Text(L"Download failed. Try again.") : form->modelError);
+            form->upgradeAction.Visibility(Visibility::Visible);
+            form->upgradeAction.IsEnabled(!form->switching);
+            form->upgradeAction.Content(winrt::box_value(Text(L"Retry")));
+            form->upgradeDismiss.Visibility(Visibility::Collapsed);
+            return;
+        }
+
+        if (draftKept) {
+            form->upgradeText.Text(Text(L"Switched to PP-OCRv5. Your current edits have been kept."));
+            form->upgradeAction.Visibility(Visibility::Collapsed);
+            form->upgradeDismiss.Visibility(Visibility::Visible);
+            NameIconButton(form->upgradeDismiss, Text(L"Dismiss tip"));
+            return;
+        }
+
+        const bool ready = form->modelStage == L"ready" && !repair;
+        if (repair) {
+            form->upgradeText.Text(Text(L"Local PP-OCRv5 model is missing or damaged. Download it again here."));
+            form->upgradeAction.Content(winrt::box_value(Text(L"Download again")));
+        } else if (rescue) {
+            form->upgradeText.Text(Text(L"No text found or language missing? Try offline PP-OCRv5"));
+            form->upgradeAction.Content(winrt::box_value(ready ? Text(L"Switch & retry") : Text(L"Use PP-OCRv5")));
+        } else {
+            form->upgradeText.Text(Text(L"Better accuracy? Switch to offline PP-OCRv5"));
+            form->upgradeAction.Content(winrt::box_value(ready ? Text(L"Switch & retry") : Text(L"Use PP-OCRv5")));
+        }
+        form->upgradeAction.Visibility(Visibility::Visible);
+        form->upgradeAction.IsEnabled(!form->switching);
+        form->upgradeDismiss.Visibility(normalHint ? Visibility::Visible : Visibility::Collapsed);
+        if (normalHint) NameIconButton(form->upgradeDismiss, Text(L"Dismiss tip"));
+    }
+
+    void RefreshOcrUpgradeAppearance() const {
+        if (!root || !form || editorWindow) return;
+        const bool dark = ResolveDarkTheme(theme, root.ActualTheme()) != FALSE;
+        const bool contrast = HighContrastEnabled();
+        UpdateOcrEngineBadge(dark, contrast);
+        UpdateOcrUpgradeUi(dark, contrast);
+    }
+
+    void StartOcrDownloadNow() {
+        if (!form || editorWindow) return;
+        form->sawDownloading = true;
+        form->switching = true;
+        form->draftKeptNotice = false;
+        form->modelStage = L"downloading";
+        form->modelError = L"";
+        form->downloadedBytes = 0;
+        form->totalBytes = 0;
+        RefreshOcrUpgradeAppearance();
+        if (!Send(L"nativeOcrSwitchLocal")) {
+            form->sawDownloading = false;
+            form->switching = false;
+            form->modelStage = L"error";
+            form->modelError = Text(L"Download failed. Try again.");
+            RefreshOcrUpgradeAppearance();
+        }
+    }
+
+    void SwitchReadyOcrModelNow() {
+        if (!form || editorWindow) return;
+        form->switching = true;
+        form->edited = false;
+        form->draftKeptNotice = false;
+        form->statusKey = L"recognizing";
+        ApplyFormStatus();
+        UpdateFormActions();
+        RefreshOcrUpgradeAppearance();
+        if (!Send(L"nativeOcrSwitchLocal")) {
+            form->switching = false;
+            form->modelStage = L"error";
+            form->modelError = Text(L"Download failed. Try again.");
+            RefreshOcrUpgradeAppearance();
+        }
+    }
+
+    void ShowDownloadConfirmDialog() {
+        if (!form || editorWindow || form->discard) return;
+        form->discard = MakeConfirmationDialog(
+            root,
+            Text(L"Download PP-OCRv5 offline model"),
+            Text(L"Downloads PP-OCRv5 Mobile and ONNX Runtime (~26–34 MB). Recognition runs locally without uploading images. Once complete, vPaste switches the default engine and recognizes this image again."),
+            Text(L"Download and switch"),
+            Text(L"Cancel"));
+        const auto weak = weak_from_this();
+        WaitForDiscard(weak, form->discard, [weak] {
+            if (auto self = weak.lock(); self && self->form) self->StartOcrDownloadNow();
+        });
+    }
+
+    void HandleUpgradeActionClick(std::uint64_t generation) {
+        if (!form || editorWindow || latest != generation || committed != generation || form->discard) return;
+        if (IsModelBusyStage(form->modelStage)) {
+            Send(L"nativeOcrCancelDownload");
+            return;
+        }
+        if (form->modelStage == L"error") {
+            // 失败后点击重试不再重复弹出确认框。
+            StartOcrDownloadNow();
+            return;
+        }
+        if (form->switching) return;
+        const bool ready = form->modelStage == L"ready" && form->statusKey != L"model_unavailable";
+        if (HasOcrDraft()) {
+            form->discard = MakeConfirmationDialog(
+                root,
+                Text(L"Replace edited text?"),
+                Text(L"Switching to PP-OCRv5 and recognizing again will replace your unsaved edits."),
+                Text(L"Replace & retry"),
+                Text(L"Cancel"));
+            const auto weak = weak_from_this();
+            WaitForDiscard(weak, form->discard, [weak, ready] {
+                const auto self = weak.lock();
+                if (!self || !self->form) return;
+                self->form->edited = false;
+                self->form->initializing = true;
+                self->form->field.Text(self->form->original);
+                self->form->initializing = false;
+                if (ready) {
+                    self->SwitchReadyOcrModelNow();
+                    return;
+                }
+                if (self->root && self->root.DispatcherQueue()) {
+                    self->root.DispatcherQueue().TryEnqueue([weak] {
+                        if (auto current = weak.lock(); current && current->form) current->ShowDownloadConfirmDialog();
+                    });
+                } else {
+                    self->ShowDownloadConfirmDialog();
+                }
+            });
+            return;
+        }
+        if (ready) {
+            SwitchReadyOcrModelNow();
+            return;
+        }
+        ShowDownloadConfirmDialog();
     }
 
     void ApplyFormStatus() const {
@@ -1391,7 +1639,31 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         workspace.RowDefinitions().Append(feedbackRow);
         form->resultTitle = ReaderText(L"");
         ApplyStyle(form->resultTitle, L"VPaste.CompactTitle");
-        workspace.Children().Append(form->resultTitle);
+        if (editorWindow) {
+            workspace.Children().Append(form->resultTitle);
+        } else {
+            Grid resultHeader;
+            resultHeader.ColumnSpacing(8);
+            resultHeader.ColumnDefinitions().Append(ColumnDefinition{});
+            ColumnDefinition badgeColumn;
+            badgeColumn.Width(GridLength{1, GridUnitType::Auto});
+            resultHeader.ColumnDefinitions().Append(badgeColumn);
+            form->resultTitle.VerticalAlignment(VerticalAlignment::Center);
+            resultHeader.Children().Append(form->resultTitle);
+            form->engineLabel = ReaderText(L"", 11);
+            form->engineLabel.TextWrapping(TextWrapping::NoWrap);
+            form->engineBadge = Border();
+            form->engineBadge.CornerRadius(UniformRadius(10));
+            form->engineBadge.BorderThickness(UniformThickness(1));
+            form->engineBadge.Padding(Thickness{8, 1, 8, 1});
+            form->engineBadge.VerticalAlignment(VerticalAlignment::Center);
+            form->engineBadge.Child(form->engineLabel);
+            Automation::AutomationProperties::SetAutomationId(form->engineBadge, L"reader-ocr-engine");
+            Grid::SetColumn(form->engineBadge, 1);
+            resultHeader.Children().Append(form->engineBadge);
+            Grid::SetColumn(resultHeader, 1);
+            workspace.Children().Append(resultHeader);
+        }
         form->field.AcceptsReturn(true); form->field.TextWrapping(TextWrapping::Wrap);
         form->field.IsSpellCheckEnabled(false); form->field.IsTextPredictionEnabled(false);
         form->field.AllowDrop(false);
@@ -1424,7 +1696,6 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             workspace.ColumnDefinitions().Append(imageColumn); workspace.ColumnDefinitions().Append(textColumn);
             form->imageTitle = ReaderText(L"");
             ApplyStyle(form->imageTitle, L"VPaste.CompactTitle");
-            Grid::SetColumn(form->resultTitle, 1);
             workspace.Children().Append(form->imageTitle);
             pendingImage = BuildImagePane(generation, false, false, false);
             pendingImage->tools.Visibility(Visibility::Collapsed);
@@ -1451,6 +1722,64 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             form->workStatus.Children().Append(form->work); form->workStatus.Children().Append(form->workLabel);
             feedback.Children().Append(form->workStatus);
             feedback.Children().Append(form->copyError);
+            form->upgradeBanner = Border();
+            form->upgradeBanner.CornerRadius(UniformRadius(8));
+            form->upgradeBanner.BorderThickness(UniformThickness(1));
+            form->upgradeBanner.Padding(Thickness{10, 8, 10, 8});
+            form->upgradeBanner.Visibility(Visibility::Collapsed);
+            Automation::AutomationProperties::SetAutomationId(form->upgradeBanner, L"reader-ocr-upgrade-banner");
+            form->upgradeStack = StackPanel();
+            form->upgradeStack.Spacing(6);
+            form->upgradeRow = Grid();
+            form->upgradeRow.ColumnSpacing(8);
+            form->upgradeRow.ColumnDefinitions().Append(ColumnDefinition{});
+            ColumnDefinition upgradeActionsColumn;
+            upgradeActionsColumn.Width(GridLength{1, GridUnitType::Auto});
+            form->upgradeRow.ColumnDefinitions().Append(upgradeActionsColumn);
+            form->upgradeText = ReaderText(L"", 12);
+            form->upgradeText.VerticalAlignment(VerticalAlignment::Center);
+            Automation::AutomationProperties::SetLiveSetting(form->upgradeText, Automation::Peers::AutomationLiveSetting::Polite);
+            form->upgradeRow.Children().Append(form->upgradeText);
+            form->upgradeControls = StackPanel();
+            form->upgradeControls.Orientation(Orientation::Horizontal);
+            form->upgradeControls.Spacing(4);
+            form->upgradeControls.VerticalAlignment(VerticalAlignment::Center);
+            form->upgradeAction = Button();
+            form->upgradeAction.MinHeight(28);
+            form->upgradeAction.Padding(Thickness{10, 4, 10, 4});
+            Automation::AutomationProperties::SetAutomationId(form->upgradeAction, L"reader-ocr-upgrade-action");
+            form->upgradeAction.Click([weak = weak_from_this(), generation](auto const &, auto const &) {
+                if (auto self = weak.lock()) self->HandleUpgradeActionClick(generation);
+            });
+            form->upgradeDismiss = NamedIconButton(ReaderGlyph(L"\uE8BB"), L"");
+            form->upgradeDismiss.Width(28);
+            form->upgradeDismiss.Height(28);
+            form->upgradeDismiss.CornerRadius(UniformRadius(6));
+            Automation::AutomationProperties::SetAutomationId(form->upgradeDismiss, L"reader-ocr-upgrade-dismiss");
+            form->upgradeDismiss.Click([weak = weak_from_this(), generation](auto const &, auto const &) {
+                if (auto self = weak.lock(); self && self->latest == generation && self->committed == generation && self->form) {
+                    if (self->form->draftKeptNotice) {
+                        self->form->draftKeptNotice = false;
+                    } else {
+                        self->form->hintDismissed = true;
+                        self->Send(L"nativeOcrDismissHint");
+                    }
+                    self->RefreshOcrUpgradeAppearance();
+                }
+            });
+            form->upgradeControls.Children().Append(form->upgradeAction);
+            form->upgradeControls.Children().Append(form->upgradeDismiss);
+            Grid::SetColumn(form->upgradeControls, 1);
+            form->upgradeRow.Children().Append(form->upgradeControls);
+            form->downloadProgress = ProgressBar();
+            form->downloadProgress.Minimum(0);
+            form->downloadProgress.Maximum(100);
+            form->downloadProgress.Visibility(Visibility::Collapsed);
+            Automation::AutomationProperties::SetAutomationId(form->downloadProgress, L"reader-ocr-download-progress");
+            form->upgradeStack.Children().Append(form->upgradeRow);
+            form->upgradeStack.Children().Append(form->downloadProgress);
+            form->upgradeBanner.Child(form->upgradeStack);
+            feedback.Children().Append(form->upgradeBanner);
             form->field.Visibility(Visibility::Collapsed);
             form->statusKey = L"recognizing";
             form->retry = Button();
@@ -1515,11 +1844,89 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         return content;
     }
 
+    void UpdateOcrModelProgress(JsonObject const &data) {
+        if (!form || editorWindow) return;
+        const auto stage = data.GetNamedString(L"stage", L"");
+        if (stage.empty()) return;
+        form->modelStage = stage;
+        form->downloadedBytes = data.GetNamedNumber(L"downloadedBytes", form->downloadedBytes);
+        form->totalBytes = data.GetNamedNumber(L"totalBytes", form->totalBytes);
+        if (data.HasKey(L"error") && data.GetNamedValue(L"error").ValueType() == JsonValueType::String) {
+            form->modelError = data.GetNamedString(L"error");
+        } else if (stage != L"error") {
+            form->modelError = L"";
+        }
+        if (IsModelBusyStage(stage)) {
+            form->sawDownloading = true;
+            form->draftKeptNotice = false;
+        } else if (stage == L"cancelled") {
+            form->sawDownloading = false;
+            form->switching = false;
+        } else if (stage == L"error") {
+            form->sawDownloading = false;
+            form->switching = false;
+        } else if (stage == L"ready") {
+            form->switching = false;
+            if (form->sawDownloading) {
+                form->sawDownloading = false;
+                form->engine = L"local_ppocr_v5";
+                if (HasOcrDraft()) {
+                    // 下载中途用户手改了文本：保留草稿不覆盖，仅温和提示引擎已切换。
+                    form->draftKeptNotice = true;
+                } else {
+                    form->edited = false;
+                    form->statusKey = L"recognizing";
+                    ApplyFormStatus();
+                    UpdateFormActions();
+                    Send(L"nativeOcrRetry");
+                }
+            }
+        }
+        RefreshOcrUpgradeAppearance();
+    }
+
+    void UpdateOcrEngine(JsonObject const &data) {
+        if (!form || editorWindow) return;
+        const auto engine = data.GetNamedString(L"engine", L"");
+        if (!engine.empty()) form->engine = engine;
+        if (data.HasKey(L"localSupported") && data.GetNamedValue(L"localSupported").ValueType() == JsonValueType::Boolean) {
+            form->localSupported = data.GetNamedBoolean(L"localSupported");
+        }
+        if (data.HasKey(L"hintDismissed") && data.GetNamedValue(L"hintDismissed").ValueType() == JsonValueType::Boolean) {
+            form->hintDismissed = data.GetNamedBoolean(L"hintDismissed");
+        }
+        RefreshOcrUpgradeAppearance();
+    }
+
     void UpdateOcr(JsonObject const &data) {
         form->statusKey = data.GetNamedString(L"loadError", L"");
+        form->switching = false;
+        if (data.HasKey(L"engine") && data.GetNamedValue(L"engine").ValueType() == JsonValueType::String) {
+            form->engine = data.GetNamedString(L"engine");
+        }
+        if (data.HasKey(L"localSupported") && data.GetNamedValue(L"localSupported").ValueType() == JsonValueType::Boolean) {
+            form->localSupported = data.GetNamedBoolean(L"localSupported");
+        }
+        if (data.HasKey(L"hintDismissed") && data.GetNamedValue(L"hintDismissed").ValueType() == JsonValueType::Boolean) {
+            form->hintDismissed = data.GetNamedBoolean(L"hintDismissed");
+        }
+        if (data.HasKey(L"modelStatus") && data.GetNamedValue(L"modelStatus").ValueType() == JsonValueType::Object) {
+            const auto status = data.GetNamedObject(L"modelStatus");
+            const auto stage = status.GetNamedString(L"stage", L"");
+            if (!stage.empty()) {
+                form->modelStage = stage;
+                form->downloadedBytes = status.GetNamedNumber(L"downloadedBytes", 0);
+                form->totalBytes = status.GetNamedNumber(L"totalBytes", 0);
+                if (IsModelBusyStage(stage)) form->sawDownloading = true;
+            }
+        }
         if (data.HasKey(L"record")) {
             const auto record = data.GetNamedObject(L"record");
             const auto status = record.GetNamedString(L"status");
+            form->recordStatus = status;
+            if (record.HasKey(L"engine") && record.GetNamedValue(L"engine").ValueType() == JsonValueType::String) {
+                form->engine = record.GetNamedString(L"engine");
+            }
             if (status == L"pending" || status == L"running") form->statusKey = L"recognizing";
             else if (record.HasKey(L"error") && record.GetNamedValue(L"error").ValueType() == JsonValueType::String)
                 form->statusKey = record.GetNamedString(L"error");
@@ -1539,7 +1946,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 if (GetForegroundWindow() == window) FocusContent();
             }
         }
-        ApplyFormStatus(); UpdateFormActions();
+        ApplyFormStatus(); UpdateFormActions(); RefreshOcrUpgradeAppearance();
     }
 
     void OcrImageReady(bool failed) {
@@ -1760,6 +2167,40 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
         const auto operation = response.GetNamedString(L"op", L"");
         if (operation == L"nativeOcrCopy" || operation == L"nativeEditorSave") {
             FormActionResult(operation, response);
+            return;
+        }
+        if (operation == L"nativeOcrModelProgress") {
+            if (form && !editorWindow && !retired && response.HasKey(L"data") &&
+                response.GetNamedValue(L"data").ValueType() == JsonValueType::Object) {
+                UpdateOcrModelProgress(response.GetNamedObject(L"data"));
+            }
+            return;
+        }
+        if (operation == L"nativeOcrEngineChanged") {
+            if (form && !editorWindow && !retired && response.HasKey(L"data") &&
+                response.GetNamedValue(L"data").ValueType() == JsonValueType::Object) {
+                UpdateOcrEngine(response.GetNamedObject(L"data"));
+            }
+            return;
+        }
+        if (operation == L"nativeOcrHintDismissed") {
+            if (form && !editorWindow && !retired) {
+                form->hintDismissed = true;
+                RefreshOcrUpgradeAppearance();
+            }
+            return;
+        }
+        if (operation == L"nativeOcrSwitchLocal") {
+            if (form && !editorWindow && !retired && response.HasKey(L"error")) {
+                form->switching = false;
+                form->sawDownloading = false;
+                form->modelStage = L"error";
+                form->modelError = response.GetNamedString(L"error", L"");
+                RefreshOcrUpgradeAppearance();
+            }
+            return;
+        }
+        if (operation == L"nativeOcrCancelDownload" || operation == L"nativeOcrDismissHint") {
             return;
         }
         if (operation == L"nativeReaderFocus" || operation == L"nativeEditorRaise") {
@@ -2552,6 +2993,124 @@ winrt::Windows::Foundation::IAsyncAction TestReaderControls(std::uint32_t &stage
     reader.Receive(message(L"nativeReaderHide", 206));
     reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":205,"record":{"status":"complete","text":"after close","error":null}}})"));
     winrt::check_hresult(!reader.IsOcrActive() && !state->form && !IsWindowVisible(handle) ? S_OK : E_FAIL);
+
+    stage = 12465;
+    {
+        // 原生 XAML 探针：覆盖 OCR 引擎标签、双语切换、可关闭提示条、行内下载进度/取消/失败重试、草稿保护与中途关窗不取消下载。
+        auto ocr2 = text(2060, L"");
+        ocr2.GetNamedObject(L"data").Insert(L"kind", JsonValue::CreateStringValue(L"ocr"));
+        reader.Receive(ocr2);
+        co_await NextNativeFrame();
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":2060,"engine":"system","localSupported":true,"hintDismissed":false,"modelStatus":{"stage":"missing","downloadedBytes":0,"totalBytes":0},"record":{"status":"complete","text":"Windows 识别结果","engine":"system","error":null}}})"));
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form && state->form->engineLabel.Text() == L"Windows 内置模型" &&
+            state->form->upgradeBanner.Visibility() == Visibility::Visible &&
+            winrt::unbox_value<winrt::hstring>(state->form->upgradeAction.Content()) == L"改用 PP-OCRv5" &&
+            state->form->upgradeDismiss.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+
+        // 动态切换英文并校验引擎标签与提示按钮即时刷新，再恢复中文。
+        UseLanguage(true);
+        reader.SetAppearance(ElementTheme::Light);
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form->engineLabel.Text() == L"Windows built-in" &&
+            winrt::unbox_value<winrt::hstring>(state->form->upgradeAction.Content()) == L"Use PP-OCRv5" ? S_OK : E_FAIL);
+        UseLanguage(false);
+        reader.SetAppearance(ElementTheme::Dark);
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form->engineLabel.Text() == L"Windows 内置模型" ? S_OK : E_FAIL);
+
+        // 点击「改用 PP-OCRv5」弹出 1 步轻确认框 -> 确认后发出 nativeOcrSwitchLocal。
+        const auto invokeBtn = [](Button const &button) {
+            Peers::ButtonAutomationPeer(button).GetPattern(Peers::PatternInterface::Invoke).as<Provider::IInvokeProvider>().Invoke();
+        };
+        const auto waitForDialogDismiss = [&]() -> winrt::Windows::Foundation::IAsyncAction {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (state->form && state->form->discard && std::chrono::steady_clock::now() < until) co_await NextNativeFrame();
+            winrt::check_hresult(!state->form || !state->form->discard ? S_OK : E_FAIL);
+        };
+        invokeBtn(state->form->upgradeAction);
+        co_await NextNativeFrame();
+        const auto confirmDialog = state->form->discard;
+        winrt::check_hresult(confirmDialog && confirmDialog.PrimaryButtonText() == L"下载并切换" ? S_OK : E_FAIL);
+        Button confirmPrimary{nullptr};
+        for (int frame = 0; frame < 30 && !confirmPrimary; ++frame) {
+            co_await NextNativeFrame();
+            confirmPrimary = primary(primary, confirmDialog);
+        }
+        winrt::check_hresult(confirmPrimary && confirmPrimary.IsLoaded() ? S_OK : E_FAIL);
+        invokeBtn(confirmPrimary);
+        co_await waitForDialogDismiss();
+        winrt::check_hresult(events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeOcrSwitchLocal", 2060} ? S_OK : E_FAIL);
+
+        // 行内下载进度 -> 取消恢复原系统引擎。
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrModelProgress","data":{"stage":"downloading","downloadedBytes":50,"totalBytes":100}})"));
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form->downloadProgress.Visibility() == Visibility::Visible &&
+            std::abs(state->form->downloadProgress.Value() - 50.0) < 0.5 &&
+            state->form->upgradeText.Text() == L"正在下载 PP-OCRv5 (50%)" &&
+            winrt::unbox_value<winrt::hstring>(state->form->upgradeAction.Content()) == L"取消" ? S_OK : E_FAIL);
+        invokeBtn(state->form->upgradeAction);
+        co_await NextNativeFrame();
+        winrt::check_hresult(events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeOcrCancelDownload", 2060} ? S_OK : E_FAIL);
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrModelProgress","data":{"stage":"cancelled","downloadedBytes":50,"totalBytes":100}})"));
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form->downloadProgress.Visibility() == Visibility::Collapsed &&
+            state->form->engineLabel.Text() == L"Windows 内置模型" ? S_OK : E_FAIL);
+
+        // 模拟下载失败 -> 点击重试零弹窗直接发 nativeOcrSwitchLocal。
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrModelProgress","data":{"stage":"error","downloadedBytes":10,"totalBytes":100,"error":"network error"}})"));
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form->upgradeText.Text() == L"network error" &&
+            winrt::unbox_value<winrt::hstring>(state->form->upgradeAction.Content()) == L"重试" ? S_OK : E_FAIL);
+        const auto eventsBeforeRetry = events.size();
+        invokeBtn(state->form->upgradeAction);
+        co_await NextNativeFrame();
+        winrt::check_hresult(!state->form->discard && events.size() > eventsBeforeRetry &&
+            events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeOcrSwitchLocal", 2060} ? S_OK : E_FAIL);
+
+        // 下载中途用户手改文本 -> 下载完成后切至 PP-OCRv5 但不覆盖草稿，显示保留提示且不发 nativeOcrRetry。
+        state->form->field.Text(L"下载中途手改草稿");
+        const auto eventsBeforeMidDraftReady = events.size();
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrModelProgress","data":{"stage":"ready","downloadedBytes":100,"totalBytes":100}})"));
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form->engineLabel.Text() == L"PP-OCRv5 模型" &&
+            state->form->field.Text() == L"下载中途手改草稿" &&
+            state->form->upgradeText.Text() == L"已切换为 PP-OCRv5，当前保留您的编辑内容。" &&
+            events.size() == eventsBeforeMidDraftReady ? S_OK : E_FAIL);
+
+        // 恢复原文本并切回 system + ready 态 -> 点「切换并重识」零弹窗直接发 nativeOcrSwitchLocal。
+        state->form->initializing = true;
+        state->form->field.Text(state->form->original);
+        state->form->initializing = false;
+        state->form->edited = false;
+        state->form->draftKeptNotice = false;
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":2060,"engine":"system","localSupported":true,"hintDismissed":false,"modelStatus":{"stage":"ready","downloadedBytes":100,"totalBytes":100},"record":{"status":"complete","text":"Windows 识别结果","engine":"system","error":null}}})"));
+        co_await NextNativeFrame();
+        winrt::check_hresult(winrt::unbox_value<winrt::hstring>(state->form->upgradeAction.Content()) == L"切换并重识" ? S_OK : E_FAIL);
+        invokeBtn(state->form->upgradeDismiss);
+        co_await NextNativeFrame();
+        winrt::check_hresult(events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeOcrDismissHint", 2060} &&
+            state->form->upgradeBanner.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+        // 关闭常规提示后，空结果仍展示急救引导；点击「切换并重识」零弹窗直接发 nativeOcrSwitchLocal。
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrState","data":{"generation":2060,"engine":"system","localSupported":true,"hintDismissed":true,"modelStatus":{"stage":"ready","downloadedBytes":100,"totalBytes":100},"record":{"status":"empty","text":"","engine":"system","error":null}}})"));
+        co_await NextNativeFrame();
+        winrt::check_hresult(state->form->upgradeBanner.Visibility() == Visibility::Visible &&
+            winrt::unbox_value<winrt::hstring>(state->form->upgradeAction.Content()) == L"切换并重识" &&
+            state->form->upgradeDismiss.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        invokeBtn(state->form->upgradeAction);
+        co_await NextNativeFrame();
+        winrt::check_hresult(!state->form->discard &&
+            events.back() == std::pair<std::wstring, std::uint64_t>{L"nativeOcrSwitchLocal", 2060} ? S_OK : E_FAIL);
+
+        // 下载中途关闭识图窗绝不发 nativeOcrCancelDownload。
+        reader.Receive(JsonObject::Parse(LR"({"op":"nativeOcrModelProgress","data":{"stage":"downloading","downloadedBytes":30,"totalBytes":100}})"));
+        co_await NextNativeFrame();
+        const auto eventsBeforeHide = events.size();
+        reader.Receive(message(L"nativeReaderHide", 2061));
+        co_await NextNativeFrame();
+        winrt::check_hresult(events.size() == eventsBeforeHide && !reader.IsOcrActive() ? S_OK : E_FAIL);
+    }
 
     stage = 1247;
     {

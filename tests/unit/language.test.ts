@@ -71,6 +71,29 @@ describe("built-in languages", () => {
     it.each([["ko", "ko-KR"], ["fr", "fr-FR"], ["de", "de-DE"]])("uses a valid WinUI pager locale for %s", (code, locale) => {
         expect(getLanguagePack(code).native?.["en-US"]).toBe(locale);
     });
+    it("enforces trilingual wording, Korean batchim safety, and French non-breaking punctuation", () => {
+        const de = getLanguagePack("de");
+        expect(translateWithPack(de, "settings.language.system")).toBe("Systemsprache");
+        expect(translateWithPack(de, "settings.theme.system")).toBe("Systemeinstellung");
+        expect(translateWithPack(de, "clipboard.pinRemoved")).toBe("Nicht mehr angeheftet");
+        expect(translateWithPack(de, "time.daysAgo", { count: 3 })).toBe("Vor 3 Tg.");
+        expect(de.native?.["Clear filters"]).toBe("Filter aufheben");
+        expect(de.native?.["Delete filter"]).toBe("Filter löschen");
+
+        const ko = getLanguagePack("ko");
+        expect(translateWithPack(ko, "clipboard.multipleFiles")).toBe("외 여러 파일");
+        for (const value of [...Object.values(ko.translations), ...Object.values(ko.native!)]) {
+            expect(value).not.toMatch(/\}["”’]?(?:을|를|이|가|은|는|과|와|으로)(?!\()/);
+        }
+
+        const fr = getLanguagePack("fr");
+        expect(fr.native?.["Failed to create macOS Event Tap"]).toBe("Échec de la création de l’Event Tap macOS");
+        expect(fr.native?.["macOS Event Tap stopped or could not recover"]).toBe("L’Event Tap macOS s’est arrêté ou n’a pas pu être rétabli");
+        for (const value of [...Object.values(fr.translations), ...Object.values(fr.native!)]) {
+            expect(value).not.toMatch(/ [:;?!»]|« /);
+            expect(value).not.toMatch(/(?:du|le|Le) Event/);
+        }
+    });
     it("preserves custom codes, fills absent keys and substitutes literal values", () => {
         expect(translateWithPack(getLanguagePack("pt"), "time.monthsAgo", { count: 1 })).toBe("há 1 mês");
         const custom = { ...LANGUAGE_PACKS[0], code: "ja-JP", translations: {} };

@@ -73,7 +73,7 @@ test.describe("localized layout", () => {
         ["pt", "Gerenciar apps protegidos", "Mais ações da fila", "Esvaziar fila"],
         ["ko", "보호할 앱 관리", "대기열 추가 작업", "대기열 비우기"],
         ["fr", "Gérer les apps protégées", "Autres actions de la file", "Vider la file"],
-        ["de", "Geschützte Apps verwalten", "Weitere Warteschlangenaktionen", "Leeren"],
+        ["de", "Geschützte Apps verwalten", "Weitere Warteschlangenaktionen", "Warteschlange leeren"],
     ]) {
         test(`${lang} settings controls fit at the minimum window size`, async ({ page }, testInfo) => {
             await page.setViewportSize({ width: 640, height: 520 });
@@ -110,10 +110,21 @@ test.describe("localized layout", () => {
                 await expectControlLabelsToFit(page);
             }
             await page.getByRole("button", { name: more }).click();
-            await expect(page.getByRole("menuitem", { name: clear })).toBeVisible();
+            const clearItem = page.getByRole("menuitem", { name: clear });
+            await expect(clearItem).toBeVisible();
+            if (lang === "de") {
+                await expect(clearItem).toHaveText("Leeren");
+                await expect(clearItem).toHaveAttribute("title", "Warteschlange leeren");
+            }
             await expectControlLabelsToFit(page);
-            await page.getByRole("menuitem", { name: clear }).click();
-            await expect(page.getByRole("alertdialog")).toBeVisible();
+            await clearItem.click();
+            const clearDialog = page.getByRole("alertdialog");
+            await expect(clearDialog).toBeVisible();
+            if (lang === "de") {
+                const confirmButton = clearDialog.getByRole("button", { name: "Warteschlange leeren" });
+                await expect(confirmButton).toHaveText("Leeren");
+                await expect(confirmButton).toHaveAttribute("title", "Warteschlange leeren");
+            }
             await expectControlLabelsToFit(page);
         });
     }

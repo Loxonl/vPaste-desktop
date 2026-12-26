@@ -174,7 +174,11 @@ function QueuePreview({ item }: { item: Item }) {
 }
 
 export default function PasteQueue() {
-    const { t } = useLanguage();
+    const { languageCode, t } = useLanguage();
+    const clearLabel = t("pasteQueue.clear");
+    const clearAccessibleLabel = languageCode === "de" && clearLabel === "Leeren"
+        ? "Warteschlange leeren"
+        : undefined;
     const fadeMotion = useMotionPreset("fade");
     const listItemMotion = useMotionPreset("listItem");
     const [state, setState] = useState<PasteQueueState>(() => (
@@ -454,12 +458,18 @@ export default function PasteQueue() {
                     <AnimatePresence mode="wait" initial={false}>
                         {menuOpen && (
                             <InlineMenuSurface key="paste-queue-menu" ref={menuRef} className={styles.menu}>
-                                <InlineMenuItem danger onClick={() => {
-                                    menuButtonRef.current?.focus();
-                                    setMenuOpen(false);
-                                    setConfirmingClear(true);
-                                }} disabled={state.busy || state.items.length === 0}>
-                                    {t("pasteQueue.clear")}
+                                <InlineMenuItem
+                                    danger
+                                    aria-label={clearAccessibleLabel}
+                                    title={clearAccessibleLabel}
+                                    onClick={() => {
+                                        menuButtonRef.current?.focus();
+                                        setMenuOpen(false);
+                                        setConfirmingClear(true);
+                                    }}
+                                    disabled={state.busy || state.items.length === 0}
+                                >
+                                    {clearLabel}
                                 </InlineMenuItem>
                             </InlineMenuSurface>
                         )}
@@ -595,10 +605,12 @@ export default function PasteQueue() {
                 </AnimatePresence>
                 <ConfirmDialog
                     open={confirmingClear}
-                    title={t("pasteQueue.clear")}
+                    title={clearLabel}
                     description={t("pasteQueue.clearConfirm")}
                     cancelLabel={t("pasteQueue.keep")}
-                    confirmLabel={t("pasteQueue.clear")}
+                    confirmLabel={clearLabel}
+                    confirmAriaLabel={clearAccessibleLabel}
+                    confirmTitle={clearAccessibleLabel}
                     backdropClassName={styles.dialogBackdrop}
                     confirmDisabled={state.busy}
                     onCancel={() => setConfirmingClear(false)}

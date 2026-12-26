@@ -439,6 +439,7 @@
   --theme-backdrop: rgba(238, 240, 235, 0.08);
   --settings-bg: rgba(251, 252, 253, 0.98);
   --settings-sidebar-bg: rgba(246, 248, 251, 0.96);
+  --settings-sidebar-width: 148px;
   --settings-title: #15191f;
   --settings-section-title: var(--ui-text);
   --settings-text: var(--ui-text);

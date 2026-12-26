@@ -97,3 +97,24 @@ test("switch languages and return to the system preference", async ({ page }) =>
         await expect(page.getByRole("tab").first()).toHaveText(heading);
     }
 });
+
+test("wide-sidebar locales preserve settings-root background color on default and Windows surfaces", async ({ page }) => {
+    for (const platformQuery of ["", "&platform=windows"]) {
+        for (const theme of ["light", "dark"] as const) {
+            const colors: Record<string, string> = {};
+            for (const lang of ["en-US", "fr", "de"] as const) {
+                await page.goto(`/__settings-preview?lang=${lang}&theme=${theme}${platformQuery}`);
+                const root = page.getByTestId("settings-root");
+                await expect(root).toBeVisible();
+                colors[lang] = await root.evaluate(el => getComputedStyle(el).backgroundColor);
+                const sidebarWidth = await root.locator("[class*='sidebarBrand']").evaluate(
+                    el => el.parentElement!.getBoundingClientRect().width,
+                );
+                expect(sidebarWidth).toBe(lang === "en-US" ? 148 : 180);
+            }
+            expect(colors["en-US"]).not.toBe("rgba(0, 0, 0, 0)");
+            expect(colors.fr).toBe(colors["en-US"]);
+            expect(colors.de).toBe(colors["en-US"]);
+        }
+    }
+});

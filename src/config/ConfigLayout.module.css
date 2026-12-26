@@ -1,4 +1,5 @@
 .container {
+  --settings-sidebar-width: 148px;
   position: relative;
   box-sizing: border-box;
   display: flex;
@@ -10,8 +11,8 @@
     linear-gradient(
       90deg,
       var(--settings-sidebar-bg) 0,
-      var(--settings-sidebar-bg) 148px,
-      var(--settings-bg) 148px,
+      var(--settings-sidebar-bg) var(--settings-sidebar-width),
+      var(--settings-bg) var(--settings-sidebar-width),
       var(--settings-bg) 100%
     ),
     var(--settings-bg);
@@ -180,9 +181,9 @@
   z-index: 3;
   box-sizing: border-box;
   display: flex;
-  flex: 0 0 148px;
+  flex: 0 0 var(--settings-sidebar-width);
   flex-direction: column;
-  width: 148px;
+  width: var(--settings-sidebar-width);
   padding: 78px var(--ui-space-2) 0;
   min-height: 0;
   overflow-x: hidden;
@@ -223,16 +224,7 @@
 }
 
 .containerWide {
-  background: linear-gradient(to right, var(--settings-sidebar-bg) 180px, var(--settings-bg) 180px);
-}
-
-.containerWide .sidebar {
-  flex: 0 0 180px;
-  width: 180px;
-}
-
-.containerWide .sidebarDragRegion {
-  width: 180px;
+  --settings-sidebar-width: 180px;
 }
 
 .containerWide .sidebarBrand {
@@ -252,7 +244,7 @@
   position: absolute;
   top: 0;
   left: 0;
-  width: 148px;
+  width: var(--settings-sidebar-width);
   height: 52px;
 }
 

@@ -124,10 +124,6 @@ export default function GeneralSettings({
         saveSetting({ ...config, link_auto_preview: event.target.checked }, "link preview");
     };
 
-    const handleSensitiveContentProtectionChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        saveSetting({ ...config, sensitive_content_protection: event.target.checked }, "sensitive content protection");
-    };
-
     return (
         <Stack spacing={6}>
             <SettingsSection title={t("settings.section.system")}>
@@ -324,19 +320,6 @@ export default function GeneralSettings({
                             checked={config.retain_last_position}
                             onChange={handleRetainLastPositionChange}
                             inputProps={{ "aria-labelledby": "settings-retain-position-label", "aria-describedby": "settings-retain-position-description" }}
-                        />
-                        )}
-                    />
-                    <SettingsRow
-                        labelId="settings-sensitive-protection-label"
-                        descriptionId="settings-sensitive-protection-description"
-                        label={t("settings.sensitiveContentProtection")}
-                        description={t("settings.sensitiveContentProtection.desc")}
-                        control={(
-                        <Switch
-                            checked={config.sensitive_content_protection}
-                            onChange={handleSensitiveContentProtectionChange}
-                            inputProps={{ "aria-labelledby": "settings-sensitive-protection-label", "aria-describedby": "settings-sensitive-protection-description" }}
                         />
                         )}
                     />

@@ -9,6 +9,8 @@ import { DEFAULT_CONFIG } from "../../../src/config/settingsTypes";
 import AppThemeProvider from "../../../src/ui/AppThemeProvider";
 import { MotionTestProvider } from "../../../src/ui/motion/MotionTestProvider";
 
+vi.mock("@tauri-apps/plugin-log", () => ({ error: vi.fn(async () => undefined) }));
+
 afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -18,6 +20,7 @@ function createBridge(): SettingsBridge {
     return {
         invoke: vi.fn(async (command: string) => {
             if (command === "list_recent_app_source_options") return [];
+            if (command === "list_running_app_source_options") return [];
             if (command === "estimate_storage_cleanup") return { bytes: 0, items: 0 };
             return null;
         }) as SettingsBridge["invoke"],
@@ -97,6 +100,108 @@ describe("Data settings actions", () => {
         const dialog = screen.getByRole("dialog", { name: t("settings.privacyApps.manage") });
         await waitFor(() => expect(within(dialog).getByText(t("settings.privacyApps.noOptions"))).toBeVisible());
         expect(within(dialog).queryByText(t("settings.privacyApps.help"))).not.toBeInTheDocument();
+    });
+
+    function renderMacPrivacyApps(ignored: string[], options: { recent?: unknown; running?: unknown; picked?: unknown }) {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        const bridge = createBridge();
+        const invoke = vi.mocked(bridge.invoke).getMockImplementation()!;
+        const answers: Record<string, unknown> = {
+            list_recent_app_source_options: options.recent ?? [],
+            list_running_app_source_options: options.running ?? [],
+            app_source_option_for_file: options.picked ?? null,
+        };
+        vi.mocked(bridge.invoke).mockImplementation(async (command, args) => {
+            if (!(command in answers)) return invoke(command, args);
+            if (answers[command] instanceof Error) throw answers[command];
+            return answers[command];
+        });
+        const config = { ...DEFAULT_CONFIG, ignored_app_sources: ignored };
+        const onSave = vi.fn(async () => null);
+        render(<MotionTestProvider><AppThemeProvider>
+            <DataSettings bridge={bridge} config={config} storagePaths={null} onSave={onSave}
+                onBlockingOperationChange={vi.fn()} t={key => key} />
+        </AppThemeProvider></MotionTestProvider>);
+        return { bridge, config, onSave, user: userEvent.setup() };
+    }
+    const listedApps = (dialog: HTMLElement) => within(dialog).getAllByRole("checkbox").map(item => item.getAttribute("aria-label"));
+
+    it("offers running apps before recent sources on macOS without repeating either", async () => {
+        const { bridge, config, onSave, user } = renderMacPrivacyApps(["Vault"], {
+            running: [{ source: "Mail", icon_path: "" }, { source: "Notes", icon_path: "/icons/notes.png" }],
+            recent: [{ source: "Mail", icon_path: "/icons/mail.png" }, { source: "Pages", icon_path: "" }],
+        });
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const dialog = screen.getByRole("dialog");
+        await waitFor(() => expect(listedApps(dialog)).toEqual(["Vault", "Mail", "Notes", "Pages"]));
+        expect(bridge.convertFileSrc).toHaveBeenCalledWith("/icons/mail.png");
+        expect(within(dialog).getByText("settings.privacyApps.helpMac")).toBeVisible();
+        await user.click(within(dialog).getByRole("checkbox", { name: "Notes" }));
+        expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...config, ignored_app_sources: ["Vault", "Notes"] });
+    });
+
+    it("keeps one app list when the other cannot be loaded", async () => {
+        const { user } = renderMacPrivacyApps([], { recent: new Error("database is busy"), running: [{ source: "Mail" }] });
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        await waitFor(() => expect(listedApps(screen.getByRole("dialog"))).toEqual(["Mail"]));
+    });
+
+    it("ignores an app chosen from disk once and explains an unrecognized one", async () => {
+        const { bridge, config, onSave, user } = renderMacPrivacyApps(["Mail"], { picked: { source: "Vault", icon_path: "/icons/vault.png" } });
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const choose = await screen.findByRole("button", { name: "settings.privacyApps.choose" });
+        await waitFor(() => expect(choose).toBeEnabled());
+
+        await user.click(choose);
+        expect(bridge.open).toHaveBeenCalledWith({ multiple: false, defaultPath: "/Applications",
+            filters: [{ name: "settings.privacyApps.chooseFileType", extensions: ["app"] }] });
+        expect(onSave).not.toHaveBeenCalled();
+
+        vi.mocked(bridge.open).mockResolvedValue("/Applications/Vault.app");
+        await user.click(choose);
+        await waitFor(() => expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...config, ignored_app_sources: ["Mail", "Vault"] }));
+        expect(bridge.invoke).toHaveBeenCalledWith("app_source_option_for_file", { path: "/Applications/Vault.app" });
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+        vi.mocked(bridge.invoke).mockImplementation(async () => null);
+        await waitFor(() => expect(choose).toBeEnabled());
+        await user.click(choose);
+        expect(await screen.findByRole("alert")).toHaveTextContent("settings.privacyApps.chooseFailed");
+        expect(onSave).toHaveBeenCalledOnce();
+    });
+
+    it("does not add an already ignored app twice", async () => {
+        const { bridge, onSave, user } = renderMacPrivacyApps(["Vault"], { picked: { source: "Vault", icon_path: "" } });
+        vi.mocked(bridge.open).mockResolvedValue("/Applications/Vault.app");
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const choose = await screen.findByRole("button", { name: "settings.privacyApps.choose" });
+        await waitFor(() => expect(choose).toBeEnabled());
+        await user.click(choose);
+        await waitFor(() => expect(bridge.invoke).toHaveBeenCalledWith("app_source_option_for_file", { path: "/Applications/Vault.app" }));
+        expect(onSave).not.toHaveBeenCalled();
+    });
+
+    it("keeps the Windows manager to recent sources only", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        const bridge = createBridge();
+        const { user, t } = renderLocalizedSettings(bridge);
+        await user.click(screen.getByRole("button", { name: t("settings.privacyApps.manage") }));
+        await waitFor(() => expect(screen.getByText(t("settings.privacyApps.noOptions"))).toBeVisible());
+        expect(screen.queryByRole("button", { name: t("settings.privacyApps.choose") })).not.toBeInTheDocument();
+        expect(bridge.invoke).not.toHaveBeenCalledWith("list_running_app_source_options");
+    });
+
+    it("groups sensitive content protection with the ignored apps", async () => {
+        const onSave = vi.fn(async () => null);
+        render(<MotionTestProvider><AppThemeProvider>
+            <DataSettings bridge={createBridge()} config={DEFAULT_CONFIG} storagePaths={null} onSave={onSave}
+                onBlockingOperationChange={vi.fn()} t={key => key} />
+        </AppThemeProvider></MotionTestProvider>);
+        const setting = screen.getByRole("checkbox", { name: "settings.sensitiveContentProtection" });
+        expect(setting).toBeChecked();
+        expect(setting).toHaveAccessibleDescription("settings.sensitiveContentProtection.desc");
+        await userEvent.setup().click(setting);
+        expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, sensitive_content_protection: false });
     });
 
     it.each([{ name: "Chinese", pack: zhCN }, { name: "English", pack: enUS }])("keeps all import statistics on separate lines and localizes the archive picker ($name)", async ({ pack }) => {

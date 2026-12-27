@@ -6448,6 +6448,27 @@ fn list_recent_app_sources(days: u64) -> Result<Vec<String>, String> {
     clipboard::recent_app_sources(days)
 }
 
+/// Empty where the platform has no list of running apps to offer.
+#[tauri::command(async)]
+fn list_running_app_source_options() -> Vec<clipboard::AppSourceOption> {
+    #[cfg(target_os = "macos")]
+    return clipboard::macos::listen::running_app_options();
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
+}
+
+/// `None` when the file is not an app whose copies can be recognized.
+#[tauri::command(async)]
+fn app_source_option_for_file(path: String) -> Option<clipboard::AppSourceOption> {
+    #[cfg(target_os = "macos")]
+    return clipboard::macos::listen::app_option_for_file(&path);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[tauri::command]
 fn list_recent_app_source_options(days: u64) -> Result<Vec<clipboard::AppSourceOption>, String> {
     clipboard::recent_app_source_options(days)
@@ -15426,6 +15447,8 @@ fn main() {
             save_custom_tabs,
             list_recent_app_sources,
             list_recent_app_source_options,
+            list_running_app_source_options,
+            app_source_option_for_file,
             refresh_link_previews,
             get_config,
             get_developer_mode,

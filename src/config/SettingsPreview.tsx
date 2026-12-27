@@ -161,6 +161,12 @@ function createPreviewBridge(): SettingsBridge {
                     { source: "idea64.exe", icon_path: null },
                 ];
                 break;
+            case "list_running_app_source_options":
+                result = [{ source: "Safari", icon_path: null }, { source: "Notes", icon_path: null }];
+                break;
+            case "app_source_option_for_file":
+                result = { source: "1Password", icon_path: null };
+                break;
             case "estimate_storage_cleanup":
             case "estimate_auto_cleanup":
                 result = { bytes: 24_870_912, items: 148 };

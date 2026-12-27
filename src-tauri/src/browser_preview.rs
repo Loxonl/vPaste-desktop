@@ -224,6 +224,7 @@ fn build(app: &tauri::AppHandle) -> Result<tauri::WebviewWindow, String> {
         log::error!("Failed to create webpage preview: {error}");
         "link_preview_network"
     })?;
+    crate::capture_privacy::protect_new_window(&window);
     #[cfg(target_os = "macos")]
     crate::set_macos_window_level(&window, 102);
     Ok(window)

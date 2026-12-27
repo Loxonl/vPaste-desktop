@@ -1403,3 +1403,35 @@ Liquid Glass capture above it measured 157 against a 178 glass surface in
 light mode and 113 against 74 in dark mode (8-bit sRGB, 2 px at 2×), so it is
 present but faint on light glass.
 
+
+### Screen capture setting and timed pause
+
+Settings → Data → Data Security has a macOS-only switch, off by default, that sets
+`NSWindow.sharingType = .none` on the windows that show clipboard content: the
+AppKit main panel and paste queue, and the `clipboard`, `clipboardPreview`,
+`previewBrowser`, `textEditor` and `pasteQueue` WebViews. Settings, onboarding,
+release notes, the tray menu and the tab and emoji editors stay visible. The
+switch updates open windows at once and needs no Screen Recording permission.
+
+It is best effort, and the setting says so. Apple documents
+[`NSWindow.SharingType.none`](https://developer.apple.com/documentation/appkit/nswindow/sharingtype-swift.enum/none)
+as a legacy constant that macOS no longer uses and advises against hiding content
+with it, and Apple DTS states that there is
+[no public API for preventing screen capture](https://developer.apple.com/forums/thread/792152).
+Recorders built on ScreenCaptureKit, including many on macOS 15 and later, can show
+the windows anyway. The image that follows the pointer during a card drag belongs
+to the system and is never covered.
+
+The tray adds a **Timed Pause** submenu (5, 15, 30 minutes, 1 hour, until resumed
+manually) on macOS. The state machine in `history_pause.rs` is platform-neutral;
+the Windows trays keep their single pause toggle. A timed pause ends when either
+the wall clock or the monotonic clock reaches its deadline, so system sleep counts
+towards it and setting the clock back does not prolong it. The remaining minutes
+are read each time the menu opens. As before, a pause does not survive a restart.
+
+| Evidence | Coverage |
+| --- | --- |
+| S | Traced every window that renders clipboard content, the capture paths that read `CLIPBOARD_HISTORY_PAUSED`, and the tray bridge. |
+| U | Rust covers the covered-window list, legacy and new configs, timer expiry, replacement, sleep and a clock set back, and minute rounding. Vitest covers the setting on macOS and its absence elsewhere, and nine-language labels. |
+| X | XCTest covers `sharingType` on new and open windows and the tray submenu. |
+| M | Pending: ⌘⇧4, QuickTime, Zoom, Teams, Meet and Tencent Meeting on macOS 13, 14, 15 and 26; a timed pause across sleep and wake; VoiceOver in the submenu. |

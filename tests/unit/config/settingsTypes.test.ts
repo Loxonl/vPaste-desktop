@@ -10,6 +10,10 @@ describe("parseSettingsConfig", () => {
         expect(parseSettingsConfig("{}").image_ocr_enabled).toBe(true);
         expect(parseSettingsConfig('{"image_ocr_enabled":false}').image_ocr_enabled).toBe(false);
     });
+    it("keeps windows visible to screen capture until the user opts in", () => {
+        expect(parseSettingsConfig("{}").hide_in_screen_capture).toBe(false);
+        expect(parseSettingsConfig('{"hide_in_screen_capture":true}').hide_in_screen_capture).toBe(true);
+    });
     it("uses automatic sizing for missing preferences and preserves existing manual sizes", () => {
         for (const clipboard_panel_size of [undefined, null, "extra_large", 0.8]) {
             expect(parseSettingsConfig(JSON.stringify({ clipboard_panel_size })).clipboard_panel_size).toBeNull();

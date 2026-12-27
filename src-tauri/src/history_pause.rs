@@ -1,0 +1,324 @@
+//! Platform-neutral pause state for clipboard recording.
+//!
+//! `CLIPBOARD_HISTORY_PAUSED` stays the lock-free flag the capture paths read. This module
+//! owns why recording is paused and, for a timed pause, when it ends.
+use std::sync::{atomic::Ordering, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use tauri::AppHandle;
+
+use crate::CLIPBOARD_HISTORY_PAUSED;
+
+/// The longest the timer sleeps in one step. Timers do not advance while the computer
+/// sleeps, so a due pause ends at most this long after wake.
+const TIMER_STEP: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    wall: SystemTime,
+    monotonic: Instant,
+}
+
+impl Clock {
+    fn now() -> Self {
+        Self {
+            wall: SystemTime::now(),
+            monotonic: Instant::now(),
+        }
+    }
+}
+
+/// Ends when either clock reaches it: the wall clock covers system sleep, and the monotonic
+/// clock keeps a wall clock that is set back from prolonging the pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Deadline {
+    wall: SystemTime,
+    monotonic: Instant,
+}
+
+impl Deadline {
+    fn after(now: Clock, duration: Duration) -> Self {
+        Self {
+            wall: now.wall + duration,
+            monotonic: now.monotonic + duration,
+        }
+    }
+
+    fn remaining(self, now: Clock) -> Duration {
+        self.wall
+            .duration_since(now.wall)
+            .unwrap_or_default()
+            .min(self.monotonic.saturating_duration_since(now.monotonic))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PauseState {
+    Recording,
+    PausedIndefinitely,
+    PausedUntil(Deadline),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Tick {
+    /// A later change replaced the pause this timer belongs to.
+    Superseded,
+    Waiting(Duration),
+    Resumed,
+}
+
+struct Machine {
+    state: PauseState,
+    /// Identifies the timer that may end the current pause. Every change starts a new one.
+    generation: u64,
+}
+
+impl Machine {
+    const fn new() -> Self {
+        Self {
+            state: PauseState::Recording,
+            generation: 0,
+        }
+    }
+
+    fn set(&mut self, state: PauseState) -> u64 {
+        self.state = state;
+        self.generation += 1;
+        self.generation
+    }
+
+    fn paused(&self) -> bool {
+        self.state != PauseState::Recording
+    }
+
+    fn tick(&mut self, generation: u64, now: Clock) -> Tick {
+        let PauseState::PausedUntil(deadline) = self.state else {
+            return Tick::Superseded;
+        };
+        if generation != self.generation {
+            return Tick::Superseded;
+        }
+        let remaining = deadline.remaining(now);
+        if remaining.is_zero() {
+            self.set(PauseState::Recording);
+            Tick::Resumed
+        } else {
+            Tick::Waiting(remaining)
+        }
+    }
+}
+
+/// What a menu shows for the current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) enum PauseView {
+    Recording,
+    Paused { minutes_left: Option<u64> },
+}
+
+impl PauseView {
+    fn of(state: PauseState, now: Clock) -> Self {
+        match state {
+            PauseState::Recording => Self::Recording,
+            PauseState::PausedIndefinitely => Self::Paused { minutes_left: None },
+            // Round up so that a running pause never reads as zero minutes.
+            PauseState::PausedUntil(deadline) => Self::Paused {
+                minutes_left: Some(
+                    (deadline.remaining(now).as_millis() as u64)
+                        .div_ceil(60_000)
+                        .max(1),
+                ),
+            },
+        }
+    }
+}
+
+static MACHINE: Mutex<Machine> = Mutex::new(Machine::new());
+
+/// Changes the state and the flag the capture paths read as one step.
+fn with_machine<T>(change: impl FnOnce(&mut Machine) -> T) -> T {
+    let mut machine = MACHINE.lock().unwrap_or_else(|error| error.into_inner());
+    let result = change(&mut machine);
+    CLIPBOARD_HISTORY_PAUSED.store(machine.paused(), Ordering::SeqCst);
+    result
+}
+
+/// Applies one state to the tray and tells the open windows about it. Reads the flag again
+/// afterwards, so that of two overlapping changes the later one is always shown last.
+fn publish(app: &AppHandle) -> bool {
+    loop {
+        let paused = CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst);
+        crate::show_clipboard_history_paused(app, paused);
+        if CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst) == paused {
+            return paused;
+        }
+    }
+}
+
+/// Starts recording, or pauses it until it is resumed by hand. Ends any timed pause.
+pub(crate) fn set_paused(app: &AppHandle, paused: bool) -> bool {
+    let state = if paused {
+        PauseState::PausedIndefinitely
+    } else {
+        PauseState::Recording
+    };
+    with_machine(|machine| machine.set(state));
+    publish(app)
+}
+
+/// Pauses recording and resumes it after `duration`, unless it is changed before then.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn pause_for(app: &AppHandle, duration: Duration) {
+    let deadline = Deadline::after(Clock::now(), duration);
+    let generation = with_machine(|machine| machine.set(PauseState::PausedUntil(deadline)));
+    publish(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match with_machine(|machine| machine.tick(generation, Clock::now())) {
+                Tick::Superseded => return,
+                Tick::Waiting(remaining) => tokio::time::sleep(remaining.min(TIMER_STEP)).await,
+                Tick::Resumed => {
+                    log::info!("timed clipboard history pause ended");
+                    publish(&app);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn view() -> PauseView {
+    with_machine(|machine| PauseView::of(machine.state, Clock::now()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn later(clock: Clock, wall: Duration, monotonic: Duration) -> Clock {
+        Clock {
+            wall: clock.wall + wall,
+            monotonic: clock.monotonic + monotonic,
+        }
+    }
+
+    fn timed(machine: &mut Machine, now: Clock, duration: Duration) -> u64 {
+        machine.set(PauseState::PausedUntil(Deadline::after(now, duration)))
+    }
+
+    #[test]
+    fn timed_pause_resumes_once_when_it_is_due() {
+        let start = Clock::now();
+        let mut machine = Machine::new();
+        let timer = timed(&mut machine, start, 5 * MINUTE);
+        assert!(machine.paused());
+        assert_eq!(machine.tick(timer, start), Tick::Waiting(5 * MINUTE));
+        let almost = 5 * MINUTE - Duration::from_millis(1);
+        assert_eq!(
+            machine.tick(timer, later(start, almost, almost)),
+            Tick::Waiting(Duration::from_millis(1))
+        );
+        let due = later(start, 5 * MINUTE, 5 * MINUTE);
+        assert_eq!(machine.tick(timer, due), Tick::Resumed);
+        assert_eq!(machine.state, PauseState::Recording);
+        assert_eq!(machine.tick(timer, due), Tick::Superseded);
+    }
+
+    #[test]
+    fn a_replaced_timer_never_changes_the_later_state() {
+        let start = Clock::now();
+        let due = later(start, 5 * MINUTE, 5 * MINUTE);
+        for next in [PauseState::Recording, PauseState::PausedIndefinitely] {
+            let mut machine = Machine::new();
+            let timer = timed(&mut machine, start, 5 * MINUTE);
+            machine.set(next);
+            assert_eq!(machine.tick(timer, due), Tick::Superseded);
+            assert_eq!(machine.state, next);
+        }
+
+        let mut machine = Machine::new();
+        let first = timed(&mut machine, start, 5 * MINUTE);
+        let second = timed(&mut machine, start, 30 * MINUTE);
+        assert_eq!(machine.tick(first, due), Tick::Superseded);
+        assert!(machine.paused());
+        assert_eq!(machine.tick(second, due), Tick::Waiting(25 * MINUTE));
+
+        // Resuming by hand and pausing again must not let the first timer end the new pause.
+        machine.set(PauseState::Recording);
+        machine.set(PauseState::PausedIndefinitely);
+        assert_eq!(
+            machine.tick(second, later(start, 30 * MINUTE, 30 * MINUTE)),
+            Tick::Superseded
+        );
+        assert!(machine.paused());
+    }
+
+    #[test]
+    fn system_sleep_counts_and_a_clock_set_back_does_not_prolong_the_pause() {
+        let start = Clock::now();
+        // Asleep for an hour: only the wall clock moved.
+        let mut machine = Machine::new();
+        let timer = timed(&mut machine, start, 30 * MINUTE);
+        assert_eq!(
+            machine.tick(timer, later(start, 60 * MINUTE, MINUTE)),
+            Tick::Resumed
+        );
+        // A short sleep leaves the rest of the pause.
+        let timer = timed(&mut machine, start, 30 * MINUTE);
+        assert_eq!(
+            machine.tick(timer, later(start, 20 * MINUTE, MINUTE)),
+            Tick::Waiting(10 * MINUTE)
+        );
+        // The wall clock is set back a day while the computer stays awake.
+        let set_back = |elapsed| Clock {
+            wall: start.wall - 24 * 60 * MINUTE,
+            monotonic: start.monotonic + elapsed,
+        };
+        assert_eq!(
+            machine.tick(timer, set_back(10 * MINUTE)),
+            Tick::Waiting(20 * MINUTE)
+        );
+        assert_eq!(machine.tick(timer, set_back(30 * MINUTE)), Tick::Resumed);
+    }
+
+    #[test]
+    fn the_menu_rounds_the_remaining_time_up_to_whole_minutes() {
+        let start = Clock::now();
+        let deadline = PauseState::PausedUntil(Deadline::after(start, 15 * MINUTE));
+        for (elapsed, minutes) in [(0, 15), (1, 15), (60, 14), (14 * 60 + 59, 1), (15 * 60, 1)] {
+            let elapsed = Duration::from_secs(elapsed);
+            assert_eq!(
+                PauseView::of(deadline, later(start, elapsed, elapsed)),
+                PauseView::Paused {
+                    minutes_left: Some(minutes)
+                }
+            );
+        }
+        assert_eq!(
+            PauseView::of(PauseState::PausedIndefinitely, start),
+            PauseView::Paused { minutes_left: None }
+        );
+        assert_eq!(
+            PauseView::of(PauseState::Recording, start),
+            PauseView::Recording
+        );
+    }
+
+    #[test]
+    fn the_capture_flag_follows_every_state() {
+        // The flag is process-wide; other tests only read it through explicit arguments.
+        let start = Clock::now();
+        let timer = with_machine(|machine| timed(machine, start, MINUTE));
+        assert!(CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
+        with_machine(|machine| machine.tick(timer, later(start, MINUTE, MINUTE)));
+        assert!(!CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
+        with_machine(|machine| machine.set(PauseState::PausedIndefinitely));
+        assert!(CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
+        with_machine(|machine| machine.set(PauseState::Recording));
+        assert!(!CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
+    }
+}

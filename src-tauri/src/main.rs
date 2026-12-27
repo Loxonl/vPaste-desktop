@@ -56,11 +56,13 @@ mod app_updater;
 mod auto_cleanup;
 mod auxiliary_windows;
 mod background_resources;
+mod capture_privacy;
 mod clipboard;
 mod clipboard_budget;
 mod config;
 #[cfg(debug_assertions)]
 mod dev_memory;
+mod history_pause;
 mod history_store;
 mod history_views;
 mod image_ocr;
@@ -3828,6 +3830,7 @@ fn build_preview_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewW
         .hidden_title(true)
         .title_bar_style(TitleBarStyle::Overlay);
     builder.build().inspect(|window| {
+        capture_privacy::protect_new_window(window);
         if !system_frame {
             let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
             let _ = window.set_shadow(false);
@@ -6637,6 +6640,7 @@ fn build_text_editor_window(app: &tauri::AppHandle) -> tauri::Result<tauri::Webv
         builder
     };
     let window = builder.build()?;
+    capture_privacy::protect_new_window(&window);
     #[cfg(all(target_os = "windows", feature = "winui"))]
     if system_frame {
         apply_winui_auxiliary_frame(&window);
@@ -8892,6 +8896,9 @@ fn save_config(app: tauri::AppHandle, config: String) -> Result<SettingsSaveInfo
     image_ocr::settings_changed();
     app_updater::set_automatic_updates_enabled(automatic_updates_enabled);
     sync_tray_theme_for_mode(&app, &next_theme_mode);
+    if previous_config.hide_in_screen_capture != saved_config.hide_in_screen_capture {
+        capture_privacy::apply(&app, saved_config.hide_in_screen_capture);
+    }
     #[cfg(all(target_os = "windows", feature = "winui"))]
     if main_panel_mode::winui() && previous_config.theme_mode != next_theme_mode {
         for label in ["textEditor", "clipboardPreview"] {
@@ -13344,14 +13351,12 @@ fn refresh_open_window_titles(app: &tauri::AppHandle, language: &str) {
 
 fn sync_tray_theme_for_mode(_app: &tauri::AppHandle, _theme_mode: &str) {}
 
-fn set_clipboard_history_paused_state(app: &tauri::AppHandle, paused: bool) -> bool {
-    CLIPBOARD_HISTORY_PAUSED.store(paused, Ordering::SeqCst);
+fn show_clipboard_history_paused(app: &tauri::AppHandle, paused: bool) {
     update_tray_appearance(app, paused);
     let _ = app.emit(
         "clipboard-history-pause-changed",
         ClipboardHistoryPausePayload { paused },
     );
-    paused
 }
 
 #[tauri::command]
@@ -13361,13 +13366,13 @@ fn get_clipboard_history_paused() -> bool {
 
 #[tauri::command]
 fn set_clipboard_history_paused(app: tauri::AppHandle, paused: bool) -> Result<bool, String> {
-    Ok(set_clipboard_history_paused_state(&app, paused))
+    Ok(history_pause::set_paused(&app, paused))
 }
 
 #[tauri::command]
 fn toggle_clipboard_history_paused(app: tauri::AppHandle) -> Result<bool, String> {
     let paused = !CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst);
-    Ok(set_clipboard_history_paused_state(&app, paused))
+    Ok(history_pause::set_paused(&app, paused))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -13906,6 +13911,7 @@ fn build_clipboard_window(handle: &tauri::AppHandle) -> tauri::Result<tauri::Web
         .title_bar_style(TitleBarStyle::Overlay);
 
     let clipboard_window = clipboard_window.build()?;
+    capture_privacy::protect_new_window(&clipboard_window);
     ui_text_scale::remember(&clipboard_window, text_scale);
     clipboard_window.set_zoom(panel_size::scale())?;
     media_resources::set_capture_scale_factor(clipboard_window.scale_factor().unwrap_or(1.0));
@@ -14064,6 +14070,7 @@ fn build_paste_queue_window(handle: &tauri::AppHandle) -> tauri::Result<tauri::W
         .hidden_title(true)
         .title_bar_style(TitleBarStyle::Overlay);
     let window = window.build()?;
+    capture_privacy::protect_new_window(&window);
     ui_text_scale::remember(&window, text_scale);
     let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     let _ = window.set_shadow(false);
@@ -15150,6 +15157,8 @@ fn main() {
             info!("app_path: {:?}", &app_data_dir_str);
 
             let config = config::get();
+            // The native windows are created later and take this value then.
+            capture_privacy::apply(app.handle(), config.hide_in_screen_capture);
             #[cfg(not(target_os = "windows"))]
             let config = {
                 let mut config = config;

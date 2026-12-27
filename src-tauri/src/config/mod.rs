@@ -85,6 +85,9 @@ pub struct Config {
     pub hover_preview_enabled: bool,
     #[serde(default = "default_true")]
     pub sensitive_content_protection: bool,
+    // Best effort, see capture_privacy.rs. Applied on macOS only for now.
+    #[serde(default = "default_hide_in_screen_capture")]
+    pub hide_in_screen_capture: bool,
     #[serde(default = "default_true")]
     pub quick_input_enabled: bool,
     #[serde(default = "default_true")]
@@ -125,6 +128,7 @@ impl Default for Config {
             winui_panel_transparency: None,
             hover_preview_enabled: false,
             sensitive_content_protection: true,
+            hide_in_screen_capture: default_hide_in_screen_capture(),
             quick_input_enabled: true,
             tab_quick_select_enabled: true,
             onboarding_completed: false,
@@ -150,6 +154,12 @@ impl Config {
 
 fn default_true() -> bool {
     true
+}
+
+/// Used by new installs and by configs saved before the setting existed. Keep it equal to
+/// `DEFAULT_CONFIG` in src/config/settingsTypes.ts.
+fn default_hide_in_screen_capture() -> bool {
+    false
 }
 
 fn default_theme_mode() -> String {
@@ -458,6 +468,24 @@ mod tests {
         let saved = serde_json::to_value(restored).unwrap();
         assert_eq!(saved["mouse_paste_mode"], "double");
         assert_eq!(saved["hover_preview_enabled"], true);
+    }
+
+    #[test]
+    fn capture_hiding_is_opt_in_for_new_and_legacy_configs_and_round_trips() {
+        assert!(!Config::default().hide_in_screen_capture);
+        let mut old = serde_json::to_value(Config::default()).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("hide_in_screen_capture");
+        let mut restored: Config = serde_json::from_value(old).unwrap();
+        assert!(!restored.hide_in_screen_capture);
+        restored.hide_in_screen_capture = true;
+        let saved = serde_json::to_string(&restored).unwrap();
+        assert!(
+            serde_json::from_str::<Config>(&saved)
+                .unwrap()
+                .hide_in_screen_capture
+        );
     }
 
     #[test]

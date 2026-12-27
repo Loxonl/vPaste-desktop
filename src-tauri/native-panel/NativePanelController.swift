@@ -394,6 +394,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     #else
       window.title = "vPaste"
     #endif
+    PanelCapturePrivacy.follow(window)
     window.sizePreview = config.sizePreview
     window.ignoresMouseEvents = config.sizePreview
     window.isOpaque = false

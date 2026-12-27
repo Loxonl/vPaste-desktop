@@ -75,6 +75,7 @@ fn build_swift_macos() {
     const PANEL_SOURCES: &[&str] = &[
         "native-panel/NativePanelModels.swift",
         "native-panel/NativePanelStyle.swift",
+        "native-panel/NativePanelCapturePrivacy.swift",
         "native-panel/NativePanelAppKitToolbar.swift",
         "native-panel/NativePanelToolbar.swift",
         "native-panel/NativePanelDeveloperToolbar.swift",

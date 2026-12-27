@@ -43,6 +43,7 @@ export interface ConfigData {
     winui_panel_transparency: number | null;
     hover_preview_enabled: boolean;
     sensitive_content_protection: boolean;
+    hide_in_screen_capture: boolean;
     quick_input_enabled: boolean;
     tab_quick_select_enabled: boolean;
     onboarding_completed: boolean;
@@ -138,6 +139,7 @@ export const DEFAULT_CONFIG: ConfigData = {
     winui_panel_transparency: null,
     hover_preview_enabled: false,
     sensitive_content_protection: true,
+    hide_in_screen_capture: false,
     quick_input_enabled: true,
     tab_quick_select_enabled: true,
     onboarding_completed: false,

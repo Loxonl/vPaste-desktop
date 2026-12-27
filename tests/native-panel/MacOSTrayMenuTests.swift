@@ -63,6 +63,44 @@ final class MacOSTrayMenuTests: XCTestCase {
     }
   }
 
+  func testTimedPauseOpensASubmenuWhoseChoicesReportTheirOwnAction() throws {
+    _ = NSApplication.shared
+    let titles = ["5 minutes", "15 minutes", "30 minutes", "1 hour", "Until resumed"]
+    let choices = titles.enumerated().map { index, title in
+      ["id": 8 + index, "title": title, "separatorBefore": index == 4] as [String: Any]
+    }
+    let label = "Paused · 14 min left"
+    let rows: [[String: Any]] = [
+      ["id": 1, "title": "Resume Recording", "recording": ["paused": true, "label": label]],
+      ["id": 7, "title": "Timed Pause", "separatorBefore": false, "submenu": choices],
+      ["id": 4, "title": "Show Main Panel", "separatorBefore": true],
+    ]
+    let data = try JSONSerialization.data(withJSONObject: ["title": "Fixture tray", "rows": rows])
+    for (index, title) in titles.enumerated() {
+      let selection = TrayMenuSelection()
+      let menu = try JSONDecoder().decode(TrayMenuContent.self, from: data).makeMenu(selection: selection)
+      XCTAssertEqual(menu.items.map { $0.isSeparatorItem ? 0 : $0.tag }, [1, 7, 0, 4])
+      let status = try XCTUnwrap(menu.item(withTag: 1))
+      if #available(macOS 14.0, *) {
+        XCTAssertEqual(status.badge?.stringValue, label)
+        XCTAssertEqual(status.title, "Resume Recording")
+      } else {
+        XCTAssertEqual(status.title, "Resume Recording — \(label)")
+      }
+      let parent = try XCTUnwrap(menu.item(withTag: 7))
+      let submenu = try XCTUnwrap(parent.submenu)
+      XCTAssertNotNil(parent.image)
+      XCTAssertTrue(parent.isEnabled)
+      XCTAssertFalse(submenu.autoenablesItems)
+      XCTAssertEqual(submenu.items.map { $0.isSeparatorItem ? 0 : $0.tag }, [8, 9, 10, 11, 0, 12])
+      XCTAssertNotEqual(parent.action, #selector(TrayMenuSelection.select(_:)))
+      let choice = try XCTUnwrap(submenu.item(withTag: 8 + index))
+      XCTAssertEqual(choice.title, title)
+      submenu.performActionForItem(at: submenu.index(of: choice))
+      XCTAssertEqual(selection.action, Int32(8 + index))
+    }
+  }
+
   func testUnsetShortcutRemainsEmptyAndRecordingRetainsSemanticColor() throws {
     let old = Data("""
       {"title":"Fixture","rows":[{"id":4,"title":"Show Main Panel"}]}

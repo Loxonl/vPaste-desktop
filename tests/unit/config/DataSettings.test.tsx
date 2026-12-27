@@ -9,7 +9,10 @@ import { DEFAULT_CONFIG } from "../../../src/config/settingsTypes";
 import AppThemeProvider from "../../../src/ui/AppThemeProvider";
 import { MotionTestProvider } from "../../../src/ui/motion/MotionTestProvider";
 
-afterEach(cleanup);
+afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+});
 
 function createBridge(): SettingsBridge {
     return {
@@ -66,6 +69,26 @@ describe("Data settings actions", () => {
         expect(dialog).toHaveTextContent(t("settings.cleanup.keepProtected"));
         expect(dialog).toHaveAccessibleDescription(new RegExp(t("settings.cleanup.irreversible").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
         expect(bridge.invoke).not.toHaveBeenCalledWith("cleanup_storage_history", expect.anything());
+    });
+
+    it("saves the macOS screen capture setting and states its limit", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        const onSave = vi.fn(async () => null);
+        render(<MotionTestProvider><AppThemeProvider>
+            <DataSettings bridge={createBridge()} config={DEFAULT_CONFIG} storagePaths={null} onSave={onSave}
+                onBlockingOperationChange={vi.fn()} t={key => zhCN.translations[key] ?? key} />
+        </AppThemeProvider></MotionTestProvider>);
+        const setting = screen.getByRole("checkbox", { name: zhCN.translations["settings.hideInScreenCapture"] });
+        expect(setting).not.toBeChecked();
+        expect(setting).toHaveAccessibleDescription(/macOS 15/);
+        await userEvent.setup().click(setting);
+        expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, hide_in_screen_capture: true });
+    });
+
+    it.each(["Win32", "Linux x86_64"])("does not offer the screen capture setting on %s", platform => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
+        renderLocalizedSettings(createBridge());
+        expect(screen.queryByText(zhCN.translations["settings.hideInScreenCapture"])).not.toBeInTheDocument();
     });
 
     it("shows only the empty-state instruction when no privacy apps are available", async () => {

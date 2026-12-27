@@ -8,6 +8,7 @@ import FileUploadIcon from "@mui/icons-material/FileUploadOutlined";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import { error } from "@tauri-apps/plugin-log";
 import { displayAppSource, type AppSourceOption } from "../../clipboard/appSource";
+import { isMacPlatform } from "../../shortcutDisplay";
 import type { HistoryArchiveInfo, HistoryArchiveProgressPayload, SettingsBlockingOperation, SettingsSectionProps, StorageCleanupInfo, StoragePaths, TFunction } from "../settingsTypes";
 import { classes } from "../../ui/classNames";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -289,6 +290,33 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                     {t("settings.section.dataSecurity")}
                 </Typography>
                 <List>
+                    {isMacPlatform() && (
+                        <>
+                            <ListItem>
+                                <div className={styles["data-setting-row"]}>
+                                    <ListItemText
+                                        className={styles["data-list-copy"]}
+                                        primary={t("settings.hideInScreenCapture")}
+                                        secondary={t("settings.hideInScreenCapture.desc")}
+                                        primaryTypographyProps={{ id: "settings-hide-in-screen-capture-label" }}
+                                        secondaryTypographyProps={{ id: "settings-hide-in-screen-capture-description" }}
+                                    />
+                                    <Switch
+                                        checked={config.hide_in_screen_capture}
+                                        onChange={event => {
+                                            void onSave({ ...config, hide_in_screen_capture: event.target.checked })
+                                                .catch(e => error(`Failed to change screen capture setting: ${e}`));
+                                        }}
+                                        inputProps={{
+                                            "aria-labelledby": "settings-hide-in-screen-capture-label",
+                                            "aria-describedby": "settings-hide-in-screen-capture-description",
+                                        }}
+                                    />
+                                </div>
+                            </ListItem>
+                            <Divider component="li" />
+                        </>
+                    )}
                     <ListItem sx={{ alignItems: 'flex-start' }}>
                         <Stack spacing={3} sx={{ width: '100%' }}>
                             <div className={styles["privacy-app-heading"]}>

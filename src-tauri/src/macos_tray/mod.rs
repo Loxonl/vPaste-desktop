@@ -1,5 +1,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +9,7 @@ use tauri::AppHandle;
 
 use crate::{
     app_updater,
+    history_pause::{self, PauseView},
     native_panel::{menu_shortcut, menu_shortcut_value},
     LanguagePackFile,
 };
@@ -35,6 +37,31 @@ enum Action {
     ShowMain,
     Settings,
     Quit,
+    TimedPause,
+    PauseFor5Minutes,
+    PauseFor15Minutes,
+    PauseFor30Minutes,
+    PauseFor1Hour,
+    PauseUntilResumed,
+}
+
+impl Action {
+    const TIMED_PAUSES: [Self; 4] = [
+        Self::PauseFor5Minutes,
+        Self::PauseFor15Minutes,
+        Self::PauseFor30Minutes,
+        Self::PauseFor1Hour,
+    ];
+
+    fn pause_minutes(self) -> Option<u64> {
+        match self {
+            Self::PauseFor5Minutes => Some(5),
+            Self::PauseFor15Minutes => Some(15),
+            Self::PauseFor30Minutes => Some(30),
+            Self::PauseFor1Hour => Some(60),
+            _ => None,
+        }
+    }
 }
 
 impl Serialize for Action {
@@ -73,6 +100,10 @@ impl UpdateAction {
 struct Menu {
     title: String,
     rows: Vec<Row>,
+    /// The state the first row was labelled for. A timed pause can end while the menu is open,
+    /// and the click must still do what the label said.
+    #[serde(skip)]
+    paused: bool,
 }
 
 #[derive(Serialize)]
@@ -84,6 +115,8 @@ struct Row {
     separator_before: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     shortcut: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    submenu: Vec<Row>,
 }
 
 #[derive(Serialize)]
@@ -99,6 +132,14 @@ impl Menu {
         }
         self.rows
             .iter()
+            .flat_map(|row| {
+                // A row that opens a submenu is not a choice of its own.
+                if row.submenu.is_empty() {
+                    std::slice::from_ref(row)
+                } else {
+                    row.submenu.as_slice()
+                }
+            })
             .find(|row| row.id as i32 == id)
             .map(|row| Some(row.id))
             .ok_or_else(|| format!("Invalid native tray selection: {id}"))
@@ -129,7 +170,7 @@ fn main_shortcut(configured: Option<&str>) -> Option<Value> {
 }
 
 fn menu(
-    paused: bool,
+    pause: PauseView,
     update: Option<Action>,
     language: &str,
     default_language: &str,
@@ -168,17 +209,48 @@ fn menu(
             .unwrap_or(english)
             .to_owned()
     };
-    let (pause_title, label) = if paused {
-        (
-            translate("tray.resumeHistory", "Resume Recording"),
-            translate("tray.historyPausedShort", "Paused"),
-        )
-    } else {
-        (
+    let (pause_title, label) = match pause {
+        PauseView::Recording => (
             translate("tray.pauseHistory", "Pause Recording"),
             translate("tray.historyRecordingShort", "On"),
-        )
+        ),
+        PauseView::Paused { minutes_left } => (
+            translate("tray.resumeHistory", "Resume Recording"),
+            match minutes_left {
+                Some(minutes) => {
+                    translate("tray.historyPausedRemaining", "Paused · {minutes} min left")
+                        .replace("{minutes}", &minutes.to_string())
+                }
+                None => translate("tray.historyPausedShort", "Paused"),
+            },
+        ),
     };
+    let paused = pause != PauseView::Recording;
+    let choice = |id: Action, title| Row {
+        id,
+        title,
+        recording: None,
+        separator_before: id == Action::PauseUntilResumed,
+        shortcut: None,
+        submenu: Vec::new(),
+    };
+    let timed_pauses = Action::TIMED_PAUSES
+        .into_iter()
+        .map(|action| {
+            let title = match action.pause_minutes() {
+                Some(minutes) if minutes < 60 => {
+                    translate("tray.pauseForMinutes", "Pause for {minutes} minutes")
+                        .replace("{minutes}", &minutes.to_string())
+                }
+                _ => translate("tray.pauseForHour", "Pause for 1 hour"),
+            };
+            choice(action, title)
+        })
+        .chain([choice(
+            Action::PauseUntilResumed,
+            translate("tray.pauseUntilResumed", "Pause until resumed manually"),
+        )])
+        .collect();
     // 与 WinUI 3 托盘分组保持双端一致：存在待安装更新时，更新项位于分隔线下方、「退出」正上方。
     let has_update = matches!(update, Some(Action::Restart | Action::AppStore));
     let mut rows = Vec::new();
@@ -198,12 +270,18 @@ fn menu(
                 Action::Quit => Some(menu_shortcut_value("q", Modifiers::SUPER)),
                 _ => None,
             },
+            submenu: Vec::new(),
         });
     };
     row(
         Action::Pause,
         pause_title,
         Some(RecordingStatus { paused, label }),
+    );
+    row(
+        Action::TimedPause,
+        translate("tray.timedPause", "Timed Pause"),
+        None,
     );
     row(
         Action::ShowMain,
@@ -229,9 +307,13 @@ fn menu(
         _ => {}
     }
     row(Action::Quit, translate("tray.quit", "Quit"), None);
+    if let Some(parent) = rows.iter_mut().find(|row| row.id == Action::TimedPause) {
+        parent.submenu = timed_pauses;
+    }
     Menu {
         title: translate("tray.menu", "vPaste menu"),
         rows,
+        paused,
     }
 }
 
@@ -259,7 +341,7 @@ pub(super) fn handle_event(tray: &TrayIcon, event: TrayIconEvent) {
         let selection = tauri::async_runtime::spawn_blocking(move || show(&tray)).await;
         TRACKING.store(false, Ordering::Release);
         let result = match selection {
-            Ok(Ok(Some((action, display_id)))) => dispatch(app, action, display_id).await,
+            Ok(Ok(Some(selection))) => dispatch(app, selection).await,
             Ok(Ok(None)) => Ok(()),
             Ok(Err(error)) => Err(error),
             Err(error) => Err(error.to_string()),
@@ -280,7 +362,7 @@ fn current_menu(update: Option<Action>) -> Menu {
         Vec::new()
     });
     menu(
-        crate::get_clipboard_history_paused(),
+        history_pause::view(),
         update,
         &language,
         &crate::config::default_language(),
@@ -289,7 +371,13 @@ fn current_menu(update: Option<Action>) -> Menu {
     )
 }
 
-fn show(tray: &TrayIcon) -> Result<Option<(Action, u32)>, String> {
+struct Selection {
+    action: Action,
+    display_id: u32,
+    shown_paused: bool,
+}
+
+fn show(tray: &TrayIcon) -> Result<Option<Selection>, String> {
     let state = app_updater::get_update_state(tray.app_handle().clone());
     let update = UpdateAction::from_state(&state).map(|action| match action {
         UpdateAction::Restart => Action::Restart,
@@ -316,12 +404,32 @@ fn show(tray: &TrayIcon) -> Result<Option<(Action, u32)>, String> {
             (id, display_id)
         })
         .map_err(|error| error.to_string())?;
-    Ok(menu.selection(id)?.map(|action| (action, display_id)))
+    Ok(menu.selection(id)?.map(|action| Selection {
+        action,
+        display_id,
+        shown_paused: menu.paused,
+    }))
 }
 
-async fn dispatch(app: AppHandle, action: Action, display_id: u32) -> Result<(), String> {
+async fn dispatch(app: AppHandle, selection: Selection) -> Result<(), String> {
+    let Selection {
+        action,
+        display_id,
+        shown_paused,
+    } = selection;
+    if let Some(minutes) = action.pause_minutes() {
+        history_pause::pause_for(&app, Duration::from_secs(minutes * 60));
+        return Ok(());
+    }
     match action {
-        Action::Pause => crate::toggle_clipboard_history_paused(app).map(|_| ()),
+        Action::Pause => {
+            history_pause::set_paused(&app, !shown_paused);
+            Ok(())
+        }
+        Action::PauseUntilResumed => {
+            history_pause::set_paused(&app, true);
+            Ok(())
+        }
         Action::Restart => UpdateAction::Restart.perform(app, None).await,
         Action::AppStore => UpdateAction::AppStore.perform(app, None).await,
         Action::ShowMain => crate::show_main_panel_for_app(&app),
@@ -343,5 +451,10 @@ async fn dispatch(app: AppHandle, action: Action, display_id: u32) -> Result<(),
             crate::quit_app(app);
             Ok(())
         }
+        Action::TimedPause
+        | Action::PauseFor5Minutes
+        | Action::PauseFor15Minutes
+        | Action::PauseFor30Minutes
+        | Action::PauseFor1Hour => Ok(()),
     }
 }

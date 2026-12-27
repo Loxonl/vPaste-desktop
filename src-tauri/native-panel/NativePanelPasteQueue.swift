@@ -704,6 +704,7 @@ final class NativePasteQueueWindow: NSObject, NSWindowDelegate, NSTableViewDataS
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     panel.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue - 1)
     panel.title = "Paste Queue"
+    PanelCapturePrivacy.follow(panel)
 
     panel.acceptsMouseMovedEvents = true
     let root = PasteQueueRoot()

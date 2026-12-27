@@ -3,6 +3,8 @@
 struct TrayMenuContent: Decodable {
   enum Action: Int32, Decodable {
     case pause = 1, restart, appStore, showMain, settings, quit
+    case timedPause, pauseFor5Minutes, pauseFor15Minutes, pauseFor30Minutes, pauseFor1Hour
+    case pauseUntilResumed
   }
 
   struct RecordingStatus: Decodable {
@@ -16,6 +18,7 @@ struct TrayMenuContent: Decodable {
     let recording: RecordingStatus?
     let separatorBefore: Bool?
     let shortcut: PanelMenuShortcut?
+    let submenu: [Row]?
 
     func image(recordingHighlighted: Bool = false) -> NSImage? {
       switch id {
@@ -48,6 +51,10 @@ struct TrayMenuContent: Decodable {
           fallback: "arrow.clockwise", description: title)
       case .quit:
         return PanelContextMenu.symbolImage("power", description: title)
+      case .timedPause:
+        return PanelContextMenu.symbolImage("timer", fallback: "clock", description: title)
+      case .pauseFor5Minutes, .pauseFor15Minutes, .pauseFor30Minutes, .pauseFor1Hour, .pauseUntilResumed:
+        return nil
       }
     }
   }
@@ -56,9 +63,14 @@ struct TrayMenuContent: Decodable {
   let rows: [Row]
 
   func makeMenu(selection: TrayMenuSelection) -> NSMenu {
+    let menu = Self.menu(title: title, rows: rows, selection: selection)
+    menu.delegate = selection
+    return menu
+  }
+
+  private static func menu(title: String, rows: [Row], selection: TrayMenuSelection) -> NSMenu {
     let menu = NSMenu(title: title)
     menu.autoenablesItems = false
-    menu.delegate = selection
     for row in rows {
       if row.separatorBefore == true { menu.addItem(.separator()) }
       let entry = NSMenuItem(title: row.title, action: #selector(TrayMenuSelection.select(_:)),
@@ -77,6 +89,12 @@ struct TrayMenuContent: Decodable {
         } else {
           entry.title = fullTitle
         }
+      }
+      if let submenu = row.submenu, !submenu.isEmpty {
+        // The parent only opens its choices; it must never report a selection of its own.
+        entry.action = nil
+        entry.target = nil
+        entry.submenu = Self.menu(title: row.title, rows: submenu, selection: selection)
       }
       menu.addItem(entry)
     }

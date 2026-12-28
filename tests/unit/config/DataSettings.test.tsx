@@ -219,8 +219,9 @@ describe("Data settings actions", () => {
 
         await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("clipboard.actionFailed"));
         expect(onSave).toHaveBeenCalledOnce();
+        // The list replaces the loading indicator only after its exit animation.
+        await waitFor(() => expect(listedApps(dialog)).toEqual(["Mail"]));
         expect(within(dialog).queryByRole("checkbox", { name: "Vault" })).not.toBeInTheDocument();
-        expect(listedApps(dialog)).toEqual(["Mail"]);
     });
 
     it("keeps the Windows manager to recent sources only", async () => {

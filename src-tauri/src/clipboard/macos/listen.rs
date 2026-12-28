@@ -1,5 +1,5 @@
 use crate::clipboard::source_metadata::SourceMetadata;
-use crate::{app_runtime_dir, clipboard, config, CLIPBOARD_HISTORY_PAUSED};
+use crate::{app_runtime_dir, clipboard, config, history_pause};
 use arboard::Clipboard;
 use cocoa::base::{id, nil};
 use cocoa::foundation::NSString;
@@ -14,8 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::slice;
-use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -56,6 +55,7 @@ struct AppSource {
     name: String,
     icon_path: String,
     metadata: SourceMetadata,
+    bundle_name: Arc<OnceLock<Option<String>>>,
 }
 
 impl AppSource {
@@ -64,12 +64,8 @@ impl AppSource {
     }
 }
 
-fn is_clipboard_history_paused() -> bool {
-    CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst)
-}
-
 fn is_ignored_app_source(app_source: &AppSource) -> bool {
-    ignores_app(&config::get().ignored_app_sources, &app_source.name, || {
+    ignores_app(&config::get().ignored_app_sources, app_source, || {
         application_url(&app_source.metadata.bundle_id).and_then(application_name)
     })
 }
@@ -78,11 +74,17 @@ fn is_ignored_app_source(app_source: &AppSource) -> bool {
 /// ignored under the bundle's name, so look that up too when the reported name is not listed.
 fn ignores_app(
     ignored: &[String],
-    name: &str,
+    source: &AppSource,
     bundle_name: impl FnOnce() -> Option<String>,
 ) -> bool {
     let listed = |name: &str| !name.is_empty() && ignored.iter().any(|source| source == name);
-    !ignored.is_empty() && (listed(name) || bundle_name().is_some_and(|name| listed(&name)))
+    !ignored.is_empty()
+        && (listed(&source.name)
+            || source
+                .bundle_name
+                .get_or_init(bundle_name)
+                .as_deref()
+                .is_some_and(listed))
 }
 
 /// Apps with a Dock icon that are running now, under the names and icons a copy would record.
@@ -107,10 +109,14 @@ pub(crate) fn running_app_options() -> Vec<clipboard::AppSourceOption> {
                 icon_path: source.icon_path,
             })
             .collect();
-        options.sort_by_cached_key(|option| option.source.to_lowercase());
-        options.dedup_by(|a, b| a.source == b.source);
+        sort_options(&mut options);
         options
     })
+}
+
+fn sort_options(options: &mut Vec<clipboard::AppSourceOption>) {
+    options.sort_by_cached_key(|option| (option.source.to_lowercase(), option.source.clone()));
+    options.dedup_by(|a, b| a.source == b.source);
 }
 
 /// The option for an app picked as a file. It does not enter the source cache, so later
@@ -188,15 +194,12 @@ pub fn start(app: AppHandle) {
             }
         };
 
-        let mut last_change_count = autoreleasepool(pasteboard_change_count);
         let mut last_queue_state_emit: Option<Instant> = None;
 
         loop {
             // Cocoa returns autoreleased pasteboard, workspace, image, and data objects.
             // Drain them before this long-lived listener thread goes back to sleep.
-            let captured = autoreleasepool(|| {
-                poll_clipboard_once(&app, &mut system_clipboard, &mut last_change_count)
-            });
+            let captured = autoreleasepool(|| poll_clipboard_once(&app, &mut system_clipboard));
             if let Some((hash, queue_only)) = captured {
                 emit_clipboard_event(&app, queue_only);
                 if queue_only {
@@ -225,23 +228,12 @@ pub fn start(app: AppHandle) {
 fn poll_clipboard_once(
     app: &AppHandle,
     system_clipboard: &mut Clipboard,
-    last_change_count: &mut isize,
 ) -> Option<(String, bool)> {
     let current_change_count = {
         // Never sample between clearContents and publication of a local write.
         let internal = INTERNAL_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        let count = pasteboard_change_count();
-        if !should_capture(*last_change_count, count, *internal) {
-            return None;
-        }
-        count
+        history_pause::poll_pasteboard(*internal)?
     };
-    *last_change_count = current_change_count;
-
-    if is_clipboard_history_paused() {
-        info!("skip clipboard history while recording is paused");
-        return None;
-    }
 
     let start = Instant::now();
     let queue_only = crate::paste_queue::is_active();
@@ -398,7 +390,7 @@ fn clipboard_app_source() -> AppSource {
 
 pub(crate) static INTERNAL_WRITE: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
 
-fn should_capture(last: isize, current: isize, internal: Option<isize>) -> bool {
+pub(crate) fn should_capture(last: isize, current: isize, internal: Option<isize>) -> bool {
     current >= 0 && current != last && internal != Some(current)
 }
 
@@ -513,8 +505,8 @@ fn source_for_bundle_id(bundle_id: &str) -> AppSource {
         if path == nil {
             return source;
         }
-        if let Some(name) = application_name(url) {
-            source.name = name;
+        if let Some(name) = source.bundle_name.get_or_init(|| application_name(url)) {
+            source.name = name.clone();
         }
         let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
         let icon: id = msg_send![workspace, iconForFile:path];
@@ -854,16 +846,19 @@ fn resolve_foreground_app_source_with_vpaste_icon(
         name.clone()
     };
 
+    let cached = cached_app_source(&cache_key);
     if is_self {
         let icon_path = vpaste_icon()
             .or_else(|| {
-                cached_app_source(&cache_key)
-                    .map(|source| source.icon_path)
+                cached
+                    .as_ref()
+                    .map(|source| source.icon_path.clone())
                     .filter(|path| !path.is_empty())
             })
             .or_else(|| fallback_icon(&cache_key))
             .unwrap_or_default();
         let source = AppSource {
+            bundle_name: cached.map(|source| source.bundle_name).unwrap_or_default(),
             icon_path,
             name,
             metadata: SourceMetadata {
@@ -875,10 +870,11 @@ fn resolve_foreground_app_source_with_vpaste_icon(
         return Some(source);
     }
 
-    if let Some(cached) = cached_app_source(&cache_key) {
+    if let Some(cached) = cached {
         return Some(cached);
     }
     let source = AppSource {
+        bundle_name: Default::default(),
         icon_path: fallback_icon(&cache_key).unwrap_or_default(),
         name,
         metadata: SourceMetadata {
@@ -1389,22 +1385,62 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_names_keep_distinct_case_once() {
+        let mut options = ["App", "app", "App"]
+            .into_iter()
+            .map(|name| crate::clipboard::AppSourceOption {
+                source: name.into(),
+                icon_path: String::new(),
+            })
+            .collect();
+        super::sort_options(&mut options);
+        assert_eq!(
+            options
+                .iter()
+                .map(|o| o.source.as_str())
+                .collect::<Vec<_>>(),
+            ["App", "app"]
+        );
+    }
+
+    fn reported(name: &str) -> super::AppSource {
+        super::AppSource {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
     fn ignored_apps_match_the_reported_name_or_the_bundle_name() {
         let ignored = ["Secret App".to_string(), "微信".to_string()];
-        let unused = || -> Option<String> { panic!("the reported name already decides") };
-        assert!(super::ignores_app(&ignored, "Secret App", unused));
-        assert!(!super::ignores_app(&[], "Secret App", unused));
-        assert!(super::ignores_app(&ignored, "WeChat", || Some(
+        let unused = || -> Option<String> { panic!("unexpected bundle lookup") };
+        assert!(super::ignores_app(
+            &ignored,
+            &reported("Secret App"),
+            unused
+        ));
+        assert!(!super::ignores_app(&[], &reported("Secret App"), unused));
+        let source = reported("WeChat");
+        let cached = source.clone();
+        assert!(!super::ignores_app(&ignored[..1], &source, || Some(
             "微信".into()
         )));
-        assert!(super::ignores_app(&ignored, "", || Some("微信".into())));
-        assert!(!super::ignores_app(&ignored, "secret app", || None));
-        assert!(!super::ignores_app(&ignored, "Notes", || Some(
+        assert!(!super::ignores_app(&ignored[..1], &cached, unused));
+        assert!(super::ignores_app(&ignored, &cached, unused));
+        assert!(super::ignores_app(&ignored, &reported(""), || Some(
+            "微信".into()
+        )));
+        assert!(!super::ignores_app(
+            &ignored,
+            &reported("secret app"),
+            || None
+        ));
+        assert!(!super::ignores_app(&ignored, &reported("Notes"), || Some(
             "Notes".into()
         )));
-        assert!(!super::ignores_app(&[String::new()], "", || Some(
-            String::new()
-        )));
+        assert!(!super::ignores_app(&[String::new()], &reported(""), || {
+            Some(String::new())
+        }));
     }
 
     #[test]
@@ -1420,7 +1456,7 @@ mod tests {
             || super::application_url("com.apple.finder").and_then(super::application_name);
         assert!(super::ignores_app(
             &[option.source],
-            "Another reported name",
+            &reported("Another reported name"),
             bundle_name
         ));
 

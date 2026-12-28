@@ -189,6 +189,7 @@ body {
     font-weight: 560;
 }
 
+.data-toggle-row,
 .data-setting-row {
     display: flex;
     align-items: center;

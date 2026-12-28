@@ -1,7 +1,7 @@
-//! Platform-neutral pause state for clipboard recording.
+//! Pause state for clipboard recording.
 //!
-//! `CLIPBOARD_HISTORY_PAUSED` stays the lock-free flag the capture paths read. This module
-//! owns why recording is paused and, for a timed pause, when it ends.
+//! macOS polls under the pause lock so a resume can exclude unobserved copies.
+//! Other readers still use the lock-free `CLIPBOARD_HISTORY_PAUSED` flag.
 use std::sync::{atomic::Ordering, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -69,6 +69,8 @@ enum Tick {
 
 struct Machine {
     state: PauseState,
+    #[cfg(target_os = "macos")]
+    last_count: Option<isize>,
     /// Identifies the timer that may end the current pause. Every change starts a new one.
     generation: u64,
 }
@@ -78,6 +80,8 @@ impl Machine {
         Self {
             state: PauseState::Recording,
             generation: 0,
+            #[cfg(target_os = "macos")]
+            last_count: None,
         }
     }
 
@@ -85,6 +89,33 @@ impl Machine {
         self.state = state;
         self.generation += 1;
         self.generation
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll(&mut self, count: isize, internal: Option<isize>) -> bool {
+        if count < 0 {
+            return false;
+        }
+        let last = self.last_count.replace(count);
+        !self.paused()
+            && last.is_some_and(|previous| {
+                crate::clipboard::macos::listen::should_capture(previous, count, internal)
+            })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn update<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> T,
+        mut read: impl FnMut() -> isize,
+    ) -> T {
+        let paused = self.paused();
+        let result = change(self);
+        if paused && !self.paused() {
+            // Sample before publishing resume. If unavailable, baseline the first valid poll.
+            self.last_count = (0..3).map(|_| read()).find(|&count| count >= 0);
+        }
+        result
     }
 
     fn paused(&self) -> bool {
@@ -133,14 +164,35 @@ impl PauseView {
     }
 }
 
+#[cfg(all(target_os = "macos", not(test)))]
+use crate::clipboard::macos::listen::pasteboard_change_count;
+
+#[cfg(all(target_os = "macos", test))]
+fn pasteboard_change_count() -> isize {
+    tests::COUNT.load(Ordering::SeqCst)
+}
+
 static MACHINE: Mutex<Machine> = Mutex::new(Machine::new());
 
 /// Changes the state and the flag the capture paths read as one step.
 fn with_machine<T>(change: impl FnOnce(&mut Machine) -> T) -> T {
     let mut machine = MACHINE.lock().unwrap_or_else(|error| error.into_inner());
+    #[cfg(target_os = "macos")]
+    let result = machine.update(change, || {
+        objc::rc::autoreleasepool(pasteboard_change_count)
+    });
+    #[cfg(not(target_os = "macos"))]
     let result = change(&mut machine);
     CLIPBOARD_HISTORY_PAUSED.store(machine.paused(), Ordering::SeqCst);
     result
+}
+
+/// Keep the sample and the decision under the same lock as manual and timed resume.
+#[cfg(target_os = "macos")]
+pub(crate) fn poll_pasteboard(internal: Option<isize>) -> Option<isize> {
+    let mut machine = MACHINE.lock().unwrap_or_else(|error| error.into_inner());
+    let count = pasteboard_change_count();
+    machine.poll(count, internal).then_some(count)
 }
 
 /// Applies one state to the tray and tells the open windows about it. Reads the flag again
@@ -197,6 +249,10 @@ pub(crate) fn view() -> PauseView {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    pub(super) static COUNT: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(0);
+
     const MINUTE: Duration = Duration::from_secs(60);
 
     fn later(clock: Clock, wall: Duration, monotonic: Duration) -> Clock {
@@ -208,6 +264,47 @@ mod tests {
 
     fn timed(machine: &mut Machine, now: Clock, duration: Duration) -> u64 {
         machine.set(PauseState::PausedUntil(Deadline::after(now, duration)))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resume_excludes_unpolled_copies_but_keeps_the_next_change() {
+        for manual in [true, false] {
+            let mut machine = Machine::new();
+            assert!(!machine.poll(10, None));
+            let start = Clock::now();
+            let timer = timed(&mut machine, start, MINUTE);
+            machine.update(
+                |m| {
+                    if manual {
+                        m.set(PauseState::Recording);
+                    } else {
+                        assert_eq!(
+                            m.tick(timer, later(start, MINUTE, Duration::ZERO)),
+                            Tick::Resumed
+                        );
+                    }
+                },
+                || 11,
+            );
+            assert!(!machine.poll(11, None));
+            assert!(machine.poll(12, None));
+            machine.set(PauseState::PausedIndefinitely);
+            assert!(!machine.poll(13, None));
+            machine.update(|m| m.set(PauseState::Recording), || 14);
+            assert!(!machine.poll(-1, None));
+            assert!(machine.poll(0, None));
+            assert!(!machine.poll(0, None));
+            machine.set(PauseState::PausedIndefinitely);
+            machine.update(|m| m.set(PauseState::Recording), || -1);
+            assert!(!machine.poll(-1, None));
+            assert!(!machine.poll(1, None));
+            assert!(machine.poll(2, None));
+            machine.set(PauseState::PausedIndefinitely);
+            let mut reads = [-1, 3].into_iter();
+            machine.update(|m| m.set(PauseState::Recording), || reads.next().unwrap());
+            assert!(machine.poll(4, None));
+        }
     }
 
     #[test]
@@ -318,6 +415,20 @@ mod tests {
         assert!(!CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
         with_machine(|machine| machine.set(PauseState::PausedIndefinitely));
         assert!(CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
+        #[cfg(target_os = "macos")]
+        {
+            COUNT.store(7, Ordering::SeqCst);
+            // Either lock order must discard the paused copy.
+            std::thread::scope(|scope| {
+                let poll = scope.spawn(|| poll_pasteboard(None));
+                with_machine(|machine| machine.set(PauseState::Recording));
+                assert_eq!(poll.join().unwrap(), None);
+            });
+            COUNT.store(8, Ordering::SeqCst);
+            assert_eq!(poll_pasteboard(None), Some(8));
+            assert_eq!(poll_pasteboard(None), None);
+        }
+        #[cfg(not(target_os = "macos"))]
         with_machine(|machine| machine.set(PauseState::Recording));
         assert!(!CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
     }

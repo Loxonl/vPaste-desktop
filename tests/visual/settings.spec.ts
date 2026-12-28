@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const variants = [
     { name: "light-zh-regular", theme: "light", lang: "zh-CN", width: 720, height: 700, tab: 0 },
@@ -23,6 +23,17 @@ test.describe("settings preview", () => {
                 await tabs.nth(variant.tab).click();
             }
 
+            if (variant.tab === 1) {
+                const switches = page.locator(".MuiSwitch-root");
+                await expect(switches).toHaveCount(process.platform === "darwin" ? 2 : 1);
+                for (const toggle of await switches.all()) {
+                    const row = toggle.locator("xpath=ancestor::li[1]");
+                    const copy = (await row.locator(".MuiListItemText-root").boundingBox())!;
+                    const control = (await toggle.boundingBox())!;
+                    expect(control.x).toBeGreaterThanOrEqual(copy.x + copy.width);
+                    expect(Math.abs(control.y + control.height / 2 - copy.y - copy.height / 2)).toBeLessThan(1);
+                }
+            }
             await expect(page).toHaveScreenshot(`settings-${variant.name}.png`);
         });
     }
@@ -61,7 +72,11 @@ test.describe("settings preview", () => {
         await managerList.hover();
         await page.mouse.wheel(0, 10_000);
 
-        const managerHelp = privacyDialog.getByText("找不到应用？请在该应用复制一次非敏感内容，再重新打开此窗口。");
+        const mac = process.platform === "darwin";
+        const managerHelp = privacyDialog.getByText(mac
+            ? "列表包含正在运行的应用和最近的复制来源。找不到时，可以先打开该应用，或直接选择应用文件。"
+            : "找不到应用？请在该应用复制一次非敏感内容，再重新打开此窗口。");
+        await expect(privacyDialog.getByRole("button", { name: "选择其他应用…" })).toHaveCount(mac ? 1 : 0);
         await expect.poll(async () => managerList.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
         await expect(managerHelp).toBeVisible();
         await expect(page).toHaveScreenshot("settings-privacy-manager-bottom.png");
@@ -135,12 +150,16 @@ test.describe("settings preview", () => {
         await expect(page).toHaveScreenshot("settings-shortcuts-aligned.png");
     });
 
-    test("Windows caption excludes the entire settings close button", async ({ page }) => {
+    async function openWindowsPreview(page: Page) {
         await page.addInitScript(() => {
             Object.defineProperty(navigator, "userAgentData", { value: { platform: "Windows" } });
         });
         await page.setViewportSize({ width: 720, height: 700 });
         await page.goto("/__settings-preview?theme=light&lang=zh-CN&platform=windows");
+    }
+
+    test("Windows caption excludes the entire settings close button", async ({ page }) => {
+        await openWindowsPreview(page);
         const close = page.getByRole("button", { name: "Close", exact: true });
         await expect(close).toBeVisible();
 
@@ -174,8 +193,7 @@ test.describe("settings preview", () => {
     });
 
     test("Windows settings use one inset rounded surface and CSS shadow", async ({ page }) => {
-        await page.setViewportSize({ width: 720, height: 700 });
-        await page.goto("/__settings-preview?theme=light&lang=zh-CN&platform=windows");
+        await openWindowsPreview(page);
         const macSnapshot = process.platform === "darwin";
         await page.addStyleTag({
             content: "html, body, #root { background: #20242a !important; }"
@@ -199,6 +217,9 @@ test.describe("settings preview", () => {
         await page.getByRole("tab").nth(1).click();
         await page.getByRole("button", { name: "管理保护应用" }).click();
         await expect(page.getByRole("dialog", { name: "管理保护应用" })).toBeVisible();
+        await expect(page.locator("#settings-hide-in-screen-capture-label")).toHaveCount(0);
+        await expect(page.getByRole("button", { name: "选择其他应用…" })).toHaveCount(0);
+        await expect(page.getByText("找不到应用？请在该应用复制一次非敏感内容，再重新打开此窗口。")).toBeVisible();
         const backdrop = page.locator(".MuiBackdrop-root");
         await expect(backdrop).toHaveCSS("top", "8px");
         await expect(backdrop).toHaveCSS("right", "8px");

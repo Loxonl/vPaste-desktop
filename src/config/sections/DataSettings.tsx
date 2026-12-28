@@ -330,9 +330,8 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                 </Typography>
                 <List>
                     <ListItem>
-                        <div className={styles["data-setting-row"]}>
+                        <div className={styles["data-toggle-row"]}>
                             <ListItemText
-                                className={styles["data-list-copy"]}
                                 primary={t("settings.sensitiveContentProtection")}
                                 secondary={t("settings.sensitiveContentProtection.desc")}
                                 primaryTypographyProps={{ id: "settings-sensitive-protection-label" }}
@@ -355,9 +354,8 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                     {isMacPlatform() && (
                         <>
                             <ListItem>
-                                <div className={styles["data-setting-row"]}>
+                                <div className={styles["data-toggle-row"]}>
                                     <ListItemText
-                                        className={styles["data-list-copy"]}
                                         primary={t("settings.hideInScreenCapture")}
                                         secondary={t("settings.hideInScreenCapture.desc")}
                                         primaryTypographyProps={{ id: "settings-hide-in-screen-capture-label" }}

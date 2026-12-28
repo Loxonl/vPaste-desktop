@@ -6449,23 +6449,35 @@ fn list_recent_app_sources(days: u64) -> Result<Vec<String>, String> {
 }
 
 /// Empty where the platform has no list of running apps to offer.
-#[tauri::command(async)]
-fn list_running_app_source_options() -> Vec<clipboard::AppSourceOption> {
+#[tauri::command]
+async fn list_running_app_source_options() -> Result<Vec<clipboard::AppSourceOption>, String> {
     #[cfg(target_os = "macos")]
-    return clipboard::macos::listen::running_app_options();
+    {
+        tauri::async_runtime::spawn_blocking(clipboard::macos::listen::running_app_options)
+            .await
+            .map_err(|err| err.to_string())
+    }
     #[cfg(not(target_os = "macos"))]
-    Vec::new()
+    Ok(Vec::new())
 }
 
 /// `None` when the file is not an app whose copies can be recognized.
-#[tauri::command(async)]
-fn app_source_option_for_file(path: String) -> Option<clipboard::AppSourceOption> {
+#[tauri::command]
+async fn app_source_option_for_file(
+    path: String,
+) -> Result<Option<clipboard::AppSourceOption>, String> {
     #[cfg(target_os = "macos")]
-    return clipboard::macos::listen::app_option_for_file(&path);
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            clipboard::macos::listen::app_option_for_file(&path)
+        })
+        .await
+        .map_err(|err| err.to_string())
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = path;
-        None
+        Ok(None)
     }
 }
 
@@ -13392,8 +13404,7 @@ fn set_clipboard_history_paused(app: tauri::AppHandle, paused: bool) -> Result<b
 
 #[tauri::command]
 fn toggle_clipboard_history_paused(app: tauri::AppHandle) -> Result<bool, String> {
-    let paused = !CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst);
-    Ok(history_pause::set_paused(&app, paused))
+    Ok(history_pause::toggle(&app))
 }
 
 #[cfg(not(target_os = "macos"))]

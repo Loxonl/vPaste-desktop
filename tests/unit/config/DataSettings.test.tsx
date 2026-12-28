@@ -181,6 +181,48 @@ describe("Data settings actions", () => {
         expect(onSave).not.toHaveBeenCalled();
     });
 
+    it("disables the choose-app button while file selection is pending so rapid clicks cannot open multiple pickers", async () => {
+        const { bridge, user } = renderMacPrivacyApps([], {});
+        let resolveOpen: ((value: string | null) => void) | null = null;
+        vi.mocked(bridge.open).mockImplementation(() => new Promise<string | null>(resolve => {
+            resolveOpen = resolve;
+        }));
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const choose = await screen.findByRole("button", { name: "settings.privacyApps.choose" });
+        await waitFor(() => expect(choose).toBeEnabled());
+
+        await user.click(choose);
+        expect(bridge.open).toHaveBeenCalledOnce();
+        expect(choose).toBeDisabled();
+
+        // 按钮禁用期间连续点击不会再次调用 bridge.open。
+        await user.click(choose).catch(() => undefined);
+        expect(bridge.open).toHaveBeenCalledOnce();
+
+        resolveOpen?.(null);
+        await waitFor(() => expect(choose).toBeEnabled());
+    });
+
+    it("shows an error alert and does not keep a chosen app checked when saving fails", async () => {
+        const { bridge, onSave, user } = renderMacPrivacyApps(["Mail"], {
+            picked: { source: "Vault", icon_path: "/icons/vault.png" },
+        });
+        vi.mocked(bridge.open).mockResolvedValue("/Applications/Vault.app");
+        onSave.mockRejectedValueOnce(new Error("disk full"));
+
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const dialog = screen.getByRole("dialog");
+        const choose = await within(dialog).findByRole("button", { name: "settings.privacyApps.choose" });
+        await waitFor(() => expect(choose).toBeEnabled());
+
+        await user.click(choose);
+
+        await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("clipboard.actionFailed"));
+        expect(onSave).toHaveBeenCalledOnce();
+        expect(within(dialog).queryByRole("checkbox", { name: "Vault" })).not.toBeInTheDocument();
+        expect(listedApps(dialog)).toEqual(["Mail"]);
+    });
+
     it("keeps the Windows manager to recent sources only", async () => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
         const bridge = createBridge();

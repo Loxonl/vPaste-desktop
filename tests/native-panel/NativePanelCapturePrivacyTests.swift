@@ -61,4 +61,26 @@ final class NativePanelCapturePrivacyTests: XCTestCase {
     XCTAssertEqual(panel.sharingType, NSWindow.SharingType.none)
     XCTAssertEqual(queue.window.sharingType, NSWindow.SharingType.none)
   }
+
+  func testSizePreviewPanelStaysVisibleInScreenCapture() throws {
+    _ = NSApplication.shared
+    defer { PanelCapturePrivacy.setHidden(false) }
+    PanelCapturePrivacy.setHidden(true)
+    let config = try JSONDecoder().decode(PanelConfiguration.self, from: Data("""
+      {"session":2,"sizePreview":true,"language":"English","theme":"light","scale":1,
+       "mousePasteMode":"single","hoverPreviewEnabled":false,"tabQuickSelectEnabled":true,
+       "panelHeight":302,"horizontalBleed":0,"showDuration":0,"hideDuration":0,
+       "showCurve":[],"hideCurve":[],"developerReconfigure":true}
+      """.utf8))
+    let callbacks = VPastePanelCallbacks(abi_version: 1, request: { _, _ in }, set_key: { _ in })
+    let controller = NativePanelController(callbacks: callbacks, config: config)
+    defer { controller.dismiss(animated: false) }
+    controller.present()
+    let previewPanel = try XCTUnwrap(NSApp.windows.first { $0.delegate === controller })
+
+    XCTAssertNotEqual(previewPanel.sharingType, NSWindow.SharingType.none)
+    PanelCapturePrivacy.setHidden(false)
+    PanelCapturePrivacy.setHidden(true)
+    XCTAssertNotEqual(previewPanel.sharingType, NSWindow.SharingType.none)
+  }
 }

@@ -25,11 +25,13 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
     const [recentAppSources, setRecentAppSources] = React.useState<AppSourceOption[]>([]);
     const [runningAppSources, setRunningAppSources] = React.useState<AppSourceOption[]>([]);
     const [chosenAppSources, setChosenAppSources] = React.useState<AppSourceOption[]>([]);
-    const [chooseAppFailed, setChooseAppFailed] = React.useState(false);
+    const [choosingApp, setChoosingApp] = React.useState(false);
+    const [privacyAppsError, setPrivacyAppsError] = React.useState<string | null>(null);
     const [privacyAppsDraft, setPrivacyAppsDraft] = React.useState<string[]>(Array.isArray(config.ignored_app_sources) ? config.ignored_app_sources : []);
     const [privacyAppsSaving, setPrivacyAppsSaving] = React.useState(false);
     const [privacyAppsLoading, setPrivacyAppsLoading] = React.useState(false);
     const [privacyManagerOpen, setPrivacyManagerOpen] = React.useState(false);
+    const choosingAppRef = React.useRef(false);
     const [cleanupMenuAnchor, setCleanupMenuAnchor] = React.useState<HTMLElement | null>(null);
     const [cleanupConfirmOpen, setCleanupConfirmOpen] = React.useState(false);
     const [cleanupWorking, setCleanupWorking] = React.useState(false);
@@ -251,18 +253,26 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
         const known = appSourceMap.get(option.source);
         if (!known || (!known.icon_path && option.icon_path)) appSourceMap.set(option.source, option);
     }
-    const handlePrivacyAppChange = async (source: string, enabled: boolean) => {
-        if (!source || privacyAppsSaving) return;
+    const handlePrivacyAppChange = async (source: string, enabled: boolean): Promise<boolean> => {
+        if (!source || privacyAppsSaving) return false;
         const previous = privacyAppsDraft;
         const next = previous.filter(item => item !== source);
         if (enabled) next.push(source);
-        if (next.length === previous.length) return;
+        if (next.length === previous.length) {
+            setPrivacyAppsError(null);
+            return true;
+        }
+        setPrivacyAppsError(null);
         setPrivacyAppsDraft(next);
         setPrivacyAppsSaving(true);
         try {
             await onSave({ ...config, ignored_app_sources: next });
-        } catch {
+            return true;
+        } catch (e) {
+            error(`Failed to update ignored app sources: ${e}`);
             setPrivacyAppsDraft(previous);
+            setPrivacyAppsError(t("clipboard.actionFailed", { error: e instanceof Error ? e.message : String(e) }));
+            return false;
         } finally {
             setPrivacyAppsSaving(false);
         }
@@ -272,7 +282,10 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
     const applyPrivacyAppChange = React.useRef(handlePrivacyAppChange);
     applyPrivacyAppChange.current = handlePrivacyAppChange;
     const handleChooseApp = async () => {
-        setChooseAppFailed(false);
+        if (choosingAppRef.current || privacyAppsLoading || privacyAppsSaving) return;
+        choosingAppRef.current = true;
+        setChoosingApp(true);
+        setPrivacyAppsError(null);
         try {
             const path = await bridge.open({
                 multiple: false,
@@ -282,19 +295,24 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
             if (typeof path !== "string" || !path) return;
             const option = await bridge.invoke<AppSourceOption | null>('app_source_option_for_file', { path });
             if (!option) {
-                setChooseAppFailed(true);
+                setPrivacyAppsError(t("settings.privacyApps.chooseFailed"));
                 return;
             }
-            setChosenAppSources(previous => [...previous.filter(item => item.source !== option.source), option]);
-            await applyPrivacyAppChange.current(option.source, true);
+            const saved = await applyPrivacyAppChange.current(option.source, true);
+            if (saved) {
+                setChosenAppSources(previous => [...previous.filter(item => item.source !== option.source), option]);
+            }
         } catch (e) {
             error(`Failed to choose an app to ignore: ${e}`);
-            setChooseAppFailed(true);
+            setPrivacyAppsError(t("settings.privacyApps.chooseFailed"));
+        } finally {
+            choosingAppRef.current = false;
+            setChoosingApp(false);
         }
     };
 
     const handleOpenPrivacyManager = () => {
-        setChooseAppFailed(false);
+        setPrivacyAppsError(null);
         setPrivacyManagerOpen(true);
         void loadRecentAppSources();
     };
@@ -650,16 +668,16 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                                 {t(isMacPlatform() ? "settings.privacyApps.helpMac" : "settings.privacyApps.help")}
                             </Typography>
                         )}
-                        {chooseAppFailed && (
+                        {privacyAppsError && (
                             <Typography variant="body2" color="error" role="alert">
-                                {t("settings.privacyApps.chooseFailed")}
+                                {privacyAppsError}
                             </Typography>
                         )}
                     </Stack>
                 </DialogContent>
                 <DialogActions>
                     {isMacPlatform() && (
-                        <Button onClick={() => void handleChooseApp()} disabled={privacyAppsLoading || privacyAppsSaving}>
+                        <Button onClick={() => void handleChooseApp()} disabled={privacyAppsLoading || privacyAppsSaving || choosingApp}>
                             {t("settings.privacyApps.choose")}
                         </Button>
                     )}

@@ -122,6 +122,16 @@ impl Machine {
         self.state != PauseState::Recording
     }
 
+    fn toggle(&mut self) -> PauseState {
+        let next = if self.paused() {
+            PauseState::Recording
+        } else {
+            PauseState::PausedIndefinitely
+        };
+        self.set(next);
+        next
+    }
+
     fn tick(&mut self, generation: u64, now: Clock) -> Tick {
         let PauseState::PausedUntil(deadline) = self.state else {
             return Tick::Superseded;
@@ -152,14 +162,17 @@ impl PauseView {
         match state {
             PauseState::Recording => Self::Recording,
             PauseState::PausedIndefinitely => Self::Paused { minutes_left: None },
-            // Round up so that a running pause never reads as zero minutes.
-            PauseState::PausedUntil(deadline) => Self::Paused {
-                minutes_left: Some(
-                    (deadline.remaining(now).as_millis() as u64)
-                        .div_ceil(60_000)
-                        .max(1),
-                ),
-            },
+            PauseState::PausedUntil(deadline) => {
+                let remaining = deadline.remaining(now);
+                if remaining.is_zero() {
+                    Self::Recording
+                } else {
+                    // Round up so that a running pause never reads as zero minutes.
+                    Self::Paused {
+                        minutes_left: Some((remaining.as_millis() as u64).div_ceil(60_000).max(1)),
+                    }
+                }
+            }
         }
     }
 }
@@ -218,6 +231,12 @@ pub(crate) fn set_paused(app: &AppHandle, paused: bool) -> bool {
     publish(app)
 }
 
+/// 在状态机锁内原子翻转暂停态，避免先读标志再写入之间的竞态。
+pub(crate) fn toggle(app: &AppHandle) -> bool {
+    with_machine(|machine| machine.toggle());
+    publish(app)
+}
+
 /// Pauses recording and resumes it after `duration`, unless it is changed before then.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn pause_for(app: &AppHandle, duration: Duration) {
@@ -242,7 +261,8 @@ pub(crate) fn pause_for(app: &AppHandle, duration: Duration) {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn view() -> PauseView {
-    with_machine(|machine| PauseView::of(machine.state, Clock::now()))
+    let machine = MACHINE.lock().unwrap_or_else(|error| error.into_inner());
+    PauseView::of(machine.state, Clock::now())
 }
 
 #[cfg(test)]
@@ -252,6 +272,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     pub(super) static COUNT: std::sync::atomic::AtomicIsize =
         std::sync::atomic::AtomicIsize::new(0);
+
+    static GLOBAL_FLAG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -386,13 +408,27 @@ mod tests {
     fn the_menu_rounds_the_remaining_time_up_to_whole_minutes() {
         let start = Clock::now();
         let deadline = PauseState::PausedUntil(Deadline::after(start, 15 * MINUTE));
-        for (elapsed, minutes) in [(0, 15), (1, 15), (60, 14), (14 * 60 + 59, 1), (15 * 60, 1)] {
+        for (elapsed, minutes) in [(0, 15), (1, 15), (60, 14), (14 * 60 + 59, 1)] {
             let elapsed = Duration::from_secs(elapsed);
             assert_eq!(
                 PauseView::of(deadline, later(start, elapsed, elapsed)),
                 PauseView::Paused {
                     minutes_left: Some(minutes)
                 }
+            );
+        }
+        // 到期前 1 毫秒仍向上取整为 1 分钟，到期瞬间及之后直接呈现为记录中，消除残留 1 分钟窗口。
+        let almost_due = 15 * MINUTE - Duration::from_millis(1);
+        assert_eq!(
+            PauseView::of(deadline, later(start, almost_due, almost_due)),
+            PauseView::Paused {
+                minutes_left: Some(1)
+            }
+        );
+        for overdue in [15 * MINUTE, 15 * MINUTE + Duration::from_secs(1)] {
+            assert_eq!(
+                PauseView::of(deadline, later(start, overdue, overdue)),
+                PauseView::Recording
             );
         }
         assert_eq!(
@@ -406,7 +442,40 @@ mod tests {
     }
 
     #[test]
+    fn toggle_atomically_flips_state_and_cancels_timed_pause() {
+        let start = Clock::now();
+        let mut machine = Machine::new();
+        assert_eq!(machine.toggle(), PauseState::PausedIndefinitely);
+        assert!(machine.paused());
+        assert_eq!(machine.toggle(), PauseState::Recording);
+        assert!(!machine.paused());
+
+        let timer = timed(&mut machine, start, 5 * MINUTE);
+        assert_eq!(machine.toggle(), PauseState::Recording);
+        assert_eq!(
+            machine.tick(timer, later(start, 5 * MINUTE, 5 * MINUTE)),
+            Tick::Superseded
+        );
+    }
+
+    #[test]
+    fn view_is_read_only_and_does_not_overwrite_capture_flag() {
+        let _guard = GLOBAL_FLAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        with_machine(|machine| machine.set(PauseState::Recording));
+        CLIPBOARD_HISTORY_PAUSED.store(true, Ordering::SeqCst);
+        assert_eq!(view(), PauseView::Recording);
+        // 只读查询不应覆盖原子标志。
+        assert!(CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst));
+        CLIPBOARD_HISTORY_PAUSED.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
     fn the_capture_flag_follows_every_state() {
+        let _guard = GLOBAL_FLAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         // The flag is process-wide; other tests only read it through explicit arguments.
         let start = Clock::now();
         let timer = with_machine(|machine| timed(machine, start, MINUTE));

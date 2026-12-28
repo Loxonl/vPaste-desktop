@@ -99,6 +99,8 @@ mod link_preview;
 pub(crate) use link_preview::*;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod macos_app_source;
 mod search_page;
 pub(crate) mod source_metadata;
 use source_metadata::SourceMetadata;
@@ -111,7 +113,7 @@ pub struct CleanupEstimate {
     pub items: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppSourceOption {
     pub source: String,
     pub icon_path: String,

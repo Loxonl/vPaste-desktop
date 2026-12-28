@@ -54,6 +54,7 @@ static APP_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, AppSource>>> = OnceLock:
 struct AppSource {
     name: String,
     icon_path: String,
+    bundle_path: String,
     metadata: SourceMetadata,
     bundle_name: Arc<OnceLock<Option<String>>>,
 }
@@ -66,7 +67,12 @@ impl AppSource {
 
 fn is_ignored_app_source(app_source: &AppSource) -> bool {
     ignores_app(&config::get().ignored_app_sources, app_source, || {
-        application_url(&app_source.metadata.bundle_id).and_then(application_name)
+        clipboard::macos_app_source::resolve_bundle_name_with(
+            &app_source.bundle_path,
+            &app_source.metadata.bundle_id,
+            application_name_for_path,
+            |bundle_id| application_url(bundle_id).and_then(application_name),
+        )
     })
 }
 
@@ -77,14 +83,12 @@ fn ignores_app(
     source: &AppSource,
     bundle_name: impl FnOnce() -> Option<String>,
 ) -> bool {
-    let listed = |name: &str| !name.is_empty() && ignored.iter().any(|source| source == name);
-    !ignored.is_empty()
-        && (listed(&source.name)
-            || source
-                .bundle_name
-                .get_or_init(bundle_name)
-                .as_deref()
-                .is_some_and(listed))
+    clipboard::macos_app_source::ignores_app_with_cache(
+        ignored,
+        &source.name,
+        &source.bundle_name,
+        bundle_name,
+    )
 }
 
 /// Apps with a Dock icon that are running now, under the names and icons a copy would record.
@@ -119,13 +123,24 @@ fn sort_options(options: &mut Vec<clipboard::AppSourceOption>) {
     options.dedup_by(|a, b| a.source == b.source);
 }
 
-/// The option for an app picked as a file. It does not enter the source cache, so later
-/// copies keep the name the running app reports.
+/// The option for an app picked as a file. When an instance with the same bundle
+/// identifier is already running, reuse its running app name and icon so the picker
+/// and live captures stay unified.
 pub(crate) fn app_option_for_file(path: &str) -> Option<clipboard::AppSourceOption> {
     autoreleasepool(|| unsafe {
         let ns_path = NSString::alloc(nil).init_str(path);
         let url: id = msg_send![class!(NSURL), fileURLWithPath:ns_path];
-        let bundle: id = msg_send![class!(NSBundle), bundleWithURL:url];
+        let normalized_path = if url != nil {
+            let url_path: id = msg_send![url, path];
+            nsstring_to_string(url_path).unwrap_or_else(|| path.to_string())
+        } else {
+            path.to_string()
+        };
+        let bundle: id = if url == nil {
+            nil
+        } else {
+            msg_send![class!(NSBundle), bundleWithURL:url]
+        };
         let identifier: id = if bundle == nil {
             nil
         } else {
@@ -135,17 +150,70 @@ pub(crate) fn app_option_for_file(path: &str) -> Option<clipboard::AppSourceOpti
         let option = nsstring_to_string(identifier)
             .filter(|identifier| !identifier.is_empty())
             .and_then(|identifier| {
-                let source = application_name(url)?;
-                let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
-                let icon: id = msg_send![workspace, iconForFile:ns_path];
-                Some(clipboard::AppSourceOption {
-                    source,
-                    icon_path: save_app_icon_png(icon, &identifier).unwrap_or_default(),
-                })
+                let fallback_icon = || {
+                    let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+                    let icon: id = msg_send![workspace, iconForFile:ns_path];
+                    save_app_icon_png(icon, &identifier).unwrap_or_default()
+                };
+                let running = running_app_candidates_for_bundle_id(&identifier);
+                clipboard::macos_app_source::select_file_app_option(
+                    &identifier,
+                    &normalized_path,
+                    &running,
+                    &fallback_icon,
+                    || {
+                        let source = application_name(url)?;
+                        Some(clipboard::AppSourceOption {
+                            source,
+                            icon_path: fallback_icon(),
+                        })
+                    },
+                )
             });
         let _: () = msg_send![ns_path, release];
         option
     })
+}
+
+fn running_app_candidates_for_bundle_id(
+    bundle_id: &str,
+) -> Vec<clipboard::macos_app_source::RunningAppCandidate> {
+    const REGULAR_ACTIVATION_POLICY: isize = 0;
+    unsafe {
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace == nil {
+            return Vec::new();
+        }
+        let apps: id = msg_send![workspace, runningApplications];
+        if apps == nil {
+            return Vec::new();
+        }
+        let count: usize = msg_send![apps, count];
+        (0..count)
+            .filter_map(|index| {
+                let app: id = msg_send![apps, objectAtIndex:index];
+                if app == nil {
+                    return None;
+                }
+                let candidate_id: id = msg_send![app, bundleIdentifier];
+                let candidate_id = nsstring_to_string(candidate_id)?;
+                if candidate_id != bundle_id {
+                    return None;
+                }
+                let policy: isize = msg_send![app, activationPolicy];
+                let source = running_app_source(app)?;
+                Some(clipboard::macos_app_source::RunningAppCandidate {
+                    bundle_id: candidate_id,
+                    bundle_path: source.bundle_path,
+                    is_regular: policy == REGULAR_ACTIVATION_POLICY,
+                    option: clipboard::AppSourceOption {
+                        source: source.name,
+                        icon_path: source.icon_path,
+                    },
+                })
+            })
+            .collect()
+    }
 }
 
 fn application_url(bundle_id: &str) -> Option<id> {
@@ -164,9 +232,25 @@ fn application_url(bundle_id: &str) -> Option<id> {
     }
 }
 
-/// The localized name in an app bundle's Info.plist.
+fn application_name_for_path(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    unsafe {
+        let ns_path = NSString::alloc(nil).init_str(path);
+        let url: id = msg_send![class!(NSURL), fileURLWithPath:ns_path];
+        let name = (url != nil).then(|| application_name(url)).flatten();
+        let _: () = msg_send![ns_path, release];
+        name
+    }
+}
+
+/// The localized name in an app bundle's Info.plist, falling back to the `.app` filename.
 fn application_name(url: id) -> Option<String> {
     unsafe {
+        if url == nil {
+            return None;
+        }
         let bundle: id = msg_send![class!(NSBundle), bundleWithURL:url];
         if bundle == nil {
             return None;
@@ -180,6 +264,12 @@ fn application_name(url: id) -> Option<String> {
                 nsstring_to_string(name)
                     .map(|name| clean_app_source(&name))
                     .filter(|name| !name.is_empty())
+            })
+            .or_else(|| {
+                let component: id = msg_send![url, lastPathComponent];
+                nsstring_to_string(component).and_then(|component| {
+                    clipboard::macos_app_source::clean_app_bundle_filename(&component)
+                })
             })
     }
 }
@@ -505,6 +595,7 @@ fn source_for_bundle_id(bundle_id: &str) -> AppSource {
         if path == nil {
             return source;
         }
+        source.bundle_path = nsstring_to_string(path).unwrap_or_default();
         if let Some(name) = source.bundle_name.get_or_init(|| application_name(url)) {
             source.name = name.clone();
         }
@@ -841,7 +932,7 @@ fn resolve_foreground_app_source_with_vpaste_icon(
     let cache_key = if !bundle_identifier.is_empty() {
         bundle_identifier.clone()
     } else if !bundle_path.is_empty() {
-        bundle_path
+        bundle_path.clone()
     } else {
         name.clone()
     };
@@ -859,6 +950,7 @@ fn resolve_foreground_app_source_with_vpaste_icon(
             .unwrap_or_default();
         let source = AppSource {
             bundle_name: cached.map(|source| source.bundle_name).unwrap_or_default(),
+            bundle_path,
             icon_path,
             name,
             metadata: SourceMetadata {
@@ -870,11 +962,16 @@ fn resolve_foreground_app_source_with_vpaste_icon(
         return Some(source);
     }
 
-    if let Some(cached) = cached {
+    if let Some(mut cached) = cached {
+        if cached.bundle_path.is_empty() && !bundle_path.is_empty() {
+            cached.bundle_path = bundle_path;
+            cache_app_source(cache_key, cached.clone());
+        }
         return Some(cached);
     }
     let source = AppSource {
         bundle_name: Default::default(),
+        bundle_path,
         icon_path: fallback_icon(&cache_key).unwrap_or_default(),
         name,
         metadata: SourceMetadata {
@@ -948,10 +1045,7 @@ fn stable_hash(value: &str) -> u64 {
 }
 
 fn clean_app_source(name: &str) -> String {
-    name.trim()
-        .trim_end_matches(".app")
-        .trim_matches('\0')
-        .to_string()
+    clipboard::macos_app_source::clean_app_source(name)
 }
 
 fn has_multiple_items() -> bool {
@@ -1462,6 +1556,49 @@ mod tests {
 
         assert!(super::app_option_for_file(root.path().to_str().unwrap()).is_none());
         assert!(super::app_option_for_file("/does/not/exist.app").is_none());
+
+        // 当 Info.plist 缺失 CFBundleDisplayName 与 CFBundleName 时，兜底回退到去掉 .app 后缀的文件名。
+        let fallback_bundle = root.path().join("FallbackDemo.APP");
+        let contents_dir = fallback_bundle.join("Contents");
+        std::fs::create_dir_all(&contents_dir).unwrap();
+        std::fs::write(
+            contents_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.example.vpaste.fallback-demo</string>
+</dict>
+</plist>
+"#,
+        )
+        .unwrap();
+        let fallback_path = fallback_bundle.to_string_lossy().to_string();
+        assert_eq!(
+            super::application_name_for_path(&fallback_path).as_deref(),
+            Some("FallbackDemo")
+        );
+        let fallback_option = super::app_option_for_file(&fallback_path).unwrap();
+        assert_eq!(fallback_option.source, "FallbackDemo");
+
+        // bundle_path 存在时，is_ignored_app_source 应直接从运行实例路径解析名称，不依赖 LaunchServices。
+        let mut source = reported("ReportedAlias");
+        source.bundle_path = fallback_path;
+        source.metadata.bundle_id = "com.example.vpaste.unregistered".into();
+        let resolved_bundle_name = || {
+            crate::clipboard::macos_app_source::resolve_bundle_name_with(
+                &source.bundle_path,
+                &source.metadata.bundle_id,
+                super::application_name_for_path,
+                |bundle_id| super::application_url(bundle_id).and_then(super::application_name),
+            )
+        };
+        assert!(super::ignores_app(
+            &["FallbackDemo".to_string()],
+            &source,
+            resolved_bundle_name
+        ));
     }
 
     #[test]

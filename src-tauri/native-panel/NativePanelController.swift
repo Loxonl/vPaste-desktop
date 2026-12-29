@@ -302,6 +302,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private var historyDirty = false
   private var historySyncing = false
   private var historySyncRequestId: UInt64 = 0
+  private var pendingResumePaste: (index: Int?, changeCount: Int)?
   private var resumeRequestId: UInt64 = 0
   private var historyRecovery = false
   private var viewportRevision: UInt64 = 0
@@ -948,6 +949,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   func dismiss(animated: Bool = true) {
     guard !closed, !hiddenForCardDrag else { return }
+    pendingResumePaste = nil
     pendingSubmit = nil
     removalPendingUndo = false
     pointerRemovalState = nil
@@ -1055,6 +1057,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     pointerRemovalState = nil
     removalPendingUndo = false
     bridge.setKey(false)
+    pendingResumePaste = nil
     pendingSubmit = nil
     scheduleFocusLoss()
   }
@@ -1351,6 +1354,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       "hash": config.editorReturnHash ?? ""]
     let sentId = bridge.send("history-resume", args, onAssigned: { self.resumeRequestId = $0 }) { [weak self] result in
       guard let self, !self.closed, self.generation == epoch else { return }
+      let pending = self.pendingResumePaste
+      self.pendingResumePaste = nil
       let resumeId = self.resumeRequestId
       self.resumeRequestId = 0
       do {
@@ -1375,6 +1380,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
           self.historyDirty = true
         }
         self.readyQuery = self.currentQuery
+        if let pending, !staleOrDraining, !self.hiding, !self.pasteQueue.active,
+          self.window.isKeyWindow, self.searchEditor == nil,
+          pending.changeCount == NSPasteboard.general.changeCount {
+          self.action("paste", at: pending.index ?? self.selected)
+        }
         self.synchronizeHistoryIfNeeded()
       } catch { self.queryFailed(error.localizedDescription) }
     }
@@ -2034,12 +2044,18 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     case .filter(let index):
       if index != filterIndex { changeFilter(index) }
     case .quick(let index):
-      guard resumeRequestId == 0, !historySyncing, !busyAction else { return false }
+      if resumeRequestId != 0 { return deferResumePaste(index) }
+      guard !historySyncing, !busyAction else { return false }
       submitResult(quickIndex: index)
     case .plain:
       if searchEditor != nil { submitResult("paste-plain") }
       else if !pasteQueue.active || queueKeyboardIndex != nil { action("paste-plain", at: selected) }
     }
+    return true
+  }
+  private func deferResumePaste(_ index: Int?) -> Bool {
+    guard !pasteQueue.active, searchEditor == nil, !busyAction, !hiding else { return false }
+    pendingResumePaste = (index, NSPasteboard.general.changeCount)
     return true
   }
   private func key(_ event: NSEvent) -> Bool {
@@ -2093,6 +2109,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       openContextMenu(at: selected, point: nil)
       return true
     case 36, 76:
+      if resumeRequestId != 0 { return deferResumePaste(nil) }
       if !pasteQueue.active || queueKeyboardIndex != nil { action("paste", at: selected) }
       return true
     case 48 where config.tabQuickSelectEnabled:

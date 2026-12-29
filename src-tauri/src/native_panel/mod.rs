@@ -992,7 +992,11 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
         "history-resume" => {
             let preserve = r.preserve_history;
             let hash = (!r.hash.is_empty()).then(|| r.hash.clone());
-            blocking(move || history::resume(panel_tabs()?, open, preserve, hash.as_deref())).await
+            blocking(move || {
+                clipboard::macos::listen::poll_before_panel_resume()?;
+                history::resume(panel_tabs()?, open, preserve, hash.as_deref())
+            })
+            .await
         }
         #[cfg(debug_assertions)]
         "developer" => {

@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::slice;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -274,7 +274,25 @@ fn application_name(url: id) -> Option<String> {
     }
 }
 
+// A panel opened immediately after Cmd+C must not read history before the next poll.
+static POLL_NOW: OnceLock<mpsc::Sender<mpsc::Sender<()>>> = OnceLock::new();
+
+pub(crate) fn poll_before_panel_resume() -> Result<(), String> {
+    let Some(listener) = POLL_NOW.get() else {
+        return Ok(()); // Capture is disabled in local acceptance mode.
+    };
+    let (done, response) = mpsc::channel();
+    listener
+        .send(done)
+        .map_err(|_| "Clipboard listener unavailable")?;
+    response
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "Clipboard capture timed out".into())
+}
+
 pub fn start(app: AppHandle) {
+    let (wake, requests) = mpsc::channel();
+    let _ = POLL_NOW.set(wake);
     thread::spawn(move || {
         let mut system_clipboard = match autoreleasepool(Clipboard::new) {
             Ok(c) => c,
@@ -284,6 +302,7 @@ pub fn start(app: AppHandle) {
             }
         };
 
+        let mut completion: Option<mpsc::Sender<()>> = None;
         let mut last_queue_state_emit: Option<Instant> = None;
 
         loop {
@@ -310,7 +329,14 @@ pub fn start(app: AppHandle) {
             } else {
                 CLIPBOARD_POLL_INTERVAL_MS
             };
-            thread::sleep(Duration::from_millis(poll_interval_ms));
+            if let Some(done) = completion.take() {
+                let _ = done.send(());
+            }
+            completion = match requests.recv_timeout(Duration::from_millis(poll_interval_ms)) {
+                Ok(done) => Some(done),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
         }
     });
 }

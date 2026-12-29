@@ -98,8 +98,11 @@ inline void SetGlyphInteraction(winrt::Microsoft::UI::Xaml::FrameworkElement con
     const auto key = winrt::box_value(IconScaleResource);
     const auto resources = icon.Resources();
     if (!enabled || interaction == IconInteraction::Reset) {
-        if (const auto previous = resources.TryLookup(key)) {
-            icon.StopAnimation(previous.as<ICompositionAnimationBase>());
+        // Remove 仅作用于本地 ResourceDictionary，必须先校验 HasKey 避免 TryLookup 误命中后抛 E_FAIL 闪退。
+        if (resources.HasKey(key)) {
+            if (const auto previous = resources.TryLookup(key)) {
+                icon.StopAnimation(previous.as<ICompositionAnimationBase>());
+            }
             resources.Remove(key);
             icon.Scale(rest);
         }

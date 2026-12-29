@@ -754,22 +754,57 @@ fn insert_rich_text_if_present(
     Ok(None)
 }
 
+/// macOS 剪贴板图像选优：仅当 `com.compuserve.gif` 经逐帧解码确认为真多帧动图时才优先于 `public.png`；
+/// 单帧静态 GIF 与 `public.png` 并存时优先无损 PNG，独有单帧 GIF 仍保留原件。
+fn select_macos_pasteboard_image_bytes(
+    gif: Option<Vec<u8>>,
+    png: Option<Vec<u8>>,
+    fallback: Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut single_frame_gif = None;
+    if let Some(bytes) = gif {
+        let kind = {
+            let _decode_guard = crate::image_preview::decode_lock()?;
+            crate::gif_inspect::classify_gif(
+                &bytes,
+                crate::clipboard_budget::ImageOperation::Automatic,
+            )?
+        };
+        match kind {
+            crate::gif_inspect::GifKind::ValidAnimated => return Ok(Some(bytes)),
+            crate::gif_inspect::GifKind::ValidSingleFrame => single_frame_gif = Some(bytes),
+            crate::gif_inspect::GifKind::Invalid => {}
+        }
+    }
+    if let Some(bytes) = png {
+        return Ok(Some(bytes));
+    }
+    if let Some(bytes) = fallback {
+        return Ok(Some(bytes));
+    }
+    Ok(single_frame_gif)
+}
+
 fn insert_image_if_present(
     app_source: &AppSource,
     queue_only: bool,
     snapshot: isize,
 ) -> Result<Option<String>, String> {
-    // Check NSData length before copying; do not ask arboard to decode an unbounded raster.
-    let Some(bytes) = read_pasteboard_data(
-        &[
-            "com.compuserve.gif",
-            "public.png",
-            "public.tiff",
-            "public.jpeg",
-        ],
+    // 先校验 NSData 长度上限，再按“真多帧 GIF > public.png > tiff/jpeg > 独有单帧 GIF”选优。
+    let gif = read_pasteboard_data(
+        &["com.compuserve.gif"],
         crate::clipboard_budget::IMAGE_SOURCE_BYTES,
-    )?
-    else {
+    )?;
+    let png = read_pasteboard_data(&["public.png"], crate::clipboard_budget::IMAGE_SOURCE_BYTES)?;
+    let fallback = if png.is_none() {
+        read_pasteboard_data(
+            &["public.tiff", "public.jpeg"],
+            crate::clipboard_budget::IMAGE_SOURCE_BYTES,
+        )?
+    } else {
+        None
+    };
+    let Some(bytes) = select_macos_pasteboard_image_bytes(gif, png, fallback)? else {
         return Ok(None);
     };
     crate::image_preview::metadata_from_bytes("", &bytes)?;

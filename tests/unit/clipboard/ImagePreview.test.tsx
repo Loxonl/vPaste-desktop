@@ -597,4 +597,66 @@ describe("ImagePreview", () => {
         expect(labelRule).toContain("top: calc(50% + 26px)");
         expect(labelRule).toContain("font-weight: 500");
     });
+
+    it("hides the GIF badge and keeps static preview for single-frame GIFs", async () => {
+        const onGifFormatChange = vi.fn();
+        invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+            if (command === "history_image_metadata") {
+                return {
+                    width: 320,
+                    height: 180,
+                    isGif: true,
+                    isAnimatedGif: false,
+                    sourceBytes: 2048,
+                    previewLimited: false,
+                    animationLimited: false,
+                };
+            }
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: "C:\\cache\\single-frame-thumb.png",
+                    metadata: {
+                        width: 320,
+                        height: 180,
+                        isGif: true,
+                        isAnimatedGif: false,
+                        sourceBytes: 2048,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command} ${JSON.stringify(args)}`);
+        });
+
+        const item = new Item(
+            8,
+            "single-frame-gif-hash",
+            ItemType.Image,
+            "C:\\history\\chart.gif",
+            Date.now(),
+        );
+        const { container } = render(
+            <ImagePreview
+                item={item}
+                active={true}
+                t={((key: string) => key) as never}
+                onGifFormatChange={onGifFormatChange}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\single-frame-thumb.png",
+            );
+        });
+        // 即使文件后缀为 .gif，在初始渲染与元数据加载完成后均严禁触发动图角标 true。
+        expect(onGifFormatChange).not.toHaveBeenCalledWith(true);
+        expect(onGifFormatChange).toHaveBeenLastCalledWith(false);
+        expect(invokeMock).not.toHaveBeenCalledWith(
+            "resolve_history_media",
+            expect.objectContaining({ intent: "animated" }),
+        );
+    });
 });

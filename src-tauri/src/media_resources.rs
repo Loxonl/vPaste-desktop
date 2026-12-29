@@ -271,6 +271,7 @@ fn build_with_size(
                 width: 0,
                 height: 0,
                 is_gif: false,
+                is_animated_gif: Some(false),
                 source_bytes,
                 preview_limited: true,
                 animation_limited: false,
@@ -294,7 +295,7 @@ fn build_with_size(
         });
     }
     let original_allowed = (intent == MediaIntent::Preview
-        || (intent == MediaIntent::Animated && metadata.is_gif))
+        || (intent == MediaIntent::Animated && metadata.has_gif_animation()))
         && !metadata.animation_limited;
     let original = || -> Result<String, String> {
         let publish = |bytes: &[u8]| {

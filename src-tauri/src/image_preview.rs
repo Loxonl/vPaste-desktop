@@ -13,7 +13,7 @@ pub const CARD_PREVIEW_MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 pub const CARD_PREVIEW_MAX_PIXELS: u64 = crate::clipboard_budget::AUTOMATIC_PIXELS;
 pub const ANIMATED_PREVIEW_MAX_SOURCE_BYTES: u64 = crate::clipboard_budget::ANIMATION_SOURCE_BYTES;
 pub(crate) const CARD_PREVIEW_MAX_DIMENSION: u32 = 16_384;
-const CARD_PREVIEW_CACHE_VERSION: &str = "card-preview-v6";
+const CARD_PREVIEW_CACHE_VERSION: &str = "card-preview-v7";
 
 static IMAGE_DECODE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -23,12 +23,23 @@ pub struct HistoryImageMetadata {
     pub width: u32,
     pub height: u32,
     pub is_gif: bool,
+    /// 经逐帧解码校验确认是否为真多帧动图（旧缓存兼容缺省为 None，由调用方平滑刷新）。
+    #[serde(default)]
+    pub is_animated_gif: Option<bool>,
     #[serde(default)]
     pub source_bytes: u64,
     #[serde(default)]
     pub preview_limited: bool,
     #[serde(default)]
     pub animation_limited: bool,
+}
+
+impl HistoryImageMetadata {
+    /// 仅对经逐帧解码明确证实为真多帧动图的 GIF 展示动图角标并允许动画播放；
+    /// 绝不对缺省/未证实的旧缓存默认返回 true。
+    pub fn has_gif_animation(&self) -> bool {
+        self.is_gif && self.is_animated_gif == Some(true)
+    }
 }
 
 pub(crate) fn image_dimensions_from_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
@@ -155,6 +166,7 @@ fn apply_limits(mut metadata: HistoryImageMetadata) -> HistoryImageMetadata {
         || pixels > CARD_PREVIEW_MAX_PIXELS
         || metadata.width > CARD_PREVIEW_MAX_DIMENSION
         || metadata.height > CARD_PREVIEW_MAX_DIMENSION;
+    // 保持 GIF 体积/预览安全护栏：超过 10 MiB 的任何 GIF 均禁止直接以原文件播放，强制走静态缩略图。
     metadata.animation_limited = metadata.is_gif
         && (metadata.animation_limited
             || metadata.source_bytes > ANIMATED_PREVIEW_MAX_SOURCE_BYTES
@@ -205,15 +217,30 @@ fn write_metadata_cache(path: &Path, metadata: HistoryImageMetadata) {
 
 pub fn metadata_from_bytes(path: &str, bytes: &[u8]) -> Result<HistoryImageMetadata, String> {
     let (width, height) = image_dimensions_from_bytes(bytes)?;
+    let is_gif = crate::gif_inspect::is_gif_header(bytes);
+    let is_animated_gif = if is_gif {
+        match crate::gif_inspect::classify_gif(
+            bytes,
+            crate::clipboard_budget::ImageOperation::Automatic,
+        ) {
+            Ok(crate::gif_inspect::GifKind::ValidAnimated) => Some(true),
+            Ok(crate::gif_inspect::GifKind::ValidSingleFrame)
+            | Ok(crate::gif_inspect::GifKind::Invalid) => Some(false),
+            Err(_) => None,
+        }
+    } else {
+        Some(false)
+    };
     let mut metadata = apply_limits(HistoryImageMetadata {
         width,
         height,
-        is_gif: bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        is_gif,
+        is_animated_gif,
         source_bytes: bytes.len() as u64,
         preview_limited: false,
         animation_limited: false,
     });
-    if metadata.is_gif && !metadata.animation_limited {
+    if metadata.has_gif_animation() && !metadata.animation_limited {
         metadata.animation_limited = !gif_animation_within_budget(bytes, width, height);
     }
     if let Some(cache_path) = metadata_cache_path(path) {
@@ -229,10 +256,29 @@ pub fn metadata_for_path(path: &str) -> Result<HistoryImageMetadata, String> {
         .as_ref()
         .and_then(|path| read_metadata_cache(path))
     {
-        let normalized = apply_limits(HistoryImageMetadata {
+        let mut normalized = apply_limits(HistoryImageMetadata {
             source_bytes,
             ..cached
         });
+        if normalized.is_gif && normalized.is_animated_gif.is_none() {
+            // 旧版 metadata.json 缺少 is_animated_gif 字段时，按当前图片路径回算真实动画标志并回写缓存；
+            // 若源图超预览上限或不可解码，保守按 false 处理，绝不默认判动画。
+            let animated = if normalized.preview_limited {
+                false
+            } else {
+                read_card_source(path)
+                    .ok()
+                    .and_then(|bytes| {
+                        crate::gif_inspect::classify_gif(
+                            &bytes,
+                            crate::clipboard_budget::ImageOperation::Automatic,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|kind| kind == crate::gif_inspect::GifKind::ValidAnimated)
+            };
+            normalized.is_animated_gif = Some(animated);
+        }
         if normalized != cached {
             if let Some(path) = &cache_path {
                 write_metadata_cache(path, normalized);
@@ -245,6 +291,7 @@ pub fn metadata_for_path(path: &str) -> Result<HistoryImageMetadata, String> {
             width: 0,
             height: 0,
             is_gif: false,
+            is_animated_gif: Some(false),
             source_bytes,
             preview_limited: true,
             animation_limited: false,
@@ -256,10 +303,12 @@ pub fn metadata_for_path(path: &str) -> Result<HistoryImageMetadata, String> {
             .map_err(|error| error.to_string())?
             .read(&mut header)
             .map_err(|error| error.to_string())?;
+        let is_gif = read == 6 && crate::gif_inspect::is_gif_header(&header);
         apply_limits(HistoryImageMetadata {
             width,
             height,
-            is_gif: read == 6 && matches!(&header, b"GIF87a" | b"GIF89a"),
+            is_gif,
+            is_animated_gif: (!is_gif).then_some(false),
             source_bytes,
             preview_limited: false,
             animation_limited: false,
@@ -268,7 +317,7 @@ pub fn metadata_for_path(path: &str) -> Result<HistoryImageMetadata, String> {
         let bytes = read_card_source(path)?;
         return metadata_from_bytes(path, &bytes);
     };
-    if metadata.is_gif && !metadata.animation_limited {
+    if metadata.is_gif && !metadata.preview_limited {
         return metadata_from_bytes(path, &read_card_source(path)?);
     }
     if let Some(path) = &cache_path {
@@ -422,12 +471,68 @@ mod svg_metadata_tests {
     }
 
     #[test]
+    fn gif_metadata_distinguishes_single_frame_from_animated_gif() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+
+        let single_path = root.path().join("single.gif");
+        fs::write(&single_path, gif_frames(2, 2, 1)).unwrap();
+        let single = metadata_for_path(single_path.to_str().unwrap()).unwrap();
+        assert!(single.is_gif);
+        assert_eq!(single.is_animated_gif, Some(false));
+        assert!(!single.has_gif_animation());
+        assert!(!single.animation_limited);
+
+        let multi_path = root.path().join("animated.gif");
+        fs::write(&multi_path, gif_frames(2, 2, 2)).unwrap();
+        let multi = metadata_for_path(multi_path.to_str().unwrap()).unwrap();
+        assert!(multi.is_gif);
+        assert_eq!(multi.is_animated_gif, Some(true));
+        assert!(multi.has_gif_animation());
+        assert!(!multi.animation_limited);
+
+        // 旧版 metadata.json（含 isGif=true 但缺 isAnimatedGif 字段）指向单帧 GIF 时，
+        // 必须重算并回写 is_animated_gif=Some(false)，绝不默认判 true。
+        let legacy_single_cache = metadata_cache_path(single_path.to_str().unwrap()).unwrap();
+        fs::write(
+            &legacy_single_cache,
+            r#"{"width":2,"height":2,"isGif":true}"#,
+        )
+        .unwrap();
+        let repaired_single = metadata_for_path(single_path.to_str().unwrap()).unwrap();
+        assert!(repaired_single.is_gif);
+        assert_eq!(repaired_single.is_animated_gif, Some(false));
+        assert!(!repaired_single.has_gif_animation());
+        let persisted_single = read_metadata_cache(&legacy_single_cache).unwrap();
+        assert_eq!(persisted_single.is_animated_gif, Some(false));
+
+        // 旧版 metadata.json 指向真多帧动图时，自动回算并回写 is_animated_gif=Some(true)。
+        let legacy_multi_cache = metadata_cache_path(multi_path.to_str().unwrap()).unwrap();
+        fs::write(
+            &legacy_multi_cache,
+            r#"{"width":2,"height":2,"isGif":true}"#,
+        )
+        .unwrap();
+        let repaired_multi = metadata_for_path(multi_path.to_str().unwrap()).unwrap();
+        assert!(repaired_multi.has_gif_animation());
+        assert_eq!(
+            read_metadata_cache(&legacy_multi_cache)
+                .unwrap()
+                .is_animated_gif,
+            Some(true)
+        );
+    }
+
+    #[test]
     fn svg_dimensions_participate_in_the_existing_pixel_budget() {
         let (width, height) = image_dimensions_from_bytes(br#"<svg xmlns="http://www.w3.org/2000/svg" width="12000" height="5000"><rect width="100%" height="100%"/></svg>"#).unwrap();
         let metadata = apply_limits(HistoryImageMetadata {
             width,
             height,
             is_gif: false,
+            is_animated_gif: Some(false),
             source_bytes: 128,
             preview_limited: false,
             animation_limited: false,
@@ -470,6 +575,7 @@ mod svg_metadata_tests {
             width,
             height,
             is_gif: false,
+            is_animated_gif: Some(false),
             source_bytes: 68,
             preview_limited: false,
             animation_limited: false,

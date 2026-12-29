@@ -28,9 +28,11 @@ describe("native card content feedback", () => {
     });
     it("excludes child actions from both card paste gestures", () => {
         const panel = read(`${directory}WinUiPanel.cpp`);
-        for (const event of ["Tapped", "DoubleTapped"]) {
-            const handler = panel.match(new RegExp(`surface\\.${event}\\([\\s\\S]*?\\n            \\}\\);`))?.[0];
-            expect(handler).toContain("IsCardAction(args.OriginalSource())");
+        const tapCard = panel.match(/const auto tapCard = \[target\][\s\S]*?\n            \};/)?.[0];
+        expect(tapCard).toContain("IsCardAction(source)");
+        expect(tapCard).toContain("IsCardScrollControl(source)");
+        for (const event of ["TappedEvent", "DoubleTappedEvent"]) {
+            expect(panel).toContain(`surface.AddHandler(UIElement::${event}(),`);
         }
     });
 });

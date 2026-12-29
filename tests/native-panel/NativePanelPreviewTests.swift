@@ -81,4 +81,89 @@ final class NativePanelPreviewTests: XCTestCase {
     XCTAssertEqual(requests.last, "preview")
     preview.close()
   }
+
+  func testEmptyAssetMediaPlaceholderHidesTextScrollAndNeverLeaksInternalPath() {
+    _ = NSApplication.shared
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
+    defer { view.releaseContent() }
+    let secretPath = "/Users/test/Library/Application Support/vPaste/data/internal-secret-hash"
+    let limitedImage = PanelCard(
+      hash: "limited-image", itemType: "Image", text: secretPath, source: "Preview",
+      sourceIcon: "", remote: false, time: 0, color: "", favorite: false, tags: [],
+      assetPath: "", animationPath: "", dimensions: "4096 × 4096", mediaWidth: 4096,
+      mediaHeight: 4096, displayTitle: "", displaySubtitle: "", displaySymbol: "",
+      fileFormat: "", isGif: true, rich: [], exportImage: true,
+      previewLimited: true, sourceBytes: 34_603_008)
+
+    view.configure(limitedImage, placeholder: "", media: PanelMedia(), scale: 1,
+      query: "", selected: false)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertTrue(view.cardTextScrollHidden)
+    XCTAssertFalse(view.cardKindIconHidden)
+    XCTAssertFalse(view.cardDetailTitleHidden)
+    XCTAssertFalse(view.cardDetailSubtitleHidden)
+    XCTAssertFalse(view.cardDetailTitleText.contains(secretPath))
+    XCTAssertFalse(view.cardDetailSubtitleText.contains(secretPath))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("4096 × 4096"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("Reduced preview"))
+    let imageAccessibility = view.accessibilityLabel() ?? ""
+    XCTAssertFalse(imageAccessibility.contains(secretPath))
+    XCTAssertTrue(imageAccessibility.contains("Reduced preview"))
+
+    let limitedFile = PanelCard(
+      hash: "limited-file", itemType: "File", text: "/Users/test/Downloads/huge-animation.gif",
+      source: "Finder", sourceIcon: "", remote: false, time: 0, color: "", favorite: false,
+      tags: [], assetPath: "", animationPath: "", dimensions: "3840 × 2160", mediaWidth: 3840,
+      mediaHeight: 2160, displayTitle: "huge-animation.gif",
+      displaySubtitle: "/Users/test/Downloads/huge-animation.gif", displaySymbol: "doc.fill",
+      fileFormat: "GIF", isGif: true, rich: [], exportImage: true,
+      previewLimited: true, sourceBytes: 36_700_160)
+
+    view.configure(limitedFile, placeholder: "", media: PanelMedia(), scale: 1,
+      query: "", selected: false)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertTrue(view.cardTextScrollHidden)
+    XCTAssertFalse(view.cardKindIconHidden)
+    XCTAssertEqual(view.cardDetailTitleText, "huge-animation.gif")
+    XCTAssertFalse(view.cardDetailSubtitleText.contains("/Users/test/Downloads"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("Reduced preview"))
+    let fileAccessibility = view.accessibilityLabel() ?? ""
+    XCTAssertFalse(fileAccessibility.contains("/Users/test/Downloads"))
+    XCTAssertTrue(fileAccessibility.contains("huge-animation.gif"))
+  }
+
+  func testUnselectedImageDecodeFailureFallsBackToPlaceholderWithoutLeakingPath() {
+    _ = NSApplication.shared
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
+    defer { view.releaseContent() }
+    let missingPath = NSTemporaryDirectory() + "vpaste-missing-\(UUID().uuidString).png"
+    let card = PanelCard(
+      hash: "missing-image-asset", itemType: "Image", text: missingPath, source: "Preview",
+      sourceIcon: "", remote: false, time: 0, color: "", favorite: false, tags: [],
+      assetPath: missingPath, animationPath: "", dimensions: "", mediaWidth: 0,
+      mediaHeight: 0, displayTitle: "", displaySubtitle: "", displaySymbol: "",
+      fileFormat: "", isGif: false, rich: [], exportImage: true,
+      previewLimited: false, sourceBytes: 0)
+
+    view.configure(card, placeholder: "", media: PanelMedia(), scale: 1,
+      query: "", selected: false)
+    let deadline = Date(timeIntervalSinceNow: 2.0)
+    while view.cardDetailSubtitleHidden && Date() < deadline {
+      RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+    }
+    view.layoutSubtreeIfNeeded()
+    XCTAssertTrue(view.cardImageHidden)
+    XCTAssertTrue(view.cardTextScrollHidden)
+    XCTAssertFalse(view.cardKindIconHidden)
+    XCTAssertFalse(view.cardDetailTitleHidden)
+    XCTAssertFalse(view.cardDetailSubtitleHidden)
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("Preview unavailable"))
+    XCTAssertFalse(view.cardDetailTitleText.contains(missingPath))
+    XCTAssertFalse(view.cardDetailSubtitleText.contains(missingPath))
+    let accessibility = view.accessibilityLabel() ?? ""
+    XCTAssertFalse(accessibility.contains(missingPath))
+    XCTAssertTrue(accessibility.contains("Preview unavailable"))
+  }
 }

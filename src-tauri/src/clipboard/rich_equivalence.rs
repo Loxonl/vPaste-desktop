@@ -141,6 +141,64 @@ pub(crate) fn rich_equivalence_fingerprint(
     Some(out)
 }
 
+/// Word for Mac adds an OLE bookmark on the second copy of a selection.
+/// Compare only a matched HTML/RTF pair after both passed the usual attachment checks.
+pub(super) fn word_added_copy_bookmark(
+    html: Option<&[u8]>,
+    rtf: Option<&[u8]>,
+    old_html: Option<&[u8]>,
+    old_rtf: Option<&[u8]>,
+) -> Option<bool> {
+    let html = std::str::from_utf8(html?).ok()?;
+    let (_, suffix) = html.split_once("<a name=\"OLE_LINK")?;
+    let (number, _) = suffix.split_once("\">")?;
+    if number.is_empty() || number.len() > 10 || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let old_html = std::str::from_utf8(old_html?).ok()?;
+    let rtf = std::str::from_utf8(rtf?).ok()?;
+    let old_rtf = old_rtf?;
+    let name = format!("OLE_LINK{number}");
+    let start = format!(r"{{\*\bkmkstart {name}}}");
+    let end = format!(r"{{\*\bkmkend {name}}}");
+    if !html.contains("xmlns:w=\"urn:schemas-microsoft-com:office:word\"")
+        || old_html.contains("OLE_LINK")
+        || html.matches("</a>").count() != 1
+        || rtf.contains(r"\bin")
+        || rtf.matches("OLE_LINK").count() != 2
+        || !rtf.split_once(&start)?.1.contains(&end)
+    {
+        return None;
+    }
+
+    let mut unmarked = html
+        .replacen(&format!("<a name=\"{name}\">"), "", 1)
+        .replacen("</a>", "", 1);
+    // A final paragraph can carry the bookmark in a span around its text only.
+    let continuation = format!("<span style='mso-bookmark:{name}'>");
+    if let Some((before, after)) = unmarked.split_once(&continuation) {
+        let (span, rest) = after.split_once('>')?;
+        let tail = format!("</span></span>{span}><o:p>");
+        let (text, end) = rest.split_once(&tail)?;
+        unmarked = format!("{before}{span}>{text}<o:p>{end}");
+    }
+    // Word wraps long lines at a space or a CSS separator. Keep other whitespace exact.
+    let unwrap_lines = |s: &str| {
+        s.replace(":\r\n", ":")
+            .replace(";\r\n", ";")
+            .replace("\r\n ", " ")
+            .replace("\r\n", " ")
+    };
+    if unwrap_lines(&unmarked) != unwrap_lines(old_html) {
+        return None;
+    }
+    let unmarked_rtf = rtf.replacen(&start, "", 1).replacen(&end, "", 1);
+    Some(
+        normalize_rtf_for_equivalence(unmarked_rtf.as_bytes())?
+            == normalize_rtf_for_equivalence(old_rtf)?,
+    )
+}
+
 fn update_tagged_slice(hasher: &mut Sha256, tag: &[u8; 3], bytes: &[u8]) {
     hasher.update(tag);
     hasher.update((bytes.len() as u64).to_le_bytes());

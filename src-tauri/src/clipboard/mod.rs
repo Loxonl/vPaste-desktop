@@ -4015,7 +4015,19 @@ fn equivalent_rich_capture(
         ) else {
             continue;
         };
-        if old_fp != incoming_fp {
+        if old_fp != incoming_fp
+            && !(bundle_id.eq_ignore_ascii_case("com.microsoft.Word")
+                && row
+                    .source_metadata
+                    .bundle_id
+                    .eq_ignore_ascii_case(bundle_id)
+                && rich_equivalence::word_added_copy_bookmark(
+                    html,
+                    rtf,
+                    old_html.as_deref(),
+                    old_rtf.as_deref(),
+                ) == Some(true))
+        {
             continue;
         }
 
@@ -7847,6 +7859,76 @@ mod tests {
         out.extend_from_slice(body.as_bytes());
         out.extend_from_slice(trailing);
         out
+    }
+
+    #[test]
+    fn word_mac_recapture_with_matching_ole_bookmark_preserves_first_copy() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        db::init();
+        let copy = |html: &str, rtf: &str, bundle: &str| {
+            capture_rich_text_from_app(
+                "Sample text".into(),
+                Some(html.as_bytes().to_vec()),
+                Some(rtf.as_bytes().to_vec()),
+                None,
+                "Microsoft Word",
+                "",
+                CaptureContext::from(false).with_source(SourceMetadata {
+                    bundle_id: bundle.into(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        };
+        let word = "com.microsoft.Word";
+        let html = "<html xmlns:w=\"urn:schemas-microsoft-com:office:word\"><!--StartFragment--><p class=MsoNormal><span style='color:red'>Sample text</span></p><!--EndFragment--></html>";
+        let marked = html
+            .replace("<span", "<a name=\"OLE_LINK1\"><span")
+            .replace("</p>", "</a></p>")
+            .replace("Sample text", "Sample\r\ntext");
+        let rtf = r"{\rtf1\ansi\insrsid1 Sample text\par}";
+        let linked =
+            r"{\rtf1\ansi\insrsid2 {\*\bkmkstart OLE_LINK1}Sample text{\*\bkmkend OLE_LINK1}\par}";
+        let first = copy(html, rtf, word);
+        assert_eq!(first, copy(&marked, linked, word));
+        assert_eq!(
+            fs::read(
+                restore_meta(&stored_history_item(&first).unwrap().source, false)
+                    .unwrap()
+                    .unwrap()
+                    .rtf_path
+            )
+            .unwrap(),
+            rtf.as_bytes()
+        );
+        assert_ne!(first, copy(&marked.replace("red", "blue"), linked, word));
+        assert_ne!(
+            first,
+            copy(
+                &marked.replace("Sample\r\ntext", "Sample  text"),
+                linked,
+                word
+            )
+        );
+        assert_ne!(
+            first,
+            copy(&marked, &linked.replace("Sample", r"\b Sample"), word)
+        );
+        assert_ne!(
+            first,
+            copy(&marked, &linked.replace("OLE_LINK1", "OLE_LINK2"), word)
+        );
+        assert_ne!(first, copy(&marked, linked, "other.app"));
+        reset_test_storage_config();
     }
 
     #[test]

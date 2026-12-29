@@ -67,6 +67,8 @@ pub(super) fn media_details(
         ""
     };
     let mut value = serde_json::to_value(metadata).expect("image metadata is serializable");
+    // WinUI 侧通过 media.isGif 决定是否点亮动图角标，必须严格反映真多帧动画状态而非仅文件格式。
+    value["isGif"] = json!(metadata.has_gif_animation());
     value["format"] = json!(format);
     value
 }
@@ -312,6 +314,7 @@ mod tests {
             width: 24,
             height: 16,
             is_gif: true,
+            is_animated_gif: Some(true),
             source_bytes: 4096,
             preview_limited: true,
             animation_limited: true,
@@ -322,9 +325,29 @@ mod tests {
         assert_eq!(details["sourceBytes"], 4096);
         assert_eq!(details["previewLimited"], true);
         assert_eq!(details["animationLimited"], true);
+        assert_eq!(details["isGif"], true);
         assert_eq!(details["format"], "GIF");
+        // 单帧静态 GIF 与未证实旧元数据在 media.isGif 上必须输出 false，避免 WinUI 亮起动图角标。
+        let single_frame_gif = crate::image_preview::HistoryImageMetadata {
+            is_animated_gif: Some(false),
+            preview_limited: false,
+            animation_limited: false,
+            ..metadata
+        };
+        let single_details = media_details(&single_frame_gif, "chart.gif");
+        assert_eq!(single_details["isGif"], false);
+        assert_eq!(single_details["format"], "GIF");
+        let unverified_legacy_gif = crate::image_preview::HistoryImageMetadata {
+            is_animated_gif: None,
+            ..single_frame_gif
+        };
+        assert_eq!(
+            media_details(&unverified_legacy_gif, "legacy.gif")["isGif"],
+            false
+        );
         let ordinary = crate::image_preview::HistoryImageMetadata {
             is_gif: false,
+            is_animated_gif: Some(false),
             preview_limited: false,
             animation_limited: false,
             ..metadata

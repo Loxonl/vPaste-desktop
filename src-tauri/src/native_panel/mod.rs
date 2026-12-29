@@ -1074,7 +1074,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
                 return Err("Native panel session changed".into());
             }
             let mut receipt =
-                crate::copy_history_record(app.clone(), hash.clone(), r.plain).await?;
+                crate::copy_history_record(app.clone(), hash.clone(), r.plain, None).await?;
             if r.op == "paste" {
                 let allowed = crate::check_paste_accessibility_permission().granted;
                 // Wait for the non-activating native panel to finish closing and
@@ -1599,8 +1599,8 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
             media_width = media.metadata.width;
             media_height = media.metadata.height;
             asset_path = media.asset_path;
-            is_gif = media.metadata.is_gif;
-            if media.metadata.is_gif && !media.metadata.animation_limited {
+            is_gif = media.metadata.has_gif_animation();
+            if media.metadata.has_gif_animation() && !media.metadata.animation_limited {
                 animation_path = path;
             }
         }
@@ -1901,7 +1901,7 @@ fn is_image_path(path: &str) -> bool {
 // Copy text produced by a menu action and record it as vPaste history, as the
 // WebView does for converted colors and containing-folder paths.
 fn copy_generated_text(app: &AppHandle, text: String) -> Result<(), String> {
-    crate::copy(app.clone(), text.clone(), "Text".into(), None)?;
+    crate::copy(app.clone(), text.clone(), "Text".into(), None, None)?;
     crate::record_text_history(text);
     Ok(())
 }

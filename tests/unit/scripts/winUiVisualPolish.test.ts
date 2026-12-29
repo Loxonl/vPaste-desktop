@@ -67,7 +67,8 @@ describe("WinUI complete native presentation", () => {
         contains(panel, "constexpr double kCardRadius = 14");
         contains(panel, "sourceIcon.Width(54)");
         contains(panel, "titleBlock.Children().Append(timeText)");
-        contains(panel, 'ApplyStyle(row.type, contrast ? L"VPaste.ContrastCardTitle" : L"VPaste.CardTitle")');
+        contains(panel, 'ApplyCardHeaderText(row.type, row.time, contrast)');
+        contains(panel, 'ApplyStyle(title, contrast ? L"VPaste.ContrastCardTitle" : L"VPaste.CardTitle")');
         contains(panel, '<Button x:Name="SearchTrigger" Style="{StaticResource VPaste.SearchTrigger}"');
         contains(native("WinUiAppearance.h"), 'Value="{ThemeResource CircleElevationBorderBrush}"');
         contains(panel, "tagChip.Margin(Thickness{10, 38, 10, 0})");

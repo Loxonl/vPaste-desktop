@@ -156,9 +156,12 @@ inline void StopResourceAnimation(winrt::Microsoft::UI::Xaml::FrameworkElement c
 inline bool AnimateHistoryTranslation(winrt::Microsoft::UI::Xaml::FrameworkElement const &element,
                                       float offset, double duration, double delay, bool enabled) {
     const auto key = winrt::box_value(L"VPaste.ResultAnimation");
-    if (const auto previous = element.Resources().TryLookup(key)) {
-        element.StopAnimation(previous.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
-        element.Resources().Remove(key);
+    const auto resources = element.Resources();
+    if (resources.HasKey(key)) {
+        if (const auto previous = resources.TryLookup(key)) {
+            element.StopAnimation(previous.as<winrt::Microsoft::UI::Composition::ICompositionAnimationBase>());
+        }
+        resources.Remove(key);
     }
     element.Translation({0, 0, 0});
     if (!enabled || !element.IsLoaded()) return false;

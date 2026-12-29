@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createClipboardPasteRuntime } from "../../../src/clipboard/clipboardPasteRuntime";
+import {
+    createClipboardPasteRuntime,
+    PASTE_CLIPBOARD_CHANGED_ERROR_CODE,
+} from "../../../src/clipboard/clipboardPasteRuntime";
 import { Item, ItemType } from "../../../src/clipboard/Item";
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -62,14 +65,19 @@ describe("clipboard paste runtime", () => {
         });
         await createClipboardPasteRuntime(callbacks).pasteItem("evicted-hash", true);
         expect(callbacks.getItems).not.toHaveBeenCalled();
-        expect(tauri.invoke).toHaveBeenCalledWith("copy_history_record", { hash: "evicted-hash", plainText: true });
+        expect(tauri.invoke).toHaveBeenCalledWith("copy_history_record", { hash: "evicted-hash", plainText: true, autoPaste: true });
         expect(tauri.invoke).toHaveBeenCalledWith("paste", { hash: "evicted-hash", restoreAlt: false, triggerKey: "" });
         expect(tauri.invoke).not.toHaveBeenCalledWith("copy", expect.anything());
     });
 
     it.each(["copy failed", "permission failed", "success"])("gates Windows paste on %s", async outcome => {
         const target = item();
-        const receipt = { sequence: 9, target: { window: 10, process: 20 } };
+        const receipt = {
+            sequence: 9,
+            owner: 0x1234,
+            marker: Array.from({ length: 16 }, (_, idx) => idx + 1),
+            target: { window: 10, process: 20 },
+        };
         tauri.invoke.mockImplementation(async (command: string) => {
             if (command === "check_paste_accessibility_permission") {
                 if (outcome === "permission failed") throw new Error("denied");
@@ -150,7 +158,7 @@ describe("clipboard paste runtime", () => {
     });
 
     it.each([ItemType.Text, ItemType.TextFile, ItemType.Image])(
-        "hides quick input before waiting without changing the copy path for %s",
+        "orders quick input hide, modifier wait, copy and paste properly for %s",
         async type => {
             const target = item(type);
             const callbacks = options([target]);
@@ -162,10 +170,16 @@ describe("clipboard paste runtime", () => {
                 return false;
             });
             await createClipboardPasteRuntime(callbacks).pasteItem(target.getHash(), false, true, "1");
-            expect(calls).toEqual([
-                "hide", "is_quick_input_modifier_pressed",
-                type === ItemType.TextFile ? "copy_history_item" : "copy", "paste",
-            ]);
+            if (type === ItemType.Image) {
+                expect(calls).toEqual([
+                    "copy", "hide", "is_quick_input_modifier_pressed", "paste",
+                ]);
+            } else {
+                expect(calls).toEqual([
+                    "hide", "is_quick_input_modifier_pressed",
+                    type === ItemType.TextFile ? "copy_history_item" : "copy", "paste",
+                ]);
+            }
         },
     );
 
@@ -273,7 +287,7 @@ describe("clipboard paste runtime", () => {
                 return { granted: true, needs_settings: false };
             }
             if (command === "paste") {
-                throw new Error("native paste failed");
+                throw new Error("SendInput sent 0 of 4 paste events");
             }
             return undefined;
         });
@@ -290,6 +304,55 @@ describe("clipboard paste runtime", () => {
             "error",
         );
     });
+
+    it.each(["ordinary", "history", "plain"] as const)(
+        "clipboard_changed_paste_failure_does_not_show_manual_paste_fallback_notice (%s)",
+        async entry => {
+            const target = item();
+            const callbacks = options([target]);
+            const receipt = {
+                sequence: 15,
+                owner: 0x4321,
+                marker: Array.from({ length: 16 }, () => 7),
+                target: { window: 10, process: 20 },
+            };
+            const friendlyMessage = "Clipboard content changed; paste cancelled. Please try again.";
+            tauri.invoke.mockImplementation(async (command: string) => {
+                if (command === "check_paste_accessibility_permission") {
+                    return { granted: true, needs_settings: false };
+                }
+                if (command === "history_item_action_info") {
+                    return { itemType: "Text", missingPaths: [] };
+                }
+                if (command.startsWith("copy")) {
+                    return receipt;
+                }
+                if (command === "paste") {
+                    throw `${PASTE_CLIPBOARD_CHANGED_ERROR_CODE}${friendlyMessage}`;
+                }
+                return undefined;
+            });
+            const runtime = createClipboardPasteRuntime({
+                ...callbacks,
+                nativeHistory: () => entry === "history",
+            });
+            if (entry === "plain") {
+                await runtime.pastePlainTextItem(target);
+            } else {
+                await runtime.pasteItem(target.getHash());
+            }
+
+            // 换板失效严禁弹出“请手动粘贴”误导提示，且展示给用户的报错不含内部码前缀。
+            expect(tauri.invoke).not.toHaveBeenCalledWith("show_paste_fallback_notice");
+            expect(callbacks.t).toHaveBeenCalledWith("clipboard.actionFailed", {
+                error: friendlyMessage,
+            });
+            expect(callbacks.showToast).toHaveBeenCalledWith(
+                "clipboard.actionFailed",
+                "error",
+            );
+        },
+    );
 
     it("uses the copy-only fallback when accessibility is unavailable", async () => {
         const target = item();
@@ -366,4 +429,150 @@ describe("clipboard paste runtime", () => {
             triggerKey: "",
         });
     });
+
+    it.each(["history", "ordinary"] as const)(
+        "awaits image clipboard write with autoPaste before hiding the window (%s)",
+        async mode => {
+            const target = item(ItemType.Image, "C:\\cache\\anim.gif", "");
+            const callbacks = {
+                ...options([target]),
+                nativeHistory: () => mode === "history",
+            };
+            const events: string[] = [];
+            let resolveCopy!: (value: unknown) => void;
+            const receipt = {
+                sequence: 77,
+                owner: 0x5555,
+                marker: Array.from({ length: 16 }, () => 9),
+                target: { window: 100, process: 200 },
+            };
+            callbacks.hideWindow.mockImplementation(async () => {
+                events.push("hide");
+            });
+            tauri.invoke.mockImplementation(async (command: string) => {
+                if (command === "check_paste_accessibility_permission") {
+                    return { granted: true, needs_settings: false };
+                }
+                if (command === "history_item_action_info") {
+                    return { itemType: "Image", missingPaths: [] };
+                }
+                if (command === "copy_history_record" || command === "copy") {
+                    events.push(`start:${command}`);
+                    return await new Promise(resolve => {
+                        resolveCopy = resolve;
+                    });
+                }
+                events.push(command);
+                return undefined;
+            });
+
+            const runtime = createClipboardPasteRuntime(callbacks);
+            const run = runtime.pasteItem(target.getHash());
+            await vi.waitFor(() => {
+                expect(events).toEqual([
+                    mode === "history" ? "start:copy_history_record" : "start:copy",
+                ]);
+            });
+            // 写板未返回回执前，严禁提前调用 hideWindow 制造目标窗口竞争。
+            expect(callbacks.hideWindow).not.toHaveBeenCalled();
+
+            resolveCopy(receipt);
+            await run;
+
+            expect(events).toEqual([
+                mode === "history" ? "start:copy_history_record" : "start:copy",
+                "hide",
+                "paste",
+            ]);
+            if (mode === "history") {
+                expect(tauri.invoke).toHaveBeenCalledWith("copy_history_record", {
+                    hash: "item-hash",
+                    plainText: false,
+                    autoPaste: true,
+                });
+            } else {
+                expect(tauri.invoke).toHaveBeenCalledWith("copy", {
+                    item: "C:\\cache\\anim.gif",
+                    itemType: "Image",
+                    hash: "item-hash",
+                    autoPaste: true,
+                });
+            }
+            expect(tauri.invoke).toHaveBeenCalledWith(
+                "paste",
+                expect.objectContaining({ receipt }),
+            );
+        },
+    );
+
+    it.each(["history", "ordinary"] as const)(
+        "awaits quick Alt+number image clipboard write with receipt before hiding and waiting modifier release (%s)",
+        async mode => {
+            const target = item(ItemType.Image, "C:\\cache\\quick-anim.gif", "");
+            const callbacks = {
+                ...options([target]),
+                nativeHistory: () => mode === "history",
+            };
+            const events: string[] = [];
+            let resolveCopy!: (value: unknown) => void;
+            const receipt = {
+                sequence: 91,
+                owner: 0x6666,
+                marker: Array.from({ length: 16 }, () => 5),
+                target: { window: 300, process: 400 },
+            };
+            callbacks.hideWindow.mockImplementation(async () => {
+                events.push("hide");
+            });
+            tauri.invoke.mockImplementation(async (command: string) => {
+                if (command === "check_paste_accessibility_permission") {
+                    return { granted: true, needs_settings: false };
+                }
+                if (command === "history_item_action_info") {
+                    return { itemType: "Image", missingPaths: [] };
+                }
+                if (command === "copy_history_record" || command === "copy") {
+                    events.push(`start:${command}`);
+                    return await new Promise(resolve => {
+                        resolveCopy = resolve;
+                    });
+                }
+                if (command === "is_quick_input_modifier_pressed") {
+                    events.push("wait_modifier");
+                    return false;
+                }
+                events.push(command);
+                return undefined;
+            });
+
+            const runtime = createClipboardPasteRuntime(callbacks);
+            const run = runtime.pasteItem(target.getHash(), false, true, "1");
+            await vi.waitFor(() => {
+                expect(events).toEqual([
+                    mode === "history" ? "start:copy_history_record" : "start:copy",
+                ]);
+            });
+            // Alt+数字 快捷图像粘贴在写板回执返回前，绝不能先隐藏窗口或进入修饰键等待。
+            expect(callbacks.hideWindow).not.toHaveBeenCalled();
+
+            resolveCopy(receipt);
+            await run;
+
+            expect(events).toEqual([
+                mode === "history" ? "start:copy_history_record" : "start:copy",
+                "hide",
+                "wait_modifier",
+                "paste",
+            ]);
+            expect(tauri.invoke).toHaveBeenCalledWith(
+                "paste",
+                expect.objectContaining({
+                    hash: "item-hash",
+                    restoreAlt: true,
+                    triggerKey: "1",
+                    receipt,
+                }),
+            );
+        },
+    );
 });

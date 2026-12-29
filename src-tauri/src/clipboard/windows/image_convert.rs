@@ -241,11 +241,10 @@ fn convert_bitmap_to_rgba_image(
     } = bitmap_layout(data, operation)?;
     let width = header.bi_width as u32;
     let height = header.bi_height.unsigned_abs();
-    // Our restore DIB comes from convert_dynamic_image_to_dib and contains real
-    // BGRA even though its intermediate BI_RGB header has no alpha mask.
-    let preserve_alpha = masks.is_some_and(|m| m[3] != 0)
-        || (matches!(operation, crate::clipboard_budget::ImageOperation::Restore)
-            && header.bi_compression == BI_RGB);
+    // 仅 Restore 还原内部已存图像时保留全 0 Alpha；
+    // 自动捕获外部 32-bit DIB/DIBV5 时，Windows GDI / Office 合成图常声明 bV5AlphaMask=0xFF000000
+    // 但整图像素 alpha 字节全 0，若整图无任何非 0 alpha 像素，一律兜底置 255 防止隐身透明图。
+    let preserve_zero_alpha = matches!(operation, crate::clipboard_budget::ImageOperation::Restore);
     let custom_masks = masks.filter(|m| !matches!(*m, [0xff0000, 0xff00, 0xff, 0 | 0xff000000]));
     let bytes_per_pixel = (header.bi_bit_count / 8) as usize;
     let top_down = header.bi_height < 0;
@@ -287,7 +286,7 @@ fn convert_bitmap_to_rgba_image(
         }
     }
 
-    if bytes_per_pixel == 4 && !preserve_alpha && !has_nonzero_alpha {
+    if bytes_per_pixel == 4 && !preserve_zero_alpha && !has_nonzero_alpha {
         for pixel in img.pixels_mut() {
             pixel.0[3] = 255;
         }
@@ -432,12 +431,16 @@ pub fn convert_image_bytes_to_dib(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn convert_dynamic_image_to_dib(img: image::DynamicImage) -> Result<Vec<u8>, String> {
+    convert_rgba_image_to_dib(&img.into_rgba8())
+}
+
+/// 将已解码的 RGBA 图像直接编码为 32 位 top-down `CF_DIB` 载荷（供 GIF 首帧合成与静态图复用）。
+pub fn convert_rgba_image_to_dib(rgba: &image::RgbaImage) -> Result<Vec<u8>, String> {
     crate::clipboard_budget::validate_dimensions(
-        img.width(),
-        img.height(),
+        rgba.width(),
+        rgba.height(),
         crate::clipboard_budget::ImageOperation::Restore,
     )?;
-    let rgba = img.into_rgba8();
     let width = rgba.width();
     let height = rgba.height();
     let pixel_size = width
@@ -502,10 +505,38 @@ mod tests {
             .0
     }
 
+    fn v5_pixels(masks: [u32; 4], pixels: &[[u8; 4]]) -> Vec<u8> {
+        let mut dib = vec![0; 124];
+        dib[..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&(pixels.len() as i32).to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        for (chunk, mask) in dib[40..56].chunks_exact_mut(4).zip(masks) {
+            chunk.copy_from_slice(&mask.to_le_bytes());
+        }
+        for pixel in pixels {
+            dib.extend(pixel);
+        }
+        dib
+    }
+
     #[test]
-    fn explicit_zero_alpha_stays_transparent() {
+    fn gdi_dibv5_with_alpha_mask_and_all_zero_alpha_falls_back_to_opaque() {
+        // GDI / Office 合成的 32-bit DIBV5 虽带 bV5AlphaMask=0xFF000000，但全图 alpha 为 0 时必须兜底不透明。
         let dib = v5_pixel(BGRA, [5, 10, 250, 0]);
-        assert_eq!(captured_pixel(&dib), [250, 10, 5, 0]);
+        assert_eq!(captured_pixel(&dib), [250, 10, 5, 255]);
+    }
+
+    #[test]
+    fn dibv5_with_mixed_transparent_and_opaque_pixels_preserves_zero_alpha() {
+        // 只要存在任意非 0 Alpha 像素，其余 alpha==0 透明像素与半透明像素必须完整保留。
+        let dib = v5_pixels(BGRA, &[[5, 10, 250, 0], [30, 20, 10, 128]]);
+        let png = convert_bitmap_to_png(&dib).unwrap();
+        let rgba = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0).0, [250, 10, 5, 0]);
+        assert_eq!(rgba.get_pixel(1, 0).0, [10, 20, 30, 128]);
     }
 
     #[test]
@@ -543,18 +574,22 @@ mod tests {
         let v5 = convert_bitmap_to_dibv5(&dib).unwrap();
         assert_eq!(read_u32_at(&v5, 52), 0xff000000);
         assert_eq!(&v5[124..], &[5, 10, 250, 0]);
-        assert_eq!(captured_pixel(&v5), [250, 10, 5, 0]);
+        // Restore 通道必须完整保留内部已存全透明图的 0 Alpha；Automatic 捕获则兜底不透明。
+        let restored =
+            convert_bitmap_to_rgba_image(&v5, crate::clipboard_budget::ImageOperation::Restore)
+                .unwrap();
+        assert_eq!(restored.get_pixel(0, 0).0, [250, 10, 5, 0]);
+        assert_eq!(captured_pixel(&v5), [250, 10, 5, 255]);
     }
 
     #[test]
     fn external_and_embedded_masks_use_the_correct_pixel_offset() {
-        let v5 = v5_pixel([0xff, 0xff00, 0xff0000, 0xff000000], [250, 10, 5, 0]);
+        let v5 = v5_pixel([0xff, 0xff00, 0xff0000, 0xff000000], [250, 10, 5, 128]);
         for size in [40u32, 52, 56, 108] {
             let mut dib = v5[..size.max(52) as usize].to_vec();
             dib[..4].copy_from_slice(&size.to_le_bytes());
             dib.extend_from_slice(&v5[124..]);
-            let alpha = if size < 56 { 255 } else { 0 };
-            assert_eq!(captured_pixel(&dib), [250, 10, 5, alpha]);
+            assert_eq!(captured_pixel(&dib), [250, 10, 5, 128]);
         }
     }
 

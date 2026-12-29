@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,7 +7,7 @@ use clipboard_win::formats;
 use clipboard_win::formats::{CF_DIB, CF_DIBV5};
 use clipboard_win::get;
 use clipboard_win::is_format_avail;
-use log::{error, info};
+use log::{error, info, warn};
 use tauri::{AppHandle, Emitter};
 
 use super::capture_monitor::{self, CaptureMonitor};
@@ -157,6 +156,7 @@ struct ClipboardSnapshot {
     dib_v5: Option<Vec<u8>>,
     dib: Option<Vec<u8>>,
     files: Option<Vec<String>>,
+    degraded_formats: Vec<&'static str>,
 }
 
 impl ClipboardSnapshot {
@@ -514,6 +514,39 @@ pub fn start(app: AppHandle) {
     });
 }
 
+const ZERO_FORMAT_DEGRADE_AFTER_FAILURES: usize = 3;
+const MAX_TOTAL_READ_ATTEMPTS: usize = 12;
+
+#[derive(Default)]
+struct ZeroFailureTracker {
+    counts: std::collections::HashMap<&'static str, usize>,
+    is_final_attempt: bool,
+}
+
+impl ZeroFailureTracker {
+    fn reset(&mut self) {
+        self.counts.clear();
+    }
+
+    fn record_success(&mut self, name: &'static str) {
+        self.counts.remove(name);
+    }
+
+    fn should_degrade_zero(&mut self, name: &'static str) -> bool {
+        let prior = self.counts.get(name).copied().unwrap_or(0);
+        // 严禁任何格式在同代首次遇 Native(0) 时降级（即使已到达最终硬上限）。
+        if prior == 0 {
+            self.counts.insert(name, 1);
+            return false;
+        }
+        if prior >= ZERO_FORMAT_DEGRADE_AFTER_FAILURES || (self.is_final_attempt && prior >= 2) {
+            return true;
+        }
+        self.counts.insert(name, prior + 1);
+        false
+    }
+}
+
 fn read_snapshot_with_retry(
     monitor: &CaptureMonitor,
     sequence: &mut u32,
@@ -528,9 +561,16 @@ fn read_snapshot_with_retry(
                 clipboard::CaptureContext::from(crate::paste_queue::is_active()),
             )
         },
-        |sequence, attempt, context, trace| {
+        |sequence, attempt, zero_tracker, context, trace| {
             LATEST_CAPTURE_SEQUENCE.store(sequence, Ordering::SeqCst);
-            read_snapshot(monitor, sequence, attempt < READ_ATTEMPTS, context, trace)
+            read_snapshot(
+                monitor,
+                sequence,
+                !zero_tracker.is_final_attempt && attempt < READ_ATTEMPTS,
+                zero_tracker,
+                context,
+                trace,
+            )
         },
         thread::sleep,
     )
@@ -543,12 +583,18 @@ fn retry_snapshot_read(
     mut read: impl FnMut(
         u32,
         usize,
+        &mut ZeroFailureTracker,
         clipboard::CaptureContext,
         &ReadTrace,
     ) -> Result<Option<ClipboardSnapshot>, String>,
     mut wait: impl FnMut(Duration),
 ) -> Result<Option<ClipboardSnapshot>, String> {
-    for attempt in 0..READ_ATTEMPTS {
+    // 同代按格式独立统计 Native(0) 失败次数，换代立即清零；仅临界换代允许最多续命至硬上限 12。
+    let mut same_sequence_attempt = 0usize;
+    let mut max_attempts = READ_ATTEMPTS;
+    let mut zero_tracker = ZeroFailureTracker::default();
+    let mut attempt = 0usize;
+    while attempt < max_attempts {
         let (current_sequence, current_context) = current_copy();
         if current_sequence != *sequence {
             // A failed attempt owns no snapshot. Start a fresh read of the
@@ -558,30 +604,41 @@ fn retry_snapshot_read(
             ReadTrace::new(*sequence, attempt + 1).event("sequence_catch_up", false, None);
             *sequence = current_sequence;
             *context = current_context;
+            same_sequence_attempt = 0;
+            zero_tracker.reset();
         }
+        same_sequence_attempt += 1;
+        if attempt + 1 == max_attempts
+            && same_sequence_attempt == 1
+            && max_attempts < MAX_TOTAL_READ_ATTEMPTS
+        {
+            max_attempts += 1;
+        }
+        zero_tracker.is_final_attempt = attempt + 1 == max_attempts;
         let trace = ReadTrace::new(*sequence, attempt + 1);
         trace.event("attempt_begin", false, None);
-        match read(*sequence, attempt + 1, *context, &trace) {
+        match read(*sequence, attempt + 1, &mut zero_tracker, *context, &trace) {
             Ok(snapshot) => return Ok(snapshot),
             Err(err) => {
                 if crate::clipboard_budget::is_limit_error(&err) {
                     trace.event("size_limit", true, None);
                     return Err(err);
                 }
-                if attempt + 1 == READ_ATTEMPTS {
+                if attempt + 1 == max_attempts {
                     break;
                 }
                 let delay = (INITIAL_RETRY_DELAY_MS * (attempt as u64 + 1)).min(MAX_RETRY_DELAY_MS);
                 info!(
                     "clipboard read failed on attempt {}/{}: {}; retrying in {}ms",
                     attempt + 1,
-                    READ_ATTEMPTS,
+                    max_attempts,
                     err,
                     delay
                 );
                 wait(Duration::from_millis(delay));
             }
         }
+        attempt += 1;
     }
 
     Err(crate::language::translate_current(
@@ -593,6 +650,7 @@ fn read_snapshot(
     monitor: &CaptureMonitor,
     sequence: u32,
     should_retry_file_hint: bool,
+    zero_tracker: &mut ZeroFailureTracker,
     context: clipboard::CaptureContext,
     trace: &ReadTrace,
 ) -> Result<Option<ClipboardSnapshot>, String> {
@@ -665,56 +723,91 @@ fn read_snapshot(
         text.as_ref().map(String::len).unwrap_or(0),
         &mut remaining_bytes,
     )?;
-    let gif = match read_snapshot_registered_format("GIF", &mut remaining_bytes, trace)? {
-        Some(bytes) => Some(bytes),
-        None => read_snapshot_registered_format("image/gif", &mut remaining_bytes, trace)?,
-    };
-    if gif.as_deref().is_some_and(is_gif_bytes) {
-        let snapshot = ClipboardSnapshot {
-            sequence: clipboard_sequence_number(),
-            context: Some(context),
-            app_source,
-            text,
-            gif,
-            ..Default::default()
-        };
-        let snapshot_size = snapshot.byte_size();
-        if snapshot_size > MAX_BUFFERED_CAPTURE_BYTES {
-            return Err(crate::language::translate_current(
-                "Copied content exceeds the safe size limit and was not saved",
-            ));
-        }
-        trace.event("snapshot_ready", false, Some(snapshot_size));
-        return Ok(Some(snapshot));
-    }
+    let mut degraded_formats = Vec::new();
+    // 严格 6 步 128 MiB 预算协同顺序：
+    // 1. Text(8) -> 2. HTML/RTF(32) -> 3. PNG(32，立即校验封装；超限硬拒、普通损坏即退预算)
+    // -> 4. GIF/image/gif(32，保底余量 >= 88 MiB，锁内仅 O(1) 魔数+逻辑宽高预检，坏首别名退预算续读次别名)
+    // -> 5. CF_DIBV5/CF_DIB(64，坏 V5 退预算续读 DIB) -> 6. CF_HDROP 与总大小终检。
     let mut rich_remaining = crate::clipboard_budget::RICH_CAPTURE_BYTES
         .saturating_sub(text.as_ref().map(String::len).unwrap_or(0));
-    let html = read_snapshot_registered_format("HTML Format", &mut rich_remaining, trace)?;
-    let rtf = read_snapshot_registered_format("Rich Text Format", &mut rich_remaining, trace)?;
+    let html = read_snapshot_registered_format(
+        "HTML Format",
+        &mut rich_remaining,
+        zero_tracker,
+        sequence,
+        trace,
+        &mut degraded_formats,
+    )?;
+    let rtf = read_snapshot_registered_format(
+        "Rich Text Format",
+        &mut rich_remaining,
+        zero_tracker,
+        sequence,
+        trace,
+        &mut degraded_formats,
+    )?;
     reserve_snapshot_bytes(
         html.as_ref().map(Vec::len).unwrap_or(0) + rtf.as_ref().map(Vec::len).unwrap_or(0),
         &mut remaining_bytes,
     )?;
-    let png = if html.is_some() || rtf.is_some() {
-        let png = read_snapshot_registered_format("PNG", &mut rich_remaining, trace)?;
+    let has_rich_markup = html.is_some() || rtf.is_some();
+    let mut png = if has_rich_markup {
+        let png = read_snapshot_registered_format(
+            "PNG",
+            &mut rich_remaining,
+            zero_tracker,
+            sequence,
+            trace,
+            &mut degraded_formats,
+        )?;
         reserve_snapshot_bytes(
             png.as_ref().map(Vec::len).unwrap_or(0),
             &mut remaining_bytes,
         )?;
         png
     } else {
-        read_snapshot_registered_format("PNG", &mut remaining_bytes, trace)?
+        read_snapshot_registered_format(
+            "PNG",
+            &mut remaining_bytes,
+            zero_tracker,
+            sequence,
+            trace,
+            &mut degraded_formats,
+        )?
     };
-    let dib_v5 = read_snapshot_raw_format(CF_DIBV5, &mut remaining_bytes, trace, "CF_DIBV5")?;
-    // Only reserve another bitmap when V5 cannot be decoded. Do not decode under the board lock.
-    let dib = if dib_v5.as_deref().is_none_or(|v5| {
-        image_convert::validate_capture_bitmap(v5)
-            .is_err_and(|err| !crate::clipboard_budget::is_limit_error(&err))
-    }) {
-        read_snapshot_raw_format(CF_DIB, &mut remaining_bytes, trace, "CF_DIB")?
-    } else {
-        None
-    };
+    // 绝不压平 PNG 预算超限错误；若为普通损坏 PNG 则当场丢弃并归还占用预算，
+    // 既防止损坏 PNG 原样写入富附件，也防止其挤掉后续合法 CF_DIBV5 备胎预算。
+    let has_valid_png_envelope = filter_snapshot_png_and_reclaim(
+        &mut png,
+        &mut remaining_bytes,
+        has_rich_markup.then_some(&mut rich_remaining),
+    )?;
+    let gif = read_snapshot_gif_with(&mut remaining_bytes, |alias, remaining| {
+        read_snapshot_registered_format(
+            alias,
+            remaining,
+            zero_tracker,
+            sequence,
+            trace,
+            &mut degraded_formats,
+        )
+    })?;
+    let (dib_v5, dib) = read_snapshot_backup_bitmaps_with(
+        has_valid_png_envelope,
+        &mut remaining_bytes,
+        |format, name, remaining| {
+            read_backup_bitmap_format(
+                format,
+                remaining,
+                trace,
+                name,
+                has_valid_png_envelope,
+                zero_tracker,
+                sequence,
+                &mut degraded_formats,
+            )
+        },
+    )?;
     let files = if is_format_avail(formats::FileList.into()) {
         check_snapshot_format_size(formats::FileList.into(), remaining_bytes, trace, "CF_HDROP")?;
         Some(
@@ -749,7 +842,9 @@ fn read_snapshot(
         dib_v5,
         dib,
         files,
+        degraded_formats,
     };
+    validate_degraded_snapshot_payload(&snapshot, &snapshot.degraded_formats)?;
     let snapshot_size = snapshot.byte_size();
     if snapshot_size > MAX_BUFFERED_CAPTURE_BYTES {
         return Err(crate::language::translate_current(
@@ -803,6 +898,176 @@ impl From<SnapshotFormatError> for String {
     }
 }
 
+fn filter_snapshot_png_and_reclaim(
+    png: &mut Option<Vec<u8>>,
+    remaining_bytes: &mut usize,
+    rich_remaining: Option<&mut usize>,
+) -> Result<bool, String> {
+    let valid = check_snapshot_png_envelope(png.as_deref())?;
+    if !valid {
+        if let Some(corrupt_png) = png.take() {
+            let reclaimed = corrupt_png.len();
+            *remaining_bytes = remaining_bytes.saturating_add(reclaimed);
+            if let Some(rich) = rich_remaining {
+                *rich = rich.saturating_add(reclaimed);
+            }
+        }
+    }
+    Ok(valid)
+}
+
+/// 读取剪贴板 GIF 别名（优先 `"GIF"`，损坏非空头退预算续读 `"image/gif"`），锁内仅做 O(1) 头与尺寸预算预检。
+fn read_snapshot_gif_with<FRead>(
+    remaining_bytes: &mut usize,
+    mut read_alias: FRead,
+) -> Result<Option<Vec<u8>>, String>
+where
+    FRead: FnMut(&'static str, &mut usize) -> Result<Option<Vec<u8>>, String>,
+{
+    for alias in ["GIF", "image/gif"] {
+        let Some(bytes) = read_alias(alias, remaining_bytes)? else {
+            continue;
+        };
+        match crate::gif_inspect::validate_gif_header_budget(
+            &bytes,
+            crate::clipboard_budget::ImageOperation::Automatic,
+        ) {
+            Ok(Some(_)) => return Ok(Some(bytes)),
+            Ok(None) => {
+                // 首别名返回非空损坏字节时归还剩余字节预算并继续尝试次别名，绝不遮蔽合法 image/gif。
+                *remaining_bytes = remaining_bytes.saturating_add(bytes.len());
+            }
+            Err(_) => return Err(crate::clipboard_budget::capture_limit_error()),
+        }
+    }
+    Ok(None)
+}
+
+/// 按预算顺序读取备胎位图 `CF_DIBV5` → `CF_DIB`；坏 V5（非超限）当场丢弃并归还预算后再读 `CF_DIB`。
+fn read_snapshot_backup_bitmaps_with<FRead>(
+    has_valid_png_envelope: bool,
+    remaining_bytes: &mut usize,
+    mut read_format: FRead,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), String>
+where
+    FRead: FnMut(u32, &'static str, &mut usize) -> Result<Option<Vec<u8>>, String>,
+{
+    let _ = has_valid_png_envelope;
+    let mut dib_v5 = read_format(CF_DIBV5, "CF_DIBV5", remaining_bytes)?;
+    let should_read_dib = match dib_v5.as_deref() {
+        None => true,
+        Some(v5) => match image_convert::validate_capture_bitmap(v5) {
+            Ok(()) => false,
+            Err(err) if crate::clipboard_budget::is_limit_error(&err) => {
+                return Err(crate::clipboard_budget::capture_limit_error());
+            }
+            Err(_) => {
+                if let Some(bad_v5) = dib_v5.take() {
+                    *remaining_bytes = remaining_bytes.saturating_add(bad_v5.len());
+                }
+                true
+            }
+        },
+    };
+    let dib = if should_read_dib {
+        read_format(CF_DIB, "CF_DIB", remaining_bytes)?
+    } else {
+        None
+    };
+    Ok((dib_v5, dib))
+}
+
+fn should_skip_backup_bitmap_for_snapshot_budget(
+    has_valid_png_envelope: bool,
+    backup_size: Option<usize>,
+    remaining_bytes: usize,
+) -> bool {
+    // 当主 PNG 已具备合法封装且未超限时，如果备胎 DIB/DIBV5 自身未超单格式预算但会撑爆总快照剩余预算，
+    // 直接跳过读取备胎，避免合法大 PNG 与备胎并存误触发总预算拒绝。
+    has_valid_png_envelope
+        && backup_size.is_some_and(|size| {
+            size > remaining_bytes && size <= crate::clipboard_budget::BITMAP_CAPTURE_BYTES
+        })
+}
+
+fn read_backup_bitmap_with(
+    has_valid_png_envelope: bool,
+    remaining_bytes: &mut usize,
+    is_available: impl FnOnce() -> bool,
+    query_size: impl FnOnce() -> Option<usize>,
+    read_raw: impl FnOnce(&mut usize) -> Result<Option<Vec<u8>>, SnapshotFormatError>,
+) -> Result<Option<Vec<u8>>, String> {
+    if !is_available() {
+        return Ok(None);
+    }
+    let backup_size = query_size();
+    if should_skip_backup_bitmap_for_snapshot_budget(
+        has_valid_png_envelope,
+        backup_size,
+        *remaining_bytes,
+    ) {
+        return Ok(None);
+    }
+    read_raw(remaining_bytes).map_err(String::from)
+}
+
+fn read_backup_bitmap_format(
+    format: u32,
+    remaining_bytes: &mut usize,
+    trace: &ReadTrace,
+    name: &'static str,
+    has_valid_png_envelope: bool,
+    zero_tracker: &mut ZeroFailureTracker,
+    sequence: u32,
+    degraded_formats: &mut Vec<&'static str>,
+) -> Result<Option<Vec<u8>>, String> {
+    read_backup_bitmap_with(
+        has_valid_png_envelope,
+        remaining_bytes,
+        || is_format_avail(format),
+        || {
+            trace
+                .size(name, format, || clipboard_win::size(format))
+                .map(|size| size.get())
+        },
+        |remaining| {
+            optional_snapshot_format_result(
+                name,
+                read_snapshot_raw_format(format, remaining, trace, name),
+                zero_tracker,
+                sequence,
+                trace,
+                degraded_formats,
+            )
+        },
+    )
+}
+
+fn validate_degraded_snapshot_payload(
+    snapshot: &ClipboardSnapshot,
+    degraded_formats: &[&'static str],
+) -> Result<(), String> {
+    let has_any_payload = snapshot.text.is_some()
+        || snapshot.html.is_some()
+        || snapshot.rtf.is_some()
+        || snapshot.png.is_some()
+        || snapshot.gif.is_some()
+        || snapshot.dib_v5.is_some()
+        || snapshot.dib.is_some()
+        || snapshot
+            .files
+            .as_ref()
+            .is_some_and(|files| !files.is_empty());
+    // 若跳过持续 Native(0) 的可选格式后其余载荷全空（例如纯 PNG/纯 GIF 是唯一格式），
+    // 绝不静默返回 Ok(None)，必须明确返回读取失败错误。
+    if !degraded_formats.is_empty() && !has_any_payload {
+        return Err(crate::language::translate_current(
+            "Clipboard is temporarily unreadable. Try copying again.",
+        ));
+    }
+    Ok(())
+}
+
 fn read_snapshot_raw_format(
     format: u32,
     remaining_bytes: &mut usize,
@@ -834,12 +1099,19 @@ fn read_snapshot_raw_format(
 fn read_snapshot_registered_format(
     name: &'static str,
     remaining_bytes: &mut usize,
+    zero_tracker: &mut ZeroFailureTracker,
+    sequence: u32,
     trace: &ReadTrace,
+    degraded_formats: &mut Vec<&'static str>,
 ) -> Result<Option<Vec<u8>>, String> {
     match registered_format_code(name) {
         Some(format) => optional_snapshot_format_result(
             name,
             read_snapshot_raw_format(format, remaining_bytes, trace, name),
+            zero_tracker,
+            sequence,
+            trace,
+            degraded_formats,
         )
         .map_err(String::from),
         None => Ok(None),
@@ -849,12 +1121,35 @@ fn read_snapshot_registered_format(
 fn optional_snapshot_format_result(
     name: &'static str,
     result: Result<Option<Vec<u8>>, SnapshotFormatError>,
+    zero_tracker: &mut ZeroFailureTracker,
+    sequence: u32,
+    trace: &ReadTrace,
+    degraded_formats: &mut Vec<&'static str>,
 ) -> Result<Option<Vec<u8>>, SnapshotFormatError> {
     match result {
-        Ok(bytes) => Ok(bytes.filter(|bytes| !bytes.is_empty())),
+        Ok(bytes) => {
+            let non_empty = bytes.filter(|bytes| !bytes.is_empty());
+            if non_empty.is_some() {
+                zero_tracker.record_success(name);
+            }
+            Ok(non_empty)
+        }
+        // 预算超限与系统瞬时访问锁（5 / 1418）永不降级。
         Err(SnapshotFormatError::SizeLimit) => Err(SnapshotFormatError::SizeLimit),
         Err(SnapshotFormatError::Native(error)) if matches!(error.raw_code(), 5 | 1418) => {
             Err(SnapshotFormatError::Native(error))
+        }
+        Err(SnapshotFormatError::Native(error)) if error.raw_code() == 0 => {
+            if !zero_tracker.should_degrade_zero(name) {
+                Err(SnapshotFormatError::Native(error))
+            } else {
+                warn!(
+                    "clipboard_diag stage=optional_format_zero_degraded format={name} sequence={sequence}"
+                );
+                trace.event("optional_zero_degraded", false, None);
+                degraded_formats.push(name);
+                Ok(None)
+            }
         }
         Err(error) => {
             info!(
@@ -867,17 +1162,56 @@ fn optional_snapshot_format_result(
 }
 
 fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, String> {
+    let degraded_formats = std::mem::take(&mut snapshot.degraded_formats);
+    let parsed = parse_snapshot_inner(snapshot)?;
+    // 若读取层降级跳过了持续 Native(0) 格式，且最终未能产出任何有效落库/入队记录
+    //（例如仅剩单空格文本、空壳 HTML、无效 GIF 或 Excel 空白相），必须返回 Err 杜绝静默丢单。
+    if parsed.is_none() && !degraded_formats.is_empty() {
+        return Err(crate::language::translate_current(
+            "Clipboard is temporarily unreadable. Try copying again.",
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, String> {
     let app_source = snapshot.app_source.clone();
     let app_source = &app_source;
     let context = snapshot.context.unwrap();
     let text_content = snapshot.text.take();
     let html = snapshot.html.take();
     let rtf = snapshot.rtf.take();
-    let png = snapshot.png.take();
+    let mut png = snapshot.png.take();
     let gif = snapshot.gif.take();
 
-    if let Some(gif) = gif {
-        if is_gif_bytes(&gif) {
+    // 关板后（decode_lock 保护下）对剪贴板 GIF 执行限额逐帧分类，严禁仅靠魔数抢占静态 PNG/DIB。
+    let (mut animated_gif, mut single_frame_gif) = match gif {
+        Some(bytes) => {
+            let kind = {
+                let _decode_guard = crate::image_preview::decode_lock()?;
+                crate::gif_inspect::classify_gif(
+                    &bytes,
+                    crate::clipboard_budget::ImageOperation::Automatic,
+                )
+                .map_err(|err| {
+                    if crate::clipboard_budget::is_limit_error(&err) {
+                        crate::clipboard_budget::capture_limit_error()
+                    } else {
+                        err
+                    }
+                })?
+            };
+            match kind {
+                crate::gif_inspect::GifKind::ValidAnimated => (Some(bytes), None),
+                crate::gif_inspect::GifKind::ValidSingleFrame => (None, Some(bytes)),
+                crate::gif_inspect::GifKind::Invalid => (None, None),
+            }
+        }
+        None => (None, None),
+    };
+
+    if html.is_none() && rtf.is_none() {
+        if let Some(gif) = animated_gif.take() {
             return Ok(clipboard::capture_image_with_text_and_app(
                 &gif,
                 text_content.as_deref().unwrap_or(""),
@@ -888,13 +1222,16 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
         }
     }
 
-    if should_ignore_excel_blank_bitmap_phase(
-        &app_source.name,
-        text_content.as_deref(),
-        html.is_some(),
-        rtf.is_some(),
-        png.is_some(),
-    ) {
+    if animated_gif.is_none()
+        && should_ignore_excel_blank_bitmap_phase(
+            &app_source.name,
+            text_content.as_deref(),
+            html.is_some(),
+            rtf.is_some(),
+            png.is_some(),
+            single_frame_gif.is_some(),
+        )
+    {
         info!("ignore transient blank Excel bitmap payload");
         return Ok(None);
     }
@@ -946,77 +1283,13 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
         let has_meaningful_text = has_visible_text(html_text.as_deref())
             || has_visible_text(rtf_text.as_deref())
             || (!local_images.is_empty() && has_visible_text(clipboard_text.as_deref()));
-        let local_gif_candidate = if local_images.len() == 1
-            && !has_meaningful_text
-            && local_images[0]
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
-        {
-            Some(crate::clipboard_budget::read_file_limited(
-                &local_images[0],
-                crate::clipboard_budget::IMAGE_SOURCE_BYTES,
-            ))
-        } else {
-            None
-        };
-        let has_local_gif = local_gif_candidate
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .is_some_and(|bytes| is_gif_bytes(bytes));
 
-        if should_ignore_empty_rich_content(
-            text_content.as_deref(),
-            html_text.as_deref(),
-            rtf_text.as_deref(),
-            local_images.len(),
-            remote_gif_images.len(),
-            png.is_some(),
-        ) {
-            info!("ignore empty rich clipboard payload");
-            return Ok(None);
-        }
-
-        if should_prefer_bitmap_for_rich_content(
-            text_content.as_deref(),
-            local_images.len(),
-            has_local_gif,
-        ) {
-            if snapshot.dib_v5.is_some() || snapshot.dib.is_some() || png.is_some() {
-                return capture_bitmap(snapshot, png, None, app_source, context);
-            }
-        }
-
-        if local_images.len() == 1 && !has_meaningful_text {
-            let image_bytes = local_gif_candidate
-                .unwrap_or_else(|| {
-                    crate::clipboard_budget::read_file_limited(
-                        &local_images[0],
-                        crate::clipboard_budget::IMAGE_SOURCE_BYTES,
-                    )
-                })
-                .map_err(|err| format!("read local html image failed: {}", err))?;
-            crate::image_preview::metadata_from_bytes(
-                &local_images[0].to_string_lossy(),
-                &image_bytes,
-            )?;
-            if has_local_gif {
-                info!("preserve local GIF clipboard image before bitmap fallback");
-            }
-            return Ok(clipboard::capture_image_with_text_and_app(
-                &image_bytes,
-                "",
-                &app_source.name,
-                &app_source.icon_path,
-                context,
-            ));
-        }
-
-        if remote_gif_images.len() == 1 && !has_meaningful_text {
-            if let Some(image_bytes) = fetch_remote_gif_bytes(&remote_gif_images[0]) {
+        // 真多帧动图优先（但当富文本含真实正文/表格时绝不吞掉富文本）。
+        if !has_meaningful_text {
+            if let Some(gif) = animated_gif.take() {
                 return Ok(clipboard::capture_image_with_text_and_app(
-                    &image_bytes,
-                    "",
+                    &gif,
+                    text_content.as_deref().unwrap_or(""),
                     &app_source.name,
                     &app_source.icon_path,
                     context,
@@ -1024,7 +1297,183 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
             }
         }
 
-        if has_meaningful_text || !local_images.is_empty() {
+        enum LocalGifState {
+            None,
+            Animated(Vec<u8>),
+            SingleFrame(Vec<u8>),
+            Invalid,
+        }
+
+        let local_gif_state = if local_images.len() == 1
+            && !has_meaningful_text
+            && local_images[0]
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+        {
+            match crate::clipboard_budget::read_file_limited(
+                &local_images[0],
+                crate::clipboard_budget::IMAGE_SOURCE_BYTES,
+            ) {
+                Ok(bytes) => {
+                    let kind = {
+                        let _decode_guard = crate::image_preview::decode_lock()?;
+                        crate::gif_inspect::classify_gif(
+                            &bytes,
+                            crate::clipboard_budget::ImageOperation::Automatic,
+                        )
+                        .map_err(|err| {
+                            if crate::clipboard_budget::is_limit_error(&err) {
+                                crate::clipboard_budget::capture_limit_error()
+                            } else {
+                                err
+                            }
+                        })?
+                    };
+                    match kind {
+                        crate::gif_inspect::GifKind::ValidAnimated => {
+                            LocalGifState::Animated(bytes)
+                        }
+                        crate::gif_inspect::GifKind::ValidSingleFrame => {
+                            LocalGifState::SingleFrame(bytes)
+                        }
+                        crate::gif_inspect::GifKind::Invalid => {
+                            info!("discard invalid local HTML GIF candidate before fallback");
+                            LocalGifState::Invalid
+                        }
+                    }
+                }
+                Err(err) if crate::clipboard_budget::is_limit_error(&err) => {
+                    return Err(crate::clipboard_budget::capture_limit_error());
+                }
+                Err(_) => LocalGifState::Invalid,
+            }
+        } else {
+            LocalGifState::None
+        };
+        let has_animated_local_gif = matches!(local_gif_state, LocalGifState::Animated(_));
+        let has_valid_local_images =
+            !local_images.is_empty() && !matches!(local_gif_state, LocalGifState::Invalid);
+
+        let has_bitmap_fallback = png.is_some()
+            || single_frame_gif.is_some()
+            || snapshot.dib_v5.is_some()
+            || snapshot.dib.is_some();
+
+        if should_ignore_empty_rich_content(
+            text_content.as_deref(),
+            html_text.as_deref(),
+            rtf_text.as_deref(),
+            if has_valid_local_images {
+                local_images.len()
+            } else {
+                0
+            },
+            remote_gif_images.len(),
+            has_bitmap_fallback,
+        ) {
+            info!("ignore empty rich clipboard payload");
+            return Ok(None);
+        }
+
+        // 若 HTML 仅指向本地静态图或远程 GIF URL（绝不自动发外网请求），且剪贴板有本地无损位图时优先采本地位图；
+        // 当 HTML/RTF 含真实正文（即使无 CF_UNICODETEXT）时绝不退化为纯位图而丢失正文。
+        let prefer_local_bitmap = should_prefer_bitmap_for_rich_content(
+            text_content.as_deref(),
+            has_meaningful_text,
+            local_images.len(),
+            has_animated_local_gif,
+        ) || (remote_gif_images.len() == 1
+            && !has_meaningful_text
+            && (snapshot.dib_v5.is_some() || snapshot.dib.is_some() || png.is_some()));
+
+        if prefer_local_bitmap {
+            if snapshot.dib_v5.is_some() || snapshot.dib.is_some() || png.is_some() {
+                match capture_bitmap(snapshot, png.take(), None, app_source, context) {
+                    Ok(captured) => return Ok(captured),
+                    Err(err) if crate::clipboard_budget::is_limit_error(&err) => return Err(err),
+                    Err(err) => {
+                        info!(
+                            "preferred rich bitmap capture failed (non-limit), continuing fallback: {}",
+                            err
+                        );
+                    }
+                }
+            }
+        }
+
+        if local_images.len() == 1 && !has_meaningful_text {
+            match local_gif_state {
+                LocalGifState::Invalid => {
+                    // 损坏的本地 .gif 已在三态分类中被排除，不再原样采入，继续回落至有效剪贴板位图/单帧图兜底。
+                }
+                LocalGifState::Animated(image_bytes) | LocalGifState::SingleFrame(image_bytes) => {
+                    crate::image_preview::metadata_from_bytes(
+                        &local_images[0].to_string_lossy(),
+                        &image_bytes,
+                    )?;
+                    if has_animated_local_gif {
+                        info!("preserve local animated GIF clipboard image before bitmap fallback");
+                    }
+                    return Ok(clipboard::capture_image_with_text_and_app(
+                        &image_bytes,
+                        "",
+                        &app_source.name,
+                        &app_source.icon_path,
+                        context,
+                    ));
+                }
+                LocalGifState::None => {
+                    let image_bytes = crate::clipboard_budget::read_file_limited(
+                        &local_images[0],
+                        crate::clipboard_budget::IMAGE_SOURCE_BYTES,
+                    )
+                    .map_err(|err| format!("read local html image failed: {}", err))?;
+                    crate::image_preview::metadata_from_bytes(
+                        &local_images[0].to_string_lossy(),
+                        &image_bytes,
+                    )?;
+                    return Ok(clipboard::capture_image_with_text_and_app(
+                        &image_bytes,
+                        "",
+                        &app_source.name,
+                        &app_source.icon_path,
+                        context,
+                    ));
+                }
+            }
+        }
+
+        // P0 安全：彻底禁止采集期同步发起外网 HTTP 请求下载远程 GIF；
+        // 若剪贴板无本地位图但存在单帧 GIF，交给后续单帧 GIF 兜底；否则保留富文本 HTML 卡片。
+        if has_meaningful_text
+            || has_valid_local_images
+            || (!remote_gif_images.is_empty() && single_frame_gif.is_none())
+        {
+            // 关板后对富文本 PNG 附件执行预算内完整像素流解码校验：
+            // 超限直接向上报错；保留合法 IHDR/IEND 但 IDAT 像素流损坏的 PNG 必须丢弃，绝不原样落盘。
+            let valid_png = match png {
+                Some(bytes) => {
+                    let validated = {
+                        let _decode_guard = crate::image_preview::decode_lock()?;
+                        validate_and_trim_capture_png(&bytes)
+                    };
+                    match validated {
+                        Ok(trimmed) => Some(trimmed),
+                        Err(err) if crate::clipboard_budget::is_limit_error(&err) => {
+                            return Err(crate::clipboard_budget::capture_limit_error());
+                        }
+                        Err(err) => {
+                            info!(
+                                "discard corrupt rich PNG attachment after decode check: {}",
+                                err
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
             return Ok(clipboard::capture_rich_text_from_app(
                 if has_meaningful_text {
                     plain_text
@@ -1033,7 +1482,7 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
                 },
                 html,
                 rtf,
-                png,
+                valid_png,
                 &app_source.name,
                 &app_source.icon_path,
                 context,
@@ -1042,7 +1491,37 @@ fn parse_snapshot(snapshot: &mut ClipboardSnapshot) -> Result<Option<String>, St
     }
 
     if snapshot.dib_v5.is_some() || snapshot.dib.is_some() || png.is_some() {
-        return capture_bitmap(snapshot, png, text_content.as_deref(), app_source, context);
+        match capture_bitmap(snapshot, png, text_content.as_deref(), app_source, context) {
+            Ok(captured) => return Ok(captured),
+            Err(err) if crate::clipboard_budget::is_limit_error(&err) => return Err(err),
+            Err(err) => {
+                if let Some(gif) = single_frame_gif.take() {
+                    info!(
+                        "bitmap capture failed (non-limit: {}), falling back to single-frame GIF original",
+                        err
+                    );
+                    return Ok(clipboard::capture_image_with_text_and_app(
+                        &gif,
+                        text_content.as_deref().unwrap_or(""),
+                        &app_source.name,
+                        &app_source.icon_path,
+                        context,
+                    ));
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    // 单帧独有 GIF：采集层原样保留 .gif 原件（不做无增益转码、保留外拖契约），由 B-2 写回层按需派生静态格式。
+    if let Some(gif) = single_frame_gif.take() {
+        return Ok(clipboard::capture_image_with_text_and_app(
+            &gif,
+            text_content.as_deref().unwrap_or(""),
+            &app_source.name,
+            &app_source.icon_path,
+            context,
+        ));
     }
 
     if let Some(files) = snapshot.files.take() {
@@ -1090,18 +1569,23 @@ fn has_registered_format(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn has_internal_clipboard_marker() -> bool {
+pub(crate) fn matches_internal_clipboard_marker(expected: &[u8; 16]) -> bool {
+    // 拒绝全零无效 marker，避免未初始化状态误判为匹配。
+    if *expected == [0; INTERNAL_CLIPBOARD_MARKER_BYTES] {
+        return false;
+    }
     let Some(bytes) = read_registered_raw_format(VPASTE_INTERNAL_CLIPBOARD_FORMAT) else {
         return false;
     };
-    if bytes.len() != INTERNAL_CLIPBOARD_MARKER_BYTES {
-        return false;
-    }
+    bytes.len() == INTERNAL_CLIPBOARD_MARKER_BYTES && bytes.as_slice() == expected.as_slice()
+}
 
-    CLIPBOARD_INTERNAL_MARKER
+fn has_internal_clipboard_marker() -> bool {
+    let expected = CLIPBOARD_INTERNAL_MARKER
         .lock()
-        .map(|marker| bytes.as_slice() == marker.as_slice())
-        .unwrap_or(false)
+        .map(|marker| *marker)
+        .unwrap_or([0; INTERNAL_CLIPBOARD_MARKER_BYTES]);
+    matches_internal_clipboard_marker(&expected)
 }
 
 fn has_sensitive_clipboard_marker() -> bool {
@@ -1138,7 +1622,6 @@ fn html_body_text(bytes: &[u8]) -> Option<String> {
     let document = scraper::Html::parse_fragment(&cf_html_fragment(bytes));
     let mut output = String::new();
     let mut seen_row = false;
-    let mut cell_depth = 0;
     let mut pending_break = false;
     // Visit closing tags too. A following paragraph must not fill an empty last cell.
     let mut stack = vec![(document.root_element().children(), "", false)];
@@ -1146,11 +1629,15 @@ fn html_body_text(bytes: &[u8]) -> Option<String> {
         let Some(node) = children.next() else {
             match *tag {
                 "td" | "th" => {
-                    cell_depth -= 1;
                     pending_break = false;
                 }
                 "table" => pending_break = seen_row,
-                "p" | "div" if cell_depth > 0 => pending_break = true,
+                "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+                    if !output.is_empty() =>
+                {
+                    // 移除 cell_depth > 0 限制，保留非表格段落换行且避免末尾多余空行。
+                    pending_break = true;
+                }
                 _ => {}
             }
             stack.pop();
@@ -1172,7 +1659,6 @@ fn html_body_text(bytes: &[u8]) -> Option<String> {
                         output.push('\t');
                     }
                     *seen_cell = true;
-                    cell_depth += 1;
                     pending_break = false;
                 }
                 "br" => {
@@ -1237,12 +1723,14 @@ fn should_ignore_excel_blank_bitmap_phase(
     has_html: bool,
     has_rtf: bool,
     has_png: bool,
+    has_single_frame_gif: bool,
 ) -> bool {
     app_source.eq_ignore_ascii_case("EXCEL")
         && clipboard_text.is_none_or(clipboard::is_semantically_blank_text)
         && !has_html
         && !has_rtf
         && !has_png
+        && !has_single_frame_gif
 }
 
 fn should_ignore_empty_rich_content(
@@ -1251,28 +1739,88 @@ fn should_ignore_empty_rich_content(
     rtf_text: Option<&str>,
     local_image_count: usize,
     remote_gif_count: usize,
-    has_png: bool,
+    has_fallback_image: bool,
 ) -> bool {
     !has_visible_text(clipboard_text)
         && !has_visible_text(html_text)
         && !has_visible_text(rtf_text)
         && local_image_count == 0
         && remote_gif_count == 0
-        && !has_png
+        && !has_fallback_image
 }
 
 fn should_prefer_bitmap_for_rich_content(
     clipboard_text: Option<&str>,
+    has_meaningful_text: bool,
     local_image_count: usize,
-    has_local_gif: bool,
+    has_animated_local_gif: bool,
 ) -> bool {
-    !has_local_gif
+    !has_meaningful_text
+        && !has_animated_local_gif
         && local_image_count > 0
         && clipboard_text.is_none_or(clipboard::is_semantically_blank_text)
 }
 
 fn rtf_plain_text(bytes: &[u8]) -> Option<String> {
     extract_rtf_text(bytes, true).ok().flatten()
+}
+
+fn decode_rtf_codepage_bytes(code_page: u32, raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte_len: i32,
+            wide_char_str: *mut u16,
+            wide_char_len: i32,
+        ) -> i32;
+    }
+
+    let Ok(input_len) = i32::try_from(raw.len()) else {
+        return raw.iter().map(|&byte| byte as char).collect();
+    };
+    // SAFETY: 传入只读字节切片及精确长度，先查询目标 UTF-16 缓冲区长度再执行解码。
+    let required = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            raw.as_ptr(),
+            input_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if required > 0 {
+        let mut wide = vec![0u16; required as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                0,
+                raw.as_ptr(),
+                input_len,
+                wide.as_mut_ptr(),
+                required,
+            )
+        };
+        if written > 0 {
+            wide.truncate(written as usize);
+            return String::from_utf16_lossy(&wide);
+        }
+    }
+    raw.iter().map(|&byte| byte as char).collect()
+}
+
+fn flush_rtf_codepage_bytes(pending: &mut Vec<u8>, code_page: u32, output: &mut String) {
+    if pending.is_empty() {
+        return;
+    }
+    output.push_str(&decode_rtf_codepage_bytes(code_page, pending));
+    pending.clear();
 }
 
 fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, String> {
@@ -1315,26 +1863,34 @@ fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, Strin
         unicode_fallback_len: 1,
     }];
     let mut output = String::new();
+    let mut code_page: u32 = 1252;
+    let mut pending_codepage_bytes: Vec<u8> = Vec::new();
+    let mut pending_high_surrogate: Option<u16> = None;
     let mut index = 0;
     let mut unicode_fallback_remaining = 0;
     let mut row_end = None;
 
     while index < bytes.len() {
         // A final cell and row can temporarily add a separator before normalization.
-        if output.len() > crate::clipboard_budget::TEXT_CAPTURE_BYTES + 2
+        if output.len() + pending_codepage_bytes.len()
+            > crate::clipboard_budget::TEXT_CAPTURE_BYTES + 2
             || (!preview && states.len() > 4096)
         {
             return Err(crate::clipboard_budget::capture_limit_error());
         }
-        if preview && output.len() >= 8 * 1024 {
+        if preview && output.len() + pending_codepage_bytes.len() >= 8 * 1024 {
             break;
         }
         match bytes[index] {
             b'{' => {
+                flush_rtf_codepage_bytes(&mut pending_codepage_bytes, code_page, &mut output);
+                pending_high_surrogate = None;
                 states.push(*states.last().unwrap());
                 index += 1;
             }
             b'}' => {
+                flush_rtf_codepage_bytes(&mut pending_codepage_bytes, code_page, &mut output);
+                pending_high_surrogate = None;
                 if states.len() > 1 {
                     states.pop();
                 }
@@ -1352,6 +1908,12 @@ fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, Strin
                             if unicode_fallback_remaining > 0 {
                                 unicode_fallback_remaining -= 1;
                             } else {
+                                flush_rtf_codepage_bytes(
+                                    &mut pending_codepage_bytes,
+                                    code_page,
+                                    &mut output,
+                                );
+                                pending_high_surrogate = None;
                                 output.push(bytes[index] as char);
                             }
                         }
@@ -1365,18 +1927,31 @@ fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, Strin
                                 std::str::from_utf8(&bytes[index + 1..index + 3])
                             {
                                 if let Ok(value) = u8::from_str_radix(hex, 16) {
-                                    output.push(value as char);
+                                    pending_high_surrogate = None;
+                                    pending_codepage_bytes.push(value);
                                 }
                             }
                         }
                         index += 3;
                     }
                     b'*' => {
+                        flush_rtf_codepage_bytes(
+                            &mut pending_codepage_bytes,
+                            code_page,
+                            &mut output,
+                        );
+                        pending_high_surrogate = None;
                         state.skip_destination = true;
                         index += 1;
                     }
                     symbol if !symbol.is_ascii_alphabetic() => {
                         if !state.skip_destination && unicode_fallback_remaining == 0 {
+                            flush_rtf_codepage_bytes(
+                                &mut pending_codepage_bytes,
+                                code_page,
+                                &mut output,
+                            );
+                            pending_high_surrogate = None;
                             match symbol {
                                 b'~' => output.push(' '),
                                 b'_' => output.push('-'),
@@ -1407,28 +1982,68 @@ fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, Strin
                             index += 1;
                         }
 
+                        if word == "ansicpg" {
+                            flush_rtf_codepage_bytes(
+                                &mut pending_codepage_bytes,
+                                code_page,
+                                &mut output,
+                            );
+                            if let Some(cp) = number.filter(|cp| *cp > 0) {
+                                code_page = cp as u32;
+                            }
+                            continue;
+                        }
                         if is_destination(word) {
+                            flush_rtf_codepage_bytes(
+                                &mut pending_codepage_bytes,
+                                code_page,
+                                &mut output,
+                            );
+                            pending_high_surrogate = None;
                             state.skip_destination = true;
                             continue;
                         }
                         if state.skip_destination {
                             continue;
                         }
+                        flush_rtf_codepage_bytes(
+                            &mut pending_codepage_bytes,
+                            code_page,
+                            &mut output,
+                        );
                         match word {
                             "uc" => {
                                 state.unicode_fallback_len = number.unwrap_or(1).max(0) as usize;
                             }
                             "u" => {
                                 if let Some(value) = number {
-                                    let code_point = (value as i16 as u16) as u32;
-                                    if let Some(character) = char::from_u32(code_point) {
-                                        output.push(character);
+                                    let unit = value as i16 as u16;
+                                    if (0xD800..=0xDBFF).contains(&unit) {
+                                        // 暂存 UTF-16 高代理，等待紧随其后的低代理合成完整标量值（如 emoji）。
+                                        pending_high_surrogate = Some(unit);
+                                    } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                        if let Some(high) = pending_high_surrogate.take() {
+                                            if let Some(Ok(ch)) =
+                                                char::decode_utf16([high, unit]).next()
+                                            {
+                                                output.push(ch);
+                                            }
+                                        }
+                                    } else {
+                                        pending_high_surrogate = None;
+                                        if let Some(character) = char::from_u32(u32::from(unit)) {
+                                            output.push(character);
+                                        }
                                     }
                                     unicode_fallback_remaining = state.unicode_fallback_len;
                                 }
                             }
-                            "par" | "line" => output.push_str("\r\n"),
+                            "par" | "line" => {
+                                pending_high_surrogate = None;
+                                output.push_str("\r\n");
+                            }
                             "row" if !preview => {
+                                pending_high_surrogate = None;
                                 // The last cell terminator ends the row, not another column.
                                 if output.ends_with('\t') {
                                     output.pop();
@@ -1436,10 +2051,22 @@ fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, Strin
                                 output.push_str("\r\n");
                                 row_end = Some(output.len());
                             }
-                            "tab" | "cell" => output.push('\t'),
-                            "emdash" => output.push('—'),
-                            "endash" => output.push('–'),
-                            "bullet" => output.push('•'),
+                            "tab" | "cell" => {
+                                pending_high_surrogate = None;
+                                output.push('\t');
+                            }
+                            "emdash" => {
+                                pending_high_surrogate = None;
+                                output.push('—');
+                            }
+                            "endash" => {
+                                pending_high_surrogate = None;
+                                output.push('–');
+                            }
+                            "bullet" => {
+                                pending_high_surrogate = None;
+                                output.push('•');
+                            }
                             _ => {}
                         }
                     }
@@ -1452,6 +2079,12 @@ fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, Strin
                     if unicode_fallback_remaining > 0 {
                         unicode_fallback_remaining -= 1;
                     } else {
+                        flush_rtf_codepage_bytes(
+                            &mut pending_codepage_bytes,
+                            code_page,
+                            &mut output,
+                        );
+                        pending_high_surrogate = None;
                         output.push(byte as char);
                     }
                 }
@@ -1459,6 +2092,7 @@ fn extract_rtf_text(bytes: &[u8], preview: bool) -> Result<Option<String>, Strin
             }
         }
     }
+    flush_rtf_codepage_bytes(&mut pending_codepage_bytes, code_page, &mut output);
 
     if !preview {
         if row_end == Some(output.len()) {
@@ -1519,61 +2153,6 @@ fn is_likely_remote_gif_url(src: &str) -> bool {
         return false;
     }
     lower.contains(".gif")
-}
-
-fn is_gif_bytes(bytes: &[u8]) -> bool {
-    infer::get(bytes)
-        .map(|kind| kind.mime_type() == "image/gif")
-        .unwrap_or_else(|| bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
-}
-
-fn fetch_remote_gif_bytes(url: &str) -> Option<Vec<u8>> {
-    const MAX_GIF_BYTES: u64 = 25 * 1024 * 1024;
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(1800))
-        .redirect(reqwest::redirect::Policy::limited(4))
-        .build()
-        .ok()?;
-    let response = client
-        .get(url)
-        .header(reqwest::header::ACCEPT, "image/gif,image/*,*/*;q=0.8")
-        .header(
-            reqwest::header::USER_AGENT,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        )
-        .send()
-        .ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_GIF_BYTES)
-    {
-        return None;
-    }
-    let final_url = response.url().clone();
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mut bytes = Vec::new();
-    response
-        .take(MAX_GIF_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_GIF_BYTES {
-        return None;
-    }
-    let final_path = final_url.path().to_ascii_lowercase();
-    if is_gif_bytes(&bytes) || content_type.contains("gif") || final_path.contains(".gif") {
-        info!("fetched remote gif clipboard image: {} bytes", bytes.len());
-        return Some(bytes);
-    }
-    None
 }
 
 fn cf_html_fragment(html: &[u8]) -> String {
@@ -1637,6 +2216,95 @@ fn is_probable_file_clipboard_placeholder(text: &str) -> bool {
     matches!(text.trim(), "文件" | "File" | "Files" | "Folder" | "文件夹")
 }
 
+fn png_has_valid_capture_envelope(bytes: &[u8]) -> Result<usize, String> {
+    // 1. 先剥离 Windows 全局内存块末尾可能附带的 0x00 填充字节并校验字节预算，
+    //    确保任何超过 IMAGE_SOURCE_BYTES 的 PNG 载荷立即按超限拒收，绝不降级到 DIB。
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |index| index + 1);
+    let trimmed = &bytes[..end];
+    if trimmed.len() > crate::clipboard_budget::IMAGE_SOURCE_BYTES {
+        return Err(crate::clipboard_budget::limit_error());
+    }
+    // 2. 在原始切片 bytes 上校验 8 字节 PNG 魔数 + 固定 24 字节 IHDR（防止如 4096x4096 高度低位为 0x00
+    //    在第 24 字节截断时被去尾零误裁成 23 字节而绕过尺寸预算），并优先执行像素尺寸预算检查。
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
+        return Err("Invalid clipboard PNG".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    crate::clipboard_budget::validate_dimensions(
+        width,
+        height,
+        crate::clipboard_budget::ImageOperation::Automatic,
+    )?;
+    // 3. 尺寸与字节预算均合法后，再校验完整 IEND 尾部。
+    if trimmed.len() < 33 || !trimmed.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
+        return Err("Invalid clipboard PNG".into());
+    }
+    Ok(end)
+}
+
+fn check_snapshot_png_envelope(png: Option<&[u8]>) -> Result<bool, String> {
+    match png.map(png_has_valid_capture_envelope) {
+        Some(Ok(_)) => Ok(true),
+        Some(Err(err)) if crate::clipboard_budget::is_limit_error(&err) => {
+            Err(crate::clipboard_budget::capture_limit_error())
+        }
+        Some(Err(_)) | None => Ok(false),
+    }
+}
+
+fn validate_and_trim_capture_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let end = png_has_valid_capture_envelope(bytes)?;
+    let trimmed = &bytes[..end];
+    // 在预算约束内校验完整像素流无损坏；超预算错误向上直传绝不降级。
+    crate::clipboard_budget::decode_image(
+        trimmed,
+        crate::clipboard_budget::ImageOperation::Automatic,
+    )?;
+    Ok(trimmed.to_vec())
+}
+
+fn select_capture_bitmap_png(
+    png: Option<Vec<u8>>,
+    dib_v5: Option<Vec<u8>>,
+    dib: Option<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    let mut first_error: Option<String> = None;
+
+    // 1. 最高优先级：合法可解码原生 PNG（完整保留无损像素与真透明/全透明通道）。
+    if let Some(bytes) = png {
+        match validate_and_trim_capture_png(&bytes) {
+            Ok(valid_png) => return Ok(valid_png),
+            Err(err) if crate::clipboard_budget::is_limit_error(&err) => return Err(err),
+            Err(err) => {
+                info!(
+                    "clipboard native PNG invalid or truncated, falling back to DIBV5/DIB: {}",
+                    err
+                );
+                first_error = Some(err);
+            }
+        }
+    }
+
+    // 2. 次级回退：CF_DIBV5 → CF_DIB（遇预算超限立即中止，绝不降级绕过）。
+    for bytes in [dib_v5, dib].into_iter().flatten() {
+        match image_convert::convert_bitmap_to_png(&bytes) {
+            Ok(converted) => return Ok(converted),
+            Err(err) if crate::clipboard_budget::is_limit_error(&err) => return Err(err),
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+
+    Err(first_error.unwrap_or_else(|| "Missing bitmap".to_string()))
+}
+
 fn capture_bitmap(
     snapshot: &mut ClipboardSnapshot,
     png: Option<Vec<u8>>,
@@ -1646,41 +2314,7 @@ fn capture_bitmap(
 ) -> Result<Option<String>, String> {
     let png = {
         let _decode_guard = crate::image_preview::decode_lock()?;
-        let mut bitmap = None;
-        for bytes in [snapshot.dib_v5.take(), snapshot.dib.take()]
-            .into_iter()
-            .flatten()
-        {
-            let result = image_convert::convert_bitmap_to_png(&bytes);
-            match result {
-                Err(err) if crate::clipboard_budget::is_limit_error(&err) => return Err(err),
-                Ok(_) => {
-                    bitmap = Some(result);
-                    break;
-                }
-                Err(_) => bitmap = Some(result),
-            }
-        }
-        match bitmap {
-            Some(Ok(bytes)) => bytes,
-            // A standalone PNG can be archived even when it exceeds the thumbnail budget.
-            None => png.ok_or("Missing bitmap")?,
-            Some(Err(err)) => {
-                let bytes = png.ok_or(err)?;
-                // Windows global memory can include zero padding after the final chunk.
-                let end = bytes
-                    .iter()
-                    .rposition(|byte| *byte != 0)
-                    .map_or(0, |n| n + 1);
-                if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-                    || !bytes[..end].ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
-                {
-                    return Err("Invalid clipboard PNG".into());
-                }
-                crate::image_preview::decode_card_image(&bytes)?;
-                bytes
-            }
-        }
+        select_capture_bitmap_png(png, snapshot.dib_v5.take(), snapshot.dib.take())?
     };
 
     // Capture prepares a thumbnail, which acquires the same decode lock.
@@ -2521,7 +3155,7 @@ mod tests {
         );
         assert_eq!(
             html_body_text(b"<p>front</p><p>back</p>").as_deref(),
-            Some("front back")
+            Some("front\r\nback")
         );
     }
 
@@ -2677,8 +3311,8 @@ mod tests {
             "<table><tr><td> </td><td>02</td></tr></table></body></html>"
         );
         for (supplied, expected) in [
-            (None, " \t02"),
-            (Some(" \r\n"), " \t02"),
+            (None, "\t02"),
+            (Some(" \r\n"), "\t02"),
             (Some(" \t007\r\n"), " \t007\r\n"),
         ] {
             let hash = parse_snapshot(&mut ClipboardSnapshot {
@@ -2998,12 +3632,13 @@ mod tests {
         let mut large = v5.clone();
         large[4..8].copy_from_slice(&5000_i32.to_le_bytes());
         large[8..12].copy_from_slice(&5000_i32.to_le_bytes());
+        // 无合法原生 PNG 时，超预算 CF_DIBV5 仍立即拒绝、绝不降级到 CF_DIB。
         assert!(crate::clipboard_budget::is_limit_error(
             &parse_snapshot(&mut ClipboardSnapshot {
                 context: Some(false.into()),
                 dib_v5: Some(large),
                 dib: Some(dib.clone()),
-                png: Some(png.clone()),
+                png: None,
                 ..Default::default()
             })
             .unwrap_err()
@@ -3029,11 +3664,14 @@ mod tests {
             let stored = crate::history_store::read_file(&item.content).unwrap();
             assert_eq!(image::load_from_memory(&stored).unwrap().to_rgba8(), pixels);
         }
-        for (bitmap, candidate) in [
-            (vec![0], png.clone()),
-            (vec![0], [png.as_slice(), &[0; 4]].concat()),
-            (v5.clone(), vec![0]),
-            (v5.clone(), other.into_inner()),
+        let other_png = other.into_inner();
+        let other_pixels = image::load_from_memory(&other_png).unwrap().to_rgba8();
+        for (bitmap, candidate, expected_pixels) in [
+            (vec![0], png.clone(), &pixels),
+            (vec![0], [png.as_slice(), &[0; 4]].concat(), &pixels),
+            (v5.clone(), vec![0], &pixels),
+            // 合法原生 PNG 优先于 CF_DIBV5。
+            (v5.clone(), other_png, &other_pixels),
         ] {
             let hash = parse_snapshot(&mut ClipboardSnapshot {
                 context: Some(false.into()),
@@ -3045,7 +3683,10 @@ mod tests {
             .unwrap();
             let item = clipboard::try_get_by_hash(&hash).unwrap();
             let stored = crate::history_store::read_file(&item.content).unwrap();
-            assert_eq!(image::load_from_memory(&stored).unwrap().to_rgba8(), pixels);
+            assert_eq!(
+                image::load_from_memory(&stored).unwrap().to_rgba8(),
+                *expected_pixels
+            );
         }
         assert!(parse_snapshot(&mut ClipboardSnapshot {
             context: Some(false.into()),
@@ -3057,44 +3698,962 @@ mod tests {
     }
 
     #[test]
+    fn capture_bitmap_prefers_valid_native_png_over_gdi_zero_alpha_dibv5() {
+        // 构造真实全透明原生 PNG（末尾带 4 字节 Win32 内存零填充）与 GDI 全 0 Alpha CF_DIBV5。
+        let transparent = image::RgbaImage::from_pixel(2, 2, image::Rgba([250, 10, 5, 0]));
+        let mut native_png = std::io::Cursor::new(Vec::new());
+        transparent
+            .write_to(&mut native_png, image::ImageFormat::Png)
+            .unwrap();
+        let expected_png = native_png.into_inner();
+        let padded_png = [expected_png.as_slice(), &[0; 4]].concat();
+
+        let mut gdi_zero_alpha_v5 = vec![0u8; 124];
+        gdi_zero_alpha_v5[..4].copy_from_slice(&124u32.to_le_bytes());
+        gdi_zero_alpha_v5[4..8].copy_from_slice(&2i32.to_le_bytes());
+        gdi_zero_alpha_v5[8..12].copy_from_slice(&2i32.to_le_bytes());
+        gdi_zero_alpha_v5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        gdi_zero_alpha_v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        gdi_zero_alpha_v5[16..20].copy_from_slice(&3u32.to_le_bytes());
+        gdi_zero_alpha_v5[40..44].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+        gdi_zero_alpha_v5[44..48].copy_from_slice(&0x0000_ff00u32.to_le_bytes());
+        gdi_zero_alpha_v5[48..52].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+        gdi_zero_alpha_v5[52..56].copy_from_slice(&0xff00_0000u32.to_le_bytes());
+        for _ in 0..4 {
+            gdi_zero_alpha_v5.extend_from_slice(&[5, 10, 250, 0]);
+        }
+
+        let selected =
+            select_capture_bitmap_png(Some(padded_png), Some(gdi_zero_alpha_v5), None).unwrap();
+        assert_eq!(selected, expected_png);
+        assert_eq!(
+            image::load_from_memory(&selected).unwrap().to_rgba8(),
+            transparent
+        );
+    }
+
+    #[test]
+    fn capture_bitmap_falls_back_to_dibv5_and_dib_when_native_png_is_corrupted() {
+        let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 120, 210, 255]));
+        let mut valid_png = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut valid_png, image::ImageFormat::Png)
+            .unwrap();
+        let valid_png = valid_png.into_inner();
+        let dib = image_convert::convert_image_bytes_to_dib(&valid_png).unwrap();
+        let v5 = image_convert::convert_bitmap_to_dibv5(&dib).unwrap();
+
+        // 截断损坏的 PNG 必须安全回退到 CF_DIBV5。
+        let truncated_png = valid_png[..valid_png.len() - 10].to_vec();
+        let from_v5 =
+            select_capture_bitmap_png(Some(truncated_png.clone()), Some(v5), None).unwrap();
+        assert_eq!(
+            image::load_from_memory(&from_v5).unwrap().to_rgba8(),
+            pixels
+        );
+
+        // PNG 与 CF_DIBV5 同时损坏时安全回退到 CF_DIB。
+        let from_dib =
+            select_capture_bitmap_png(Some(truncated_png), Some(vec![0; 8]), Some(dib)).unwrap();
+        assert_eq!(
+            image::load_from_memory(&from_dib).unwrap().to_rgba8(),
+            pixels
+        );
+    }
+
+    #[test]
+    fn capture_bitmap_rejects_oversized_png_without_falling_back_to_dib() {
+        let small_pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut small_png = std::io::Cursor::new(Vec::new());
+        small_pixels
+            .write_to(&mut small_png, image::ImageFormat::Png)
+            .unwrap();
+        let small_png = small_png.into_inner();
+        let small_dib = image_convert::convert_image_bytes_to_dib(&small_png).unwrap();
+
+        // 构造 IHDR 尺寸超 16M 像素预算（5000x5000）但首尾魔数完整的 PNG，绝不可降级到小 CF_DIB。
+        let mut oversized_png = small_png.clone();
+        oversized_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        oversized_png[20..24].copy_from_slice(&5000u32.to_be_bytes());
+        let err = select_capture_bitmap_png(Some(oversized_png), None, Some(small_dib.clone()))
+            .unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&err));
+
+        // 字节体积超 IMAGE_SOURCE_BYTES 时同样立即返回超限错误，绝不降级。
+        let mut huge_bytes_png = vec![0xAA; crate::clipboard_budget::IMAGE_SOURCE_BYTES + 1];
+        huge_bytes_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let err =
+            select_capture_bitmap_png(Some(huge_bytes_png), None, Some(small_dib)).unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&err));
+    }
+
+    #[test]
+    fn read_snapshot_does_not_fail_snapshot_budget_when_valid_png_and_large_backup_dibv5_coexist() {
+        // 模拟已有大合法 PNG 占用后，剩余总预算 20 MiB 小于 48 MiB 备胎 CF_DIBV5（但备胎自身未超 64 MiB）。
+        let mut remaining_bytes = 20 * crate::clipboard_budget::MIB;
+        let backup_size = 48 * crate::clipboard_budget::MIB;
+        let mut read_called = false;
+        let backup = read_backup_bitmap_with(
+            true,
+            &mut remaining_bytes,
+            || true,
+            || Some(backup_size),
+            |_| {
+                read_called = true;
+                Err(SnapshotFormatError::SizeLimit)
+            },
+        )
+        .unwrap();
+        assert!(backup.is_none());
+        assert!(
+            !read_called,
+            "合法 PNG 存在时应直接跳过会撑爆总预算的备胎 DIBV5"
+        );
+        assert_eq!(remaining_bytes, 20 * crate::clipboard_budget::MIB);
+
+        // 对照：若不存在合法 PNG，则大 CF_DIBV5 超过剩余预算必须严格返回超限错误。
+        let err = read_backup_bitmap_with(
+            false,
+            &mut remaining_bytes,
+            || true,
+            || Some(backup_size),
+            |_| Err(SnapshotFormatError::SizeLimit),
+        )
+        .unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&err));
+    }
+
+    #[test]
     fn word_optional_formats_retry_access_errors_instead_of_losing_images() {
+        let trace = ReadTrace::new(1, 1);
         for name in ["HTML Format", "Rich Text Format", "PNG"] {
-            for code in [5, 1418] {
+            for code in [0, 5, 1418] {
+                let mut tracker = ZeroFailureTracker::default();
+                let mut degraded = Vec::new();
                 let result = optional_snapshot_format_result(
                     name,
                     Err(SnapshotFormatError::Native(
                         clipboard_win::ErrorCode::new_system(code),
                     )),
+                    &mut tracker,
+                    1,
+                    &trace,
+                    &mut degraded,
                 );
                 assert!(
                     matches!(result, Err(SnapshotFormatError::Native(error)) if error.raw_code() == code),
                     "a transient {name} read failure must retry the snapshot, not become absent data"
                 );
+                assert!(degraded.is_empty());
+            }
+            // 即使达到最终尝试与多次失败，5 与 1418 仍绝不降级。
+            for code in [5, 1418] {
+                let mut tracker = ZeroFailureTracker {
+                    is_final_attempt: true,
+                    ..Default::default()
+                };
+                tracker
+                    .counts
+                    .insert(name, ZERO_FORMAT_DEGRADE_AFTER_FAILURES);
+                let mut degraded = Vec::new();
+                let result = optional_snapshot_format_result(
+                    name,
+                    Err(SnapshotFormatError::Native(
+                        clipboard_win::ErrorCode::new_system(code),
+                    )),
+                    &mut tracker,
+                    1,
+                    &trace,
+                    &mut degraded,
+                );
+                assert!(
+                    matches!(result, Err(SnapshotFormatError::Native(error)) if error.raw_code() == code)
+                );
             }
         }
-        assert!(optional_snapshot_format_result("HTML Format", Ok(None))
-            .unwrap()
-            .is_none());
-        assert!(
-            optional_snapshot_format_result("HTML Format", Ok(Some(Vec::new())))
-                .unwrap()
-                .is_none()
-        );
+        let mut tracker = ZeroFailureTracker::default();
+        let mut degraded = Vec::new();
+        assert!(optional_snapshot_format_result(
+            "HTML Format",
+            Ok(None),
+            &mut tracker,
+            1,
+            &trace,
+            &mut degraded
+        )
+        .unwrap()
+        .is_none());
+        assert!(optional_snapshot_format_result(
+            "HTML Format",
+            Ok(Some(Vec::new())),
+            &mut tracker,
+            1,
+            &trace,
+            &mut degraded
+        )
+        .unwrap()
+        .is_none());
         assert!(
             optional_snapshot_format_result(
                 "HTML Format",
                 Err(SnapshotFormatError::Native(
                     clipboard_win::ErrorCode::new_system(13)
                 )),
+                &mut tracker,
+                1,
+                &trace,
+                &mut degraded,
             )
             .unwrap()
             .is_none(),
             "a genuinely invalid optional format keeps its existing fallback"
         );
+        tracker.is_final_attempt = true;
+        tracker
+            .counts
+            .insert("HTML Format", ZERO_FORMAT_DEGRADE_AFTER_FAILURES);
         assert!(matches!(
-            optional_snapshot_format_result("HTML Format", Err(SnapshotFormatError::SizeLimit)),
+            optional_snapshot_format_result(
+                "HTML Format",
+                Err(SnapshotFormatError::SizeLimit),
+                &mut tracker,
+                1,
+                &trace,
+                &mut degraded
+            ),
             Err(SnapshotFormatError::SizeLimit)
         ));
+    }
+
+    #[test]
+    fn capture_bitmap_rejects_truncated_oversized_png_without_falling_back_to_dib() {
+        let small_pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut small_png = std::io::Cursor::new(Vec::new());
+        small_pixels
+            .write_to(&mut small_png, image::ImageFormat::Png)
+            .unwrap();
+        let small_png = small_png.into_inner();
+        let small_dib = image_convert::convert_image_bytes_to_dib(&small_png).unwrap();
+
+        // 构造缺失 IEND 尾部但 IHDR 宽高超 16M 像素的截断 PNG，必须优先返回 limit_error 绝不降级到小 DIB。
+        let mut truncated_oversized = small_png[..28].to_vec();
+        truncated_oversized[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        truncated_oversized[20..24].copy_from_slice(&5000u32.to_be_bytes());
+        let err =
+            select_capture_bitmap_png(Some(truncated_oversized), None, Some(small_dib.clone()))
+                .unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&err));
+
+        // 构造恰好在 24 字节截断且高度低位为 0x00（4096x4096 = 16,777,216 > 16M 像素）的超像素 PNG，
+        // 必须先读原始 24B 切片返回 limit_error，不能因去尾零缩成 23B 而误降级到小 DIB。
+        let mut exact_24b_4096 = small_png[..24].to_vec();
+        exact_24b_4096[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        exact_24b_4096[20..24].copy_from_slice(&4096u32.to_be_bytes());
+        assert_eq!(exact_24b_4096[23], 0x00);
+        let err_24b =
+            select_capture_bitmap_png(Some(exact_24b_4096), None, Some(small_dib)).unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&err_24b));
+    }
+
+    #[test]
+    fn rich_snapshot_rejects_oversized_png_in_envelope_and_parse_layer() {
+        let small_pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut small_png = std::io::Cursor::new(Vec::new());
+        small_pixels
+            .write_to(&mut small_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut oversized_png = small_png.into_inner();
+        oversized_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        oversized_png[20..24].copy_from_slice(&5000u32.to_be_bytes());
+
+        // 读取层 check_snapshot_png_envelope 必须直接传播超限错误而非压平成 false。
+        let env_err = check_snapshot_png_envelope(Some(&oversized_png)).unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&env_err));
+
+        // 即使伴随合法 HTML + 正文进入 parse_snapshot，也必须直接拒绝绝不落盘富文本附件。
+        let mut snapshot = ClipboardSnapshot {
+            context: Some(false.into()),
+            text: Some("Rich with huge png".into()),
+            html: Some(b"<b>Rich with huge png</b>".to_vec()),
+            png: Some(oversized_png),
+            ..Default::default()
+        };
+        let parse_err = parse_snapshot(&mut snapshot).unwrap_err();
+        assert!(crate::clipboard_budget::is_limit_error(&parse_err));
+    }
+
+    #[test]
+    fn same_sequence_png_first_native_zero_still_retries_after_other_format_or_lock_retries() {
+        // 同代前 3 次因错误 5 / HTML Native(0) 触发重试，第 4 次 PNG 首次遇 Native(0) 必须先重试而绝不跨格式误降级。
+        let mut sequence = 950;
+        let mut context = clipboard::CaptureContext {
+            time: 8_000,
+            queue_epoch: None,
+        };
+        let mut reads = 0usize;
+        let snapshot = retry_snapshot_read(
+            &mut sequence,
+            &mut context,
+            || {
+                (
+                    950,
+                    clipboard::CaptureContext {
+                        time: 8_000,
+                        queue_epoch: None,
+                    },
+                )
+            },
+            |seq, _, zero_tracker, ctx, trace| {
+                reads += 1;
+                let mut degraded = Vec::new();
+                if reads == 1 {
+                    return Err("OSError(5): access denied".into());
+                }
+                let html = if reads <= 3 {
+                    optional_snapshot_format_result(
+                        "HTML Format",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        seq,
+                        trace,
+                        &mut degraded,
+                    )?
+                } else {
+                    optional_snapshot_format_result(
+                        "HTML Format",
+                        Ok(Some(b"<b>ok</b>".to_vec())),
+                        zero_tracker,
+                        seq,
+                        trace,
+                        &mut degraded,
+                    )?
+                };
+                let png = if reads == 4 {
+                    // 第 4 次 PNG 首次遇 Native(0)：同代 PNG 失败计数为 0，绝不可降级！
+                    optional_snapshot_format_result(
+                        "PNG",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        seq,
+                        trace,
+                        &mut degraded,
+                    )?
+                } else {
+                    optional_snapshot_format_result(
+                        "PNG",
+                        Ok(Some(b"valid-png-bytes".to_vec())),
+                        zero_tracker,
+                        seq,
+                        trace,
+                        &mut degraded,
+                    )?
+                };
+                Ok(Some(ClipboardSnapshot {
+                    sequence: seq,
+                    context: Some(ctx),
+                    text: Some("ok".into()),
+                    html,
+                    png,
+                    degraded_formats: degraded,
+                    ..Default::default()
+                }))
+            },
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reads, 5);
+        assert_eq!(snapshot.png.as_deref(), Some(&b"valid-png-bytes"[..]));
+        assert!(snapshot.degraded_formats.is_empty());
+    }
+
+    #[test]
+    fn critical_attempt_ten_sequence_change_gets_bounded_grace_retries() {
+        // 前 9 次在旧 sequence 300 失败，第 10 次切换到新 sequence 301 且首试遇 Native(0)：
+        // 触发临界续命至第 11 次并在第 11 次恢复成功，绝不首试即跳也不直接放弃。
+        let mut sequence = 300;
+        let mut context = clipboard::CaptureContext {
+            time: 1_000,
+            queue_epoch: Some(1),
+        };
+        let mut call = 0usize;
+        let mut reads = 0usize;
+        let snapshot = retry_snapshot_read(
+            &mut sequence,
+            &mut context,
+            || {
+                call += 1;
+                if call < READ_ATTEMPTS {
+                    (
+                        300,
+                        clipboard::CaptureContext {
+                            time: 1_000,
+                            queue_epoch: Some(1),
+                        },
+                    )
+                } else {
+                    (
+                        301,
+                        clipboard::CaptureContext {
+                            time: 2_000,
+                            queue_epoch: Some(2),
+                        },
+                    )
+                }
+            },
+            |seq, attempt, zero_tracker, ctx, trace| {
+                reads += 1;
+                let mut degraded = Vec::new();
+                if seq == 300 {
+                    return Err("OSError(5): old copy locked".into());
+                }
+                if attempt == READ_ATTEMPTS {
+                    optional_snapshot_format_result(
+                        "HTML Format",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        seq,
+                        trace,
+                        &mut degraded,
+                    )?;
+                }
+                Ok(Some(ClipboardSnapshot {
+                    sequence: seq,
+                    context: Some(ctx),
+                    text: Some("grace-recovered".into()),
+                    html: Some(b"<b>grace-recovered</b>".to_vec()),
+                    degraded_formats: degraded,
+                    ..Default::default()
+                }))
+            },
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reads, READ_ATTEMPTS + 1);
+        assert_eq!(snapshot.sequence, 301);
+        assert_eq!(snapshot.text.as_deref(), Some("grace-recovered"));
+        assert!(snapshot.degraded_formats.is_empty());
+    }
+
+    #[test]
+    fn parse_snapshot_returns_error_when_degraded_png_is_masked_by_blank_text_empty_html_or_invalid_gif(
+    ) {
+        for queue_epoch in [None, Some(4u64)] {
+            let ctx = clipboard::CaptureContext {
+                time: 9_000,
+                queue_epoch,
+            };
+            // 1. 单空格文本 + 降级 PNG
+            let mut blank_text = ClipboardSnapshot {
+                context: Some(ctx),
+                text: Some("   ".into()),
+                degraded_formats: vec!["PNG"],
+                ..Default::default()
+            };
+            assert!(parse_snapshot(&mut blank_text).is_err());
+
+            // 2. 空壳 HTML + 降级 PNG
+            let mut empty_html = ClipboardSnapshot {
+                context: Some(ctx),
+                html: Some(
+                    b"<html><body><!--StartFragment-->   <!--EndFragment--></body></html>".to_vec(),
+                ),
+                degraded_formats: vec!["PNG"],
+                ..Default::default()
+            };
+            assert!(parse_snapshot(&mut empty_html).is_err());
+
+            // 3. 无效头 GIF + 降级 PNG
+            let mut invalid_gif = ClipboardSnapshot {
+                context: Some(ctx),
+                gif: Some(b"NOT_A_GIF".to_vec()),
+                degraded_formats: vec!["PNG"],
+                ..Default::default()
+            };
+            assert!(parse_snapshot(&mut invalid_gif).is_err());
+        }
+    }
+
+    #[test]
+    fn excel_table_with_two_blank_rows_retries_error_success_and_keeps_formats() {
+        const CHILD: &str = "VPASTE_TEST_EXCEL_GAP_TAIL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "clipboard::windows::listen::tests::excel_table_with_two_blank_rows_retries_error_success_and_keeps_formats",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "child status: {}\n{}\n{}",
+                result.status,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        let mut config = config::Config::default();
+        config.storage_dir = root.path().to_string_lossy().into_owned();
+        config.image_ocr_enabled = false;
+        config::save(config);
+        clipboard::db::try_init().unwrap();
+
+        let fragment = concat!(
+            "<table><tr><td style='font-weight:bold;background-color:#fff2cc'>Header</td><td></td></tr>",
+            "<tr><td></td><td style='color:#c00000'>Value</td></tr>",
+            "<tr><td></td><td></td></tr><tr><td></td><td></td></tr>",
+            "<tr><td style='color:#0070c0'>Tail</td><td></td></tr></table>"
+        );
+        let header = |start: usize, end: usize| {
+            format!(
+                "Version:1.0\r\nStartFragment:{start:010}\r\nEndFragment:{end:010}\r\n<html><body><!--StartFragment-->"
+            )
+        };
+        let start = header(0, 0).len();
+        let html = format!(
+            "{}{fragment}<!--EndFragment--></body></html>\0",
+            header(start, start + fragment.len())
+        )
+        .into_bytes();
+        let rtf = br"{\rtf1\ansi\trowd\b Header\b0\cell\cell\row\trowd\cell\cf1 Value\cell\row\trowd\cell\cell\row\trowd\cell\cell\row\trowd Tail\cell\cell\row}\0".to_vec();
+        let plain = "Header\t\r\n\tValue\r\n\t\r\n\t\r\nTail\t";
+        let mut sequence = 770;
+        let mut context = clipboard::CaptureContext {
+            time: 1_000,
+            queue_epoch: None,
+        };
+        let mut reads = 0;
+        let mut waits = Vec::new();
+        let mut snapshot = retry_snapshot_read(
+            &mut sequence,
+            &mut context,
+            || {
+                (
+                    770,
+                    clipboard::CaptureContext {
+                        time: 1_000,
+                        queue_epoch: None,
+                    },
+                )
+            },
+            |sequence, _, zero_tracker, context, trace| {
+                reads += 1;
+                let mut degraded = Vec::new();
+                let html = if reads == 1 {
+                    optional_snapshot_format_result(
+                        "HTML Format",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        sequence,
+                        trace,
+                        &mut degraded,
+                    )?
+                } else {
+                    Some(html.clone())
+                };
+                Ok(Some(ClipboardSnapshot {
+                    sequence,
+                    context: Some(context),
+                    app_source: AppSource {
+                        name: "EXCEL".into(),
+                        ..Default::default()
+                    },
+                    text: Some(plain.into()),
+                    html,
+                    rtf: (reads > 1).then(|| rtf.clone()),
+                    ..Default::default()
+                }))
+            },
+            |delay| waits.push(delay),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            reads, 2,
+            "ERROR_SUCCESS 首次失败必须触发整包重读并在第 2 次恢复"
+        );
+        assert_eq!(waits, [Duration::from_millis(8)]);
+        let hash = parse_snapshot(&mut snapshot).unwrap().unwrap();
+        let item = clipboard::try_get_by_hash(&hash).unwrap();
+        assert_eq!(item.item_type, clipboard::item::ItemType::Text);
+        assert_eq!(item.content, plain);
+        let meta = clipboard::rich_clipboard_meta(&hash).unwrap();
+        assert_eq!(
+            crate::history_store::read_file(&meta.html_path).unwrap(),
+            html
+        );
+        assert_eq!(
+            crate::history_store::read_file(&meta.rtf_path).unwrap(),
+            rtf
+        );
+    }
+
+    #[test]
+    fn continuous_native_zero_on_optional_png_degrades_and_saves_unicode_html_rtf() {
+        let html = b"Version:1.0\r\nStartFragment:0000000060\r\nEndFragment:0000000072\r\n<html><body><!--StartFragment--><b>Hello</b><!--EndFragment--></body></html>".to_vec();
+        let rtf = br"{\rtf1\ansi {\b Hello}}".to_vec();
+
+        for queue_epoch in [None, Some(9u64)] {
+            let mut sequence = 900;
+            let mut context = clipboard::CaptureContext {
+                time: 5_000,
+                queue_epoch,
+            };
+            let mut reads = 0usize;
+            let snapshot = retry_snapshot_read(
+                &mut sequence,
+                &mut context,
+                || {
+                    (
+                        900,
+                        clipboard::CaptureContext {
+                            time: 5_000,
+                            queue_epoch,
+                        },
+                    )
+                },
+                |sequence, _, zero_tracker, context, trace| {
+                    reads += 1;
+                    let mut degraded = Vec::new();
+                    let png = optional_snapshot_format_result(
+                        "PNG",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        sequence,
+                        trace,
+                        &mut degraded,
+                    )?;
+                    let snapshot = ClipboardSnapshot {
+                        sequence,
+                        context: Some(context),
+                        app_source: AppSource {
+                            name: "WINWORD".into(),
+                            ..Default::default()
+                        },
+                        text: Some("Hello".into()),
+                        html: Some(html.clone()),
+                        rtf: Some(rtf.clone()),
+                        png,
+                        degraded_formats: degraded,
+                        ..Default::default()
+                    };
+                    validate_degraded_snapshot_payload(&snapshot, &snapshot.degraded_formats)?;
+                    Ok(Some(snapshot))
+                },
+                |_| {},
+            )
+            .unwrap()
+            .unwrap();
+
+            // 同 sequence 前 3 次重试，第 4 次降级跳过持续 Native(0) 的 PNG 并完整保留文本+HTML+RTF。
+            assert_eq!(reads, ZERO_FORMAT_DEGRADE_AFTER_FAILURES + 1);
+            assert_eq!(snapshot.text.as_deref(), Some("Hello"));
+            assert_eq!(snapshot.html.as_deref(), Some(html.as_slice()));
+            assert_eq!(snapshot.rtf.as_deref(), Some(rtf.as_slice()));
+            assert!(snapshot.png.is_none());
+            assert_eq!(snapshot.context.unwrap().queue_epoch, queue_epoch);
+        }
+    }
+
+    #[test]
+    fn continuous_native_zero_on_sole_png_or_gif_payload_returns_error() {
+        for sole_format in ["PNG", "GIF"] {
+            let mut sequence = 901;
+            let mut context = clipboard::CaptureContext {
+                time: 6_000,
+                queue_epoch: Some(3),
+            };
+            let result = retry_snapshot_read(
+                &mut sequence,
+                &mut context,
+                || {
+                    (
+                        901,
+                        clipboard::CaptureContext {
+                            time: 6_000,
+                            queue_epoch: Some(3),
+                        },
+                    )
+                },
+                |sequence, _, zero_tracker, context, trace| {
+                    let mut degraded = Vec::new();
+                    let bytes = optional_snapshot_format_result(
+                        sole_format,
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        sequence,
+                        trace,
+                        &mut degraded,
+                    )?;
+                    let snapshot = ClipboardSnapshot {
+                        sequence,
+                        context: Some(context),
+                        png: (sole_format == "PNG").then_some(bytes.clone()).flatten(),
+                        gif: (sole_format == "GIF").then_some(bytes).flatten(),
+                        degraded_formats: degraded,
+                        ..Default::default()
+                    };
+                    validate_degraded_snapshot_payload(&snapshot, &snapshot.degraded_formats)?;
+                    Ok(Some(snapshot))
+                },
+                |_| {},
+            );
+            assert!(
+                result.is_err(),
+                "唯一载荷 {sole_format} 持续 Native(0) 时绝不能静默返回 Ok(None)"
+            );
+        }
+    }
+
+    #[test]
+    fn transient_native_zero_recovers_on_second_attempt_without_degrading() {
+        let mut sequence = 902;
+        let mut context = clipboard::CaptureContext {
+            time: 7_000,
+            queue_epoch: None,
+        };
+        let mut reads = 0usize;
+        let mut saw_degraded = false;
+        let snapshot = retry_snapshot_read(
+            &mut sequence,
+            &mut context,
+            || {
+                (
+                    902,
+                    clipboard::CaptureContext {
+                        time: 7_000,
+                        queue_epoch: None,
+                    },
+                )
+            },
+            |sequence, _, zero_tracker, context, trace| {
+                reads += 1;
+                let mut degraded = Vec::new();
+                let html = if reads == 1 {
+                    optional_snapshot_format_result(
+                        "HTML Format",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        sequence,
+                        trace,
+                        &mut degraded,
+                    )?
+                } else {
+                    Some(b"<b>Recovered</b>".to_vec())
+                };
+                saw_degraded |= !degraded.is_empty();
+                Ok(Some(ClipboardSnapshot {
+                    sequence,
+                    context: Some(context),
+                    text: Some("Recovered".into()),
+                    html,
+                    ..Default::default()
+                }))
+            },
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert!(!saw_degraded);
+        assert_eq!(snapshot.html.as_deref(), Some(&b"<b>Recovered</b>"[..]));
+    }
+
+    #[test]
+    fn sequence_change_mid_retry_resets_zero_fallback_counter() {
+        let mut sequence = 100;
+        let mut context = clipboard::CaptureContext {
+            time: 1_000,
+            queue_epoch: Some(1),
+        };
+        // 前 3 次在旧 sequence 100 均遇 Native(0)，第 4 次切换到新 sequence 200。
+        let mut phases = [100, 100, 100, 200, 200].into_iter();
+        let mut observed = Vec::new();
+        let snapshot = retry_snapshot_read(
+            &mut sequence,
+            &mut context,
+            || {
+                let seq = phases.next().unwrap_or(200);
+                (
+                    seq,
+                    clipboard::CaptureContext {
+                        time: if seq == 100 { 1_000 } else { 2_000 },
+                        queue_epoch: Some(if seq == 100 { 1 } else { 2 }),
+                    },
+                )
+            },
+            |seq, attempt, zero_tracker, ctx, trace| {
+                let prior = zero_tracker.counts.get("HTML Format").copied().unwrap_or(0);
+                observed.push((seq, attempt, prior));
+                let mut degraded = Vec::new();
+                if seq == 100 {
+                    optional_snapshot_format_result(
+                        "HTML Format",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        seq,
+                        trace,
+                        &mut degraded,
+                    )?;
+                }
+                // 新 sequence 200 首次（第 4 轮总循环）必须 prior == 0，先重试而不立刻跳过！
+                if seq == 200 && attempt == 4 {
+                    assert_eq!(prior, 0, "换代后首试计数必须已归零，绝不可降级跳过");
+                    optional_snapshot_format_result(
+                        "HTML Format",
+                        Err(SnapshotFormatError::Native(
+                            clipboard_win::ErrorCode::new_system(0),
+                        )),
+                        zero_tracker,
+                        seq,
+                        trace,
+                        &mut degraded,
+                    )?;
+                }
+                Ok(Some(ClipboardSnapshot {
+                    sequence: seq,
+                    context: Some(ctx),
+                    text: Some("fresh-200".into()),
+                    html: Some(b"<i>fresh-200</i>".to_vec()),
+                    ..Default::default()
+                }))
+            },
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            observed,
+            vec![
+                (100, 1, 0),
+                (100, 2, 1),
+                (100, 3, 2),
+                (200, 4, 0),
+                (200, 5, 1),
+            ]
+        );
+        assert_eq!(snapshot.sequence, 200);
+        assert_eq!(snapshot.text.as_deref(), Some("fresh-200"));
+        assert_eq!(snapshot.html.as_deref(), Some(&b"<i>fresh-200</i>"[..]));
+        assert_eq!(snapshot.context.unwrap().time, 2_000);
+        assert_eq!(snapshot.context.unwrap().queue_epoch, Some(2));
+    }
+
+    #[test]
+    fn html_body_text_preserves_paragraph_breaks_outside_tables() {
+        let html = "<html><body><!--StartFragment--><p>第一段</p><p>第二段</p><!--EndFragment--></body></html>";
+        assert_eq!(
+            html_body_text(html.as_bytes()).as_deref(),
+            Some("第一段\r\n第二段")
+        );
+        // 表格内仍按列 tab、行 \r\n 输出，不被非表格段落逻辑破坏。
+        let table = "<html><body><!--StartFragment--><table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table><!--EndFragment--></body></html>";
+        assert_eq!(
+            html_body_text(table.as_bytes()).as_deref(),
+            Some("A\tB\r\nC\tD")
+        );
+    }
+
+    #[test]
+    fn extract_rtf_text_decodes_ansicpg936_chinese_and_utf16_surrogate_pairs() {
+        // GBK/CP936: "中文" = D6 D0 CE C4
+        let gbk_rtf = br"{\rtf1\ansi\ansicpg936 \'d6\'d0\'ce\'c4}";
+        assert_eq!(
+            extract_rtf_text(gbk_rtf, false).unwrap().as_deref(),
+            Some("中文")
+        );
+        assert_eq!(
+            extract_rtf_text(gbk_rtf, true).unwrap().as_deref(),
+            Some("中文")
+        );
+
+        // UTF-16 代理对：U+1F600 (😀) = 0xD83D (-10179 as i16) + 0xDE00 (-8704 as i16)；
+        // 裁决书示例 \u-10179?\u-8696? = 0xD83D + 0xDE08 = U+1F608 (😈)。
+        let emoji_rtf = br"{\rtf1\ansi\uc1 Hi \u-10179?\u-8696?!}";
+        assert_eq!(
+            extract_rtf_text(emoji_rtf, false).unwrap().as_deref(),
+            Some("Hi \u{1F608}!")
+        );
+    }
+
+    #[test]
+    fn size_limit_never_retries_or_degrades_even_on_final_attempt() {
+        let trace = ReadTrace::new(500, READ_ATTEMPTS);
+        let mut tracker = ZeroFailureTracker {
+            is_final_attempt: true,
+            ..Default::default()
+        };
+        tracker
+            .counts
+            .insert("PNG", ZERO_FORMAT_DEGRADE_AFTER_FAILURES);
+        let mut degraded = Vec::new();
+        assert!(matches!(
+            optional_snapshot_format_result(
+                "PNG",
+                Err(SnapshotFormatError::SizeLimit),
+                &mut tracker,
+                500,
+                &trace,
+                &mut degraded,
+            ),
+            Err(SnapshotFormatError::SizeLimit)
+        ));
+        assert!(degraded.is_empty());
+
+        let mut sequence = 500;
+        let mut context = clipboard::CaptureContext {
+            time: 1_000,
+            queue_epoch: None,
+        };
+        let mut reads = 0;
+        let err = retry_snapshot_read(
+            &mut sequence,
+            &mut context,
+            || {
+                (
+                    500,
+                    clipboard::CaptureContext {
+                        time: 1_000,
+                        queue_epoch: None,
+                    },
+                )
+            },
+            |_, _, _, _, _| {
+                reads += 1;
+                Err(crate::clipboard_budget::limit_error())
+            },
+            |_| panic!("超预算绝不可重试等待"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert!(crate::clipboard_budget::is_limit_error(&err));
     }
 
     #[test]
@@ -3524,7 +5083,7 @@ mod tests {
                     },
                 )
             },
-            |sequence, attempt, context, _| {
+            |sequence, attempt, _, context, _| {
                 reads.push(sequence);
                 match attempt {
                     1 => Err("OSError(5): access denied".into()),
@@ -3578,7 +5137,7 @@ mod tests {
                     },
                 )
             },
-            |sequence, _, context, _| {
+            |sequence, _, _, context, _| {
                 reads.push((sequence, context.time, context.queue_epoch));
                 if sequence == 10 {
                     return Err("old incomplete Excel read failed".into());
@@ -3625,7 +5184,7 @@ mod tests {
                     },
                 )
             },
-            |sequence, attempt, context, _| {
+            |sequence, attempt, _, context, _| {
                 assert_eq!(sequence, 11);
                 assert_eq!(attempt, 1);
                 assert_eq!(context.time, 2000);
@@ -3659,7 +5218,7 @@ mod tests {
                     },
                 )
             },
-            |sequence, attempt, context, _| {
+            |sequence, attempt, _, context, _| {
                 assert_eq!(attempt, 1);
                 Ok(Some(ClipboardSnapshot {
                     sequence,
@@ -3696,7 +5255,7 @@ mod tests {
                     },
                 )
             },
-            |_, attempt, _, _| {
+            |_, attempt, _, _, _| {
                 assert_eq!(attempt, 1);
                 Err("复制内容超过安全大小限制，未加入记录".into())
             },
@@ -3731,7 +5290,7 @@ mod tests {
                         },
                     )
                 },
-                |_, attempt, _, _| {
+                |_, attempt, _, _, _| {
                     reads += 1;
                     assert_eq!(attempt, reads);
                     Err("clipboard remains unavailable".into())
@@ -3739,13 +5298,18 @@ mod tests {
                 |delay| waits.push(delay),
             );
             assert!(result.is_err());
+            let expected_budget = if changing_sequence {
+                MAX_TOTAL_READ_ATTEMPTS
+            } else {
+                READ_ATTEMPTS
+            };
             assert_eq!(
-                reads, READ_ATTEMPTS,
-                "sequence changes must not reset the budget"
+                reads, expected_budget,
+                "sequence changes must remain strictly bounded by the hard retry cap"
             );
             assert_eq!(
                 waits.len(),
-                READ_ATTEMPTS - 1,
+                expected_budget - 1,
                 "do not sleep after the final failure"
             );
             assert!(waits
@@ -3841,10 +5405,12 @@ mod tests {
             time: 1,
             queue_epoch: None,
         };
+        let mut tracker = ZeroFailureTracker::default();
         assert!(read_snapshot(
             &monitor,
             sequence,
             false,
+            &mut tracker,
             context,
             &ReadTrace::new(sequence, 1)
         )
@@ -3872,10 +5438,12 @@ mod tests {
                 // not a queued observation from before the writer's latest batch.
                 sample_pending |= sample_requests.try_recv().is_ok();
                 let sequence = clipboard_sequence_number();
+                let mut tracker = ZeroFailureTracker::default();
                 match read_snapshot(
                     &monitor,
                     sequence,
                     false,
+                    &mut tracker,
                     clipboard::CaptureContext {
                         time: 1,
                         queue_epoch: None,
@@ -4485,18 +6053,24 @@ mod tests {
 
     #[test]
     fn image_only_excel_rich_content_prefers_bitmap_storage() {
-        assert!(should_prefer_bitmap_for_rich_content(None, 2, false));
+        assert!(should_prefer_bitmap_for_rich_content(None, false, 2, false));
         assert!(should_prefer_bitmap_for_rich_content(
             Some("\r\n"),
+            false,
             1,
             false,
         ));
         assert!(!should_prefer_bitmap_for_rich_content(
             Some("cell text"),
+            false,
             1,
             false,
         ));
-        assert!(!should_prefer_bitmap_for_rich_content(None, 0, false));
+        // 无 CF_UNICODETEXT 但 HTML/RTF 含真实正文时绝不退化为纯位图。
+        assert!(!should_prefer_bitmap_for_rich_content(None, true, 1, false));
+        assert!(!should_prefer_bitmap_for_rich_content(
+            None, false, 0, false
+        ));
     }
 
     #[test]
@@ -4511,7 +6085,7 @@ mod tests {
 
     #[test]
     fn image_only_rich_gif_prefers_original_animation() {
-        assert!(!should_prefer_bitmap_for_rich_content(None, 1, true));
+        assert!(!should_prefer_bitmap_for_rich_content(None, false, 1, true));
     }
 
     #[test]
@@ -4553,13 +6127,15 @@ mod tests {
             false,
             false,
             false,
+            false,
         ));
         assert!(should_ignore_excel_blank_bitmap_phase(
-            "excel", None, false, false, false,
+            "excel", None, false, false, false, false,
         ));
         assert!(!should_ignore_excel_blank_bitmap_phase(
             "EXCEL",
             Some("cell text"),
+            false,
             false,
             false,
             false,
@@ -4570,10 +6146,20 @@ mod tests {
             true,
             false,
             false,
+            false,
+        ));
+        assert!(!should_ignore_excel_blank_bitmap_phase(
+            "EXCEL",
+            Some("\r\n"),
+            false,
+            false,
+            false,
+            true,
         ));
         assert!(!should_ignore_excel_blank_bitmap_phase(
             "PixPin",
             Some("\r\n"),
+            false,
             false,
             false,
             false,
@@ -4619,6 +6205,7 @@ mod tests {
             .is_empty());
             assert!(should_prefer_bitmap_for_rich_content(
                 Some(placeholder),
+                false,
                 2,
                 false,
             ));
@@ -4834,5 +6421,581 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .count();
         assert_eq!(leftover_temps, 0, "原子写结束后不应残留任何临时文件");
+    }
+
+    fn test_encode_gif(colors: &[[u8; 4]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            for &color in colors {
+                encoder
+                    .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                        2,
+                        2,
+                        image::Rgba(color),
+                    )))
+                    .unwrap();
+            }
+        }
+        out
+    }
+
+    fn test_valid_dib_2x2() -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 120, 220, 255]));
+        image_convert::convert_rgba_image_to_dib(&img).unwrap()
+    }
+
+    #[test]
+    fn bad_non_empty_gif_alias_reclaims_budget_and_falls_back_to_image_gif() {
+        let valid_gif = test_encode_gif(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        let bad_payload = vec![b'X'; 4096];
+        let initial_remaining = crate::clipboard_budget::SNAPSHOT_BYTES;
+        let mut remaining = initial_remaining;
+        let mut seen = Vec::new();
+
+        let result = read_snapshot_gif_with(&mut remaining, |alias, rem| {
+            seen.push(alias);
+            let bytes = match alias {
+                "GIF" => bad_payload.clone(),
+                "image/gif" => valid_gif.clone(),
+                _ => unreachable!(),
+            };
+            reserve_snapshot_bytes(bytes.len(), rem)?;
+            Ok(Some(bytes))
+        })
+        .unwrap();
+
+        assert_eq!(seen, vec!["GIF", "image/gif"]);
+        assert_eq!(result.as_deref(), Some(valid_gif.as_slice()));
+        // 坏首别名占用的 4096 字节必须全额归还，仅扣除合法 image/gif 字节。
+        assert_eq!(remaining, initial_remaining - valid_gif.len());
+
+        // 首别名返回错误（如 Native(5)/SizeLimit）必须立即向上传播，绝不静默切换次别名。
+        let mut remaining_err = initial_remaining;
+        let mut seen_err = Vec::new();
+        let err = read_snapshot_gif_with(&mut remaining_err, |alias, _| {
+            seen_err.push(alias);
+            Err("access denied (5)".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(seen_err, vec!["GIF"]);
+        assert!(err.contains("access denied"));
+
+        // 超尺寸 GIF 必须直接返回超限错误，绝不降级到次别名。
+        let mut oversized_gif = b"GIF89a".to_vec();
+        oversized_gif.extend(4096u16.to_le_bytes());
+        oversized_gif.extend(4096u16.to_le_bytes());
+        oversized_gif.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x3b]);
+        let mut remaining_limit = initial_remaining;
+        let mut seen_limit = Vec::new();
+        let limit_err = read_snapshot_gif_with(&mut remaining_limit, |alias, rem| {
+            seen_limit.push(alias);
+            reserve_snapshot_bytes(oversized_gif.len(), rem)?;
+            Ok(Some(oversized_gif.clone()))
+        })
+        .unwrap_err();
+        assert_eq!(seen_limit, vec!["GIF"]);
+        assert!(crate::clipboard_budget::is_limit_error(&limit_err));
+    }
+
+    #[test]
+    fn snapshot_128mib_budget_coordination_preserves_gif_reclaims_corrupt_png_and_rejects_oversized(
+    ) {
+        const MIB: usize = crate::clipboard_budget::MIB;
+        let valid_png = include_bytes!("../../../icons/32x32.png").to_vec();
+        let valid_gif = test_encode_gif(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let valid_dib = test_valid_dib_2x2();
+
+        // 场景 1：Text(8) + 好 PNG(32) + GIF(32) + 备胎 V5(60)
+        // 剩余预算 56 MiB < V5(60 MiB) 且 V5 <= 64 MiB：主 PNG 合法时安全跳过备胎，绝不丢动图且不误超限。
+        let mut rem_1 = crate::clipboard_budget::SNAPSHOT_BYTES;
+        reserve_snapshot_bytes(8 * MIB, &mut rem_1).unwrap();
+        let mut png_1 = Some(valid_png.clone());
+        reserve_snapshot_bytes(32 * MIB, &mut rem_1).unwrap();
+        let has_valid_png_1 =
+            filter_snapshot_png_and_reclaim(&mut png_1, &mut rem_1, None).unwrap();
+        assert!(has_valid_png_1);
+        let gif_1 = read_snapshot_gif_with(&mut rem_1, |alias, rem| {
+            if alias == "GIF" {
+                reserve_snapshot_bytes(32 * MIB, rem)?;
+                Ok(Some(valid_gif.clone()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        assert!(gif_1.is_some());
+        assert_eq!(rem_1, 56 * MIB);
+        let skipped_v5 = read_backup_bitmap_with(
+            has_valid_png_1,
+            &mut rem_1,
+            || true,
+            || Some(60 * MIB),
+            |_| panic!("主 PNG 合法且备胎未超单限但超总余量时应安全跳过而非读取"),
+        )
+        .unwrap();
+        assert!(skipped_v5.is_none());
+
+        // 场景 2：Text(8) + 坏 PNG(32) + GIF(32) + V5(60)
+        // 坏 PNG 当场释放并归还 32 MiB，剩余预算 88 MiB 完整容纳 V5(60 MiB)，绝不挤掉合法备胎。
+        let mut rem_2 = crate::clipboard_budget::SNAPSHOT_BYTES;
+        reserve_snapshot_bytes(8 * MIB, &mut rem_2).unwrap();
+        let corrupt_png = vec![b'Z'; 32 * MIB];
+        reserve_snapshot_bytes(corrupt_png.len(), &mut rem_2).unwrap();
+        let mut png_2 = Some(corrupt_png);
+        let has_valid_png_2 =
+            filter_snapshot_png_and_reclaim(&mut png_2, &mut rem_2, None).unwrap();
+        assert!(!has_valid_png_2);
+        assert!(png_2.is_none());
+        assert_eq!(rem_2, 120 * MIB);
+        let gif_2 = read_snapshot_gif_with(&mut rem_2, |alias, rem| {
+            if alias == "GIF" {
+                reserve_snapshot_bytes(32 * MIB, rem)?;
+                Ok(Some(valid_gif.clone()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        assert!(gif_2.is_some());
+        assert_eq!(rem_2, 88 * MIB);
+        let mut v5_read = false;
+        let read_v5_ok = read_backup_bitmap_with(
+            has_valid_png_2,
+            &mut rem_2,
+            || true,
+            || Some(60 * MIB),
+            |rem| {
+                v5_read = true;
+                reserve_snapshot_bytes(60 * MIB, rem)
+                    .map_err(|_| SnapshotFormatError::SizeLimit)?;
+                Ok(Some(valid_dib.clone()))
+            },
+        )
+        .unwrap();
+        assert!(v5_read);
+        assert!(read_v5_ok.is_some());
+        assert_eq!(rem_2, 28 * MIB);
+
+        // 场景 3：坏 V5 当场归还预算，后续 CF_DIB 正常读入。
+        let mut rem_3 = 100 * MIB;
+        let bad_v5 = vec![0xAA; 16 * MIB];
+        let (v5_out, dib_out) =
+            read_snapshot_backup_bitmaps_with(false, &mut rem_3, |format, _name, rem| {
+                if format == CF_DIBV5 {
+                    reserve_snapshot_bytes(bad_v5.len(), rem)?;
+                    Ok(Some(bad_v5.clone()))
+                } else {
+                    reserve_snapshot_bytes(valid_dib.len(), rem)?;
+                    Ok(Some(valid_dib.clone()))
+                }
+            })
+            .unwrap();
+        assert!(v5_out.is_none());
+        assert_eq!(dib_out.as_deref(), Some(valid_dib.as_slice()));
+        assert_eq!(rem_3, 100 * MIB - valid_dib.len());
+
+        // 场景 4：CF_HDROP 路径字节计入总快照字节统计。
+        let snap_with_files = ClipboardSnapshot {
+            files: Some(vec![
+                r"C:\test\a.png".to_string(),
+                r"C:\test\b.gif".to_string(),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            snap_with_files.byte_size(),
+            r"C:\test\a.png".len() + r"C:\test\b.gif".len()
+        );
+    }
+
+    #[test]
+    fn parse_snapshot_single_frame_gif_prefers_png_and_sole_single_frame_keeps_original() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config::default());
+        clipboard::db::init();
+        let context = clipboard::CaptureContext::from(false);
+
+        let single_gif = test_encode_gif(&[[255, 0, 0, 255]]);
+        let valid_png = include_bytes!("../../../icons/32x32.png").to_vec();
+
+        // 1. 单帧静态 GIF 与合法 PNG 并存（典型 Excel 图表场景）必须优先无损 PNG。
+        let png_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            app_source: AppSource {
+                name: "EXCEL".to_string(),
+                ..Default::default()
+            },
+            gif: Some(single_gif.clone()),
+            png: Some(valid_png.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_png = clipboard::try_get_by_hash(&png_hash).unwrap();
+        assert_eq!(stored_png.item_type, clipboard::item::ItemType::Image);
+        assert_eq!(
+            crate::history_store::read_file(&stored_png.content).unwrap(),
+            valid_png
+        );
+
+        // 2. 独有单帧 GIF（无 PNG/DIB）采集层原样保留 .gif 原件，不转码不丢卡。
+        let sole_gif_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            app_source: AppSource {
+                name: "EXCEL".to_string(),
+                ..Default::default()
+            },
+            text: Some("\r\n".to_string()),
+            gif: Some(single_gif.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_sole = clipboard::try_get_by_hash(&sole_gif_hash).unwrap();
+        assert_eq!(
+            crate::history_store::read_file(&stored_sole.content).unwrap(),
+            single_gif
+        );
+
+        // 3. Excel 携带单帧 GIF + 合法 DIB 时不被 Excel 空白过滤误吞，优先转出无损 PNG。
+        let excel_gif_dib_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            app_source: AppSource {
+                name: "EXCEL".to_string(),
+                ..Default::default()
+            },
+            text: Some("\r\n".to_string()),
+            gif: Some(single_gif.clone()),
+            dib: Some(test_valid_dib_2x2()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_excel_dib = clipboard::try_get_by_hash(&excel_gif_dib_hash).unwrap();
+        let stored_excel_dib_bytes =
+            crate::history_store::read_file(&stored_excel_dib.content).unwrap();
+        assert!(stored_excel_dib_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 4. 空壳 HTML + 合法 DIB / 单帧 GIF 不被 should_ignore_empty_rich_content 误吞。
+        let empty_html_dib_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(b"<html><body><div></div></body></html>".to_vec()),
+            dib: Some(test_valid_dib_2x2()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_empty_html = clipboard::try_get_by_hash(&empty_html_dib_hash).unwrap();
+        assert_eq!(
+            stored_empty_html.item_type,
+            clipboard::item::ItemType::Image
+        );
+
+        let empty_html_gif_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(b"<html><body><span> </span></body></html>".to_vec()),
+            gif: Some(single_gif.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_empty_html_gif = clipboard::try_get_by_hash(&empty_html_gif_hash).unwrap();
+        assert_eq!(
+            crate::history_store::read_file(&stored_empty_html_gif.content).unwrap(),
+            single_gif
+        );
+
+        // 5. 真多帧动图 + 有正文 HTML 绝不吞掉正文富文本。
+        let animated_gif = test_encode_gif(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let rich_with_gif_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            text: Some("Important rich text".to_string()),
+            html: Some(b"<p><b>Important rich text</b></p>".to_vec()),
+            gif: Some(animated_gif),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_rich = clipboard::try_get_by_hash(&rich_with_gif_hash).unwrap();
+        assert_eq!(stored_rich.item_type, clipboard::item::ItemType::Text);
+        assert!(clipboard::rich_clipboard_meta(&rich_with_gif_hash).is_some());
+    }
+
+    #[test]
+    fn parse_snapshot_never_fetches_remote_gif_and_rejects_corrupt_rich_png_attachment() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config::default());
+        clipboard::db::init();
+        let context = clipboard::CaptureContext::from(false);
+
+        // 启动本地监听端口并设为非阻塞，断言解析远程 GIF HTML 期间收到 0 个网络连接。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let received_connection = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let received_clone = Arc::clone(&received_connection);
+        let stop_clone = Arc::clone(&stop_flag);
+        let accept_thread = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::SeqCst) {
+                if listener.accept().is_ok() {
+                    received_clone.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let remote_html = format!(
+            r#"<html><body><img src="http://127.0.0.1:{port}/tracker.gif"/></body></html>"#
+        )
+        .into_bytes();
+
+        // 1. 仅远程 GIF URL 且无本地位图：保留富文本 HTML 卡片，绝不联网。
+        let html_only_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(remote_html.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        assert!(clipboard::rich_clipboard_meta(&html_only_hash).is_some());
+
+        // 2. 远程 GIF URL 且剪贴板已有本地无损 PNG：直接采本地 PNG，绝不联网。
+        let valid_png = include_bytes!("../../../icons/32x32.png").to_vec();
+        let local_bitmap_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(remote_html),
+            png: Some(valid_png.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_local = clipboard::try_get_by_hash(&local_bitmap_hash).unwrap();
+        assert_eq!(stored_local.item_type, clipboard::item::ItemType::Image);
+        assert_eq!(
+            crate::history_store::read_file(&stored_local.content).unwrap(),
+            valid_png
+        );
+
+        stop_flag.store(true, Ordering::SeqCst);
+        accept_thread.join().unwrap();
+        assert!(
+            !received_connection.load(Ordering::SeqCst),
+            "采集期严禁自动向远程 GIF URL 发起任何 HTTP 网络连接"
+        );
+
+        // 3. 富文本伴随损坏 PNG（非超限）：绝不将损坏 PNG 原样落盘为富附件。
+        let corrupt_png = b"\x89PNG\r\n\x1a\nCORRUPT_NOT_IEND".to_vec();
+        let rich_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            text: Some("Formatted paragraph".to_string()),
+            html: Some(b"<p><b>Formatted paragraph</b></p>".to_vec()),
+            png: Some(corrupt_png),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let meta = clipboard::rich_clipboard_meta(&rich_hash).unwrap();
+        assert!(
+            meta.png_path.is_empty(),
+            "损坏 PNG 绝不能原样写入富文本附件: {}",
+            meta.png_path
+        );
+    }
+
+    #[test]
+    fn local_html_gif_uses_classify_gif_to_distinguish_single_frame_from_animated() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config::default());
+        clipboard::db::init();
+        let context = clipboard::CaptureContext::from(false);
+
+        let valid_png = include_bytes!("../../../icons/32x32.png").to_vec();
+        let single_path = root.path().join("single.gif");
+        let anim_path = root.path().join("anim.gif");
+        let single_gif = test_encode_gif(&[[10, 20, 30, 255]]);
+        let anim_gif = test_encode_gif(&[[10, 20, 30, 255], [200, 100, 50, 255]]);
+        fs::write(&single_path, &single_gif).unwrap();
+        fs::write(&anim_path, &anim_gif).unwrap();
+
+        let to_file_url = |p: &Path| format!("file:///{}", p.to_string_lossy().replace('\\', "/"));
+
+        // 单帧本地 .gif + 剪贴板合法 PNG -> 优先无损 PNG。
+        let single_html = format!(
+            r#"<html><body><img src="{}"/></body></html>"#,
+            to_file_url(&single_path)
+        )
+        .into_bytes();
+        let single_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(single_html),
+            png: Some(valid_png.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_single = clipboard::try_get_by_hash(&single_hash).unwrap();
+        assert_eq!(
+            crate::history_store::read_file(&stored_single.content).unwrap(),
+            valid_png
+        );
+
+        // 真多帧本地 .gif + 剪贴板合法 PNG -> 保留原多帧动图 .gif。
+        let anim_html = format!(
+            r#"<html><body><img src="{}"/></body></html>"#,
+            to_file_url(&anim_path)
+        )
+        .into_bytes();
+        let anim_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(anim_html),
+            png: Some(valid_png),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_anim = clipboard::try_get_by_hash(&anim_hash).unwrap();
+        assert_eq!(
+            crate::history_store::read_file(&stored_anim.content).unwrap(),
+            anim_gif
+        );
+    }
+
+    #[test]
+    fn r2_regression_trailing_bad_gce_no_unicode_rich_text_invalid_local_gif_and_corrupt_idat_png()
+    {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config::default());
+        clipboard::db::init();
+        let context = clipboard::CaptureContext::from(false);
+        let valid_png = include_bytes!("../../../icons/32x32.png").to_vec();
+
+        // 1. 双合法帧后在 0x3b 前插入非法空 GCE（21 F9 00）+ 有效 PNG -> 判 Invalid，采集选 PNG 不被抢占。
+        let mut trailing_bad_gce_gif = test_encode_gif(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        assert_eq!(trailing_bad_gce_gif.pop(), Some(0x3b));
+        trailing_bad_gce_gif.extend([0x21, 0xf9, 0x00, 0x3b]);
+        let gce_fallback_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            gif: Some(trailing_bad_gce_gif),
+            png: Some(valid_png.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_gce_fallback = clipboard::try_get_by_hash(&gce_fallback_hash).unwrap();
+        assert_eq!(
+            crate::history_store::read_file(&stored_gce_fallback.content).unwrap(),
+            valid_png
+        );
+
+        // 2. 无 CF_UNICODETEXT、HTML 含真实可见正文 + 本地 <img>、同时带真动图与 PNG -> 保留富文本正文不退化为纯 PNG。
+        let inline_img = root.path().join("inline.png");
+        fs::write(&inline_img, &valid_png).unwrap();
+        let inline_url = format!(
+            "file:///{}",
+            inline_img.to_string_lossy().replace('\\', "/")
+        );
+        let rich_no_unicode_html = format!(
+            r#"<html><body><p>正文标题不能被丢弃</p><img src="{inline_url}"/></body></html>"#
+        )
+        .into_bytes();
+        let animated_gif = test_encode_gif(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        let rich_no_unicode_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            text: None,
+            html: Some(rich_no_unicode_html),
+            gif: Some(animated_gif),
+            png: Some(valid_png.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_rich_no_unicode = clipboard::try_get_by_hash(&rich_no_unicode_hash).unwrap();
+        assert_eq!(
+            stored_rich_no_unicode.item_type,
+            clipboard::item::ItemType::Text
+        );
+        assert!(stored_rich_no_unicode
+            .content
+            .contains("正文标题不能被丢弃"));
+        assert!(clipboard::rich_clipboard_meta(&rich_no_unicode_hash).is_some());
+
+        // 3. 无正文、HTML 指向缺 0x3b 坏本地 GIF + 有效剪贴板单帧 GIF -> 排除坏本地 GIF，落入有效剪贴板单帧图兜底。
+        let mut corrupt_local_gif = test_encode_gif(&[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        assert_eq!(corrupt_local_gif.pop(), Some(0x3b));
+        let corrupt_local_path = root.path().join("corrupt-local.gif");
+        fs::write(&corrupt_local_path, &corrupt_local_gif).unwrap();
+        let corrupt_local_url = format!(
+            "file:///{}",
+            corrupt_local_path.to_string_lossy().replace('\\', "/")
+        );
+        let single_fallback_gif = test_encode_gif(&[[12, 34, 56, 255]]);
+        let fallback_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(
+                format!(r#"<html><body><img src="{corrupt_local_url}"/></body></html>"#)
+                    .into_bytes(),
+            ),
+            gif: Some(single_fallback_gif.clone()),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_fallback = clipboard::try_get_by_hash(&fallback_hash).unwrap();
+        assert_eq!(stored_fallback.item_type, clipboard::item::ItemType::Image);
+        assert_eq!(
+            crate::history_store::read_file(&stored_fallback.content).unwrap(),
+            single_fallback_gif
+        );
+
+        // 4. 有效 HTML + 保留合法 IHDR/IEND 但 IDAT 像素流损坏的 PNG -> 富文本成功落库且绝不写入损坏 .png 附件。
+        let mut corrupt_idat_png = valid_png.clone();
+        let idat_pos = corrupt_idat_png
+            .windows(4)
+            .position(|window| window == b"IDAT")
+            .expect("valid png must contain IDAT");
+        // 篡改 IDAT 压缩载荷字节，同时保持 PNG 魔数、IHDR 与 IEND 完整。
+        corrupt_idat_png[idat_pos + 6] ^= 0xff;
+        corrupt_idat_png[idat_pos + 7] ^= 0xaa;
+        assert!(
+            check_snapshot_png_envelope(Some(&corrupt_idat_png)).unwrap(),
+            "此反例必须具备完整 IHDR/IEND 封装"
+        );
+        assert!(
+            validate_and_trim_capture_png(&corrupt_idat_png).is_err(),
+            "完整像素解码必须检出损坏 IDAT"
+        );
+        let rich_corrupt_idat_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            text: Some("Rich with corrupt IDAT".to_string()),
+            html: Some(b"<p><b>Rich with corrupt IDAT</b></p>".to_vec()),
+            png: Some(corrupt_idat_png),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let meta = clipboard::rich_clipboard_meta(&rich_corrupt_idat_hash).unwrap();
+        assert!(
+            meta.png_path.is_empty(),
+            "IDAT 损坏 PNG 绝不能原样写入富文本附件: {}",
+            meta.png_path
+        );
     }
 }

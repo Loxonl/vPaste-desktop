@@ -48,11 +48,11 @@ pub(super) async fn copy_image(app: tauri::AppHandle, argument: &str) -> Result<
     let _guard = super::ClipboardActionGuard::acquire()?;
     match target {
         ImageTarget::History(hash) => {
-            crate::copy_history_record(app, hash, false).await?;
+            crate::copy_history_record(app, hash, false, None).await?;
         }
         ImageTarget::File(path) => {
             tauri::async_runtime::spawn_blocking(move || {
-                crate::copy(app, path, "Image".into(), None)
+                crate::copy(app, path, "Image".into(), None, None)
             })
             .await
             .map_err(|error| error.to_string())??;

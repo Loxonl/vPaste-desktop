@@ -191,7 +191,7 @@ pub(super) async fn copy(app: tauri::AppHandle, mut payload: Value) -> Result<Va
         return Err(crate::clipboard_budget::limit_error());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        crate::copy(app.clone(), text.clone(), "Text".into(), None)?;
+        crate::copy(app.clone(), text.clone(), "Text".into(), None, None)?;
         crate::record_text_history(text);
         // Keep both renderers' existing history notifications intact.
         let _ = app.emit_to("clipboard", "listen_new_clipboard", "");

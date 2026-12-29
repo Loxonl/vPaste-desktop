@@ -547,4 +547,39 @@ mod tests {
         );
         assert!(projected.iter().flat_map(|b| &b.runs).count() <= 512);
     }
+
+    #[test]
+    fn windows_projection_preserves_excel_table_cells_styles_and_embedded_image() {
+        let render = RichRenderPayload {
+            html: "<style>.xl65{color:red;font-weight:700;background:yellow}.xl66{color:blue}</style>\n<table><tbody><tr height=20><td class=xl65>标题A</td><td align=left valign=top><span style='mso-ignore:vglayout'><img width=32 height=32 src='vpaste-rich-image:pic.png'></span><span style='mso-ignore:vglayout2'><table><tr><td class=xl66>带图格</td></tr></table></span></td></tr><tr height=20><td class=xl66>行2A</td><td class=xl65>行2B</td></tr></tbody></table>".into(),
+            resources: vec![crate::rich_card_assets::RichImageResource {
+                token: "vpaste-rich-image:pic.png".into(),
+                asset_path: r"C:\cache\pic.png".into(),
+                revision: "pic".into(),
+            }],
+        };
+        let projected = convert_for_windows(&render);
+        let table = projected
+            .iter()
+            .find(|block| !block.rows.is_empty())
+            .expect("带图多格式 Excel 卡片必须保留完整表格块");
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0].len(), 2);
+        assert_eq!(table.rows[1].len(), 2);
+        assert!(table.rows[0][0]
+            .iter()
+            .any(|r| r.text == "标题A" && r.bold && r.color == "red" && r.background == "yellow"));
+        assert!(table.rows[0][1]
+            .iter()
+            .any(|r| r.image == r"C:\cache\pic.png"));
+        assert!(table.rows[0][1]
+            .iter()
+            .any(|r| r.text == "带图格" && r.color == "blue"));
+        assert!(table.rows[1][0]
+            .iter()
+            .any(|r| r.text == "行2A" && r.color == "blue"));
+        assert!(table.rows[1][1]
+            .iter()
+            .any(|r| r.text == "行2B" && r.color == "red"));
+    }
 }

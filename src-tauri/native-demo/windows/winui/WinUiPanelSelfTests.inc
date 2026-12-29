@@ -8410,6 +8410,338 @@ winrt::fire_and_forget RunNativeShellRegression(
             FindCard(L"format-rich")->detailState == CardDetailState::Ready &&
             FindCard(L"format-gif")->detailState == CardDetailState::Ready ? S_OK : E_FAIL);
 
+        stage = 259;
+        // 1. 验证 LIS 卡片复用算法：30 张卡中第 20 张置顶到第 0 位，仅重建 1 张卡、其余 29 张严格递增复用。
+        {
+            std::vector<int> promoted;
+            promoted.reserve(30);
+            promoted.push_back(20);
+            for (int i = 0; i < 30; ++i) {
+                if (i != 20) promoted.push_back(i);
+            }
+            const auto plan = ComputeReusableCardPlan(promoted);
+            int reused = 0, rebuilt = 0, prevOld = -1;
+            for (int oldIdx : plan) {
+                if (oldIdx >= 0) {
+                    winrt::check_hresult(oldIdx > prevOld ? S_OK : E_FAIL);
+                    prevOld = oldIdx;
+                    ++reused;
+                } else {
+                    ++rebuilt;
+                }
+            }
+            winrt::check_hresult(reused == 29 && rebuilt == 1 && plan[0] == -1 ? S_OK : E_FAIL);
+        }
+
+        // 2. 验证构建异常强原子性与高亮词强异常安全：异常中断时旧高亮词、旧活控件及列表内容必须纹丝不动。
+        const auto validFirst = g_panel.history.Items().GetAt(0);
+        const auto validHint = g_panel.rows.front().shortcutHint.Child().as<TextBlock>().Text();
+        const auto prevHighlightTerms = g_highlightTerms;
+        {
+            RequestHistory();
+            JsonObject badQuery;
+            badQuery.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestQueryId)));
+            badQuery.Insert(L"op", JsonValue::CreateStringValue(L"query"));
+            JsonObject badData;
+            badData.Insert(L"items", JsonArray::Parse(LR"([{"hash":"uncommitted","itemType":"Text"},null])"));
+            badData.Insert(L"highlightTerms", JsonArray::Parse(LR"(["broken-keyword"])"));
+            badData.Insert(L"hasMore", JsonValue::CreateBooleanValue(false));
+            badQuery.Insert(L"data", badData);
+            ApplyResponse(winrt::to_string(badQuery.Stringify()));
+        }
+        winrt::check_hresult(g_historyFailed && !HistoryRowsCurrent() && g_panel.rows.size() == 3 &&
+            g_highlightTerms == prevHighlightTerms &&
+            g_panel.history.Items().GetAt(0) == validFirst && g_panel.rows.front().frame == validFirst &&
+            g_panel.rows.front().shortcutHint.Child().as<TextBlock>().Text() == validHint ? S_OK : E_FAIL);
+
+        // 3. 验证 queryMore 构建中途异常自愈：不推进全局游标与 hasMore，解除 loading 并标记 pageFailed。
+        {
+            result(prepended);
+            co_await NextNativeFrame();
+            g_nextPinned = false;
+            g_nextPinnedAt = 0;
+            g_nextId = 77;
+            g_nextTime = 77000;
+            g_hasMore = true;
+            g_historyLoading = true;
+            g_historyView.pageFailed = false;
+            g_historyView.lastAutoCursor = std::tuple<bool, std::uint64_t, std::uint64_t, std::uint64_t>{false, 0, 77000, 77};
+            const auto prevRowCount = g_panel.rows.size();
+            JsonObject badMore;
+            badMore.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(++g_latestHistoryRequestId)));
+            badMore.Insert(L"op", JsonValue::CreateStringValue(L"queryMore"));
+            JsonObject badMoreData;
+            badMoreData.Insert(L"items", JsonArray::Parse(LR"([{"hash":"more-uncommitted","itemType":"Text"},null])"));
+            badMoreData.Insert(L"nextPinned", JsonValue::CreateBooleanValue(true));
+            badMoreData.Insert(L"nextPinnedAt", JsonValue::CreateNumberValue(999));
+            badMoreData.Insert(L"nextId", JsonValue::CreateNumberValue(999));
+            badMoreData.Insert(L"nextTime", JsonValue::CreateNumberValue(999999));
+            badMoreData.Insert(L"hasMore", JsonValue::CreateBooleanValue(false));
+            badMore.Insert(L"data", badMoreData);
+            ApplyResponse(winrt::to_string(badMore.Stringify()));
+            winrt::check_hresult(!g_historyLoading && g_historyView.pageFailed &&
+                !g_historyView.lastAutoCursor.has_value() && g_hasMore && g_panel.more.IsEnabled() &&
+                !g_nextPinned && g_nextId == 77 && g_nextTime == 77000 &&
+                g_panel.rows.size() == prevRowCount && g_panel.history.Items().Size() == prevRowCount ? S_OK : E_FAIL);
+            g_hasMore = false;
+            g_historyView.pageFailed = false;
+        }
+
+        // 4. 验证 reconciling / projectionDirty 拦截重入，以及脏投影在下一次 query 时触发全量重建恢复。
+        {
+            const auto idx = std::size_t{0};
+            const bool previousRequested = g_panel.cardRequested[idx];
+            g_panel.cardRequested[idx] = false;
+            g_historyView.reconciling = true;
+            RequestRealizedCardDetails(static_cast<int>(idx), g_panel.rows[idx].frame);
+            winrt::check_hresult(!g_panel.cardRequested[idx] ? S_OK : E_FAIL);
+            g_historyView.reconciling = false;
+
+            const auto dirtyOldFirst = g_panel.rows[0].frame;
+            g_historyView.projectionDirty = true;
+            RequestRealizedCardDetails(static_cast<int>(idx), g_panel.rows[idx].frame);
+            winrt::check_hresult(!g_panel.cardRequested[idx] ? S_OK : E_FAIL);
+            g_panel.cardRequested[idx] = previousRequested;
+
+            // 下一次 query 即使返回完全相同的 items，也必须跳过复用并清空重建干净控件树，然后复位 projectionDirty。
+            result(prepended);
+            co_await NextNativeFrame();
+            winrt::check_hresult(!g_historyView.projectionDirty && HistoryRowsCurrent() &&
+                g_panel.rows.size() == prepended.Size() &&
+                g_panel.history.Items().Size() == prepended.Size() &&
+                g_panel.rows[0].frame != dirtyOldFirst &&
+                g_panel.history.Items().GetAt(0) == g_panel.rows[0].frame ? S_OK : E_FAIL);
+        }
+
+        // 4b. 验证脏态分页重试反例：queryMore 已部分追加 X 后中途异常置 projectionDirty = true，
+        //     此时手动 RequestMoreHistory 必须强制转全量 query，投递脏态 queryMore 增量响应必须被拒绝不重复 X 且不清 dirty，
+        //     最后经全量 query 重建恢复无重复干净列表。
+        {
+            // 先正常追加一条 X（模拟半途已追加），再置 projectionDirty = true（模拟 Y 抛错留下脏投影）。
+            const auto initialCount = g_panel.rows.size();
+            JsonObject partialMore;
+            partialMore.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(++g_latestHistoryRequestId)));
+            partialMore.Insert(L"op", JsonValue::CreateStringValue(L"queryMore"));
+            JsonObject partialData;
+            partialData.Insert(L"items", JsonArray::Parse(LR"([{"hash":"partial-x","itemType":"Text","previewText":"Partial X"}])"));
+            partialData.Insert(L"hasMore", JsonValue::CreateBooleanValue(true));
+            partialMore.Insert(L"data", partialData);
+            ApplyResponse(winrt::to_string(partialMore.Stringify()));
+            winrt::check_hresult(g_panel.rows.size() == initialCount + 1 &&
+                g_panel.history.Items().Size() == initialCount + 1 ? S_OK : E_FAIL);
+
+            g_historyView.projectionDirty = true;
+            g_historyView.pageFailed = true;
+            g_historyLoading = false;
+            g_historyFailed = false;
+            g_hasMore = true;
+            UpdateHistoryState();
+            co_await NextNativeFrame();
+            // 1. 旧行交互仍被禁用，但真实“加载更多”按钮在当前查询下保持可见且可点击。
+            winrt::check_hresult(!HistoryRowsCurrent() &&
+                g_panel.more.Visibility() == Visibility::Visible &&
+                g_panel.more.IsEnabled() ? S_OK : E_FAIL);
+
+            // 2. 通过真实 UI 按钮 AutomationPeer::Invoke() 点击，验证仅发出全量 query 绝不发 queryMore。
+            static std::vector<std::wstring> capturedOps;
+            capturedOps.clear();
+            const auto savedCallback = g_request;
+            g_request = +[](const std::uint8_t *bytes, std::size_t length) {
+                JsonObject parsed;
+                if (bytes && length > 0 && JsonObject::TryParse(winrt::to_hstring(std::string_view(reinterpret_cast<const char *>(bytes), length)), parsed)) {
+                    capturedOps.emplace_back(parsed.GetNamedString(L"op", L""));
+                }
+            };
+            Automation::Peers::ButtonAutomationPeer{g_panel.more}
+                .GetPattern(Automation::Peers::PatternInterface::Invoke)
+                .as<Automation::Provider::IInvokeProvider>()
+                .Invoke();
+            for (int f = 0; f < 10 && capturedOps.empty(); ++f) co_await NextNativeFrame();
+            winrt::check_hresult(!capturedOps.empty() && capturedOps.back() == L"query" &&
+                std::find(capturedOps.begin(), capturedOps.end(), L"queryMore") == capturedOps.end() &&
+                g_historyView.projectionDirty ? S_OK : E_FAIL);
+
+            // 3. 直接投递携带 [partial-x, partial-y] 的脏态 queryMore 增量响应：必须拒绝、不重复追加 X、不清 dirty 并触发全量 query。
+            capturedOps.clear();
+            const auto countBeforeDirtyMore = g_panel.rows.size();
+            JsonObject dirtyMore;
+            dirtyMore.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(++g_latestHistoryRequestId)));
+            dirtyMore.Insert(L"op", JsonValue::CreateStringValue(L"queryMore"));
+            JsonObject dirtyMoreData;
+            dirtyMoreData.Insert(L"items", JsonArray::Parse(LR"([{"hash":"partial-x","itemType":"Text","previewText":"Partial X"},{"hash":"partial-y","itemType":"Text","previewText":"Partial Y"}])"));
+            dirtyMoreData.Insert(L"hasMore", JsonValue::CreateBooleanValue(false));
+            dirtyMore.Insert(L"data", dirtyMoreData);
+            ApplyResponse(winrt::to_string(dirtyMore.Stringify()));
+            g_request = savedCallback;
+            winrt::check_hresult(g_historyView.projectionDirty &&
+                g_panel.rows.size() == countBeforeDirtyMore &&
+                g_panel.history.Items().Size() == countBeforeDirtyMore &&
+                !capturedOps.empty() && capturedOps.back() == L"query" ? S_OK : E_FAIL);
+
+            // 4. 全量 query 重建后必须清除 dirty，且 partial-x 计数为 0 绝无重复。
+            result(prepended);
+            co_await NextNativeFrame();
+            winrt::check_hresult(!g_historyView.projectionDirty && HistoryRowsCurrent() &&
+                g_panel.rows.size() == prepended.Size() &&
+                g_panel.history.Items().Size() == prepended.Size() &&
+                std::count(g_hashes.begin(), g_hashes.end(), L"partial-x") == 0 ? S_OK : E_FAIL);
+        }
+
+        // 5. 验证反向重排无同帧重挂（0x80070057）且选中态标题/时间维持本地白字。
+        JsonArray reordered;
+        for (const auto i : {2u, 1u, 0u}) reordered.Append(prepended.GetAt(i));
+        result(reordered);
+        co_await NextNativeFrame();
+        co_await NextNativeFrame();
+        winrt::check_hresult(HistoryRowsCurrent() && g_panel.history.Items().Size() == 3 ? S_OK : E_FAIL);
+        for (std::uint32_t i = 0; i < reordered.Size(); ++i) {
+            const auto frame = g_panel.rows[i].frame;
+            const auto container = g_panel.history.ContainerFromIndex(i).try_as<ListViewItem>();
+            winrt::check_hresult(frame.IsLoaded() && container && container.Content() == frame &&
+                g_panel.history.Items().GetAt(i) == frame && OwnsNativePointer(g_panel.rows[i].surface) ? S_OK : E_FAIL);
+            g_panel.history.SelectedIndex(i);
+            co_await NextNativeFrame();
+            for (const auto &row : g_panel.rows) {
+                const auto title = row.type.Foreground().try_as<Media::SolidColorBrush>();
+                const auto time = row.time.Foreground().try_as<Media::SolidColorBrush>();
+                winrt::check_hresult(title && time && title.Color() == Rgb(255, 255, 255) &&
+                    time.Color() == title.Color() ? S_OK : E_FAIL);
+            }
+        }
+        std::fprintf(stderr, "WinUI continuity: stage 259 LIS/highlight/queryMore/dirty-projection checks passed\n");
+
+        // 6. 复现真机连续 0x80070057 场景：36 张卡片（含已加载富文本与图片）在隐藏态新复制、
+        //    选中项被 RemoveAt + InsertAt(0) 提升置顶、以及置顶/取消置顶连续重排时，
+        //    不得在选区恢复阶段抛 0x80070057，且不得跳过 ApplyRowTheme 留下透明空白卡片或锁死交互。
+        {
+            auto makeDeck = [](std::vector<int> const &order, int pinnedId = -1, std::uint64_t bumpedId = 0, std::uint64_t bumpTime = 0) {
+                JsonArray arr;
+                for (int cid : order) {
+                    JsonObject obj;
+                    obj.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(1000 + cid)));
+                    obj.Insert(L"hash", JsonValue::CreateStringValue(L"repro-" + std::to_wstring(cid)));
+                    obj.Insert(L"itemType", JsonValue::CreateStringValue(cid % 3 == 0 ? L"Image" : L"Text"));
+                    obj.Insert(L"previewText", JsonValue::CreateStringValue(L"Item " + std::to_wstring(cid)));
+                    obj.Insert(L"isRichText", JsonValue::CreateBooleanValue(cid % 3 == 1));
+                    obj.Insert(L"pinned", JsonValue::CreateBooleanValue(cid == pinnedId));
+                    obj.Insert(L"time", JsonValue::CreateNumberValue(
+                        static_cast<double>(cid == static_cast<int>(bumpedId) ? bumpTime : (1700000000000ULL + static_cast<std::uint64_t>(cid) * 1000ULL))));
+                    arr.Append(obj);
+                }
+                return arr;
+            };
+            std::vector<int> baseOrder(36);
+            for (int i = 0; i < 36; ++i) baseOrder[static_cast<std::size_t>(i)] = 36 - i;
+            result(makeDeck(baseOrder));
+            co_await NextNativeFrame();
+            co_await NextNativeFrame();
+            // 为前几张已实现卡片注入富文本内容，贴近真机状态。
+            for (int i = 0; i < 6; ++i) {
+                if (g_panel.rows[static_cast<std::size_t>(i)].isRichText) {
+                    const auto h = g_hashes[static_cast<std::size_t>(i)];
+                    RequestCardDetails(h, false, true);
+                    JsonObject cardResp;
+                    cardResp.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_panel.rows[static_cast<std::size_t>(i)].cardRequestId)));
+                    cardResp.Insert(L"op", JsonValue::CreateStringValue(L"card"));
+                    JsonObject cardData;
+                    cardData.Insert(L"hash", JsonValue::CreateStringValue(h));
+                    cardData.Insert(L"isRichText", JsonValue::CreateBooleanValue(true));
+                    cardData.Insert(L"rich", JsonObject::Parse(LR"({"darkCanvas":false,"blocks":[{"runs":[{"text":"Rich cell"}],"rows":[[[{"text":"A"}],[{"text":"B"}]]]}]})"));
+                    cardResp.Insert(L"data", cardData);
+                    ApplyResponse(winrt::to_string(cardResp.Stringify()));
+                }
+            }
+            co_await NextNativeFrame();
+            // 场景 6a：隐藏态（visible=0）新复制插入第 0 位，原选中项移至 index 1。
+            g_panel.history.SelectedIndex(0);
+            co_await NextNativeFrame();
+            SetVisible(false, false, false);
+            co_await NextNativeFrame();
+            std::vector<int> afterCapture;
+            afterCapture.push_back(37);
+            for (int i = 0; i < 35; ++i) afterCapture.push_back(baseOrder[static_cast<std::size_t>(i)]);
+            result(makeDeck(afterCapture));
+            co_await NextNativeFrame();
+            std::fprintf(stderr, "WinUI repro 6a (hidden capture): failed=%d current=%d bg0=%d\n",
+                g_historyFailed ? 1 : 0, HistoryRowsCurrent() ? 1 : 0,
+                g_panel.rows.empty() || !g_panel.rows[0].surface.Background() ? 0 : 1);
+            winrt::check_hresult(!g_historyFailed && HistoryRowsCurrent() &&
+                !g_panel.rows.empty() && g_panel.rows[0].surface.Background() != nullptr ? S_OK : E_FAIL);
+
+            // 场景 6b：显示面板 + PrepareMainShow（SelectedIndex(-1)）+ 旧卡粘贴更新时间升至第 0 位。
+            SetVisible(true, true, false);
+            co_await NextNativeFrame();
+            g_panel.history.SelectedIndex(3);
+            co_await NextNativeFrame();
+            PrepareMainShow();
+            std::vector<int> afterPaste;
+            const int pastedCid = afterCapture[3];
+            afterPaste.push_back(pastedCid);
+            for (int cid : afterCapture) if (cid != pastedCid) afterPaste.push_back(cid);
+            result(makeDeck(afterPaste, -1, static_cast<std::uint64_t>(pastedCid), 1700099999000ULL));
+            co_await NextNativeFrame();
+            std::fprintf(stderr, "WinUI repro 6b (paste promote): failed=%d current=%d bg0=%d\n",
+                g_historyFailed ? 1 : 0, HistoryRowsCurrent() ? 1 : 0,
+                g_panel.rows.empty() || !g_panel.rows[0].surface.Background() ? 0 : 1);
+            winrt::check_hresult(!g_historyFailed && HistoryRowsCurrent() &&
+                !g_panel.rows.empty() && g_panel.rows[0].surface.Background() != nullptr ? S_OK : E_FAIL);
+
+            // 场景 6c：可见态选中第 4 张卡并置顶（原选中项被 RemoveAt 且新卡 InsertAt(0)），再取消置顶移回第 4 位。
+            g_panel.history.SelectedIndex(4);
+            co_await NextNativeFrame();
+            const int pinCid = afterPaste[4];
+            g_pendingPinSelection = L"repro-" + std::to_wstring(pinCid);
+            std::vector<int> afterPin;
+            afterPin.push_back(pinCid);
+            for (int cid : afterPaste) if (cid != pinCid) afterPin.push_back(cid);
+            result(makeDeck(afterPin, pinCid, static_cast<std::uint64_t>(pastedCid), 1700099999000ULL));
+            co_await NextNativeFrame();
+            std::fprintf(stderr, "WinUI repro 6c (pin): failed=%d current=%d bg0=%d\n",
+                g_historyFailed ? 1 : 0, HistoryRowsCurrent() ? 1 : 0,
+                g_panel.rows.empty() || !g_panel.rows[0].surface.Background() ? 0 : 1);
+            winrt::check_hresult(!g_historyFailed && HistoryRowsCurrent() &&
+                !g_panel.rows.empty() && g_panel.rows[0].surface.Background() != nullptr ? S_OK : E_FAIL);
+
+            g_pendingPinSelection = L"repro-" + std::to_wstring(pinCid);
+            result(makeDeck(afterPaste, -1, static_cast<std::uint64_t>(pastedCid), 1700099999000ULL));
+            co_await NextNativeFrame();
+            co_await NextNativeFrame();
+            std::fprintf(stderr, "WinUI repro 6d (unpin): failed=%d staleOpen=%d current=%d bg4=%d sel=%d\n",
+                g_historyFailed ? 1 : 0, g_panel.staleHistory.IsOpen() ? 1 : 0, HistoryRowsCurrent() ? 1 : 0,
+                g_panel.rows.size() > 4 && g_panel.rows[4].surface.Background() != nullptr ? 1 : 0,
+                g_panel.history.SelectedIndex());
+            winrt::check_hresult(!g_historyFailed && !g_panel.staleHistory.IsOpen() && HistoryRowsCurrent() &&
+                g_panel.rows.size() > 4 && g_panel.rows[4].surface.Background() != nullptr &&
+                g_selectedHash == L"repro-" + std::to_wstring(pinCid) &&
+                g_panel.history.SelectedIndex() == 4 &&
+                g_panel.rows[4].outline.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+
+            // 场景 6e：先 queryMore 扩充至 42 条，再全量 query 回到 36 条并头部插入新卡（模拟历史分页后重排）。
+            {
+                JsonObject moreResp;
+                moreResp.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(++g_latestHistoryRequestId)));
+                moreResp.Insert(L"op", JsonValue::CreateStringValue(L"queryMore"));
+                JsonObject moreData;
+                moreData.Insert(L"items", makeDeck({101, 102, 103, 104, 105, 106}));
+                moreData.Insert(L"hasMore", JsonValue::CreateBooleanValue(true));
+                moreResp.Insert(L"data", moreData);
+                ApplyResponse(winrt::to_string(moreResp.Stringify()));
+                co_await NextNativeFrame();
+                g_panel.history.SelectedIndex(40);
+                co_await NextNativeFrame();
+                std::vector<int> shrunk;
+                shrunk.push_back(38);
+                for (int i = 0; i < 35; ++i) shrunk.push_back(afterPaste[static_cast<std::size_t>(i)]);
+                result(makeDeck(shrunk, -1, static_cast<std::uint64_t>(pastedCid), 1700099999000ULL));
+                co_await NextNativeFrame();
+                std::fprintf(stderr, "WinUI repro 6e (post-queryMore shrink): failed=%d current=%d bg0=%d\n",
+                    g_historyFailed ? 1 : 0, HistoryRowsCurrent() ? 1 : 0,
+                    g_panel.rows.empty() || !g_panel.rows[0].surface.Background() ? 0 : 1);
+                winrt::check_hresult(!g_historyFailed && HistoryRowsCurrent() &&
+                    !g_panel.rows.empty() && g_panel.rows[0].surface.Background() != nullptr ? S_OK : E_FAIL);
+            }
+        }
+
         // Repeated prepend/reorder/delete with long content must not stretch a
         // realized container or leave an empty slot between fixed-width cards.
         for (int cycle = 0; cycle < 8; ++cycle) {

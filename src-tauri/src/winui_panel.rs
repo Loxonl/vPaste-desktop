@@ -2062,6 +2062,10 @@ fn apply_resolved_media_metadata(
                 ));
             }
             card["media"] = presentation::media_details(&media.metadata, &path);
+            // 仅对真多帧动图展示动图 GIF 角标，单帧静态 GIF 不再误导用户。
+            if card["itemType"].as_str() != Some("Link") {
+                card["isGif"] = json!(media.metadata.has_gif_animation());
+            }
         }
         Err(error) => {
             if record_error {
@@ -2343,6 +2347,24 @@ impl Drop for ClipboardActionGuard {
     }
 }
 
+fn should_show_paste_fallback_notice_for_error(error: &str) -> bool {
+    // 剪贴板已被外部替换导致粘贴中止时，副本已不在剪贴板上，严禁弹出“请手动粘贴”误导用户误贴外部内容。
+    !crate::is_paste_clipboard_changed_error(error)
+}
+
+fn format_winui_paste_error(error: &str) -> String {
+    crate::strip_paste_error_code(error).to_string()
+}
+
+fn should_show_fallback_notice_without_auto_paste(
+    receipt_check: Result<(), String>,
+) -> Result<bool, String> {
+    match receipt_check {
+        Ok(()) => Ok(true),
+        Err(err) => Err(format_winui_paste_error(&err)),
+    }
+}
+
 async fn run_history_action(
     app: AppHandle,
     hash: String,
@@ -2358,12 +2380,31 @@ async fn run_history_action(
     if let Some(path) = info.missing_paths.first() {
         return Err(format!("Source file is missing: {path}"));
     }
-    let receipt = crate::copy_history_record(app.clone(), hash.clone(), plain_text).await?;
-    if paste {
-        match winui_paste_permission_flow(crate::check_paste_accessibility_permission().granted) {
+    let permission_flow = paste.then(|| {
+        winui_paste_permission_flow(crate::check_paste_accessibility_permission().granted)
+    });
+    // 写板前先锁定已核实意图与目标进程，确保真多帧 GIF 仅在自动粘贴至 EXCEL.EXE 时走首帧静态兼容。
+    let write_intent = match permission_flow {
+        Some(WinUiPastePermissionFlow::AutoPaste) => {
+            if let Some(target) = crate::windows_paste_focus::Target::recorded() {
+                crate::ImageWriteIntent::AutoPaste { target }
+            } else {
+                crate::ImageWriteIntent::CopyOnly
+            }
+        }
+        _ => crate::ImageWriteIntent::CopyOnly,
+    };
+    let receipt =
+        crate::copy_history_record_with_intent(app.clone(), hash.clone(), plain_text, write_intent)
+            .await
+            .map_err(|err| format_winui_paste_error(&err))?;
+    if let Some(flow) = permission_flow {
+        match flow {
             WinUiPastePermissionFlow::FallbackCopyWithNotice => {
                 hide_for_queue_paste()?;
                 crate::restore_foreground_app_before_paste();
+                // 无自动粘贴权限回退前也须复核回执：若剪贴板已变或不可验，绝不弹出手动粘贴提示。
+                should_show_fallback_notice_without_auto_paste(receipt.require_current())?;
                 let notice_app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = crate::show_paste_fallback_notice(notice_app).await;
@@ -2384,11 +2425,13 @@ async fn run_history_action(
                 .await
                 .map_err(|error| error.to_string())?;
                 if let Err(error) = result {
-                    let notice_app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = crate::show_paste_fallback_notice(notice_app).await;
-                    });
-                    return Err(error);
+                    if should_show_paste_fallback_notice_for_error(&error) {
+                        let notice_app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = crate::show_paste_fallback_notice(notice_app).await;
+                        });
+                    }
+                    return Err(format_winui_paste_error(&error));
                 }
                 Ok(json!({ "message": "Pasted" }))
             }
@@ -3346,6 +3389,39 @@ mod tests {
         assert!(!async_ran.load(std::sync::atomic::Ordering::SeqCst));
         deferred_box.expect("worker thread call must defer")();
         assert!(async_ran.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn clipboard_changed_paste_failure_does_not_show_manual_paste_fallback_notice() {
+        let changed = crate::paste_clipboard_changed_error();
+        assert!(!super::should_show_paste_fallback_notice_for_error(
+            &changed
+        ));
+        let display = super::format_winui_paste_error(&changed);
+        assert!(!display.starts_with(crate::PASTE_CLIPBOARD_CHANGED_ERROR_CODE));
+        assert!(!display.is_empty());
+
+        // 权限不足、SendInput 失败或目标失焦但副本仍在板时，仍正常弹出手动粘贴提示。
+        for intact_err in [
+            "SendInput sent 0 of 4 paste events",
+            "The original paste window is no longer active",
+            "accessibility permission denied",
+        ] {
+            assert!(super::should_show_paste_fallback_notice_for_error(
+                intact_err
+            ));
+            assert_eq!(super::format_winui_paste_error(intact_err), intact_err);
+        }
+
+        // 无自动粘贴权限回退分支同样按回执分流：副本在板允许提示，已换板则拒弹并去前缀。
+        assert_eq!(
+            super::should_show_fallback_notice_without_auto_paste(Ok(())),
+            Ok(true)
+        );
+        let fallback_err =
+            super::should_show_fallback_notice_without_auto_paste(Err(changed)).unwrap_err();
+        assert!(!fallback_err.starts_with(crate::PASTE_CLIPBOARD_CHANGED_ERROR_CODE));
+        assert!(!fallback_err.is_empty());
     }
 
     #[cfg(debug_assertions)]

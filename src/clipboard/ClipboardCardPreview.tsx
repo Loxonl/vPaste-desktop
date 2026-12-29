@@ -16,7 +16,6 @@ import { useRichPreviewCanvas } from "./useRichPreviewCanvas";
 import {
     compactPath,
     isSingleImageFileItem,
-    itemHasGifFormat,
     parseFilePaths,
     parseLinkContent,
     type FilePreviewInfo,
@@ -33,6 +32,7 @@ type HistoryImageMetadata = {
     width: number;
     height: number;
     isGif: boolean;
+    isAnimatedGif?: boolean;
     sourceBytes?: number;
     previewLimited?: boolean;
     animationLimited?: boolean;
@@ -364,7 +364,8 @@ export function ImagePreview({
         setNaturalSize(naturalSizeFromMetadata(cachedMetadata));
         setPreviewLimited(Boolean(cachedMetadata?.previewLimited));
         setSourceBytes(cachedMetadata?.sourceBytes || 0);
-        onGifFormatChange(itemHasGifFormat(item));
+        // 严禁凭文件后缀 .gif 猜测亮标，仅在后端元数据明确证实为真多帧动图时展示 GIF 角标。
+        onGifFormatChange(cachedMetadata?.isAnimatedGif === true);
     }, [stableIdentity, sourcePath, previewPath, onGifFormatChange]);
 
     useEffect(() => {
@@ -380,7 +381,9 @@ export function ImagePreview({
 
         const load = (metadata: HistoryImageMetadata) => {
             if (metadata.previewLimited) return;
-            const loadOriginal = metadata.isGif && active && !metadata.animationLimited;
+            // 仅对后端明确证实为真多帧动图加载原图播放，单帧静态 GIF 或未证实旧元数据走静态缩略图。
+            const isAnimatedGif = metadata.isAnimatedGif === true;
+            const loadOriginal = isAnimatedGif && active && !metadata.animationLimited;
             const loader = loadOriginal ? loadHistoryOriginalSrc : loadHistoryPreviewSrc;
             loader(loadOriginal ? sourcePath : previewPath)
                 .then(src => {
@@ -391,7 +394,8 @@ export function ImagePreview({
         const loadWithMetadata = (metadata: HistoryImageMetadata) => {
             if (cancelled) return;
             if (!cancelled) {
-                onGifFormatChange(metadata.isGif);
+                const isAnimatedGif = metadata.isAnimatedGif === true;
+                onGifFormatChange(isAnimatedGif);
                 setPreviewLimited(Boolean(metadata.previewLimited));
                 setSourceBytes(metadata.sourceBytes || 0);
                 if (metadata.previewLimited) setImageSrc("");

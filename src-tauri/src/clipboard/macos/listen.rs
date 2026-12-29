@@ -754,21 +754,46 @@ fn insert_rich_text_if_present(
     Ok(None)
 }
 
+/// macOS 剪贴板图像选优：仅当 `com.compuserve.gif` 经逐帧解码确认为真多帧动图时才优先于 `public.png`；
+/// 单帧静态 GIF 与 `public.png` 并存时优先无损 PNG，独有单帧 GIF 仍保留原件。
+fn select_macos_pasteboard_image_bytes(board: id, limit: usize) -> Result<Option<Vec<u8>>, String> {
+    let source = pasteboard_source(board, false);
+    let gif = read_pasteboard_data_from(source, &["com.compuserve.gif"], limit)?;
+    let mut single_frame_gif = None;
+    if let Some(bytes) = gif {
+        let kind = {
+            let _decode_guard = crate::image_preview::decode_lock()?;
+            crate::gif_inspect::classify_gif(
+                &bytes,
+                crate::clipboard_budget::ImageOperation::Automatic,
+            )?
+        };
+        match kind {
+            crate::gif_inspect::GifKind::ValidAnimated => return Ok(Some(bytes)),
+            crate::gif_inspect::GifKind::ValidSingleFrame => single_frame_gif = Some(bytes),
+            crate::gif_inspect::GifKind::Invalid => {}
+        }
+    }
+    // AppKit synthesizes a board-level TIFF even for a GIF-only item.
+    let source = if single_frame_gif.is_some() {
+        pasteboard_source(board, true)
+    } else {
+        source
+    };
+    let fallback =
+        read_pasteboard_data_from(source, &["public.png", "public.tiff", "public.jpeg"], limit)?;
+    Ok(fallback.or(single_frame_gif))
+}
+
 fn insert_image_if_present(
     app_source: &AppSource,
     queue_only: bool,
     snapshot: isize,
 ) -> Result<Option<String>, String> {
-    // Check NSData length before copying; do not ask arboard to decode an unbounded raster.
-    let Some(bytes) = read_pasteboard_data(
-        &[
-            "com.compuserve.gif",
-            "public.png",
-            "public.tiff",
-            "public.jpeg",
-        ],
-        crate::clipboard_budget::IMAGE_SOURCE_BYTES,
-    )?
+    // 先校验 NSData 长度上限，再按“真多帧 GIF > public.png > tiff/jpeg > 独有单帧 GIF”选优。
+    let board: id = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+    let Some(bytes) =
+        select_macos_pasteboard_image_bytes(board, crate::clipboard_budget::IMAGE_SOURCE_BYTES)?
     else {
         return Ok(None);
     };
@@ -1285,8 +1310,36 @@ fn nsstring_to_string(value: id) -> Option<String> {
 }
 
 fn read_pasteboard_data(types: &[&str], limit: usize) -> Result<Option<Vec<u8>>, String> {
+    let board: id = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+    read_pasteboard_data_from(pasteboard_source(board, false), types, limit)
+}
+
+fn pasteboard_source(board: id, explicit_only: bool) -> id {
+    unsafe {
+        if board == nil {
+            return nil;
+        }
+        // A board can return different items for different formats.
+        let items: id = msg_send![board, pasteboardItems];
+        let count: usize = msg_send![items, count];
+        if count > 1 || (explicit_only && count == 1) {
+            msg_send![items, firstObject]
+        } else {
+            board
+        }
+    }
+}
+
+fn read_pasteboard_data_from(
+    source: id,
+    types: &[&str],
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    if source == nil {
+        return Ok(None);
+    }
     for pasteboard_type in types {
-        if let Some(data) = read_pasteboard_data_for_type(pasteboard_type, limit)? {
+        if let Some(data) = read_pasteboard_data_for_type(source, pasteboard_type, limit)? {
             if !data.is_empty() {
                 return Ok(Some(data));
             }
@@ -1296,25 +1349,12 @@ fn read_pasteboard_data(types: &[&str], limit: usize) -> Result<Option<Vec<u8>>,
 }
 
 fn read_pasteboard_data_for_type(
+    source: id,
     pasteboard_type: &str,
     limit: usize,
 ) -> Result<Option<Vec<u8>>, String> {
     unsafe {
-        let pasteboard: id = msg_send![class!(NSPasteboard), generalPasteboard];
-        if pasteboard == nil {
-            return Ok(None);
-        }
-
         let ns_type = NSString::alloc(nil).init_str(pasteboard_type);
-        // NSPasteboard can return the first match for each type from different items.
-        // History has one text/image payload, so scope all its formats to the first item.
-        let items: id = msg_send![pasteboard, pasteboardItems];
-        let count: usize = msg_send![items, count];
-        let source: id = if count > 1 {
-            msg_send![items, firstObject]
-        } else {
-            pasteboard
-        };
         let data: id = msg_send![source, dataForType: ns_type];
         let _: () = msg_send![ns_type, release];
         if data == nil {
@@ -1368,6 +1408,41 @@ fn rich_preview_text(html: Option<&[u8]>, rtf: Option<&[u8]>) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pasteboard_gif_selection_preserves_original_and_skips_oversized_fallback() {
+        use super::*;
+        objc::rc::autoreleasepool(|| unsafe {
+            let board: id = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            assert_ne!(board, nil);
+            let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+            let frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0];
+            gif.extend(frame);
+            gif.push(0x3b);
+            let select = |limit| select_macos_pasteboard_image_bytes(board, limit);
+            let _: isize = msg_send![board, clearContents];
+            crate::write_macos_pasteboard_data(board, "com.compuserve.gif", &gif).unwrap();
+            assert_eq!(select(gif.len()), Ok(Some(gif.clone())));
+
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(2, 2)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            crate::write_macos_pasteboard_data(board, "public.png", png.get_ref()).unwrap();
+            assert_eq!(
+                select(gif.len()),
+                Err(crate::clipboard_budget::limit_error())
+            );
+            assert_eq!(select(png.get_ref().len()), Ok(Some(png.into_inner())));
+
+            gif.pop();
+            gif.extend(frame);
+            gif.push(0x3b);
+            crate::write_macos_pasteboard_data(board, "com.compuserve.gif", &gif).unwrap();
+            assert_eq!(select(gif.len()), Ok(Some(gif)));
+            let _: () = msg_send![board, releaseGlobally];
+        });
+    }
+
     #[test]
     fn universal_clipboard_resolves_an_explicit_remote_source_app() {
         let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();

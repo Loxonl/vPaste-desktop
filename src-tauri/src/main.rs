@@ -12626,7 +12626,7 @@ async fn copy_history_item(
 fn simulate_paste_shortcut(
     target_pid: Option<i32>,
     change_count: isize,
-    session: Option<u64>,
+    session: Option<(u64, [usize; 2])>,
 ) -> Result<(), String> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -12661,8 +12661,11 @@ fn simulate_paste_shortcut(
                 return Err("Accessibility permission is required to paste".into());
             }
             require_macos_paste_target(pid, false)?;
-            if let Some(session) = session {
+            if let Some((session, focus)) = session {
                 native_panel::require_closed_session(session)?;
+                if !native_panel::focus_matches(focus, native_panel::paste_focus(pid)) {
+                    return Err(macos_paste_target_lost());
+                }
             }
             require_macos_write(change_count, *internal, pasteboard_change_count())
         },
@@ -14606,7 +14609,7 @@ fn paste_to_target(
     restore_alt: Option<bool>,
     trigger_key: Option<String>,
     #[cfg(any(target_os = "macos", target_os = "windows"))] receipt: CopyReceipt,
-    #[cfg(target_os = "macos")] session: Option<u64>,
+    #[cfg(target_os = "macos")] session: Option<(u64, [usize; 2])>,
 ) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
     let run = || -> Result<(), String> {
@@ -14626,7 +14629,7 @@ fn paste_to_target(
 
         // Wait for window to hide and focus to restore
         #[cfg(target_os = "macos")]
-        let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session);
+        let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session.map(|(id, _)| id));
         #[cfg(not(target_os = "macos"))]
         let pre_restore_delay_ms = 120;
         if pre_restore_delay_ms > 0 {
@@ -14654,7 +14657,7 @@ fn paste_to_target(
         #[cfg(target_os = "macos")]
         {
             let pid = receipt.target_pid.ok_or_else(macos_paste_target_lost)?;
-            if let Some(session) = session {
+            if let Some((session, _)) = session {
                 native_panel::require_closed_session(session)?;
             }
             if macos_recorded_paste_target() != Some(pid) {

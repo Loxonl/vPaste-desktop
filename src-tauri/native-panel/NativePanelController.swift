@@ -2883,6 +2883,19 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
 }
 
+// AX identity only. Never read document names or field values.
+@_cdecl("vpaste_native_paste_focus")
+public func vpasteNativePasteFocus(_ pid: Int32, _ result: UnsafeMutablePointer<UInt>) {
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 0.1)
+  for (index, attribute) in [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute].enumerated() {
+    var value: CFTypeRef?
+    if AXUIElementCopyAttributeValue(app, attribute as CFString, &value) == .success, let value {
+      result[index] = CFHash(value)
+    }
+  }
+}
+
 @MainActor private var panelController: NativePanelController?
 @_cdecl("vpaste_native_panel_show")
 public func vpasteNativePanelShow(

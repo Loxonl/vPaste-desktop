@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(target_os = "windows")]
 use tauri_plugin_notification::NotificationExt;
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 use crate::{config, runtime_mode};
@@ -174,7 +175,7 @@ struct PendingUpdate {
     /// macOS installs through the Tauri updater, which needs the `Update`
     /// object returned by a manifest check. Windows launches the cached Inno
     /// Setup installer directly and can restore without the network.
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(windows, all(target_os = "macos", feature = "mac-app-store"))))]
     update: Update,
 }
 
@@ -187,8 +188,12 @@ struct RetrySchedule {
 lazy_static! {
     static ref UPDATE_STATE: Mutex<UpdateState> = Mutex::new(UpdateState::default());
     static ref PENDING_UPDATE: Mutex<Option<PendingUpdate>> = Mutex::new(None);
-    static ref LAST_CHECKED_UPDATE: Mutex<Option<(Instant, Update)>> = Mutex::new(None);
     static ref RETRY_SCHEDULE: Mutex<RetrySchedule> = Mutex::new(RetrySchedule::default());
+}
+
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+lazy_static! {
+    static ref LAST_CHECKED_UPDATE: Mutex<Option<(Instant, Update)>> = Mutex::new(None);
 }
 
 static OPERATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -242,6 +247,7 @@ pub fn start_background_checks(app: AppHandle) {
         return;
     }
     tauri::async_runtime::spawn(async move {
+        #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
         if update_source() == UpdateSource::Direct
             && update_feed_enabled()
             && !runtime_mode::is_portable()
@@ -284,6 +290,7 @@ pub(crate) fn update_feed_enabled() -> bool {
     public_update_feed_enabled() || debug_update_endpoint().is_some()
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 fn build_updater(app: &AppHandle) -> Result<Updater, String> {
     let endpoint = if let Some(endpoint) = debug_update_endpoint() {
         Some(
@@ -473,6 +480,7 @@ pub async fn check_for_app_update(app: AppHandle) -> Result<UpdateState, String>
     check_internal(app, false).await
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 async fn fetch_update(app: &AppHandle) -> Result<Option<Update>, String> {
     let updater = build_updater(app)?;
     // The client timeout covers the request; this also bounds anything the
@@ -598,6 +606,7 @@ async fn check_mac_app_store(app: &AppHandle) -> Result<UpdateState, String> {
     Ok(emit_state(app))
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 fn set_available_update(update: &Update) {
     let mut state = UPDATE_STATE.lock().unwrap();
     state.status = UpdateStatus::Available;
@@ -611,16 +620,21 @@ fn set_available_update(update: &Update) {
     state.error_stage = None;
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 fn take_recent_checked_update() -> Option<Update> {
     let (checked_at, update) = LAST_CHECKED_UPDATE.lock().unwrap().take()?;
     (checked_at.elapsed() < CHECKED_UPDATE_REUSE).then_some(update)
 }
 
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+#[tauri::command]
+pub async fn prepare_app_update(_app: AppHandle) -> Result<UpdateState, String> {
+    Err("Mac App Store updates must be installed in the App Store".to_string())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 #[tauri::command]
 pub async fn prepare_app_update(app: AppHandle) -> Result<UpdateState, String> {
-    if update_source() == UpdateSource::MacAppStore {
-        return Err("Mac App Store updates must be installed in the App Store".to_string());
-    }
     if !WINDOWS_WINUI_RC && runtime_mode::is_portable() {
         UPDATE_STATE.lock().unwrap().status = UpdateStatus::ManualDownload;
         return Ok(emit_state(&app));
@@ -693,6 +707,7 @@ where
 
 /// Restores a cached package for `update` when the cache holds the same
 /// version, signature and target and the file still verifies.
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 async fn reuse_cached_update(app: &AppHandle, update: &Update) -> Option<UpdateState> {
     let root = updates_root(app).ok()?;
     let public_key = updater_public_key(app).ok()?;
@@ -740,6 +755,7 @@ async fn reuse_cached_update(app: &AppHandle, update: &Update) -> Option<UpdateS
     ))
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 fn mark_ready(app: &AppHandle, pending: PendingUpdate) -> UpdateState {
     let version = pending.metadata.version.clone();
     {
@@ -759,6 +775,7 @@ fn mark_ready(app: &AppHandle, pending: PendingUpdate) -> UpdateState {
     ready
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 async fn restore_cached_update_at_startup(app: &AppHandle) {
     let (root, public_key) = match (updates_root(app), updater_public_key(app)) {
         (Ok(root), Ok(public_key)) => (root, public_key),
@@ -840,6 +857,7 @@ async fn wait_for_download_stall(last_progress: Arc<Mutex<Instant>>) {
     }
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 async fn prepare_update(
     app: &AppHandle,
     mut update: Update,
@@ -1203,15 +1221,21 @@ fn validate_confirmed_version(expected: Option<&str>, pending: &str) -> Result<(
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+pub(crate) async fn install_confirmed_update(
+    _app: AppHandle,
+    _expected_version: Option<&str>,
+) -> Result<(), String> {
+    Err("Mac App Store updates must be installed in the App Store".to_string())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 pub(crate) async fn install_confirmed_update(
     app: AppHandle,
     expected_version: Option<&str>,
 ) -> Result<(), String> {
     if WINDOWS_WINUI_RC {
         return Err("WinUI RC updates must be installed manually".to_string());
-    }
-    if update_source() == UpdateSource::MacAppStore {
-        return Err("Mac App Store updates must be installed in the App Store".to_string());
     }
     if runtime_mode::is_portable() {
         return Err("portable builds must be updated manually".to_string());
@@ -1341,6 +1365,7 @@ async fn install_pending_update(
     Ok(())
 }
 
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
 #[cfg(not(target_os = "windows"))]
 async fn install_pending_update(
     app: &AppHandle,

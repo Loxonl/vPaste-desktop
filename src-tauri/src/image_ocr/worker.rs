@@ -20,9 +20,9 @@ const MAX_OCR_SIDE: u32 = 3200;
 const MAX_OCR_PIXELS: u64 = 4_000_000;
 /// PP-OCRv5 支持高分屏原图采样与超长纵向图分片检测，适当放宽预处理分辨率上限，
 /// 恰好无损覆盖 4K（3840x2160）及常见超长纵向截图，同时仍受 clipboard_budget 安全预算约束。
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(vpaste_ppocr)]
 const PPOCR_MAX_SIDE: u32 = 12_000;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(vpaste_ppocr)]
 const PPOCR_MAX_PIXELS: u64 = 8_500_000;
 // macOS Vision AOT-compiles ANE/E5RT model bundles cold (~22s per OS build /
 // shape bucket) before writing e5bundlecache; keep Windows at 15s.
@@ -34,7 +34,7 @@ pub(super) fn prepare_image(path: &Path) -> Result<RgbaImage, OcrError> {
 }
 
 /// 为 PP-OCRv5 准备图像：复用相同的安全解码与透明背景展平逻辑，保留更高分辨率供分片与裁剪采样。
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(vpaste_ppocr)]
 pub(super) fn prepare_ppocr_image(path: &Path) -> Result<RgbaImage, OcrError> {
     prepare_image_with_limits(path, PPOCR_MAX_SIDE, PPOCR_MAX_PIXELS)
 }
@@ -117,7 +117,7 @@ pub(crate) fn run_if_requested() -> bool {
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WORKER_ARG)) {
         return false;
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(vpaste_ppocr)]
     if args.peek().map(|s| s.as_os_str()) == Some(std::ffi::OsStr::new("--persistent")) {
         args.next();
         if let Some(root) = args.next() {
@@ -261,7 +261,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(vpaste_ppocr)]
     #[test]
     fn ppocr_dimensions_preserve_4k_and_long_vertical_images_within_budget() {
         // 4K 截图与典型超长纵向截图应无损保留原始分辨率供分片检测与原图采样

@@ -57,7 +57,8 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
     const generation = useRef(0);
 
     const mac = isMacPlatform();
-    const supportsLocalOcr = isWindowsPlatform() || mac;
+    const showEngine = isWindowsPlatform() || mac;
+    const supportsLocalOcr = import.meta.env.VITE_MAC_APP_STORE !== "1" && showEngine;
     const [engine, setEngine] = useState<OcrEngine>("system");
     const [modelStatus, setModelStatus] = useState<ModelProgress | null>(null);
     const [hintDismissed, setHintDismissed] = useState(false);
@@ -378,7 +379,7 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
     const localSupported = supportsLocalOcr && !unsupported;
     const modelBusy = Boolean(modelStatus && BUSY_STAGES.has(modelStatus.stage));
     const modelReady = modelStatus?.stage === "ready";
-    const activeEngine: OcrEngine = unsupported ? "system" : engine;
+    const activeEngine: OcrEngine = localSupported ? engine : "system";
     const engineLabel = activeEngine === "local_ppocr_v5"
         ? t("ocr.enginePpocr")
         : t(mac ? "ocr.engineMac" : "ocr.engineWindows");
@@ -413,7 +414,7 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
             </div>
             <div className={styles.textPane}>
                 <div className={styles.body}>
-                    {supportsLocalOcr && (
+                    {showEngine && (
                         <div className={styles.resultHeader}>
                             <span className={styles.resultHeading}>{t("ocr.recognizedText")}</span>
                             <span className={styles.engineBadge} data-testid="ocr-engine-badge">{engineLabel}</span>
@@ -523,7 +524,7 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
                     </Button>}
                 </div>
             </div>
-            <ConfirmDialog
+            {supportsLocalOcr && <ConfirmDialog
                 open={confirmKind === "download"}
                 title={t("ocr.downloadConfirmTitle")}
                 description={t(mac ? "ocr.macInlineDownloadConfirmDesc" : "ocr.inlineDownloadConfirmDesc")}
@@ -533,8 +534,8 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
                 keyboardPassthrough
                 onCancel={() => setConfirmKind(null)}
                 onConfirm={handleDialogConfirm}
-            />
-            <ConfirmDialog
+            />}
+            {supportsLocalOcr && <ConfirmDialog
                 open={confirmKind === "overwrite_ready" || confirmKind === "overwrite_download"}
                 title={t("ocr.overwriteDraftTitle")}
                 description={t("ocr.overwriteDraftDesc")}
@@ -544,7 +545,7 @@ export default function ImageTextView({ hash, imagePath, t, onClose, onDraftEdit
                 keyboardPassthrough
                 onCancel={() => setConfirmKind(null)}
                 onConfirm={handleDialogConfirm}
-            />
+            />}
         </section>
     );
 }

@@ -13,11 +13,12 @@ for name in APP_STORE_APP_SIGNING_IDENTITY APP_STORE_INSTALLER_SIGNING_IDENTITY;
     exit 1
   fi
 done
-if [[ "${APP_STORE_APP_SIGNING_IDENTITY}" != *"Apple Distribution:"* ]]; then
+if [[ "${APP_STORE_APP_SIGNING_IDENTITY}" != "Apple Distribution:"* ]]; then
   echo "APP_STORE_APP_SIGNING_IDENTITY must name an Apple Distribution certificate." >&2
   exit 1
 fi
-if [[ "${APP_STORE_INSTALLER_SIGNING_IDENTITY}" != *"Mac Installer Distribution:"* ]]; then
+if [[ "${APP_STORE_INSTALLER_SIGNING_IDENTITY}" != "Mac Installer Distribution:"* &&
+      "$APP_STORE_INSTALLER_SIGNING_IDENTITY" != "3rd Party Mac Developer Installer:"* ]]; then
   echo "APP_STORE_INSTALLER_SIGNING_IDENTITY must name a Mac Installer Distribution certificate." >&2
   exit 1
 fi
@@ -54,12 +55,14 @@ with open(sys.argv[1], "rb") as source:
     profile = plistlib.load(source)
 team_id, bundle_id = sys.argv[2:]
 actual_team_ids = profile.get("TeamIdentifier", [])
-actual_app_id = profile.get("Entitlements", {}).get("com.apple.application-identifier")
-allows_debugging = profile.get("Entitlements", {}).get("get-task-allow")
+entitlements = profile.get("Entitlements", {})
+actual_app_id = entitlements.get("com.apple.application-identifier")
 expires = profile.get("ExpirationDate")
 if team_id not in actual_team_ids or actual_app_id != f"{team_id}.{bundle_id}":
     raise SystemExit("Provisioning profile does not match APP_STORE_TEAM_ID and bundle identifier")
-if allows_debugging is not False or profile.get("ProvisionedDevices") or profile.get("ProvisionsAllDevices"):
+if any(entitlements.get(key, False) is not False for key in ("get-task-allow", "com.apple.security.get-task-allow")):
+    raise SystemExit("App Store distribution must not allow debugging")
+if profile.get("ProvisionedDevices") or profile.get("ProvisionsAllDevices"):
     raise SystemExit("An App Store distribution provisioning profile is required")
 if not expires or expires <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
     raise SystemExit("Provisioning profile has expired")
@@ -76,7 +79,9 @@ if ! cp src-tauri/Cargo.toml "$manifest_backup"; then
   exit 1
 fi
 cp "$build_dir/Cargo.appstore.toml" src-tauri/Cargo.toml
-npx tauri build --ci --bundles app --target universal-apple-darwin --features mac-app-store --config "$config_path"
+cargo fetch --manifest-path src-tauri/Cargo.toml --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+store_deps="$(node scripts/prepare-macos-store-deps.mjs "$build_dir")"
+VITE_MAC_APP_STORE=1 npx tauri build --ci --bundles app --target universal-apple-darwin --features mac-app-store --config "$config_path" -- --config "$store_deps"
 cp "$manifest_backup" src-tauri/Cargo.toml
 rm -f "$manifest_backup"
 manifest_backup=""
@@ -87,6 +92,7 @@ if [[ ! -d "$app" ]]; then
   exit 1
 fi
 node scripts/check-office-release-isolation.mjs --binary "$app/Contents/MacOS/vPaste"
+node scripts/check-macos-store-binary.mjs "$app/Contents/MacOS/vPaste"
 architectures="$(lipo -archs "$app/Contents/MacOS/vPaste")"
 if [[ " $architectures " != *" arm64 "* || " $architectures " != *" x86_64 "* ]]; then
   echo "Mac App Store app must contain both arm64 and x86_64 architectures: $architectures" >&2
@@ -106,6 +112,8 @@ import sys
 with open(sys.argv[1], "rb") as source:
     entitlements = plistlib.load(source)
 team_id, bundle_id = sys.argv[2:]
+if any(entitlements.get(key, False) is not False for key in ("get-task-allow", "com.apple.security.get-task-allow")):
+    raise SystemExit("App Store distribution must not allow debugging")
 if entitlements.get("com.apple.security.app-sandbox") is not True:
     raise SystemExit("The signed App Store bundle is missing App Sandbox")
 if entitlements.get("com.apple.application-identifier") != f"{team_id}.{bundle_id}":
@@ -115,12 +123,38 @@ if entitlements.get("com.apple.security.network.client") is not True:
 if entitlements.get("com.apple.security.files.user-selected.read-write") is not True:
     raise SystemExit("The signed App Store bundle cannot use import/export file selections")
 PY
+if [[ ! -e "$app/Contents/embedded.provisionprofile" ]]; then
+  echo "The App Store bundle is missing Contents/embedded.provisionprofile." >&2
+  exit 1
+fi
 if [[ ! -e "$app/Contents/Library/LaunchAgents/com.loxonl.vpaste.background.plist" ]]; then
   echo "The App Store bundle is missing the background service needed by onboarding." >&2
   exit 1
 fi
 
 version="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+expected_bundle_version="${APP_STORE_BUNDLE_VERSION:-$version}"
+python3 - "$app/Contents/Info.plist" "com.loxonl.vpaste" "$version" "$expected_bundle_version" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as source:
+    info = plistlib.load(source)
+expected_bundle_id, expected_short_version, expected_bundle_version = sys.argv[2:]
+if info.get("CFBundleIdentifier") != expected_bundle_id:
+    raise SystemExit("The signed App Store bundle has the wrong CFBundleIdentifier")
+if info.get("CFBundleShortVersionString") != expected_short_version:
+    raise SystemExit("The signed App Store bundle has the wrong CFBundleShortVersionString")
+if info.get("CFBundleVersion") != expected_bundle_version:
+    raise SystemExit("The signed App Store bundle has the wrong CFBundleVersion")
+if info.get("LSMinimumSystemVersion") != "13.0":
+    raise SystemExit("The signed App Store bundle has the wrong LSMinimumSystemVersion")
+if not isinstance(info.get("NSHumanReadableCopyright"), str) or not info["NSHumanReadableCopyright"].strip():
+    raise SystemExit("The signed App Store bundle is missing NSHumanReadableCopyright")
+if not isinstance(info.get("ITSAppUsesNonExemptEncryption"), bool):
+    raise SystemExit("The signed App Store bundle is missing boolean ITSAppUsesNonExemptEncryption")
+PY
+
 output_path="${OUTPUT_PATH:-$build_dir/vPaste_${version}_mac_app_store.pkg}"
 mkdir -p "$(dirname "$output_path")"
 xcrun productbuild --sign "$APP_STORE_INSTALLER_SIGNING_IDENTITY" --component "$app" /Applications "$output_path"

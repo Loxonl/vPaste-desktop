@@ -9,7 +9,7 @@ The App Store sandbox uses a separate application data container. When moving fr
 ## Prerequisites
 
 - macOS with Xcode command line tools, Node 24, npm 11, Rust 1.91.1, and both `aarch64-apple-darwin` and `x86_64-apple-darwin` targets.
-- An **Apple Distribution** signing certificate and a **Mac Installer Distribution** signing certificate in the build keychain.
+- An **Apple Distribution** signing certificate and a **Mac Installer Distribution** signing certificate in the build keychain. The installer identity may appear as `3rd Party Mac Developer Installer:` in Keychain Access.
 - A **Mac App Store** provisioning profile for bundle ID `com.loxonl.vpaste` and the same Apple Team ID as the signing certificate.
 - The App Store Connect listing with Apple ID `6824847075`. The listing must be publicly available before the in-app lookup can report a newer version.
 
@@ -28,15 +28,22 @@ npm ci
 npm run build:macos-app-store
 ```
 
-`VPASTE_APP_STORE_ID` defaults to `6824847075`; set it explicitly only if the App Store Connect item changes. Set `APP_STORE_USES_NON_EXEMPT_ENCRYPTION` to the value appropriate for the app's actual export-compliance declaration. The signed result is `src-tauri/target/app-store-build/vPaste_1.6.0_mac_app_store.pkg`, or the path in `OUTPUT_PATH`.
+`VPASTE_APP_STORE_ID` defaults to `6824847075`; set it explicitly only if the App Store Connect item changes. Set `APP_STORE_USES_NON_EXEMPT_ENCRYPTION` to the value appropriate for the app's actual export-compliance declaration. The signed result is `src-tauri/target/app-store-build/vPaste_<version>_mac_app_store.pkg`, or the path in `OUTPUT_PATH`.
+
+Before packaging, match the marketing version to the macOS version record in App Store Connect and check the last uploaded build number. Tauri defaults both `CFBundleShortVersionString` and `CFBundleVersion` to the release version. Set `APP_STORE_BUNDLE_VERSION` (one to three dot-separated integers, such as a monotonically increasing build number) before running `npm run build:macos-app-store` so `scripts/prepare-macos-app-store.mjs` writes `bundle.macOS.bundleVersion` prior to signing. Re-running with the same build number will be rejected by App Store Connect.
 
 The command checks the provisioning profile, signs the sandboxed app and installer, verifies both signatures, and ensures the background service LaunchAgent remains bundled for onboarding. It disables updater archives, the direct feed, and the Tauri updater plugin for this edition. The app uses a separate `mac-app-store` Cargo feature and temporarily removes the macOS private API feature from its build manifest, then restores the direct edition's manifest. The App Store listing lookup uses the Mac's region and treats a missing or unavailable listing as a check error.
 
 ## GitHub Actions
 
-The [Build Mac App Store package](../../.github/workflows/mac-app-store.yml) workflow runs when a stable `vX.Y.Z` tag is pushed for a commit on `main`. It skips `-rc.N` tags because App Store release versions use three numeric components. It sets the build version from the tag, uses the `release` environment, builds the universal app on `macos-14`, and saves the signed `.pkg` as a GitHub Actions artifact for seven days. It does not upload or submit the package to App Store Connect. The existing Developer ID DMG workflow is separate.
+The [Build Mac App Store package](../../.github/workflows/mac-app-store.yml) workflow supports two triggers:
 
-Configure the signing secrets under GitHub **Settings → Secrets and variables → Actions → Repository secrets**.
+- **Manual (`workflow_dispatch`, `main` only)**: restricted at both the job `if:` condition (`github.ref == 'refs/heads/main'`) and checkout verification (`HEAD` must be an ancestor of `origin/main`) so arbitrary branches cannot access signing secrets. Optionally specify `version` (`X.Y.Z`, defaults to `package.json`), `build_number` (`CFBundleVersion`, defaults to `github.run_number`), and `delivery_mode` (`package_only`, `validate_only`, or `upload`; defaults to `package_only`).
+- **Tag push (`v*`, excluding `-rc.*`)**: runs for stable `vX.Y.Z` tags on `main` in `package_only` mode (never auto-uploads to App Store Connect).
+
+Both paths use the `release` environment, build the universal app on `macos-26`, verify `Info.plist`, provisioning profile, entitlements, architectures, and binary markers, and save the signed `.pkg` as the `mac-app-store-vX.Y.Z-build-<build_number>` GitHub Actions artifact for seven days. When `delivery_mode` is `validate_only` or `upload`, the workflow runs `scripts/upload-macos-app-store.sh` (`xcrun altool --validate-app` and, for `upload`, `--upload-app`) and deletes the temporary API key file in `if: always()`. The existing Developer ID DMG workflow is separate.
+
+Configure these five signing secrets under **Settings → Environments → release** (or repository secrets, if shared) in the target repository. Restrict access to approved release tags and reviewers.
 
 | Name | Value |
 | --- | --- |
@@ -46,16 +53,26 @@ Configure the signing secrets under GitHub **Settings → Secrets and variables 
 | `APP_STORE_INSTALLER_CERTIFICATE_PASSWORD` | Password used when exporting that `.p12`. |
 | `APP_STORE_PROFILE_BASE64` | Base64 contents of the Mac App Store distribution `.provisionprofile` for `com.loxonl.vpaste`. |
 
-On macOS, `base64 -i /absolute/path/to/file.p12 | pbcopy` copies a file's Base64 contents for pasting into a secret. Run it separately for each `.p12` and the provisioning profile. Keep the original files and passwords outside the repository.
+If you want to use `delivery_mode: validate_only` or `upload` (instead of downloading the `.pkg` artifact and uploading manually with Apple Transporter), also configure these three App Store Connect API Key secrets in the `release` environment:
 
-Configure these **Actions variables** in the `release` environment.
+| Name | Value |
+| --- | --- |
+| `APP_STORE_CONNECT_API_KEY_ID` | App Store Connect API Key ID (8-20 ASCII alphanumeric characters). |
+| `APP_STORE_CONNECT_API_ISSUER_ID` | App Store Connect API Issuer ID (UUID). |
+| `APP_STORE_CONNECT_API_KEY_BASE64` | Base64 contents of the `AuthKey_<KEY_ID>.p8` private key file. |
+
+Use protected files and pipe single-line Base64 directly into `gh secret set NAME --env release --repo OWNER/REPO` on standard input. Supply the two passwords separately using secure input without Base64 encoding. Keep values out of clipboard history, logs, shell arguments and the repository. The workflow currently passes passwords to macOS security tools through process arguments on the temporary runner. Review this exposure before enabling signing.
+
+Configure these three settings as **Actions variables** in the `release` environment (the workflow reads `vars.<NAME> || secrets.<NAME>`, so existing values stored in `secrets.*` are also accepted):
 
 | Name | Value |
 | --- | --- |
 | `APP_STORE_TEAM_ID` | The ten-character Apple Developer Team ID used by both certificates and the profile. |
-| `APP_STORE_COPYRIGHT` | The copyright notice to put in the app's About panel, for example `Copyright 2026 Your Name`. |
+| `APP_STORE_COPYRIGHT` | The copyright notice to put in the app's About panel, for example `2026 罗翔`. |
 | `APP_STORE_USES_NON_EXEMPT_ENCRYPTION` | `true` or `false`, matching the app's export-compliance declaration. |
 
-The workflow discovers the signing identity names from the imported certificates. Existing `APPLE_CERTIFICATE` / Developer ID secrets are for the direct DMG build and cannot sign the App Store package. After configuring the settings and merging the workflow, push a new stable version tag such as `v1.7.0` to run it, then download the `mac-app-store-v1.7.0` artifact when the job succeeds. The tag's source commit must contain this workflow. A successful local build or Actions artifact still needs signed sandbox testing before submission.
+`VPASTE_APP_STORE_ID` is optional (`vars.VPASTE_APP_STORE_ID || secrets.VPASTE_APP_STORE_ID`) and defaults to `6824847075`.
+
+The workflow discovers the signing identity names from the imported certificates. Existing `APPLE_CERTIFICATE` / Developer ID secrets are for the direct DMG build and cannot sign the App Store package. A successful run produces the `mac-app-store-vX.Y.Z-build-<build_number>` artifact. A successful local build or Actions artifact still needs signed sandbox testing before submission.
 
 Install and exercise the signed build on a clean test Mac before submission, including clipboard capture, paste Accessibility permission, global shortcuts, background service approval, file import/export, and App Store handoff. App Store review and release availability cannot be verified by local packaging alone.

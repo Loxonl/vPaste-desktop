@@ -31,9 +31,21 @@ beforeEach(() => {
         return () => { listeners.delete(name); };
     });
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("Image text view in the shared preview window", () => {
+    it("keeps system OCR without model controls or requests in the Mac App Store", async () => {
+        vi.stubEnv("VITE_MAC_APP_STORE", "1");
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        invoke.mockResolvedValue(complete);
+        show();
+        expect(await screen.findByRole("textbox")).toHaveValue(complete.text);
+        expect(screen.getByTestId("ocr-engine-badge")).toHaveTextContent("ocr.engineMac");
+        expect(screen.queryByTestId("ocr-inline-upgrade-hint")).toBeNull();
+        expect(invoke).not.toHaveBeenCalledWith("ocr_model_status");
+        expect(listeners.has("ocr-model-progress")).toBe(false);
+    });
+
     it("loads the comparison image through the existing bounded preview pipeline", async () => {
         invoke.mockImplementation((command: string) => Promise.resolve(command === "resolve_history_media"
             ? { assetPath: "bounded.png" } : complete));

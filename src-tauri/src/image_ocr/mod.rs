@@ -13,18 +13,18 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{clipboard, config, search::engine};
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(vpaste_ppocr)]
 pub(crate) mod models;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(vpaste_ppocr)]
 mod pool;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(vpaste_ppocr)]
 mod ppocr;
 #[cfg(test)]
 mod tests;
 pub(crate) mod worker;
 
 pub(crate) fn effective_engine() -> config::ImageOcrEngine {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(vpaste_ppocr)]
     if config::get().image_ocr_engine == config::ImageOcrEngine::LocalPpocrV5 && models::supported()
     {
         return config::ImageOcrEngine::LocalPpocrV5;
@@ -40,7 +40,7 @@ fn version() -> i64 {
 }
 
 pub(crate) fn settings_changed() {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(vpaste_ppocr)]
     if version() != 100 || !config::get().image_ocr_enabled {
         pool::stop();
     }
@@ -605,13 +605,13 @@ pub(crate) fn start(app: AppHandle) {
             match next {
                 Ok(Some(job)) => {
                     let started = Instant::now();
-                    #[cfg(any(windows, target_os = "macos"))]
+                    #[cfg(vpaste_ppocr)]
                     let result = if job.version == 100 {
                         pool::run(&app, &job.path)
                     } else {
                         run_serialized_worker(|| worker::run(&job.path, &STOPPED))
                     };
-                    #[cfg(not(any(windows, target_os = "macos")))]
+                    #[cfg(not(vpaste_ppocr))]
                     let result = run_serialized_worker(|| worker::run(&job.path, &STOPPED));
                     #[cfg(target_os = "macos")]
                     if job.version == ENGINE_VERSION && result.is_ok() {
@@ -650,7 +650,7 @@ pub(crate) fn start(app: AppHandle) {
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
-                    #[cfg(any(windows, target_os = "macos"))]
+                    #[cfg(vpaste_ppocr)]
                     if let Some(timeout) = pool::idle_timeout() {
                         let _ = receiver.recv_timeout(timeout);
                         continue;
@@ -676,7 +676,7 @@ pub(crate) fn start(app: AppHandle) {
 
 pub(crate) fn stop() {
     STOPPED.store(true, Ordering::Release);
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(vpaste_ppocr)]
     pool::stop();
     wake();
     if let Some(thread) = THREAD.lock().unwrap().take() {

@@ -1,0 +1,72 @@
+--- a/tao-0.37.1/src/platform_impl/macos/view.rs
++++ b/tao-0.37.1/src/platform_impl/macos/view.rs
+@@ -240,8 +240,4 @@
+     sel!(pressureChangeWithEvent:),
+     pressure_change_with_event as extern "C" fn(_, _, _),
+-  );
+-  decl.add_method(
+-    sel!(_wantsKeyDownForEvent:),
+-    wants_key_down_for_event as extern "C" fn(_, _, _) -> _,
+   );
+   decl.add_method(
+@@ -1139,11 +1135,4 @@
+ }
+ 
+-// Allows us to receive Ctrl-Tab and Ctrl-Esc.
+-// Note that this *doesn't* help with any missing Cmd inputs.
+-// https://github.com/chromium/chromium/blob/a86a8a6bcfa438fa3ac2eba6f02b3ad1f8e0756f/ui/views/cocoa/bridged_content_view.mm#L816
+-extern "C" fn wants_key_down_for_event(_this: &Object, _sel: Sel, _event: id) -> BOOL {
+-  YES
+-}
+-
+ extern "C" fn accepts_first_mouse(_this: &Object, _sel: Sel, _event: id) -> BOOL {
+   YES
+--- a/wry-0.57.0/src/wkwebview/mod.rs
++++ b/wry-0.57.0/src/wkwebview/mod.rs
+@@ -342,11 +342,4 @@
+       }
+ 
+-      // NOTE: Private API on macOS — `allowsPictureInPictureMediaPlayback` is a private KVC key on WKPreferences.
+-      // On iOS it's public <https://developer.apple.com/documentation/webkit/wkwebviewconfiguration/allowspictureinpicturemediaplayback>
+-      _preference.setValue_forKey(
+-        Some(&_yes),
+-        ns_string!("allowsPictureInPictureMediaPlayback"),
+-      );
+-
+       if attributes.javascript_disabled {
+         // <https://developer.apple.com/documentation/webkit/wkwebviewconfiguration/defaultwebpagepreferences>
+@@ -369,21 +362,9 @@
+       let version = util::operating_system_version();
+ 
+-      if attributes.transparent || attributes.background_color.is_some() {
+-        let no = NSNumber::numberWithBool(false);
+-        // TODO: Check if this property exists or is used on iOS
+-        config.setValue_forKey(Some(&no), ns_string!("drawsBackground"));
+-      }
+-
+       if (cfg!(target_os = "macos") && (version.0 > 12 || (version.0 == 12 && version.1 >= 3)))
+         || (cfg!(target_os = "ios") && (version.0 > 15 || (version.0 == 15 && version.1 >= 4)))
+       {
+-        // NOTE: Public API alternative for private config fullScreenEnabled (see below)
+         // Only available on macOS 12.3+ and iOS 15.4+
+         _preference.setElementFullscreenEnabled(true);
+-      } else {
+-        // NOTE: Private API — `fullScreenEnabled` is a private KVC key on WKPreferences.
+-        // This is the private API alternative to setElementFullscreenEnabled above that also works on older macOS/iOS versions.
+-        // TODO: Remove this for Tauri v3?
+-        _preference.setValue_forKey(Some(&_yes), ns_string!("fullScreenEnabled"));
+       }
+ 
+@@ -986,12 +967,4 @@
+       let (red, green, blue, alpha) = _background_color;
+ 
+-      // Disable the default white background using the same drawsBackground KVC key
+-      // as the `transparent` feature. On the webview instance (vs config) for runtime changes.
+-      // NOTE: Private API — `drawsBackground` is a private KVC key on WKWebView instance.
+-      let no = NSNumber::numberWithBool(false);
+-      self
+-        .webview
+-        .setValue_forKey(Some(&no), ns_string!("drawsBackground"));
+-
+       let (os_major_version, _, _) = util::operating_system_version();
+       if os_major_version >= 12 {

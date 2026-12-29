@@ -432,7 +432,7 @@ fn macos_ocr_resumes_pending_legacy_jobs_with_the_new_engine_version() {
     );
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(vpaste_ppocr)]
 #[test]
 fn engine_switch_preserves_search_and_only_updates_requested_images() {
     let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();

@@ -7,6 +7,7 @@ const itemId = process.env.VPASTE_APP_STORE_ID?.trim() || "6824847075";
 const profilePath = process.env.APP_STORE_PROFILE?.trim() || "";
 const copyright = process.env.APP_STORE_COPYRIGHT?.trim() || "";
 const usesNonExemptEncryption = process.env.APP_STORE_USES_NON_EXEMPT_ENCRYPTION?.trim() || "";
+const bundleVersion = process.env.APP_STORE_BUNDLE_VERSION?.trim() || "";
 const bundleId = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).identifier;
 
 if (!/^[A-Z0-9]{10}$/.test(teamId)) {
@@ -24,6 +25,9 @@ if (!copyright) {
 if (!/^(true|false)$/.test(usesNonExemptEncryption)) {
     throw new Error("APP_STORE_USES_NON_EXEMPT_ENCRYPTION must be true or false");
 }
+if (bundleVersion && (!/^[0-9]+(?:\.[0-9]+){0,2}$/.test(bundleVersion) || bundleVersion.length > 18)) {
+    throw new Error("APP_STORE_BUNDLE_VERSION must be one to three dot-separated integers");
+}
 if (typeof bundleId !== "string" || !/^[a-zA-Z0-9.-]+$/.test(bundleId)) {
     throw new Error("The Tauri bundle identifier is invalid");
 }
@@ -39,7 +43,17 @@ const privateApiFeature = '"macos-private-api", ';
 if (!directManifest.includes(privateApiFeature)) {
     throw new Error("The direct build must retain the macos-private-api feature");
 }
-writeFileSync(storeManifestPath, directManifest.replace(privateApiFeature, ""));
+// Keep ort in the Windows dependency graph so the shared Cargo.lock stays intact.
+const ortTarget = `[target.'cfg(any(windows, target_os = "macos"))'.dependencies]\nort =`;
+if (!directManifest.includes(ortTarget)) {
+    throw new Error("Review the ONNX Runtime dependency before building for the App Store");
+}
+const updater = directManifest.match(/^tauri-plugin-updater = .+$/m)?.[0];
+if (!updater) throw new Error("Review the direct updater dependency before building for the App Store");
+writeFileSync(storeManifestPath, directManifest.replace(privateApiFeature, "")
+    .replace(updater, "")
+    .concat(`\n[target.'cfg(not(target_os = "macos"))'.dependencies]\n${updater}\n`)
+    .replace(ortTarget, `[target.'cfg(target_os = "windows")'.dependencies]\nort =`));
 const escapeXml = value => value.replace(/[&<>"']/g, character => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;",
 })[character]);
@@ -72,6 +86,7 @@ const config = {
         category: "Utility",
         createUpdaterArtifacts: false,
         macOS: {
+            ...(bundleVersion ? { bundleVersion } : {}),
             minimumSystemVersion: "13.0",
             entitlements: entitlementsPath,
             infoPlist: infoPlistPath,

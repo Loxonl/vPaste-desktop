@@ -127,6 +127,9 @@ fn build_swift_macos() {
     } else {
         swift.arg("swiftc");
     }
+    if env::var_os("CARGO_FEATURE_MAC_APP_STORE").is_some() {
+        swift.args(["-D", "VPASTE_MAC_APP_STORE"]);
+    }
     if env::var("PROFILE").as_deref() == Ok("debug") {
         swift.args(["-D", "VPASTE_NATIVE_DEBUG"]);
     }
@@ -580,6 +583,13 @@ fn swift_runtime_library_paths(json: &str) -> Vec<String> {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(vpaste_ppocr)");
+    let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if target == "windows"
+        || (target == "macos" && env::var_os("CARGO_FEATURE_MAC_APP_STORE").is_none())
+    {
+        println!("cargo:rustc-cfg=vpaste_ppocr");
+    }
     println!("cargo:rerun-if-env-changed=VPASTE_PUBLIC_UPDATE_FEED");
     println!("cargo:rerun-if-env-changed=VPASTE_UPDATE_CHANNEL");
     println!("cargo:rerun-if-env-changed=VPASTE_CHANGELOG_SNAPSHOT");

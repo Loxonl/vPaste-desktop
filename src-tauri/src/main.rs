@@ -33,8 +33,8 @@ use tauri::{Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindowBuilder}
 #[cfg(target_os = "macos")]
 use tauri::utils::TitleBarStyle;
 
-use tauri_plugin_autostart::MacosLauncher;
-use tauri_plugin_autostart::ManagerExt;
+#[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
@@ -8542,9 +8542,15 @@ fn check_autostart_enabled(app: &tauri::AppHandle) -> Result<bool, String> {
         return Ok(status == MacosServiceStatus::Enabled);
     }
 
-    app.autolaunch()
-        .is_enabled()
-        .map_err(|err| format!("failed to check autostart status: {}", err))
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    return Err("SMAppService is unavailable".into());
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    {
+        app.autolaunch()
+            .is_enabled()
+            .map_err(|err| format!("failed to check autostart status: {}", err))
+    }
 }
 
 fn sync_autostart(app: &tauri::AppHandle, startup: bool) -> Result<bool, String> {
@@ -8559,6 +8565,7 @@ fn sync_autostart(app: &tauri::AppHandle, startup: bool) -> Result<bool, String>
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     {
         if let Some(result) = sync_macos_main_app_service(startup) {
+            #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
             if result.is_ok() {
                 if let Err(err) = app.autolaunch().disable() {
                     error!("Failed to remove legacy macOS LaunchAgent entry: {}", err);
@@ -8572,21 +8579,27 @@ fn sync_autostart(app: &tauri::AppHandle, startup: bool) -> Result<bool, String>
         }
     }
 
-    if startup {
-        app.autolaunch()
-            .enable()
-            .map_err(|err| format!("failed to enable autostart: {}", err))?;
-    } else {
-        app.autolaunch()
-            .disable()
-            .map_err(|err| format!("failed to disable autostart: {}", err))?;
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    return Err("SMAppService is unavailable".into());
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    {
+        if startup {
+            app.autolaunch()
+                .enable()
+                .map_err(|err| format!("failed to enable autostart: {}", err))?;
+        } else {
+            app.autolaunch()
+                .disable()
+                .map_err(|err| format!("failed to disable autostart: {}", err))?;
+        }
+        let enabled = check_autostart_enabled(app)?;
+        info!(
+            "autostart sync completed (requested: {}, enabled: {})",
+            startup, enabled
+        );
+        Ok(enabled)
     }
-    let enabled = check_autostart_enabled(app)?;
-    info!(
-        "autostart sync completed (requested: {}, enabled: {})",
-        startup, enabled
-    );
-    Ok(enabled)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -14856,10 +14869,11 @@ fn main() {
             }
         }))
     };
-    let builder = builder
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_clipboard_manager::init());
+    let builder = builder.plugin(tauri_plugin_dialog::init());
+    // mac-notification-sys uses private KVC keys. Both notification callers are Windows-only.
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
     #[cfg(debug_assertions)]
     let builder = builder.manage(dev_memory::Monitor::default());
     #[cfg(not(any(
@@ -14867,6 +14881,7 @@ fn main() {
         all(target_os = "windows", feature = "winui-rc")
     )))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     let builder = if main_panel_mode::WINDOWS_INTERNAL_RC {
         builder
     } else {
@@ -15415,15 +15430,15 @@ fn main() {
             copy,
             copy_history_item,
             copy_history_record,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(vpaste_ppocr)]
             image_ocr::models::ocr_model_status,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(vpaste_ppocr)]
             image_ocr::models::download_ocr_model,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(vpaste_ppocr)]
             image_ocr::models::cancel_ocr_model,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(vpaste_ppocr)]
             image_ocr::models::delete_ocr_model,
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(vpaste_ppocr)]
             image_ocr::models::set_image_ocr_engine,
             image_ocr::dismiss_ocr_upgrade_hint,
             image_ocr::get_image_ocr,

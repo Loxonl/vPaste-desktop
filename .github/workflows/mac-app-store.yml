@@ -5,6 +5,27 @@ on:
     tags:
       - 'v*'
       - '!v*-rc.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Marketing version X.Y.Z (leave empty to use package.json version)'
+        required: false
+        type: string
+        default: ''
+      build_number:
+        description: 'CFBundleVersion (leave empty to default to github.run_number)'
+        required: false
+        type: string
+        default: ''
+      delivery_mode:
+        description: 'Packaging and App Store Connect delivery mode'
+        required: false
+        type: choice
+        default: package_only
+        options:
+          - package_only
+          - validate_only
+          - upload
 
 permissions:
   contents: read
@@ -16,19 +37,21 @@ concurrency:
 env:
   NODE_VERSION: 24.11.1
   RUST_VERSION: 1.91.1
-  RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
   package:
     name: Package Mac App Store edition
-    runs-on: macos-14
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.'))
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: macos-26
     timeout-minutes: 120
     environment: release
     steps:
-      - name: Check out tagged source
+      - name: Check out event commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -37,19 +60,77 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: Set release version from tag
+      - name: Resolve release version and build number
+        id: release_meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_DELIVERY_MODE: ${{ inputs.delivery_mode }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Unsupported Mac App Store release tag: $RELEASE_TAG" >&2
+          if [[ "$(git rev-parse HEAD)" != "$EVENT_SHA" ]]; then
+            echo "Checked-out HEAD does not match triggering commit SHA ($EVENT_SHA)." >&2
             exit 1
           fi
           if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo 'Mac App Store release tags must point to a commit on main.' >&2
+            echo 'Mac App Store builds must run from a commit on origin/main.' >&2
             exit 1
           fi
-          node scripts/set-release-version.mjs "${RELEASE_TAG#v}"
-          node scripts/check-release-version.mjs "$RELEASE_TAG"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Unsupported Mac App Store release tag: $REF_NAME" >&2
+              exit 1
+            fi
+            version="${REF_NAME#v}"
+            node scripts/set-release-version.mjs "$version"
+            node scripts/check-release-version.mjs "v$version"
+            delivery_mode="package_only"
+          else
+            if [[ "$FULL_REF" != "refs/heads/main" ]]; then
+              echo "Manual Mac App Store workflow_dispatch is restricted to refs/heads/main (got $FULL_REF)." >&2
+              exit 1
+            fi
+            if [[ -n "$INPUT_VERSION" ]]; then
+              if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "Unsupported Mac App Store marketing version: $INPUT_VERSION" >&2
+                exit 1
+              fi
+              version="$INPUT_VERSION"
+              node scripts/set-release-version.mjs "$version"
+              node scripts/check-release-version.mjs "v$version"
+            else
+              version="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
+              if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "Unsupported Mac App Store marketing version in package.json: $version" >&2
+                exit 1
+              fi
+              node scripts/check-release-version.mjs "v$version"
+            fi
+            delivery_mode="${INPUT_DELIVERY_MODE:-package_only}"
+            if [[ "$delivery_mode" != "package_only" && "$delivery_mode" != "validate_only" && "$delivery_mode" != "upload" ]]; then
+              echo "Unsupported delivery_mode: $delivery_mode" >&2
+              exit 1
+            fi
+          fi
+
+          build_number="${INPUT_BUILD_NUMBER:-$RUN_NUMBER}"
+          if [[ ! "$build_number" =~ ^[0-9]+(\.[0-9]+){0,2}$ || ${#build_number} -gt 18 ]]; then
+            echo "Unsupported Mac App Store build number: $build_number" >&2
+            exit 1
+          fi
+
+          pkg_path="src-tauri/target/app-store-build/vPaste_${version}_mac_app_store.pkg"
+          {
+            echo "version=$version"
+            echo "build_number=$build_number"
+            echo "delivery_mode=$delivery_mode"
+            echo "pkg_path=$pkg_path"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Rust targets
         shell: bash
@@ -69,7 +150,7 @@ jobs:
           APP_STORE_INSTALLER_CERTIFICATE_BASE64: ${{ secrets.APP_STORE_INSTALLER_CERTIFICATE_BASE64 }}
           APP_STORE_INSTALLER_CERTIFICATE_PASSWORD: ${{ secrets.APP_STORE_INSTALLER_CERTIFICATE_PASSWORD }}
           APP_STORE_PROFILE_BASE64: ${{ secrets.APP_STORE_PROFILE_BASE64 }}
-          APP_STORE_TEAM_ID: ${{ vars.APP_STORE_TEAM_ID }}
+          APP_STORE_TEAM_ID: ${{ vars.APP_STORE_TEAM_ID || secrets.APP_STORE_TEAM_ID }}
         run: |
           for name in APP_STORE_APP_CERTIFICATE_BASE64 APP_STORE_APP_CERTIFICATE_PASSWORD APP_STORE_INSTALLER_CERTIFICATE_BASE64 APP_STORE_INSTALLER_CERTIFICATE_PASSWORD APP_STORE_PROFILE_BASE64 APP_STORE_TEAM_ID; do
             if [[ -z "${!name:-}" ]]; then
@@ -118,7 +199,7 @@ jobs:
           security list-keychains -d user -s "$keychain"
 
           app_identity="$(security find-identity -v -p codesigning "$keychain" | awk -F '"' -v team="($APP_STORE_TEAM_ID)" '$2 ~ /^Apple Distribution:/ && substr($2, length($2) - length(team) + 1) == team { print $2 }')"
-          installer_identity="$(security find-identity -v "$keychain" | awk -F '"' -v team="($APP_STORE_TEAM_ID)" '$2 ~ /^Mac Installer Distribution:/ && substr($2, length($2) - length(team) + 1) == team { print $2 }')"
+          installer_identity="$(security find-identity -v "$keychain" | awk -F '"' -v team="($APP_STORE_TEAM_ID)" '$2 ~ /^(Mac Installer Distribution|3rd Party Mac Developer Installer):/ && substr($2, length($2) - length(team) + 1) == team { print $2 }')"
           if [[ -z "$app_identity" || "$app_identity" == *$'\n'* ]]; then
             echo 'Expected exactly one Apple Distribution identity for APP_STORE_TEAM_ID.' >&2
             exit 1
@@ -133,25 +214,40 @@ jobs:
       - name: Build signed App Store package
         shell: bash
         env:
-          APP_STORE_TEAM_ID: ${{ vars.APP_STORE_TEAM_ID }}
+          APP_STORE_TEAM_ID: ${{ vars.APP_STORE_TEAM_ID || secrets.APP_STORE_TEAM_ID }}
           APP_STORE_PROFILE: ${{ runner.temp }}/vpaste-app-store.provisionprofile
-          APP_STORE_COPYRIGHT: ${{ vars.APP_STORE_COPYRIGHT }}
-          APP_STORE_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.APP_STORE_USES_NON_EXEMPT_ENCRYPTION }}
+          APP_STORE_COPYRIGHT: ${{ vars.APP_STORE_COPYRIGHT || secrets.APP_STORE_COPYRIGHT }}
+          APP_STORE_USES_NON_EXEMPT_ENCRYPTION: ${{ vars.APP_STORE_USES_NON_EXEMPT_ENCRYPTION || secrets.APP_STORE_USES_NON_EXEMPT_ENCRYPTION }}
+          VPASTE_APP_STORE_ID: ${{ vars.VPASTE_APP_STORE_ID || secrets.VPASTE_APP_STORE_ID }}
+          APP_STORE_BUNDLE_VERSION: ${{ steps.release_meta.outputs.build_number }}
+          OUTPUT_PATH: ${{ steps.release_meta.outputs.pkg_path }}
         run: npm run build:macos-app-store
 
       - name: Upload signed package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: mac-app-store-${{ github.ref_name }}
-          path: src-tauri/target/app-store-build/vPaste_*_mac_app_store.pkg
+          name: mac-app-store-v${{ steps.release_meta.outputs.version }}-build-${{ steps.release_meta.outputs.build_number }}
+          path: ${{ steps.release_meta.outputs.pkg_path }}
           if-no-files-found: error
           retention-days: 7
+
+      - name: Validate or upload package to App Store Connect
+        if: steps.release_meta.outputs.delivery_mode != 'package_only'
+        shell: bash
+        env:
+          APP_STORE_DELIVERY_MODE: ${{ steps.release_meta.outputs.delivery_mode }}
+          APP_STORE_PKG_PATH: ${{ steps.release_meta.outputs.pkg_path }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: bash scripts/upload-macos-app-store.sh
 
       - name: Remove signing materials
         if: always()
         shell: bash
         run: |
           security delete-keychain "$RUNNER_TEMP/vpaste-app-store.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP"/appstoreconnect-private-keys.*
           rm -f \
             "$RUNNER_TEMP/vpaste-app-store-application.p12" \
             "$RUNNER_TEMP/vpaste-app-store-installer.p12" \

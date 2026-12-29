@@ -281,7 +281,7 @@ export default function GeneralSettings({
                             />
                         )}
                     />
-                    {(isWindowsPlatform() || isMacPlatform()) && config.image_ocr_enabled && (
+                    {import.meta.env.VITE_MAC_APP_STORE !== "1" && (isWindowsPlatform() || isMacPlatform()) && config.image_ocr_enabled && (
                         <OcrSettings bridge={bridge} config={config} onSave={onSave} t={t} />
                     )}
                     <SettingsRow

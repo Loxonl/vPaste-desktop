@@ -8,7 +8,7 @@ import AppThemeProvider from "../../../src/ui/AppThemeProvider";
 import { MotionTestProvider } from "../../../src/ui/motion/MotionTestProvider";
 
 afterEach(() => {
-    cleanup();
+    cleanup(); vi.unstubAllEnvs();
     vi.restoreAllMocks();
 });
 
@@ -54,6 +54,14 @@ const bridge: SettingsBridge = {
 };
 
 describe("General settings accessibility", () => {
+    it("keeps system OCR without model controls or requests in the Mac App Store", async () => {
+        vi.stubEnv("VITE_MAC_APP_STORE", "1");
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+        render(<AppThemeProvider><MotionTestProvider><GeneralSettings bridge={bridge} config={DEFAULT_CONFIG} languages={[]} t={key => key} onSave={vi.fn()} /></MotionTestProvider></AppThemeProvider>);
+        expect(screen.getByRole("checkbox", { name: "settings.imageOcr" })).toBeChecked();
+        expect(screen.queryByRole("combobox", { name: "ocr.engine" })).toBeNull();
+    });
+
     it("renders one labeled OCR switch without explanatory text and saves its value", async () => {
         const onSave = vi.fn(async () => null);
         render(<AppThemeProvider><MotionTestProvider><GeneralSettings bridge={bridge} config={DEFAULT_CONFIG} languages={[]} t={key => key} onSave={onSave} /></MotionTestProvider></AppThemeProvider>);

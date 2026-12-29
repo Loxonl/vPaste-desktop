@@ -79,7 +79,7 @@ final class NativeHistoryPanel: NSPanel {
     makeMain()
   }
   private func updateGlassAppearance() {
-    #if VPASTE_LIQUID_GLASS_SDK
+    #if VPASTE_LIQUID_GLASS_SDK && !VPASTE_MAC_APP_STORE
       guard liquidGlass, #available(macOS 26.0, *) else { return }
       // Liquid Glass has no public equivalent of NSVisualEffectView.state.
       // Keep only this DEV panel's appearance active through focus loss and the

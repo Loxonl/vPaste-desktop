@@ -1268,6 +1268,30 @@ pub(crate) fn history_preview_payload(
     Ok((item, render, has_rich_format))
 }
 
+#[cfg(target_os = "macos")]
+fn excel_range_card(
+    stored: &StoredItem,
+    render: &crate::rich_card_assets::RichRenderPayload,
+) -> Option<crate::rich_card_assets::RichRenderPayload> {
+    if !stored
+        .source_metadata
+        .bundle_id
+        .eq_ignore_ascii_case("com.microsoft.Excel")
+        || !render.resources.is_empty()
+        || !render.html.contains("src=\"\"")
+    {
+        return None;
+    }
+    let meta = rich_meta_from_source(&stored.source)?;
+    if meta.png_path.is_empty() || !is_path_inside_history_storage(Path::new(&meta.png_path)) {
+        return None;
+    }
+    let url = reqwest::Url::from_file_path(&meta.png_path).ok()?;
+    let mut images = crate::rich_card_assets::Images::new(&meta.html_path);
+    let token = images.resolve(url.as_str())?;
+    images.finish(format!(r#"<img src="{token}">"#))
+}
+
 pub(crate) fn history_card_payload(
     hash: &str,
     include_drag: bool,
@@ -1283,6 +1307,12 @@ pub(crate) fn history_card_payload(
     } else {
         String::new()
     };
+    // Keep the original table for dragging and pasting, even when its card needs a fallback.
+    #[cfg(target_os = "macos")]
+    let render = render
+        .as_ref()
+        .and_then(|r| excel_range_card(&stored, r))
+        .or(render);
     let tags = tags_for_clipboard_id(stored.id as i64).unwrap_or_default();
     let item = materialize_item_with_rich(stored, tags, drag_html);
     let mime_bytes = item.content.len() + item.text_content.len() + item.rich_html.len();
@@ -6809,6 +6839,44 @@ mod tests {
 
         delete_by_hash(&hash).unwrap();
         crate::config::save(crate::config::Config::default());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn excel_card_uses_range_png_when_office_image_is_unavailable() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        let html = br#"<table><tr><td>Above</td><td><img src="file:///missing/msohtmlclip/test.png"></td></tr></table>"#;
+        let png = include_bytes!("../../icons/source/app-sources/excel.png");
+        let hash = capture_rich_text_from_app(
+            "Above".into(),
+            Some(html.to_vec()),
+            None,
+            Some(png.to_vec()),
+            "Microsoft Excel",
+            "",
+            CaptureContext::from(false).with_source(SourceMetadata {
+                bundle_id: "com.microsoft.Excel".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let payload = history_card_payload(&hash, true).unwrap();
+        assert!(payload.item.rich_html.contains("<table"));
+        assert!(payload.item.rich_html.contains("Above"));
+        let render = payload.rich_render.unwrap();
+        assert_eq!(render.resources.len(), 1);
+        assert!(render.html.contains(&render.resources[0].token));
+        assert_eq!(fs::read(&render.resources[0].asset_path).unwrap(), png);
+        reset_test_storage_config();
     }
 
     #[test]

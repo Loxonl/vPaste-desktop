@@ -6,7 +6,7 @@ use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const IMAGE_BYTES: usize = 1024 * 1024;
+pub(crate) const IMAGE_BYTES: usize = 1024 * 1024;
 const TOTAL_BYTES: usize = 4 * IMAGE_BYTES;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

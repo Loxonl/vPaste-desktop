@@ -40,7 +40,8 @@ vi.mock("../../../src/lang", () => ({
     useLanguage: () => ({
         languageCode: "Chinese",
         setLanguageCode: vi.fn(),
-        t: (key: string) => key,
+        t: (key: string, params?: Record<string, unknown>) =>
+            key === "tray.historyPausedRemaining" ? `${key}:${params?.minutes}` : key,
     }),
 }));
 
@@ -73,7 +74,7 @@ describe("auxiliary window controls", () => {
         tauri.emit.mockReset().mockResolvedValue(undefined);
         tauri.emitTo.mockReset().mockResolvedValue(undefined);
         tauri.invoke.mockReset().mockImplementation(async (command: string) => {
-            if (command === "get_clipboard_history_paused") return false;
+            if (command === "get_clipboard_history_pause") return { paused: false, remainingMinutes: null };
             if (command === "list_recent_app_source_options") return [];
             return undefined;
         });
@@ -338,6 +339,94 @@ describe("auxiliary window controls", () => {
         bounds.mockRestore();
     });
 
+    async function renderTray(state: { paused: boolean; remainingMinutes: number | null }) {
+        tauri.invoke.mockImplementation(async (command: string) => command === "get_clipboard_history_pause" ? state : undefined);
+        render(<TrayMenu />);
+        await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("get_clipboard_history_pause"));
+        await act(async () => undefined);
+        tauri.invoke.mockClear();
+        const listener = tauri.listen.mock.calls.find(([event]) => event === "clipboard-history-pause-changed")![1];
+        return (payload: unknown) => act(() => listener({ payload }));
+    }
+
+    it.each([
+        ["tray.pauseForMinutes", 0, "pause_clipboard_history_for", { minutes: 5 }],
+        ["tray.pauseForMinutes", 1, "pause_clipboard_history_for", { minutes: 15 }],
+        ["tray.pauseForMinutes", 2, "pause_clipboard_history_for", { minutes: 30 }],
+        ["tray.pauseForHour", 0, "pause_clipboard_history_for", { minutes: 60 }],
+        ["tray.pauseUntilResumed", 0, "set_clipboard_history_paused", { paused: true }],
+    ])("starts a timed pause from the tray: %s %i", async (name, index, command, args) => {
+        await renderTray({ paused: false, remainingMinutes: null });
+        const timed = screen.getByRole("menuitem", { name: "tray.timedPause" });
+        expect(timed).toHaveAttribute("aria-expanded", "false");
+        expect(screen.queryByRole("menuitem", { name: "tray.pauseUntilResumed" })).not.toBeInTheDocument();
+        fireEvent.click(timed);
+        expect(timed).toHaveAttribute("aria-expanded", "true");
+        expect(screen.getAllByRole("menuitem", { name: "tray.pauseForMinutes" })).toHaveLength(3);
+        fireEvent.click(screen.getAllByRole("menuitem", { name })[index]);
+        await waitFor(() => expect(timed).toHaveAttribute("aria-expanded", "false"));
+        expect(tauri.invoke.mock.calls).toContainEqual([command, args]);
+        expect(tauri.invoke).not.toHaveBeenCalledWith("hide_tray_menu");
+    });
+
+    it("does not choose an option with the second click of a double-click", async () => {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+        await renderTray({ paused: false, remainingMinutes: null });
+        fireEvent.click(screen.getByRole("menuitem", { name: "tray.timedPause" }), { detail: 1 });
+        const option = screen.getByRole("menuitem", { name: "tray.pauseForHour" });
+        now.mockReturnValue(1_200);
+        fireEvent.click(option, { detail: 2 });
+        expect(tauri.invoke).not.toHaveBeenCalledWith("pause_clipboard_history_for", expect.anything());
+        now.mockReturnValue(1_600);
+        fireEvent.click(option, { detail: 1 });
+        await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("pause_clipboard_history_for", { minutes: 60 }));
+    });
+
+    it("counts a timed pause down and resumes with one click", async () => {
+        const change = await renderTray({ paused: true, remainingMinutes: 15 });
+        const status = screen.getByRole("menuitem", { name: /tray\.resumeHistory/ });
+        expect(status).toHaveTextContent("tray.historyPausedRemaining:15");
+        change({ paused: true, remainingMinutes: 14 });
+        expect(status).toHaveTextContent("tray.historyPausedRemaining:14");
+        fireEvent.click(status);
+        // The click asks for what the menu showed, not for a toggle.
+        await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("set_clipboard_history_paused", { paused: false }));
+        change({ paused: false, remainingMinutes: null });
+        expect(status).toHaveTextContent("tray.pauseHistory");
+        expect(status).toHaveTextContent("tray.historyRecordingShort");
+        change({ paused: true, remainingMinutes: null });
+        expect(status).toHaveTextContent("tray.historyPausedShort");
+        expect(status).not.toHaveTextContent("tray.historyPausedRemaining");
+    });
+
+    it("closes the options and restores the height when the tray menu is dismissed", async () => {
+        const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+            const height = 220 + 32 * this.querySelectorAll("[class*='tray-timed-option']").length;
+            return { x: 0, y: 0, width: 216, height, top: 0, right: 216, bottom: height, left: 0, toJSON: () => ({}) };
+        });
+        let observed!: ResizeObserverCallback;
+        vi.stubGlobal("ResizeObserver", class {
+            constructor(callback: ResizeObserverCallback) { observed = callback; }
+            observe = vi.fn();
+            disconnect = vi.fn();
+        });
+        try {
+            await renderTray({ paused: false, remainingMinutes: null });
+            fireEvent.click(screen.getByRole("menuitem", { name: "tray.timedPause" }));
+            act(() => observed([], {} as ResizeObserver));
+            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 380 }));
+            tauri.invoke.mockClear();
+            // A hidden window gets no animation frames.
+            vi.stubGlobal("requestAnimationFrame", vi.fn(() => 0));
+            act(() => { window.dispatchEvent(new Event("blur")); });
+            expect(tauri.invoke.mock.calls).toEqual([["hide_tray_menu"], ["resize_tray_menu", { width: 276, height: 220 }]]);
+        } finally {
+            cleanup();
+            bounds.mockRestore();
+            vi.unstubAllGlobals();
+        }
+    });
+
     it("opens an available store update from the tray", async () => {
         update.state = { status: "available", source: "macAppStore" };
         render(<TrayMenu />);
@@ -355,7 +444,7 @@ describe("auxiliary window controls", () => {
             .mockReturnValue({ x: 0, y: 0, width: 216, height: 184, top: 0, right: 216, bottom: 184, left: 0, toJSON: () => ({}) });
         tauri.invoke.mockImplementation(async (command: string) => {
             if (command === "resize_tray_menu") return resized;
-            if (command === "get_clipboard_history_paused") return false;
+            if (command === "get_clipboard_history_pause") return { paused: false, remainingMinutes: null };
             return undefined;
         });
         try {

@@ -26,7 +26,7 @@ async function installProbe(page: Page, label: string, nativeHeightLimit = 1000)
                 invoke: async (command: string, args: Record<string, unknown> = {}) => {
                     calls.push({ command, args });
                     if (command === "get_config") return JSON.stringify({ multilingual: "Chinese", onboarding_completed: true, retain_last_position: false });
-                    if (command === "get_clipboard_history_paused") return false;
+                    if (command === "get_clipboard_history_pause") return { paused: false, remainingMinutes: null };
                     if (command === "get_developer_mode") return false;
                     if (command === "get_update_state") return { status: "disabled", currentVersion: "1.6.0", downloadedBytes: 0, portable: false, feedEnabled: false, releaseUrl: "" };
                     if (command === "get_paste_queue_state") return { active: false, revision: 0 };

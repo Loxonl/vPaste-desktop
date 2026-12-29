@@ -99,6 +99,7 @@ winrt::Windows::Foundation::IAsyncAction NextNativeFrame() {
 #include "WinUiGeometry.h"
 #include "WinUiTabIndicator.h"
 #include "WinUiBridge.h"
+#include "WinUiCapturePrivacy.h"
 #include "WinUiDiagnostics.h"
 #include "WinUiResourceProbe.h"
 #include "WinUiMaterialRecipe.h"
@@ -155,6 +156,7 @@ private:
 };
 
 constexpr wchar_t kWindowClass[] = L"VPasteWinUiExperimentWindow";
+static_assert(vpaste::winui::ShowsClipboardContent(kWindowClass));
 constexpr int kWindowWidth = 980;
 constexpr double kPanelHeight = 302;
 constexpr double kHeaderHeight = 48;
@@ -191,6 +193,7 @@ constexpr UINT kSyncVisibleLinkPreviews = WM_APP + 22;
 constexpr UINT kSetTransparency = WM_APP + 23;
 constexpr UINT kSetTransparencyPreview = WM_APP + 24;
 constexpr UINT kGetTransparencyCapabilities = WM_APP + 25;
+constexpr UINT kSetCaptureHidden = WM_APP + 26;
 // 高位定时器 ID，避免与自增的 g_panel.dockRevealGeneration（1, 2, 3...）发生碰撞。
 constexpr UINT_PTR kInactiveOutsideClickTimer = 0x56500101ULL;
 constexpr UINT kInactiveOutsideClickIntervalMs = 16;
@@ -4136,11 +4139,13 @@ void ApplyResponse(const std::string &bytes) {
             if (g_panel.trayWindow) {
                 g_panel.trayWindow->Show(data);
             } else {
-                auto tray = std::make_unique<vpaste::winui::TrayWindow>([](const wchar_t *action, POINT point) {
+                auto tray = std::make_unique<vpaste::winui::TrayWindow>([](vpaste::winui::TrayWindow::Action const &action) {
                     JsonObject payload;
-                    payload.Insert(L"argument", JsonValue::CreateStringValue(action));
-                    payload.Insert(L"x", JsonValue::CreateNumberValue(point.x));
-                    payload.Insert(L"y", JsonValue::CreateNumberValue(point.y));
+                    payload.Insert(L"argument", JsonValue::CreateStringValue(action.name));
+                    payload.Insert(L"x", JsonValue::CreateNumberValue(action.point.x));
+                    payload.Insert(L"y", JsonValue::CreateNumberValue(action.point.y));
+                    payload.Insert(L"paused", JsonValue::CreateBooleanValue(action.shownPaused));
+                    if (action.minutes > 0) payload.Insert(L"minutes", JsonValue::CreateNumberValue(action.minutes));
                     return SendEditorRequest(L"nativeTrayAction", payload);
                 });
                 tray->Show(data);
@@ -4743,8 +4748,7 @@ void ApplyResponse(const std::string &bytes) {
                     row.subtitle.Text(row.fileData.GetNamedString(L"secondary"));
                     row.subtitle.Visibility(row.subtitle.Text().empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
                         : winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                    winrt::Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(row.preview,
-                        winrt::box_value(row.fileData.GetNamedString(L"fullPath")));
+                    vpaste::winui::SetContentToolTip(row.preview, row.fileData.GetNamedString(L"fullPath"));
                 }
                 row.preview.MaxLines(1); row.format.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
                 row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
@@ -6273,6 +6277,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         caps->transparencySupported = vpaste::winui::SystemTransparencyEffectsEnabled();
         return S_OK;
     }
+    case kSetCaptureHidden:
+        // The size and transparency previews show real records in this same
+        // window, so they stay hidden from capture as well.
+        if (!vpaste::winui::SetCaptureHidden(wparam != 0)) {
+            LogWinUiDiagnostic("capture_privacy", wparam ? "hidden=1 incomplete=1" : "hidden=0 incomplete=1");
+        }
+        return S_OK;
+    case WM_SHOWWINDOW:
+        vpaste::winui::KeepCapturePrivacyWhenShown(window, wparam != 0);
+        return DefWindowProcW(window, message, wparam, lparam);
     case kShowWindow:
         if (g_hiddenForCardDrag) return S_OK;
         SetVisible(true);
@@ -8291,6 +8305,10 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_get_transparency_capabilit
         *transparencySupported = caps.transparencySupported;
     }
     return hr;
+}
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_set_capture_hidden(bool hidden) noexcept {
+    return static_cast<int32_t>(SendPanelMessage(kSetCaptureHidden, hidden ? 1 : 0));
 }
 
 extern "C" __declspec(dllexport) std::uintptr_t vpaste_winui_window_handle() noexcept {

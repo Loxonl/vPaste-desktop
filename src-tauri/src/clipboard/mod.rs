@@ -106,6 +106,8 @@ pub(crate) mod source_metadata;
 use source_metadata::SourceMetadata;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) mod windows_app_source;
 
 #[derive(serde::Serialize, Debug, Clone)]
 pub struct CleanupEstimate {

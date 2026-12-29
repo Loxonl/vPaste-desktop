@@ -2,6 +2,7 @@
 #include "WinUiQueueWindow.h"
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
+#include "WinUiCapturePrivacy.h"
 #include "WinUiGeometry.h"
 #include "WinUiKeyboard.h"
 #include <dwmapi.h>
@@ -19,6 +20,7 @@
 namespace vpaste::winui {
 namespace {
 constexpr wchar_t QueueClass[] = L"VPasteWinUiQueueWindow";
+static_assert(ShowsClipboardContent(QueueClass));
 // 仅保存原生 HWND 原子快照，绝不持有任何静态 WinRT 对象。
 std::atomic<HWND> g_publishedQueueWindow{nullptr};
 
@@ -41,6 +43,7 @@ QueueWindow::QueueWindow(HWND referenceWindow, QueueView &queueView, std::functi
         L"vPaste", WS_POPUP | WS_THICKFRAME | WS_SYSMENU, 0, 0, 360, 448,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
     winrt::check_bool(window != nullptr);
+    (void)ApplyCapturePrivacyToHwnd(window, g_captureHidden);
     g_publishedQueueWindow.store(window, std::memory_order_release);
     try {
         source = winrt::Microsoft::UI::Xaml::Hosting::DesktopWindowXamlSource();
@@ -202,6 +205,7 @@ LRESULT CALLBACK QueueWindow::WindowProc(HWND handle, UINT message, WPARAM wpara
             }
             break;
         case WM_ERASEBKGND: return 1;
+        case WM_SHOWWINDOW: KeepCapturePrivacyWhenShown(handle, wparam != 0); break;
         case WM_SIZE: if (self->window) self->Resize(); return 0;
         case WM_DPICHANGED: {
             if (self->placing) { self->Resize(); return 0; }

@@ -68,7 +68,7 @@ if ($expectsWinUi) {
         'set_layout', 'get_layout', 'set_preview_layout', 'size_preview', 'set_transparency',
         'transparency_preview', 'get_transparency_capabilities', 'window_handle', 'reader_handle',
         'focus_history', 'set_behavior', 'hide_for_queue_paste', 'set_theme', 'set_language',
-        'set_click_mode', 'set_queue_view', 'show_queue_no_activate', 'receive', 'shutdown')
+        'set_click_mode', 'set_capture_hidden', 'set_queue_view', 'show_queue_no_activate', 'receive', 'shutdown')
     foreach ($name in $exports) {
         if (-not $panel.Contains("vpaste_winui_$name" + [char]0)) { throw "Missing WinUI export: $name" }
     }

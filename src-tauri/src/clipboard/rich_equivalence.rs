@@ -6,7 +6,7 @@
 //! 2. 零猜测白名单：仅归一化 A-0 实锤在 Word 连续复制同选区时必变且无语义的词法项：
 //!    - RTF 顶层组 `{\*\rsidtbl ...}`（Word 每次复制生成随机修订会话表）；
 //!    - RTF 顶层组 `{\*\datastore ...}`（Word 每次复制递增 OLE2 十六进制流内 FILETIME 时间戳）；
-//!    - RTF 控制字 `\insrsid<N>`（仅限定非负十进制整数）；
+//!    - RTF 控制字 `\insrsid<N>` 和 `\charrsid<N>`（仅限定非负十进制整数）；
 //!    - RTF 配对兼容图组 `{\nonshppict ...}`：仅当同父组内紧前已存在含有效图像格式与严格合法载荷的 `{\*\shppict ...}`，
 //!      中间除裸 `\r`/`\n` 外无任何其他 token，且该 `{\nonshppict ...}` 仅含单个标准回退 `{\pict ...}` 时，
 //!      以数学单射哨兵 `[0x1F, 0x01]` 折叠（所有原始字节中的 `0x1F` 均转义为 `[0x1F, 0x00]`，杜绝与空 `{\nonshppict}` 或伪造字节碰撞）；
@@ -29,13 +29,14 @@ const MAX_CF_HTML_HEADER_LINES: usize = 32;
 
 /// RTF 规范化输出单射哨兵编码（Injective Sentinel Encoding）：
 /// - 原始 RTF 字节中凡遇到 `0x1F` 均转义为 `[0x1F, 0x00]`；
-/// - 合法折叠产生的占位符号使用 `[0x1F, 0x01..0x04]`，数学上绝不可能与任何原始 RTF 字面字节（如空 `{\nonshppict}`）碰撞。
+/// - 合法折叠产生的占位符号使用 `[0x1F, 0x01..0x05]`，数学上绝不可能与任何原始 RTF 字面字节（如空 `{\nonshppict}`）碰撞。
 const SENTINEL_BYTE: u8 = 0x1F;
 const SENTINEL_LITERAL_ESCAPE: u8 = 0x00;
 const SENTINEL_FOLDED_NONSHPPICT: u8 = 0x01;
 const SENTINEL_FOLDED_RSIDTBL: u8 = 0x02;
 const SENTINEL_FOLDED_DATASTORE: u8 = 0x03;
 const SENTINEL_FOLDED_INSRSID: u8 = 0x04;
+const SENTINEL_FOLDED_CHARRSID: u8 = 0x05;
 
 /// 归一化后的 RTF 结果及其自包含嵌图统计。
 #[derive(Debug, PartialEq, Eq)]
@@ -1137,7 +1138,7 @@ fn push_sentinel(out: &mut Vec<u8>, tag: u8) {
 /// - 仅在根组闭合 `}` 回到 `depth == 0` 时截断尾部堆填充；未闭合或语法畸形直接返回 `None`；
 /// - `{\pict}` 载荷严格要求无非 hex 杂字节且偶数位 `>= 2` 或完整 `\binN`（`N > 0`），空 `{\pict}`/`{\object}`/正文 `\binN` 均不计图；
 /// - `{\*\shppict}` 与 `{\nonshppict}` 配对折叠采用单射哨兵 `[0x1F, 0x01]`，彻底杜绝与空 `{\nonshppict}` 或原始 `0x1F` 字节碰撞；
-/// - `\insrsid` 仅对非负纯十进制数字参数以单射哨兵 `[0x1F, 0x04]` 归一，负号或异常参数原样保留。
+/// - `\insrsid` 和 `\charrsid` 仅对非负纯十进制数字参数以各自独立的哨兵归一，负号或异常参数原样保留。
 pub(crate) fn normalize_rtf_for_equivalence(raw: &[u8]) -> Option<NormalizedRtf> {
     let mut pos = 0usize;
     while pos < raw.len() && raw[pos].is_ascii_whitespace() {
@@ -1358,13 +1359,17 @@ pub(crate) fn normalize_rtf_for_equivalence(raw: &[u8]) -> Option<NormalizedRtf>
                             }
                         }
 
-                        // A-0 实锤变化点 ③：仅将合法非负十进制 \insrsid<N> 编码为单射哨兵 [0x1F, 0x04]，
-                        // 负号或异常参数原样保留。
-                        if word == b"insrsid"
+                        // Word for Mac regenerates both revision IDs when copying the same picture.
+                        if matches!(word, b"insrsid" | b"charrsid")
                             && !param.is_empty()
                             && param.iter().all(u8::is_ascii_digit)
                         {
-                            push_sentinel(&mut out, SENTINEL_FOLDED_INSRSID);
+                            let tag = if word == b"insrsid" {
+                                SENTINEL_FOLDED_INSRSID
+                            } else {
+                                SENTINEL_FOLDED_CHARRSID
+                            };
+                            push_sentinel(&mut out, tag);
                         } else {
                             push_raw_byte(&mut out, b'\\');
                             push_raw_slice(&mut out, word);
@@ -1693,6 +1698,24 @@ mod tests {
         out.extend_from_slice(body.as_bytes());
         out.extend_from_slice(trailing_junk);
         out
+    }
+
+    #[test]
+    fn word_character_revision_ids_do_not_change_picture_identity() {
+        let normalize = |rtf: &[u8]| normalize_rtf_for_equivalence(rtf).unwrap();
+        let picture = normalize(br"{\rtf1\noproof\insrsid1\charrsid2{\pict\pngblip aabb}}");
+        assert_eq!(
+            picture,
+            normalize(br"{\rtf1\noproof\insrsid3\charrsid4{\pict\pngblip aabb}}")
+        );
+        for other in [
+            &br"{\rtf1\noproof\insrsid3\charrsid4{\pict\pngblip aabc}}"[..],
+            br"{\rtf1\noproof\insrsid3\charrsid-4{\pict\pngblip aabb}}",
+            br"{\rtf1\noproof\insrsid3\insrsid4{\pict\pngblip aabb}}",
+            br"{\rtf1\noproof\insrsid3\charrsid4\b{\pict\pngblip aabb}}",
+        ] {
+            assert_ne!(picture, normalize(other));
+        }
     }
 
     #[test]

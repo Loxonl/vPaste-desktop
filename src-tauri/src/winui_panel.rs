@@ -3258,8 +3258,8 @@ mod tests {
     }
 
     #[test]
-    fn winui_bridge_v16_pin_summary_and_ocr_inline_switch() {
-        assert_eq!(super::bridge::PROTOCOL_VERSION, 16);
+    fn winui_bridge_pin_summary_and_ocr_inline_switch() {
+        assert_eq!(super::bridge::PROTOCOL_VERSION, 17);
         let parsed: super::bridge::Request = serde_json::from_str(
             r#"{"id":9,"op":"pin","hash":"pin-h","pinned":true,"lastPinned":true,"lastPinnedAt":4444,"lastTime":3333,"lastId":22}"#,
         )

@@ -10822,7 +10822,15 @@ fn plain_cache_file_matches_bytes(path: &Path, bytes: &[u8]) -> bool {
 }
 
 fn valid_png_cache_file(path: &Path) -> bool {
-    image::image_dimensions(path).is_ok()
+    // 在 Automatic 预算内完整解码校验缓存 PNG 像素流，避免头完好但 IDAT 截断/损坏的缓存文件被误判有效导致白卡。
+    let Ok(bytes) = clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)
+    else {
+        return false;
+    };
+    if !matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Png)) {
+        return false;
+    }
+    clipboard_budget::decode_image(&bytes, clipboard_budget::ImageOperation::Automatic).is_ok()
 }
 
 fn publish_image_cache_file(

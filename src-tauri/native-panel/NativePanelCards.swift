@@ -268,6 +268,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   private var scale: CGFloat = 1
   private var query = ""
   private var linkAutoPreview = true
+  private var mediaLoadFailed = false
   private(set) var card: PanelCard?
   var select: (() -> Void)?
   var hoverEntered: (() -> Void)?
@@ -293,11 +294,83 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   var queueCheckVisible: Bool { !queueCheck.isHidden }
   private var showsLinkMedia: Bool { card?.itemType == "Link" && linkAutoPreview }
+  // 图片卡片或超限单图文件卡片在无可见缩略图（或异步解码返回 nil）时，统一走原生轻量占位视图，绝不回落至 textScroll 暴露内部路径。
+  private var showsMediaPlaceholder: Bool {
+    guard let card else { return false }
+    if mediaLoadFailed && (card.itemType == "Image" || card.itemType == "File") {
+      return true
+    }
+    let hasVisibleAsset = !card.assetPath.isEmpty && (card.itemType != "Link" || linkAutoPreview)
+    if hasVisibleAsset { return false }
+    return card.itemType == "Image" || (card.itemType == "File" && card.isPreviewLimited)
+  }
   var linkMediaVisible: Bool { showsLinkMedia }
   var linkTitleFrame: NSRect { detailTitle.frame }
   var linkSubtitleFrame: NSRect { detailSubtitle.frame }
   var linkKindIconHidden: Bool { kindIcon.isHidden }
   var linkImageHidden: Bool { image.isHidden }
+  var cardImageHidden: Bool { image.isHidden }
+  var cardTextScrollHidden: Bool { textScroll.isHidden }
+  var cardKindIconHidden: Bool { kindIcon.isHidden }
+  var cardDetailTitleHidden: Bool { detailTitle.isHidden }
+  var cardDetailSubtitleHidden: Bool { detailSubtitle.isHidden }
+  var cardDetailTitleText: String { detailTitle.stringValue }
+  var cardDetailSubtitleText: String { detailSubtitle.stringValue }
+  private func applyMediaPlaceholder(for card: PanelCard) {
+    // 统一渲染空路径/受限/解码失败的原生 AppKit 占位视图，并同步安全无障碍标签（零路径泄漏）。
+    image.image = nil
+    image.isHidden = true
+    textScroll.isHidden = true
+    text.string = ""
+    dimensions.isHidden = true
+    fileFormat.isHidden = true
+    kindIcon.isHidden = false
+    kindIcon.imageScaling = .scaleProportionallyDown
+    let symbol = card.isPreviewLimited ? "photo.badge.exclamationmark" : "photo"
+    kindIcon.image = PanelSymbol.image(symbol, fallback: "photo", pointSize: 34 * scale)
+    kindIcon.contentTintColor = PanelStyle.rgb(PanelStyle.dark(self) ? 0xd7deea : 0x7b8794)
+    let fileBaseName = card.itemType == "File"
+      ? (card.displayTitle.isEmpty ? (card.displaySubtitle as NSString).lastPathComponent : card.displayTitle)
+      : ""
+    detailTitle.stringValue = fileBaseName.isEmpty ? PanelLanguage.text("Image") : fileBaseName
+    var details: [String] = []
+    if !card.dimensions.isEmpty { details.append(card.dimensions) }
+    if let bytes = card.sourceBytes, bytes > 0 {
+      let formatted = Self.formatByteSize(bytes)
+      if !formatted.isEmpty { details.append(formatted) }
+    }
+    details.append(PanelLanguage.text(card.isPreviewLimited ? "Reduced preview" : "Preview unavailable"))
+    detailSubtitle.stringValue = details.joined(separator: " · ")
+    detailTitle.usesSingleLineMode = true
+    detailTitle.cell?.wraps = false
+    detailTitle.cell?.truncatesLastVisibleLine = true
+    detailTitle.maximumNumberOfLines = 1
+    detailTitle.lineBreakMode = .byTruncatingMiddle
+    detailSubtitle.usesSingleLineMode = false
+    detailSubtitle.cell?.wraps = true
+    detailSubtitle.cell?.truncatesLastVisibleLine = true
+    detailSubtitle.maximumNumberOfLines = 2
+    detailSubtitle.lineBreakMode = .byWordWrapping
+    detailTitle.isHidden = false
+    detailSubtitle.isHidden = false
+    setAccessibilityLabel("\(title.stringValue), \(card.source), \(detailTitle.stringValue), \(detailSubtitle.stringValue)")
+    needsLayout = true
+    needsDisplay = true
+  }
+  private static func formatByteSize(_ bytes: UInt64) -> String {
+    guard bytes > 0 else { return "" }
+    let units = ["B", "KB", "MB", "GB", "TB"]
+    var value = Double(bytes)
+    var unit = 0
+    while value >= 1024 && unit < units.count - 1 {
+      value /= 1024
+      unit += 1
+    }
+    if value >= 10 || unit == 0 {
+      return String(format: "%.0f %@", value, units[unit])
+    }
+    return String(format: "%.1f %@", value, units[unit])
+  }
   var queueKeyboardFocused = false {
     didSet {
       if oldValue != queueKeyboardFocused { updateSelectionOutline() }
@@ -617,31 +690,45 @@ final class PanelCardView: NSView, NSDraggingSource {
       height: 18 * scale)
     let link = card?.itemType == "Link"
     let compactLink = link && !linkAutoPreview
-    let kindSize: CGFloat = (link ? 42 : 54) * scale
-    kindIcon.frame = NSRect(
-      x: (bounds.width - kindSize) / 2,
-      y: mediaRect.midY - kindSize / 2, width: kindSize,
-      height: kindSize)
-    if compactLink {
+    let mediaPlaceholder = showsMediaPlaceholder
+    let kindSize: CGFloat = (mediaPlaceholder ? 36 : (link ? 42 : 54)) * scale
+    if mediaPlaceholder {
       let textWidth = max(1, bounds.width - 24 * scale)
-      let topY = bodyRect.minY + (tagBadges.isEmpty ? 2 : 6) * scale
-      let fittedTitle = detailTitle.sizeThatFits(NSSize(width: textWidth, height: 40 * scale))
-      let titleHeight = max(18 * scale, min(ceil(fittedTitle.height), 40 * scale))
-      detailTitle.frame = NSRect(x: 12 * scale, y: topY, width: textWidth, height: titleHeight)
+      let iconY = bodyRect.minY + 18 * scale
+      kindIcon.frame = NSRect(
+        x: (bounds.width - kindSize) / 2, y: iconY, width: kindSize, height: kindSize)
+      let titleY = kindIcon.frame.maxY + 8 * scale
+      detailTitle.frame = NSRect(x: 12 * scale, y: titleY, width: textWidth, height: 18 * scale)
       let subtitleY = detailTitle.frame.maxY + 4 * scale
       detailSubtitle.frame = NSRect(
         x: 12 * scale, y: subtitleY, width: textWidth,
-        height: max(16 * scale, bodyRect.maxY - subtitleY))
+        height: max(18 * scale, bodyRect.maxY - subtitleY - 4 * scale))
     } else {
-      detailTitle.frame = NSRect(
-        x: 12 * scale, y: link ? mediaRect.maxY + 8 * scale : bodyRect.midY + 10 * scale,
-        width: bounds.width - 24 * scale, height: 20 * scale)
-      detailSubtitle.frame = detailTitle.frame.offsetBy(dx: 0, dy: 21 * scale)
-    }
-    if card?.itemType == "File" {
-      detailSubtitle.frame = NSRect(
-        x: 10 * scale, y: bodyRect.maxY - 18 * scale, width: bounds.width - 20 * scale,
-        height: 18 * scale)
+      kindIcon.frame = NSRect(
+        x: (bounds.width - kindSize) / 2,
+        y: mediaRect.midY - kindSize / 2, width: kindSize,
+        height: kindSize)
+      if compactLink {
+        let textWidth = max(1, bounds.width - 24 * scale)
+        let topY = bodyRect.minY + (tagBadges.isEmpty ? 2 : 6) * scale
+        let fittedTitle = detailTitle.sizeThatFits(NSSize(width: textWidth, height: 40 * scale))
+        let titleHeight = max(18 * scale, min(ceil(fittedTitle.height), 40 * scale))
+        detailTitle.frame = NSRect(x: 12 * scale, y: topY, width: textWidth, height: titleHeight)
+        let subtitleY = detailTitle.frame.maxY + 4 * scale
+        detailSubtitle.frame = NSRect(
+          x: 12 * scale, y: subtitleY, width: textWidth,
+          height: max(16 * scale, bodyRect.maxY - subtitleY))
+      } else {
+        detailTitle.frame = NSRect(
+          x: 12 * scale, y: link ? mediaRect.maxY + 8 * scale : bodyRect.midY + 10 * scale,
+          width: bounds.width - 24 * scale, height: 20 * scale)
+        detailSubtitle.frame = detailTitle.frame.offsetBy(dx: 0, dy: 21 * scale)
+      }
+      if card?.itemType == "File" {
+        detailSubtitle.frame = NSRect(
+          x: 10 * scale, y: bodyRect.maxY - 18 * scale, width: bounds.width - 20 * scale,
+          height: 18 * scale)
+      }
     }
     fileFormat.frame = NSRect(
       x: bounds.midX - 18 * scale, y: kindIcon.frame.maxY + 4 * scale, width: 36 * scale,
@@ -725,6 +812,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     stopHoverScroll()
     let previous = self.card?.hash
     if previous != card?.hash { releaseContent() }
+    self.mediaLoadFailed = false
     self.card = card
     if previous != card?.hash { window?.invalidateCursorRects(for: self) }
     if self.scale != scale {
@@ -815,14 +903,18 @@ final class PanelCardView: NSView, NSDraggingSource {
         headerGradientEnd = PanelStyle.headerContrast(PanelStyle.rgb(0x66c2ff))
       }
     }
-    dimensions.stringValue = card.dimensions
-    dimensions.isHidden = card.dimensions.isEmpty || card.itemType == "Link"
     let hasVisibleAsset = !card.assetPath.isEmpty && (card.itemType != "Link" || linkAutoPreview)
     let compactLink = card.itemType == "Link" && !linkAutoPreview
-    let finderIcon = card.itemType == "File" && card.displaySymbol != "doc.on.doc"
-    kindIcon.isHidden = !(card.itemType == "File" || showsLinkMedia) || hasVisibleAsset
+    let mediaPlaceholder = !hasVisibleAsset
+      && (card.itemType == "Image" || (card.itemType == "File" && card.isPreviewLimited))
+    dimensions.stringValue = card.dimensions
+    dimensions.isHidden = card.dimensions.isEmpty || card.itemType == "Link" || mediaPlaceholder
+    let finderIcon = !mediaPlaceholder && card.itemType == "File" && card.displaySymbol != "doc.on.doc"
+    kindIcon.isHidden = !(mediaPlaceholder || card.itemType == "File" || showsLinkMedia) || hasVisibleAsset
     kindIcon.imageScaling = finderIcon ? .scaleProportionallyUpOrDown : .scaleProportionallyDown
-    if finderIcon && !kindIcon.isHidden {
+    if mediaPlaceholder {
+      applyMediaPlaceholder(for: card)
+    } else if finderIcon && !kindIcon.isHidden {
       let suffix = (card.displayTitle as NSString).pathExtension
       kindIcon.contentTintColor = nil
       if previous != card.hash { kindIcon.image = nil }
@@ -839,24 +931,26 @@ final class PanelCardView: NSView, NSDraggingSource {
       kindIcon.contentTintColor = card.itemType == "Link" ? PanelStyle.accent(self)
         : PanelStyle.rgb(PanelStyle.dark(self) ? 0xd7deea : 0x7b8794)
     }
-    detailTitle.stringValue = card.displayTitle
-    detailSubtitle.stringValue = card.displaySubtitle
-    detailTitle.usesSingleLineMode = !compactLink
-    detailTitle.cell?.wraps = compactLink
-    detailTitle.cell?.truncatesLastVisibleLine = compactLink
-    detailTitle.maximumNumberOfLines = compactLink ? 2 : 1
-    detailTitle.lineBreakMode = compactLink ? .byWordWrapping : .byTruncatingTail
-    detailSubtitle.usesSingleLineMode = !compactLink
-    detailSubtitle.cell?.wraps = compactLink
-    detailSubtitle.cell?.truncatesLastVisibleLine = compactLink
-    detailSubtitle.maximumNumberOfLines = compactLink ? 6 : 1
-    detailSubtitle.lineBreakMode =
-      compactLink ? .byCharWrapping : (card.itemType == "File" ? .byTruncatingHead : .byTruncatingTail)
-    detailTitle.isHidden = !["Link", "Color"].contains(card.itemType)
-    detailSubtitle.isHidden = !["File", "Link"].contains(card.itemType)
+    if !mediaPlaceholder {
+      detailTitle.stringValue = card.displayTitle
+      detailSubtitle.stringValue = card.displaySubtitle
+      detailTitle.usesSingleLineMode = !compactLink
+      detailTitle.cell?.wraps = compactLink
+      detailTitle.cell?.truncatesLastVisibleLine = compactLink
+      detailTitle.maximumNumberOfLines = compactLink ? 2 : 1
+      detailTitle.lineBreakMode = compactLink ? .byWordWrapping : .byTruncatingTail
+      detailSubtitle.usesSingleLineMode = !compactLink
+      detailSubtitle.cell?.wraps = compactLink
+      detailSubtitle.cell?.truncatesLastVisibleLine = compactLink
+      detailSubtitle.maximumNumberOfLines = compactLink ? 6 : 1
+      detailSubtitle.lineBreakMode =
+        compactLink ? .byCharWrapping : (card.itemType == "File" ? .byTruncatingHead : .byTruncatingTail)
+      detailTitle.isHidden = !["Link", "Color"].contains(card.itemType)
+      detailSubtitle.isHidden = !["File", "Link"].contains(card.itemType)
+    }
     fileFormat.stringValue = card.fileFormat
     fileFormat.isHidden =
-      card.itemType != "File" || !card.assetPath.isEmpty || card.fileFormat.isEmpty
+      mediaPlaceholder || card.itemType != "File" || !card.assetPath.isEmpty || card.fileFormat.isEmpty
     if card.itemType == "Color", let color = panelColor(card.text) {
       detailTitle.stringValue = card.text
       detailTitle.textColor = PanelStyle.luminance(color) > 0.4 ? .black : .white
@@ -877,7 +971,10 @@ final class PanelCardView: NSView, NSDraggingSource {
     }
     updateBadgeColors()
     toolTip = card.source.isEmpty ? nil : card.source
-    setAccessibilityLabel("\(title.stringValue), \(card.source), \(String(card.text.prefix(180)))")
+    let accessibleSummary = mediaPlaceholder
+      ? "\(detailTitle.stringValue), \(detailSubtitle.stringValue)"
+      : (card.itemType == "Image" ? card.dimensions : String(card.text.prefix(180)))
+    setAccessibilityLabel("\(title.stringValue), \(card.source), \(accessibleSummary)")
     let hash = card.hash
     icon.imageScaling = card.remote ? .scaleProportionallyDown : .scaleProportionallyUpOrDown
     icon.image = card.remote ? PanelSymbol.image("laptopcomputer.and.iphone",
@@ -894,8 +991,9 @@ final class PanelCardView: NSView, NSDraggingSource {
     }
     image.isHidden = !hasVisibleAsset
     if !hasVisibleAsset { image.image = nil }
+    // 图片、文件、颜色、链接卡片均严禁回退到 textScroll，杜绝空图/受限时把内部文件路径当作文本展示。
     textScroll.isHidden =
-      hasVisibleAsset || ["Color", "File", "Link"].contains(card.itemType)
+      hasVisibleAsset || ["Color", "File", "Link", "Image"].contains(card.itemType)
     plainTextEnd = 0
     if !textScroll.isHidden && card.rich.isEmpty {
       let last = (card.text as NSString).rangeOfCharacter(
@@ -920,11 +1018,25 @@ final class PanelCardView: NSView, NSDraggingSource {
         guard let self, self.card?.hash == hash, self.card?.assetPath == card.assetPath,
           card.itemType != "Link" || self.linkAutoPreview
         else { return }
-        self.image.image = value
-        self.needsLayout = true
+        if let value {
+          self.mediaLoadFailed = false
+          self.image.image = value
+          self.image.isHidden = false
+          self.needsLayout = true
+        } else if card.itemType == "Image" || card.itemType == "File" {
+          // 异步解码失败返回 nil 时立即切换原生失败占位视图并同步更新安全无障碍标签。
+          self.mediaLoadFailed = true
+          self.applyMediaPlaceholder(for: card)
+        } else {
+          self.image.image = nil
+          self.image.isHidden = true
+          self.needsLayout = true
+        }
       }
-    } else {
+    } else if !textScroll.isHidden {
       text.textStorage?.setAttributedString(attributed(card, media: media))
+    } else {
+      text.string = ""
     }
     needsLayout = true
     needsDisplay = true
@@ -1069,6 +1181,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   func releaseContent() {
     resetFilterEntryAnimation()
+    mediaLoadFailed = false
     queueHovered = false
     pinHovered = false
     togglePin = nil

@@ -2156,7 +2156,141 @@ winrt::fire_and_forget RunNativePresentationRegression(
                     JsonObject::Parse(LR"({"media":{"width":8,"height":6,"previewLimited":true}})"));
                 winrt::check_hresult(FindCard(L"content-image")->detailState == CardDetailState::Limited &&
                     !FindCard(L"content-image")->image.Source() && FindCard(L"content-image")->image.Visibility() == Visibility::Collapsed &&
-                    FindCard(L"content-image")->contentIcon.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+                    FindCard(L"content-image")->imageMatte.Visibility() == Visibility::Collapsed &&
+                    FindCard(L"content-image")->contentIcon.Visibility() == Visibility::Visible &&
+                    FindCard(L"content-image")->detailFeedback.Visibility() == Visibility::Visible &&
+                    !FindCard(L"content-image")->detailStatus.Text().empty() &&
+                    FindCard(L"content-image")->retryDetails.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+                // 741: 验证 animationLimited + 有效静态海报时底部展示轻量静态预览提示，且无误导重试按钮。
+                currentStage = 741;
+                RequestCardDetails(L"content-image", true);
+                const auto stillPreviewReq = FindCard(L"content-image")->cardRequestId;
+                auto stillGifData = JsonObject::Parse(
+                    LR"({"dimensions":"8 × 6","cardPixelWidth":240,"isGif":true,"media":{"width":8,"height":6,"isGif":true,"format":"GIF","sourceBytes":12582912,"previewLimited":false,"animationLimited":true}})");
+                stillGifData.Insert(L"assetPath", JsonValue::CreateStringValue(imagePath));
+                cardResult(L"content-image", stillPreviewReq, stillGifData);
+                // 收到有图响应时绝不能提前置 Ready，必须保持 Loading 且 imageMatte 为 Collapsed 不遮盖图标。
+                winrt::check_hresult(FindCard(L"content-image")->detailState == CardDetailState::Loading &&
+                    FindCard(L"content-image")->imageMatte.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+                co_await AwaitCardDetailState(L"content-image", stillPreviewReq, CardDetailState::Ready);
+                winrt::check_hresult(FindCard(L"content-image")->imageMatte.Visibility() == Visibility::Visible &&
+                    FindCard(L"content-image")->detailFeedback.Visibility() == Visibility::Visible &&
+                    !FindCard(L"content-image")->detailStatus.Text().empty() &&
+                    FindCard(L"content-image")->retryDetails.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+                // 742: 隔离红/蓝双帧不透明 GIF 加载完成 ImageOpened 且正确显示 imageMatte。
+                currentStage = 742;
+                wchar_t gifPath[MAX_PATH]{};
+                winrt::check_bool(GetTempFileNameW(tempDirectory, L"vpg", 0, gifPath));
+                RemoveFixture removeGif{gifPath};
+                {
+                    // 标准 1x1 双帧不透明红(#FF0000)/蓝(#0000FF) GIF89a 字节流。
+                    static constexpr std::uint8_t kRedBlueTwoFrameGif[] = {
+                        0x47,0x49,0x46,0x38,0x39,0x61, 0x01,0x00,0x01,0x00, 0x80,0x00,0x00,
+                        0xFF,0x00,0x00, 0x00,0x00,0xFF,
+                        0x21,0xFF,0x0B, 0x4E,0x45,0x54,0x53,0x43,0x41,0x50,0x45,0x32,0x2E,0x30, 0x03,0x01,0x00,0x00,0x00,
+                        0x21,0xF9,0x04,0x04,0x0A,0x00,0x00,0x00,
+                        0x2C,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00, 0x02,0x02,0x44,0x01,0x00,
+                        0x21,0xF9,0x04,0x04,0x0A,0x00,0x00,0x00,
+                        0x2C,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00, 0x02,0x02,0x4C,0x01,0x00,
+                        0x3B
+                    };
+                    const auto handle = CreateFileW(gifPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    winrt::check_bool(handle != INVALID_HANDLE_VALUE);
+                    DWORD written = 0;
+                    const BOOL ok = WriteFile(handle, kRedBlueTwoFrameGif, static_cast<DWORD>(sizeof(kRedBlueTwoFrameGif)), &written, nullptr);
+                    CloseHandle(handle);
+                    winrt::check_bool(ok && written == sizeof(kRedBlueTwoFrameGif));
+                }
+                RequestCardDetails(L"content-image", true);
+                const auto gifReq = FindCard(L"content-image")->cardRequestId;
+                auto gifCardData = JsonObject::Parse(
+                    LR"({"dimensions":"1 × 1","cardPixelWidth":240,"isGif":true,"media":{"width":1,"height":1,"isGif":true,"format":"GIF","sourceBytes":85}})");
+                gifCardData.Insert(L"assetPath", JsonValue::CreateStringValue(gifPath));
+                cardResult(L"content-image", gifReq, gifCardData);
+                winrt::check_hresult(FindCard(L"content-image")->detailState == CardDetailState::Loading &&
+                    FindCard(L"content-image")->imageMatte.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+                co_await AwaitCardDetailState(L"content-image", gifReq, CardDetailState::Ready);
+                {
+                    auto &gifCard = *FindCard(L"content-image");
+                    const auto decodedGif = gifCard.image.Source().try_as<Media::Imaging::BitmapImage>();
+                    winrt::check_hresult(decodedGif && decodedGif.PixelWidth() > 0 &&
+                        gifCard.image.Visibility() == Visibility::Visible && gifCard.image.Opacity() == 1.0 &&
+                        gifCard.imageMatte.Visibility() == Visibility::Visible &&
+                        gifCard.contentIcon.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+                }
+
+                // 743: 验证挂图超时计时器触发后自动撤销订阅、隐藏 imageMatte、恢复图标并置 Failed 可重试。
+                currentStage = 743;
+                {
+                    struct ScopedBitmapTimeout {
+                        std::int64_t previous = g_cardBitmapLoadTimeoutMs;
+                        explicit ScopedBitmapTimeout(std::int64_t ms) noexcept { g_cardBitmapLoadTimeoutMs = ms; }
+                        ~ScopedBitmapTimeout() noexcept { g_cardBitmapLoadTimeoutMs = previous; }
+                    } shortTimeout{80};
+                    RequestCardDetails(L"content-image", true);
+                    const auto timeoutReq = FindCard(L"content-image")->cardRequestId;
+                    AttachCardBitmap(*FindCard(L"content-image"), L"content-image", timeoutReq, imagePath, 240);
+                    // 清空 UriSource 模拟虚拟化/解码层丢回调，验证真实 DispatcherQueueTimer 超时兜底。
+                    if (FindCard(L"content-image")->pendingBitmap) FindCard(L"content-image")->pendingBitmap.UriSource(nullptr);
+                    winrt::check_hresult(FindCard(L"content-image")->detailState == CardDetailState::Loading &&
+                        FindCard(L"content-image")->bitmapLoadTimer != nullptr &&
+                        FindCard(L"content-image")->imageMatte.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+                    co_await AwaitCardDetailState(L"content-image", timeoutReq, CardDetailState::Failed);
+                    auto &timedOut = *FindCard(L"content-image");
+                    winrt::check_hresult(!timedOut.bitmapLoadTimer && !timedOut.pendingBitmap &&
+                        !timedOut.image.Source() && timedOut.image.Visibility() == Visibility::Collapsed &&
+                        timedOut.imageMatte.Visibility() == Visibility::Collapsed &&
+                        timedOut.contentIcon.Visibility() == Visibility::Visible &&
+                        timedOut.retryDetails.Visibility() == Visibility::Visible &&
+                        timedOut.retryDetails.IsEnabled() ? S_OK : E_FAIL);
+                }
+
+                // 744: 验证 preserveRenderedHistory 与 LIS 复用遇到未就绪/空图非零 cardRequestId 时自动重置并补查。
+                currentStage = 744;
+                {
+                    auto &stuck = *FindCard(L"content-image");
+                    const auto stuckIndex = static_cast<std::size_t>(&stuck - g_panel.rows.data());
+                    RequestCardDetails(L"content-image", true);
+                    const auto stuckLoadingReq = stuck.cardRequestId;
+                    g_panel.cardRequested[stuckIndex] = true;
+                    const auto requestsBeforePreserve = previewRequests.size();
+                    RequestHistory();
+                    result.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+                    ApplyResponse(winrt::to_string(result.Stringify()));
+                    winrt::check_hresult(FindCard(L"content-image")->cardRequestId != stuckLoadingReq &&
+                        previewRequests.size() > requestsBeforePreserve ? S_OK : E_FAIL);
+
+                    // 模拟 Ready 但 image.Source()==nullptr 的异常空图态，走 LIS 复用分支（追加 1 项纯新增）验证自动解除死锁。
+                    auto &ghost = *FindCard(L"content-image");
+                    const auto ghostFrame = ghost.frame;
+                    const auto ghostReq = ghost.cardRequestId;
+                    ghost.image.Source(nullptr);
+                    ghost.image.Visibility(Visibility::Collapsed);
+                    ghost.detailState = CardDetailState::Ready;
+                    g_panel.cardRequested[stuckIndex] = true;
+                    auto expanded = JsonObject::Parse(result.Stringify());
+                    expanded.GetNamedObject(L"data").GetNamedArray(L"items").Append(
+                        JsonObject::Parse(LR"({"hash":"content-extra","itemType":"Text","previewText":"Extra row"})"));
+                    const auto requestsBeforeLis = previewRequests.size();
+                    RequestHistory();
+                    expanded.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+                    ApplyResponse(winrt::to_string(expanded.Stringify()));
+                    winrt::check_hresult(FindCard(L"content-image")->frame == ghostFrame &&
+                        FindCard(L"content-image")->cardRequestId != ghostReq &&
+                        previewRequests.size() > requestsBeforeLis ? S_OK : E_FAIL);
+
+                    // 恢复为原 3 项列表并将 content-image 置为干净的 Limited 态以衔接后续 stage 75/751。
+                    RequestHistory();
+                    result.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+                    ApplyResponse(winrt::to_string(result.Stringify()));
+                    RequestCardDetails(L"content-image", true);
+                    cardResult(L"content-image", FindCard(L"content-image")->cardRequestId,
+                        JsonObject::Parse(LR"({"media":{"width":8,"height":6,"previewLimited":true}})"));
+                    winrt::check_hresult(FindCard(L"content-image")->detailState == CardDetailState::Limited &&
+                        FindCard(L"content-image")->imageMatte.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+                }
                 currentStage = 75;
                 cardResult(L"content-text", FindCard(L"content-text")->cardRequestId,
                     JsonObject::Parse(LR"({"displayText":"hello rich fallback","isRichText":true,"rich":{"blocks":[{"runs":[{"text":"hello rich","bold":true}],"rows":[]}]}})"));
@@ -7055,6 +7189,9 @@ winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
     std::fprintf(stderr, "WinUI Batch 1 polish probe passed (stage=%u)\n", stage);
 }
 
+winrt::Windows::Foundation::IAsyncAction TestGifCardPreviewPr1Regressions(
+    std::vector<std::string> &requests, std::uint32_t &stage);
+
 winrt::fire_and_forget RunNativeShellRegression(
     std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) {
     std::uint32_t stage = 1;
@@ -8408,7 +8545,8 @@ winrt::fire_and_forget RunNativeShellRegression(
         winrt::check_hresult(FindCard(L"format-rich")->richBadgeFrame.Visibility() == Visibility::Collapsed &&
             FindCard(L"format-gif")->gifBadgeFrame.Visibility() == Visibility::Collapsed &&
             FindCard(L"format-rich")->detailState == CardDetailState::Ready &&
-            FindCard(L"format-gif")->detailState == CardDetailState::Ready ? S_OK : E_FAIL);
+            FindCard(L"format-gif")->detailState == CardDetailState::Failed &&
+            FindCard(L"format-gif")->retryDetails.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
 
         stage = 259;
         // 1. 验证 LIS 卡片复用算法：30 张卡中第 20 张置顶到第 0 位，仅重建 1 张卡、其余 29 张严格递增复用。
@@ -9141,11 +9279,333 @@ winrt::fire_and_forget RunNativeShellRegression(
         }
         co_await vpaste::winui::TestCardPreviewControls(g_panel.root, stage);
         co_await CheckQueueDirectExit(requests, stage);
+        co_await TestGifCardPreviewPr1Regressions(requests, stage);
         completion->set_value({S_OK, stage});
     } catch (winrt::hresult_error const &error) {
         std::fprintf(stderr, "WinUI shell stage %u: %ls\n", stage, error.message().c_str());
         completion->set_value({error.code(), stage});
     } catch (...) { completion->set_value({winrt::to_hresult(), stage}); }
+}
+
+winrt::Windows::Foundation::IAsyncAction TestGifCardPreviewPr1Regressions(
+    std::vector<std::string> &requests, std::uint32_t &stage) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    using namespace winrt::Windows::Data::Json;
+    const auto sendQuery = [](JsonObject queryPayload) {
+        RequestHistory();
+        queryPayload.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(g_latestHistoryRequestId)));
+        ApplyResponse(winrt::to_string(queryPayload.Stringify()));
+    };
+    const auto sendCard = [](const wchar_t *hash, std::uint64_t reqId, JsonObject data) {
+        data.Insert(L"hash", JsonValue::CreateStringValue(hash));
+        JsonObject response;
+        response.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(reqId)));
+        response.Insert(L"op", JsonValue::CreateStringValue(L"card"));
+        response.Insert(L"data", data);
+        ApplyResponse(winrt::to_string(response.Stringify()));
+    };
+    const auto hasCardRequestFor = [&](std::size_t fromIndex, const wchar_t *targetHash) {
+        for (std::size_t i = fromIndex; i < requests.size(); ++i) {
+            const auto parsed = JsonObject::Parse(winrt::to_hstring(requests[i]));
+            if (parsed.GetNamedString(L"op", L"") == L"card" &&
+                parsed.GetNamedString(L"hash", L"") == targetHash) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 准备隔离临时 PNG 对照样本（作用域退出自动删除）；3405 优先消费 Rust media_resources 真实生成的双帧 GIF 静态 PNG 海报。
+    wchar_t tempDirectory[MAX_PATH]{}, pngPath[MAX_PATH]{};
+    const auto tempLength = GetTempPathW(MAX_PATH, tempDirectory);
+    winrt::check_bool(tempLength > 0 && tempLength < MAX_PATH);
+    winrt::check_bool(GetTempFileNameW(tempDirectory, L"vpp", 0, pngPath));
+    struct ScopedTempFile {
+        std::wstring path;
+        ~ScopedTempFile() { (void)DeleteFileW(path.c_str()); }
+    } removePng{pngPath};
+    {
+        const auto file = co_await winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(pngPath);
+        const auto stream = co_await file.OpenAsync(winrt::Windows::Storage::FileAccessMode::ReadWrite);
+        const auto encoder = co_await winrt::Windows::Graphics::Imaging::BitmapEncoder::CreateAsync(
+            winrt::Windows::Graphics::Imaging::BitmapEncoder::PngEncoderId(), stream);
+        // 写入不透明纯红像素（BGRA: 0, 0, 255, 255）作为隔离静态 PNG 对照。
+        std::vector<std::uint8_t> pixels(8 * 6 * 4, 0);
+        for (std::size_t i = 0; i < pixels.size(); i += 4) {
+            pixels[i + 2] = 255;
+            pixels[i + 3] = 255;
+        }
+        encoder.SetPixelData(winrt::Windows::Graphics::Imaging::BitmapPixelFormat::Bgra8,
+            winrt::Windows::Graphics::Imaging::BitmapAlphaMode::Premultiplied, 8, 6, 96, 96, pixels);
+        co_await encoder.FlushAsync();
+    }
+    std::wstring rustGifPosterPath;
+    if (const auto envLen = GetEnvironmentVariableW(L"VPASTE_WINUI_PR1_GIF_POSTER_PATH", nullptr, 0); envLen > 1) {
+        rustGifPosterPath.resize(envLen - 1);
+        GetEnvironmentVariableW(L"VPASTE_WINUI_PR1_GIF_POSTER_PATH", rustGifPosterPath.data(), envLen);
+    }
+
+    auto baseQuery = JsonObject::Parse(LR"({"op":"query","data":{"items":[
+        {"hash":"pr1-gif","itemType":"Image","previewText":"RedBlue GIF"},
+        {"hash":"pr1-text","itemType":"Text","previewText":"Control text"}]}})");
+    sendQuery(baseQuery);
+    co_await NextNativeFrame();
+
+    // 3401: 空源 / Loading / Failed 态及空 assetPath Image 回包均保持 imageMatte=Collapsed 并显式转 Failed+Retry。
+    stage = 3401;
+    {
+        auto *gifRow = FindCard(L"pr1-gif");
+        winrt::check_hresult(gifRow && gifRow->imageMatte.Visibility() == Visibility::Collapsed &&
+            gifRow->contentIcon.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+        RequestCardDetails(L"pr1-gif", true);
+        winrt::check_hresult(gifRow->detailState == CardDetailState::Loading &&
+            gifRow->imageMatte.Visibility() == Visibility::Collapsed &&
+            gifRow->contentIcon.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+        sendCard(L"pr1-gif", gifRow->cardRequestId, JsonObject::Parse(LR"({"mediaError":"Synthetic broken cache"})"));
+        winrt::check_hresult(gifRow->detailState == CardDetailState::Failed &&
+            gifRow->imageMatte.Visibility() == Visibility::Collapsed &&
+            gifRow->contentIcon.Visibility() == Visibility::Visible &&
+            gifRow->retryDetails.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+
+        // 补充防御：Image 行收到匹配 id、空 assetPath 且无 previewLimited/mediaError，必须转 Failed+Retry 而非误置 Ready。
+        RequestCardDetails(L"pr1-gif", true);
+        sendCard(L"pr1-gif", gifRow->cardRequestId,
+            JsonObject::Parse(LR"({"dimensions":"8 × 6","isGif":true,"media":{"width":8,"height":6,"isGif":true,"previewLimited":false}})"));
+        winrt::check_hresult(gifRow->detailState == CardDetailState::Failed &&
+            gifRow->imageMatte.Visibility() == Visibility::Collapsed &&
+            gifRow->contentIcon.Visibility() == Visibility::Visible &&
+            gifRow->retryDetails.Visibility() == Visibility::Visible &&
+            gifRow->retryDetails.IsEnabled() ? S_OK : E_FAIL);
+    }
+
+    // 3402: Limited 占位精准文案/无 Retry；animationLimited 精准断言 Still preview；畸形 rich:{} 触发真行级 try/catch 并可 Retry 恢复。
+    stage = 3402;
+    {
+        RequestCardDetails(L"pr1-gif", true);
+        sendCard(L"pr1-gif", FindCard(L"pr1-gif")->cardRequestId,
+            JsonObject::Parse(LR"({"dimensions":"4096 × 4096","isGif":true,"media":{"width":4096,"height":4096,"isGif":true,"format":"GIF","sourceBytes":34603008,"previewLimited":true}})"));
+        auto *gifRow = FindCard(L"pr1-gif");
+        const auto limitedText = std::wstring{gifRow->detailStatus.Text()};
+        const auto expectedReduced = std::wstring{Text(L"Reduced preview")};
+        winrt::check_hresult(gifRow->detailState == CardDetailState::Limited &&
+            gifRow->imageMatte.Visibility() == Visibility::Collapsed &&
+            gifRow->contentIcon.Visibility() == Visibility::Visible &&
+            gifRow->detailFeedback.Visibility() == Visibility::Visible &&
+            limitedText.find(expectedReduced) != std::wstring::npos &&
+            gifRow->retryDetails.Visibility() == Visibility::Collapsed &&
+            !gifRow->retryDetails.IsEnabled() ? S_OK : E_FAIL);
+
+        RequestCardDetails(L"pr1-gif", true);
+        const auto stillReq = FindCard(L"pr1-gif")->cardRequestId;
+        auto stillData = JsonObject::Parse(
+            LR"({"dimensions":"8 × 6","cardPixelWidth":240,"isGif":true,"media":{"width":8,"height":6,"isGif":true,"format":"GIF","sourceBytes":12582912,"previewLimited":false,"animationLimited":true}})");
+        stillData.Insert(L"assetPath", JsonValue::CreateStringValue(pngPath));
+        sendCard(L"pr1-gif", stillReq, stillData);
+        // 收到有图响应时绝不提前置 Ready，须等 ImageOpened。
+        winrt::check_hresult(FindCard(L"pr1-gif")->detailState == CardDetailState::Loading &&
+            FindCard(L"pr1-gif")->imageMatte.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        co_await AwaitCardDetailState(L"pr1-gif", stillReq, CardDetailState::Ready);
+        const auto stillStatusText = std::wstring{FindCard(L"pr1-gif")->detailStatus.Text()};
+        const auto expectedStill = std::wstring{Text(L"Still preview")};
+        winrt::check_hresult(FindCard(L"pr1-gif")->imageMatte.Visibility() == Visibility::Visible &&
+            FindCard(L"pr1-gif")->detailFeedback.Visibility() == Visibility::Visible &&
+            stillStatusText.find(expectedStill) != std::wstring::npos &&
+            FindCard(L"pr1-gif")->retryDetails.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+        // 注入同时带有效 pngPath（先进入有图加载 Loading 路径而非命中空资产拦截）与缺失 blocks 的畸形 rich:{}，
+        // 真正验证 ApplyResponse 行级 try/catch 取消已挂接加载并回滚为 Failed，随后点击 Retry 成功恢复。
+        RequestCardDetails(L"pr1-gif", true);
+        const auto malformedReq = FindCard(L"pr1-gif")->cardRequestId;
+        auto malformedData = JsonObject::Parse(LR"({"cardPixelWidth":240,"rich":{}})");
+        malformedData.Insert(L"assetPath", JsonValue::CreateStringValue(pngPath));
+        sendCard(L"pr1-gif", malformedReq, malformedData);
+        winrt::check_hresult(FindCard(L"pr1-gif")->detailState == CardDetailState::Failed &&
+            !FindCard(L"pr1-gif")->pendingBitmap && !FindCard(L"pr1-gif")->bitmapLoadTimer &&
+            FindCard(L"pr1-gif")->imageMatte.Visibility() == Visibility::Collapsed &&
+            FindCard(L"pr1-gif")->contentIcon.Visibility() == Visibility::Visible &&
+            FindCard(L"pr1-gif")->retryDetails.Visibility() == Visibility::Visible &&
+            FindCard(L"pr1-gif")->retryDetails.IsEnabled() ? S_OK : E_FAIL);
+        const auto beforeRetryInvoke = requests.size();
+        Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(FindCard(L"pr1-gif")->retryDetails)
+            .GetPattern(Automation::Peers::PatternInterface::Invoke).as<Automation::Provider::IInvokeProvider>().Invoke();
+        co_await NextNativeFrame();
+        const auto recoveredReq = FindCard(L"pr1-gif")->cardRequestId;
+        winrt::check_hresult(recoveredReq != 0 && recoveredReq != malformedReq &&
+            hasCardRequestFor(beforeRetryInvoke, L"pr1-gif") ? S_OK : E_FAIL);
+        sendCard(L"pr1-gif", recoveredReq, stillData);
+        co_await AwaitCardDetailState(L"pr1-gif", recoveredReq, CardDetailState::Ready);
+    }
+
+    // 3403: 明确区分 DispatcherQueueTimer 超时与 ImageFailed，断言由真实超时回调递增计数并置 Failed 可重试。
+    stage = 3403;
+    {
+        struct ScopedTimeout {
+            std::int64_t previous = g_cardBitmapLoadTimeoutMs;
+            explicit ScopedTimeout(std::int64_t ms) noexcept { g_cardBitmapLoadTimeoutMs = ms; }
+            ~ScopedTimeout() noexcept { g_cardBitmapLoadTimeoutMs = previous; }
+        } shortTimeout{120};
+        const auto timeoutBefore = g_cardBitmapTimeoutCount;
+        RequestCardDetails(L"pr1-gif", true);
+        const auto timeoutReq = FindCard(L"pr1-gif")->cardRequestId;
+        AttachCardBitmap(*FindCard(L"pr1-gif"), L"pr1-gif", timeoutReq, pngPath, 240);
+        // 清空 UriSource 阻断解码层 ImageOpened/ImageFailed 回调，精确验证由 timer 触发超时回收。
+        if (FindCard(L"pr1-gif")->pendingBitmap) FindCard(L"pr1-gif")->pendingBitmap.UriSource(nullptr);
+        winrt::check_hresult(FindCard(L"pr1-gif")->detailState == CardDetailState::Loading &&
+            FindCard(L"pr1-gif")->bitmapLoadTimer != nullptr &&
+            FindCard(L"pr1-gif")->imageMatte.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        co_await AwaitCardDetailState(L"pr1-gif", timeoutReq, CardDetailState::Failed);
+        auto &timedOut = *FindCard(L"pr1-gif");
+        winrt::check_hresult(g_cardBitmapTimeoutCount == timeoutBefore + 1 &&
+            !timedOut.bitmapLoadTimer && !timedOut.pendingBitmap &&
+            !timedOut.image.Source() && timedOut.image.Visibility() == Visibility::Collapsed &&
+            timedOut.imageMatte.Visibility() == Visibility::Collapsed &&
+            timedOut.contentIcon.Visibility() == Visibility::Visible &&
+            timedOut.retryDetails.Visibility() == Visibility::Visible &&
+            timedOut.retryDetails.IsEnabled() ? S_OK : E_FAIL);
+    }
+
+    // 3404: preserveRenderedHistory 与 LIS 复用遇到未就绪/空图非零 cardRequestId 时，分配非零新 id 且明确发出目标 hash 的 card 请求。
+    stage = 3404;
+    {
+        auto &row = *FindCard(L"pr1-gif");
+        const auto rowIndex = static_cast<std::size_t>(&row - g_panel.rows.data());
+        RequestCardDetails(L"pr1-gif", true);
+        const auto stuckReq = row.cardRequestId;
+        g_panel.cardRequested[rowIndex] = true;
+        const auto beforePreserve = requests.size();
+        sendQuery(JsonObject::Parse(baseQuery.Stringify()));
+        const auto preserveNewReq = FindCard(L"pr1-gif")->cardRequestId;
+        winrt::check_hresult(preserveNewReq != 0 && preserveNewReq != stuckReq &&
+            hasCardRequestFor(beforePreserve, L"pr1-gif") ? S_OK : E_FAIL);
+
+        auto &ghost = *FindCard(L"pr1-gif");
+        const auto ghostFrame = ghost.frame;
+        const auto ghostReq = ghost.cardRequestId;
+        ghost.image.Source(nullptr);
+        ghost.image.Visibility(Visibility::Collapsed);
+        ghost.detailState = CardDetailState::Ready;
+        g_panel.cardRequested[rowIndex] = true;
+        auto expanded = JsonObject::Parse(baseQuery.Stringify());
+        expanded.GetNamedObject(L"data").GetNamedArray(L"items").Append(
+            JsonObject::Parse(LR"({"hash":"pr1-extra","itemType":"Text","previewText":"Extra row"})"));
+        const auto beforeLis = requests.size();
+        sendQuery(expanded);
+        const auto lisNewReq = FindCard(L"pr1-gif")->cardRequestId;
+        winrt::check_hresult(FindCard(L"pr1-gif")->frame == ghostFrame &&
+            lisNewReq != 0 && lisNewReq != ghostReq &&
+            hasCardRequestFor(beforeLis, L"pr1-gif") ? S_OK : E_FAIL);
+    }
+
+    // 3405: 隔离红/蓝双帧不透明 GIF 经 Rust media_resources 生成的真实静态 PNG 海报加载完成 ImageOpened，
+    // 强校验非空 Rust 传入路径、imageMatte 可见性与真实渲染像素非空且含红帧像素。
+    stage = 3405;
+    {
+        winrt::check_hresult(!rustGifPosterPath.empty() ? S_OK : E_FAIL);
+        RequestCardDetails(L"pr1-gif", true);
+        const auto gifReq = FindCard(L"pr1-gif")->cardRequestId;
+        auto gifData = JsonObject::Parse(
+            LR"({"dimensions":"4 × 4","cardPixelWidth":240,"isGif":true,"media":{"width":4,"height":4,"isGif":true,"format":"GIF","sourceBytes":120}})");
+        gifData.Insert(L"assetPath", JsonValue::CreateStringValue(rustGifPosterPath));
+        sendCard(L"pr1-gif", gifReq, gifData);
+        winrt::check_hresult(FindCard(L"pr1-gif")->detailState == CardDetailState::Loading &&
+            FindCard(L"pr1-gif")->imageMatte.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        co_await AwaitCardDetailState(L"pr1-gif", gifReq, CardDetailState::Ready);
+        co_await NextNativeFrame();
+        auto &loadedGif = *FindCard(L"pr1-gif");
+        const auto decoded = loadedGif.image.Source().try_as<Media::Imaging::BitmapImage>();
+        winrt::check_hresult(decoded && decoded.PixelWidth() > 0 && decoded.PixelHeight() > 0 &&
+            loadedGif.image.Visibility() == Visibility::Visible && loadedGif.image.Opacity() == 1.0 &&
+            loadedGif.imageMatte.Visibility() == Visibility::Visible &&
+            loadedGif.contentIcon.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        Media::Imaging::RenderTargetBitmap rendered;
+        co_await rendered.RenderAsync(loadedGif.image);
+        const auto buffer = co_await rendered.GetPixelsAsync();
+        winrt::com_array<std::uint8_t> pixels(buffer.Length());
+        winrt::Windows::Storage::Streams::DataReader::FromBuffer(buffer).ReadBytes(pixels);
+        unsigned redOpaquePixels = 0;
+        for (std::size_t i = 0; i + 3 < pixels.size(); i += 4) {
+            // RenderTargetBitmap 输出 BGRA8：纯红首帧对应 R >= 200, G <= 40, B <= 40, A >= 200。
+            if (pixels[i + 2] >= 200 && pixels[i + 1] <= 40 && pixels[i] <= 40 && pixels[i + 3] >= 200) {
+                ++redOpaquePixels;
+            }
+        }
+        std::fprintf(stderr, "WinUI PR-1 Rust GIF poster render: %dx%d redOpaquePixels=%u\n",
+            decoded.PixelWidth(), decoded.PixelHeight(), redOpaquePixels);
+        winrt::check_hresult(redOpaquePixels > 0 ? S_OK : E_FAIL);
+    }
+
+    // 3406: 挂起 Loading（尚无 bitmap/timer）期间隐藏/回收作废旧 id，迟到带图回包被丢弃，重显后自动发出新 card 补查。
+    stage = 3406;
+    {
+        auto *gifRow = FindCard(L"pr1-gif");
+        const auto gifIdx = static_cast<std::size_t>(gifRow - g_panel.rows.data());
+        ClearCardImageVisual(*gifRow, true);
+        RequestCardDetails(L"pr1-gif", true);
+        const auto pendingHideReq = gifRow->cardRequestId;
+        winrt::check_hresult(pendingHideReq != 0 && gifRow->detailState == CardDetailState::Loading &&
+            !gifRow->pendingBitmap && !gifRow->bitmapLoadTimer ? S_OK : E_FAIL);
+
+        SetVisible(false, false, false);
+        co_await NextNativeFrame();
+        winrt::check_hresult(gifRow->cardRequestId == 0 && !g_panel.cardRequested[gifIdx] &&
+            gifRow->detailState == CardDetailState::Idle ? S_OK : E_FAIL);
+        // 注入迟到旧 id 的带图回包，必须被直接丢弃不得挂图启表。
+        auto latePayload = JsonObject::Parse(LR"({"dimensions":"8 × 6","cardPixelWidth":240,"media":{"width":8,"height":6,"format":"PNG"}})");
+        latePayload.Insert(L"assetPath", JsonValue::CreateStringValue(pngPath));
+        sendCard(L"pr1-gif", pendingHideReq, latePayload);
+        winrt::check_hresult(!gifRow->pendingBitmap && !gifRow->bitmapLoadTimer &&
+            !gifRow->image.Source() && gifRow->cardRequestId == 0 ? S_OK : E_FAIL);
+
+        const auto beforeReshow = requests.size();
+        SetVisible(true, false, false);
+        co_await NextNativeFrame();
+        const auto reshowReq = FindCard(L"pr1-gif")->cardRequestId;
+        winrt::check_hresult(reshowReq != 0 && reshowReq != pendingHideReq &&
+            hasCardRequestFor(beforeReshow, L"pr1-gif") ? S_OK : E_FAIL);
+
+        // 模拟容器回收（InRecycleQueue）作废挂起 Loading 请求，迟到旧回包同样被丢弃。
+        const auto recycleReq = FindCard(L"pr1-gif")->cardRequestId;
+        ResetIncompleteBitmapLoadAt(gifIdx);
+        winrt::check_hresult(FindCard(L"pr1-gif")->cardRequestId == 0 && !g_panel.cardRequested[gifIdx] ? S_OK : E_FAIL);
+        sendCard(L"pr1-gif", recycleReq, latePayload);
+        winrt::check_hresult(!FindCard(L"pr1-gif")->pendingBitmap && !FindCard(L"pr1-gif")->bitmapLoadTimer &&
+            !FindCard(L"pr1-gif")->image.Source() ? S_OK : E_FAIL);
+    }
+
+    // 3407: pending 挂图期间触发 RemoveHistoryRow 删卡提前取消 timer/订阅，后续迟到事件不崩不复活。
+    stage = 3407;
+    {
+        auto delQuery = JsonObject::Parse(LR"({"op":"query","data":{"items":[
+            {"hash":"pr1-delete-me","itemType":"Image","previewText":"To delete"},
+            {"hash":"pr1-survivor","itemType":"Text","previewText":"Survivor"}]}})");
+        sendQuery(delQuery);
+        co_await NextNativeFrame();
+        auto *victim = FindCard(L"pr1-delete-me");
+        winrt::check_hresult(victim != nullptr ? S_OK : E_FAIL);
+        struct ScopedTimeout {
+            std::int64_t previous = g_cardBitmapLoadTimeoutMs;
+            explicit ScopedTimeout(std::int64_t ms) noexcept { g_cardBitmapLoadTimeoutMs = ms; }
+            ~ScopedTimeout() noexcept { g_cardBitmapLoadTimeoutMs = previous; }
+        } shortTimeout{80};
+        const auto timeoutBeforeDelete = g_cardBitmapTimeoutCount;
+        RequestCardDetails(L"pr1-delete-me", true);
+        const auto deleteReq = victim->cardRequestId;
+        AttachCardBitmap(*victim, L"pr1-delete-me", deleteReq, pngPath, 240);
+        const auto savedTimer = victim->bitmapLoadTimer;
+        const auto savedBitmap = victim->pendingBitmap;
+        if (savedBitmap) savedBitmap.UriSource(nullptr);
+        winrt::check_hresult(savedTimer != nullptr && savedTimer.IsRunning() && savedBitmap != nullptr ? S_OK : E_FAIL);
+
+        RemoveHistoryRow(0);
+        winrt::check_hresult(!savedTimer.IsRunning() && !FindCard(L"pr1-delete-me") && FindCard(L"pr1-survivor") != nullptr ? S_OK : E_FAIL);
+        // 迟到的完成/超时回调到达必须静默忽略，且已停止的计时器绝不会在等待后触发计数增长。
+        CompleteCardBitmap(L"pr1-delete-me", deleteReq, savedBitmap, true);
+        HandleCardBitmapTimeout(L"pr1-delete-me", deleteReq, savedBitmap);
+        for (int frame = 0; frame < 15; ++frame) co_await NextNativeFrame();
+        winrt::check_hresult(!FindCard(L"pr1-delete-me") && g_cardBitmapTimeoutCount == timeoutBeforeDelete ? S_OK : E_FAIL);
+    }
+    std::fprintf(stderr, "WinUI PR-1 gif card preview regressions passed: stage=%u\n", stage);
 }
 
 extern "C" __declspec(dllexport) int32_t vpaste_winui_test_shell_parity(std::uint32_t *stage) noexcept {

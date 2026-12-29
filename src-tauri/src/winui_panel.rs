@@ -2644,6 +2644,60 @@ mod tests {
     #[test]
     #[ignore = "requires the Windows App SDK runtime and an interactive desktop"]
     fn native_shell_parity() {
+        let _app_data_guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let poster_root = tempfile::tempdir().expect("create isolated tempdir for GIF poster");
+        let previous_app_data = {
+            let mut slot = crate::GLOBAL_APP_DATA_DIR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.replace(poster_root.path().to_string_lossy().into_owned())
+        };
+        struct RestorePosterEnv {
+            previous_app_data: Option<String>,
+        }
+        impl Drop for RestorePosterEnv {
+            fn drop(&mut self) {
+                std::env::remove_var("VPASTE_WINUI_PR1_GIF_POSTER_PATH");
+                let mut slot = crate::GLOBAL_APP_DATA_DIR
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *slot = self.previous_app_data.take();
+            }
+        }
+        let _restore_poster_env = RestorePosterEnv { previous_app_data };
+
+        // 在隔离目录构造双帧红/蓝不透明 GIF，经真实 Rust media_resources 生成静态 PNG 海报传给 WinUI 自测 3405。
+        let gif_path = poster_root.path().join("isolated-red-blue.gif");
+        {
+            let file = std::fs::File::create(&gif_path).expect("create isolated red/blue GIF");
+            let mut encoder = image::codecs::gif::GifEncoder::new(file);
+            for rgba in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+                encoder
+                    .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                        4,
+                        4,
+                        image::Rgba(rgba),
+                    )))
+                    .expect("encode isolated GIF frame");
+            }
+        }
+        let poster =
+            tauri::async_runtime::block_on(crate::media_resources::resolve_for_card_width(
+                gif_path.to_string_lossy().into_owned(),
+                crate::media_resources::MediaIntent::Card,
+                false,
+                240,
+            ))
+            .expect("resolve isolated GIF card poster via media_resources");
+        assert!(poster.metadata.has_gif_animation());
+        assert!(!poster.asset_path.is_empty());
+        assert!(crate::valid_png_cache_file(std::path::Path::new(
+            &poster.asset_path
+        )));
+        std::env::set_var("VPASTE_WINUI_PR1_GIF_POSTER_PATH", &poster.asset_path);
+
         let result = (|| {
             super::initialize_native(false, true)?;
             let panel = super::api()?;

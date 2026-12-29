@@ -1077,10 +1077,11 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             if !current(session) {
                 return Err("Native panel session changed".into());
             }
+            let allowed = r.op == "paste" && crate::check_paste_accessibility_permission().granted;
             let mut receipt =
-                crate::copy_history_record(app.clone(), hash.clone(), r.plain, None).await?;
+                crate::copy_history_record(app.clone(), hash.clone(), r.plain, Some(allowed))
+                    .await?;
             if r.op == "paste" {
-                let allowed = crate::check_paste_accessibility_permission().granted;
                 // Wait for the non-activating native panel to finish closing and
                 // ordering out so WindowServer returns key-window focus to the
                 // target app (e.g. sandboxed WeChat) before Cmd+V is posted.

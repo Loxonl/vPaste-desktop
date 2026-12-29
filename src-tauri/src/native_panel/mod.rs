@@ -99,6 +99,7 @@ struct Callbacks {
     set_key: extern "C" fn(bool),
 }
 extern "C" {
+    fn vpaste_native_paste_focus(pid: i32, result: *mut usize);
     fn vpaste_native_panel_show(callbacks: *const Callbacks, config: *const u8, length: usize);
     fn vpaste_native_panel_receive(response: *const u8, length: usize);
     fn vpaste_native_panel_close(animated: bool);
@@ -146,6 +147,30 @@ fn current(session: u64) -> bool {
 // dispose advances SESSION once. A reopen (even followed by another close) invalidates the paste.
 fn paste_session_closed(request: u64, current: u64, active: bool) -> bool {
     !active && current == request.wrapping_add(1)
+}
+
+pub(crate) fn paste_focus(pid: i32) -> [usize; 2] {
+    let mut result = [0; 2];
+    // SAFETY: Swift writes at most two hashes synchronously and retains no pointer.
+    unsafe { vpaste_native_paste_focus(pid, result.as_mut_ptr()) };
+    result
+}
+
+pub(crate) fn focus_matches(expected: [usize; 2], current: [usize; 2]) -> bool {
+    expected
+        .into_iter()
+        .zip(current)
+        .all(|(before, after)| before == 0 || before == after)
+}
+
+#[test]
+fn paste_requires_the_same_known_window_and_field() {
+    assert!(focus_matches([1, 2], [1, 2]));
+    assert!(!focus_matches([1, 2], [3, 2]));
+    assert!(!focus_matches([1, 2], [1, 3]));
+    assert!(!focus_matches([1, 2], [1, 0]));
+    assert!(focus_matches([1, 0], [1, 3]));
+    assert!(focus_matches([0, 0], [0, 0]));
 }
 
 pub(crate) fn require_closed_session(session: u64) -> Result<(), String> {
@@ -1069,6 +1094,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
             } else {
                 None
             };
+            let focus = paste_target.map(paste_focus).unwrap_or_default();
             let info = crate::history_item_action_info(hash.clone()).await?;
             if !info.missing_paths.is_empty() {
                 return Err(format!("Source file missing: {}", info.missing_paths[0]));
@@ -1098,7 +1124,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
                 if allowed {
                     let result = blocking(move || {
                         receipt.target_pid = paste_target;
-                        crate::paste_to_target(&hash, None, None, receipt, Some(session))
+                        crate::paste_to_target(&hash, None, None, receipt, Some((session, focus)))
                     })
                     .await;
                     if result.is_err() {

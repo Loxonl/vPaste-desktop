@@ -758,8 +758,7 @@ fn insert_rich_text_if_present(
 /// 单帧静态 GIF 与 `public.png` 并存时优先无损 PNG，独有单帧 GIF 仍保留原件。
 fn select_macos_pasteboard_image_bytes(
     gif: Option<Vec<u8>>,
-    png: Option<Vec<u8>>,
-    fallback: Option<Vec<u8>>,
+    read_static: impl FnOnce() -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Option<Vec<u8>>, String> {
     let mut single_frame_gif = None;
     if let Some(bytes) = gif {
@@ -776,13 +775,7 @@ fn select_macos_pasteboard_image_bytes(
             crate::gif_inspect::GifKind::Invalid => {}
         }
     }
-    if let Some(bytes) = png {
-        return Ok(Some(bytes));
-    }
-    if let Some(bytes) = fallback {
-        return Ok(Some(bytes));
-    }
-    Ok(single_frame_gif)
+    Ok(read_static()?.or(single_frame_gif))
 }
 
 fn insert_image_if_present(
@@ -795,16 +788,13 @@ fn insert_image_if_present(
         &["com.compuserve.gif"],
         crate::clipboard_budget::IMAGE_SOURCE_BYTES,
     )?;
-    let png = read_pasteboard_data(&["public.png"], crate::clipboard_budget::IMAGE_SOURCE_BYTES)?;
-    let fallback = if png.is_none() {
+    let Some(bytes) = select_macos_pasteboard_image_bytes(gif, || {
         read_pasteboard_data(
-            &["public.tiff", "public.jpeg"],
+            &["public.png", "public.tiff", "public.jpeg"],
             crate::clipboard_budget::IMAGE_SOURCE_BYTES,
-        )?
-    } else {
-        None
-    };
-    let Some(bytes) = select_macos_pasteboard_image_bytes(gif, png, fallback)? else {
+        )
+    })?
+    else {
         return Ok(None);
     };
     crate::image_preview::metadata_from_bytes("", &bytes)?;
@@ -1403,6 +1393,30 @@ fn rich_preview_text(html: Option<&[u8]>, rtf: Option<&[u8]>) -> Option<String> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn animated_gif_skips_oversized_static_fallback() {
+        use super::select_macos_pasteboard_image_bytes as select;
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        let frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0];
+        gif.extend(frame);
+        gif.push(0x3b);
+        let oversized = || Err(crate::clipboard_budget::limit_error());
+        assert_eq!(
+            select(Some(gif.clone()), || Ok(None)),
+            Ok(Some(gif.clone()))
+        );
+        assert_eq!(
+            select(Some(gif.clone()), || Ok(Some(vec![1]))),
+            Ok(Some(vec![1]))
+        );
+        assert_eq!(select(Some(gif.clone()), oversized), oversized());
+
+        gif.pop();
+        gif.extend(frame);
+        gif.push(0x3b);
+        assert_eq!(select(Some(gif.clone()), oversized), Ok(Some(gif)));
+    }
+
     #[test]
     fn universal_clipboard_resolves_an_explicit_remote_source_app() {
         let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();

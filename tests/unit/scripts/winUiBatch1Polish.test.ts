@@ -60,9 +60,13 @@ describe("WinUI Batch 1 polish contracts", () => {
         const trayRs = readFileSync(resolve("src-tauri/src/winui_panel/tray.rs"), "utf8");
         expect(trayRs).toContain("format_tray_shortcut");
         expect(trayRs).toContain('"mainShortcut"');
-        // 菜单固定顺序：状态开关卡片 -> 显示主面板 -> 设置 -> 发丝分隔线 -> 更新并重启 -> 退出
-        expect(tray).toContain('L"pause", L"showMain", L"settings", L"update", L"quit"');
-        expect(tray).toContain("Status = 0, Main = 1, Settings = 2, UpdateRow = 3, Quit = 4");
+        // 菜单固定顺序：状态开关卡片 -> 定时暂停（就地展开选项）-> 显示主面板 -> 设置 -> 发丝分隔线 -> 更新并重启 -> 退出
+        expect(tray.replace(/\s+/g, " ")).toContain('L"pause", L"timedPause", L"pauseFor", L"pauseFor", L"pauseFor", L"pauseFor", L"pauseUntilResumed", '
+            + 'L"showMain", L"settings", L"update", L"quit"');
+        expect(tray.replace(/\s+/g, " ")).toContain("Status = 0, Timed = 1, FirstOption = 2, UntilResumed = 6, Main = 7, Settings = 8, UpdateRow = 9, Quit = 10");
+        expect(tray).toContain("PauseMinutes{5, 15, 30, 60}");
+        expect(readFileSync(resolve("src-tauri/src/history_pause.rs"), "utf8")).toContain("TIMED_PAUSE_MINUTES: [u64; 4] = [5, 15, 30, 60]");
+        expect(readFileSync(resolve("src/tray/TrayMenu.tsx"), "utf8")).toContain("timedPauseMinutes = [5, 15, 30, 60]");
         expect(tray).toContain("if (i == UpdateRow)");
         expect(tray).toContain('L"Show main window"');
         // 方案 A：固定名词 + 双行副态 + Win11 34x18 滑块开关 + 单按钮无障碍聚合
@@ -84,6 +88,7 @@ describe("WinUI Batch 1 polish contracts", () => {
         expect(tray).toContain("CardArtwork::Update");
         expect(tray).toContain("CardArtwork::OpenMain");
         expect(tray).toContain("CardArtwork::Settings");
+        expect(tray).toContain("CardArtwork::TimedPause");
         expect(tray).toContain("CardArtwork::Quit");
         expect(tray).toContain("quitSeparator.Margin(Thickness{12, 3, 12, 3})");
         expect(tray).toContain('GetNamedString(L"mainShortcut", L"")');

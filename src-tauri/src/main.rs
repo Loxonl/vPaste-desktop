@@ -257,7 +257,7 @@ const AUXILIARY_WINDOW_GUTTER: f64 = 8.0;
 #[cfg(not(target_os = "macos"))]
 const TRAY_MENU_WIDTH: i32 = 276;
 #[cfg(not(target_os = "macos"))]
-const TRAY_MENU_HEIGHT: i32 = 184;
+const TRAY_MENU_HEIGHT: i32 = 220;
 const TAB_EDITOR_CONTENT_WIDTH: f64 = 286.0;
 const TAB_EDITOR_DEFAULT_CONTENT_HEIGHT: f64 = 400.0;
 struct TextEditorTarget {
@@ -486,9 +486,27 @@ enum MacosServiceStatus {
     NotFound,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ClipboardHistoryPausePayload {
     paused: bool,
+    /// Set only while a timed pause runs.
+    remaining_minutes: Option<u64>,
+}
+
+impl From<history_pause::PauseView> for ClipboardHistoryPausePayload {
+    fn from(view: history_pause::PauseView) -> Self {
+        match view {
+            history_pause::PauseView::Recording => Self {
+                paused: false,
+                remaining_minutes: None,
+            },
+            history_pause::PauseView::Paused { minutes_left } => Self {
+                paused: true,
+                remaining_minutes: minutes_left,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -5210,12 +5228,85 @@ fn hide_tray_menu(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn resize_tray_menu(window: tauri::WebviewWindow, width: u32, height: u32) -> Result<(), String> {
+    // The options of the timed pause open while the menu is on the screen.
+    #[cfg(target_os = "windows")]
+    let shown = window
+        .is_visible()
+        .unwrap_or(false)
+        .then(|| window.outer_position().ok().zip(window.outer_size().ok()))
+        .flatten();
     ui_text_scale::set_content_size(&window, width as f64, height as f64)?;
+    #[cfg(target_os = "windows")]
+    if let Some((position, before)) = shown {
+        let after = window.outer_size().map_err(|error| error.to_string())?;
+        if let Ok(Some(monitor)) = window.current_monitor() {
+            let y = tray_menu_top_after_resize(
+                (position.y, before.height),
+                after.height,
+                (monitor.position().y, monitor.size().height),
+            );
+            if y != position.y {
+                window
+                    .set_position(tauri::PhysicalPosition::new(position.x, y))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     if ui_text_scale::current() > 1.0 {
         fit_content_window_to_work_area(&window)?;
     }
     Ok(())
+}
+
+/// Keeps the edge next to the taskbar in place when the open menu changes its height, and
+/// keeps the menu on the monitor. The spans are a top edge and a height in physical pixels.
+#[cfg(any(target_os = "windows", test))]
+fn tray_menu_top_after_resize(menu: (i32, u32), height: u32, monitor: (i32, u32)) -> i32 {
+    let (top, bottom) = (i64::from(menu.0), i64::from(menu.0) + i64::from(menu.1));
+    let (start, end) = (
+        i64::from(monitor.0),
+        i64::from(monitor.0) + i64::from(monitor.1),
+    );
+    let height = i64::from(height);
+    let target = if top - start < end - bottom {
+        top
+    } else {
+        bottom - height
+    };
+    target.min(end - height).max(start) as i32
+}
+
+#[cfg(test)]
+mod tray_menu_resize_tests {
+    use super::tray_menu_top_after_resize;
+
+    #[test]
+    fn the_open_menu_grows_away_from_the_taskbar_and_returns() {
+        let monitor = (-1080, 1080);
+        // Taskbar at the bottom: the lower edge stays.
+        let open = tray_menu_top_after_resize((-280, 220), 380, monitor);
+        assert_eq!(open, -440);
+        assert_eq!(tray_menu_top_after_resize((open, 380), 220, monitor), -280);
+        // Taskbar at the top: the upper edge stays.
+        assert_eq!(
+            tray_menu_top_after_resize((-1060, 220), 380, monitor),
+            -1060
+        );
+        assert_eq!(
+            tray_menu_top_after_resize((-1060, 380), 220, monitor),
+            -1060
+        );
+        // Never above or below the monitor.
+        assert_eq!(
+            tray_menu_top_after_resize((-900, 860), 1060, monitor),
+            -1080
+        );
+        assert_eq!(
+            tray_menu_top_after_resize((-280, 220), 2000, monitor),
+            -1080
+        );
+    }
 }
 
 #[tauri::command]
@@ -6458,7 +6549,13 @@ async fn list_running_app_source_options() -> Result<Vec<clipboard::AppSourceOpt
             .await
             .map_err(|err| err.to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(clipboard::windows::running_apps::running_app_options)
+            .await
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     Ok(Vec::new())
 }
 
@@ -6475,7 +6572,15 @@ async fn app_source_option_for_file(
         .await
         .map_err(|err| err.to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            clipboard::windows::running_apps::app_option_for_file(&path)
+        })
+        .await
+        .map_err(|err| err.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = path;
         Ok(None)
@@ -15103,25 +15208,30 @@ fn sync_tray_theme_for_mode(_app: &tauri::AppHandle, _theme_mode: &str) {}
 
 fn show_clipboard_history_paused(app: &tauri::AppHandle, paused: bool) {
     update_tray_appearance(app, paused);
+    emit_clipboard_history_pause(app);
+}
+
+fn emit_clipboard_history_pause(app: &tauri::AppHandle) {
     let _ = app.emit(
         "clipboard-history-pause-changed",
-        ClipboardHistoryPausePayload { paused },
+        get_clipboard_history_pause(),
     );
 }
 
 #[tauri::command]
-fn get_clipboard_history_paused() -> bool {
-    CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst)
+fn get_clipboard_history_pause() -> ClipboardHistoryPausePayload {
+    history_pause::view().into()
+}
+
+#[tauri::command]
+fn pause_clipboard_history_for(app: tauri::AppHandle, minutes: u64) -> Result<(), String> {
+    history_pause::pause_for(&app, history_pause::offered_duration(minutes)?);
+    Ok(())
 }
 
 #[tauri::command]
 fn set_clipboard_history_paused(app: tauri::AppHandle, paused: bool) -> Result<bool, String> {
     Ok(history_pause::set_paused(&app, paused))
-}
-
-#[tauri::command]
-fn toggle_clipboard_history_paused(app: tauri::AppHandle) -> Result<bool, String> {
-    Ok(history_pause::toggle(&app))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -17193,9 +17303,9 @@ fn main() {
             test_room::open_test_room_office_fixtures,
             get_onboarding_permission_status,
             enable_onboarding_background_service,
-            get_clipboard_history_paused,
+            get_clipboard_history_pause,
             set_clipboard_history_paused,
-            toggle_clipboard_history_paused,
+            pause_clipboard_history_for,
             app_updater::get_update_state,
             app_updater::check_for_app_update,
             app_updater::prepare_app_update,

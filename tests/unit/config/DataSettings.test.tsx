@@ -88,8 +88,24 @@ describe("Data settings actions", () => {
         expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, hide_in_screen_capture: true });
     });
 
-    it.each(["Win32", "Linux x86_64"])("does not offer the screen capture setting on %s", platform => {
-        vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
+    it.each([{ name: "Chinese", pack: zhCN }, { name: "English", pack: enUS }])("saves the Windows screen capture setting and describes Windows ($name)", async ({ pack }) => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+        const onSave = vi.fn(async () => null);
+        render(<MotionTestProvider><AppThemeProvider>
+            <DataSettings bridge={createBridge()} config={DEFAULT_CONFIG} storagePaths={null} onSave={onSave}
+                onBlockingOperationChange={vi.fn()} t={key => pack.translations[key] ?? key} />
+        </AppThemeProvider></MotionTestProvider>);
+        const setting = screen.getByRole("checkbox", { name: pack.translations["settings.hideInScreenCapture"] });
+        expect(setting).not.toBeChecked();
+        expect(setting).toHaveAccessibleDescription(pack.translations["settings.hideInScreenCapture.descWin"]);
+        expect(setting).toHaveAccessibleDescription(/Windows 10.*2004/);
+        expect(setting).not.toHaveAccessibleDescription(/macOS/);
+        await userEvent.setup().click(setting);
+        expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, hide_in_screen_capture: true });
+    });
+
+    it("does not offer the screen capture setting on Linux", () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Linux x86_64");
         renderLocalizedSettings(createBridge());
         expect(screen.queryByText(zhCN.translations["settings.hideInScreenCapture"])).not.toBeInTheDocument();
     });
@@ -102,8 +118,8 @@ describe("Data settings actions", () => {
         expect(within(dialog).queryByText(t("settings.privacyApps.help"))).not.toBeInTheDocument();
     });
 
-    function renderMacPrivacyApps(ignored: string[], options: { recent?: unknown; running?: unknown; picked?: unknown }) {
-        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+    function renderPrivacyApps(ignored: string[], options: { recent?: unknown; running?: unknown; picked?: unknown }, platform = "MacIntel") {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue(platform);
         const bridge = createBridge();
         const invoke = vi.mocked(bridge.invoke).getMockImplementation()!;
         const answers: Record<string, unknown> = {
@@ -127,7 +143,7 @@ describe("Data settings actions", () => {
     const listedApps = (dialog: HTMLElement) => within(dialog).getAllByRole("checkbox").map(item => item.getAttribute("aria-label"));
 
     it("offers running apps before recent sources on macOS without repeating either", async () => {
-        const { bridge, config, onSave, user } = renderMacPrivacyApps(["Vault"], {
+        const { bridge, config, onSave, user } = renderPrivacyApps(["Vault"], {
             running: [{ source: "Mail", icon_path: "" }, { source: "Notes", icon_path: "/icons/notes.png" }],
             recent: [{ source: "Mail", icon_path: "/icons/mail.png" }, { source: "Pages", icon_path: "" }],
         });
@@ -141,13 +157,13 @@ describe("Data settings actions", () => {
     });
 
     it("keeps one app list when the other cannot be loaded", async () => {
-        const { user } = renderMacPrivacyApps([], { recent: new Error("database is busy"), running: [{ source: "Mail" }] });
+        const { user } = renderPrivacyApps([], { recent: new Error("database is busy"), running: [{ source: "Mail" }] });
         await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
         await waitFor(() => expect(listedApps(screen.getByRole("dialog"))).toEqual(["Mail"]));
     });
 
     it("ignores an app chosen from disk once and explains an unrecognized one", async () => {
-        const { bridge, config, onSave, user } = renderMacPrivacyApps(["Mail"], { picked: { source: "Vault", icon_path: "/icons/vault.png" } });
+        const { bridge, config, onSave, user } = renderPrivacyApps(["Mail"], { picked: { source: "Vault", icon_path: "/icons/vault.png" } });
         await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
         const choose = await screen.findByRole("button", { name: "settings.privacyApps.choose" });
         await waitFor(() => expect(choose).toBeEnabled());
@@ -171,7 +187,7 @@ describe("Data settings actions", () => {
     });
 
     it("does not add an already ignored app twice", async () => {
-        const { bridge, onSave, user } = renderMacPrivacyApps(["Vault"], { picked: { source: "Vault", icon_path: "" } });
+        const { bridge, onSave, user } = renderPrivacyApps(["Vault"], { picked: { source: "Vault", icon_path: "" } });
         vi.mocked(bridge.open).mockResolvedValue("/Applications/Vault.app");
         await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
         const choose = await screen.findByRole("button", { name: "settings.privacyApps.choose" });
@@ -182,7 +198,7 @@ describe("Data settings actions", () => {
     });
 
     it("disables the choose-app button while file selection is pending so rapid clicks cannot open multiple pickers", async () => {
-        const { bridge, user } = renderMacPrivacyApps([], {});
+        const { bridge, user } = renderPrivacyApps([], {});
         let resolveOpen: ((value: string | null) => void) | null = null;
         vi.mocked(bridge.open).mockImplementation(() => new Promise<string | null>(resolve => {
             resolveOpen = resolve;
@@ -204,7 +220,7 @@ describe("Data settings actions", () => {
     });
 
     it("shows an error alert and does not keep a chosen app checked when saving fails", async () => {
-        const { bridge, onSave, user } = renderMacPrivacyApps(["Mail"], {
+        const { bridge, onSave, user } = renderPrivacyApps(["Mail"], {
             picked: { source: "Vault", icon_path: "/icons/vault.png" },
         });
         vi.mocked(bridge.open).mockResolvedValue("/Applications/Vault.app");
@@ -224,8 +240,64 @@ describe("Data settings actions", () => {
         expect(within(dialog).queryByRole("checkbox", { name: "Vault" })).not.toBeInTheDocument();
     });
 
-    it("keeps the Windows manager to recent sources only", async () => {
-        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+    it("offers running apps on Windows and treats one program in two cases as one app", async () => {
+        const { config, onSave, user } = renderPrivacyApps(["KeePass.exe"], {
+            running: [{ source: "chrome", icon_path: "" }, { source: "KEEPASS", icon_path: "/icons/keepass.png" }],
+            recent: [{ source: "Chrome", icon_path: "/icons/chrome.png" }, { source: "Zed", icon_path: "" }],
+        }, "Win32");
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const dialog = screen.getByRole("dialog");
+        await waitFor(() => expect(listedApps(dialog)).toEqual(["KeePass", "chrome", "Zed"]));
+        expect(within(dialog).getByText("settings.privacyApps.helpWin")).toBeVisible();
+        const keepass = within(dialog).getByRole("checkbox", { name: "KeePass" });
+        expect(keepass).toBeChecked();
+        await user.click(within(dialog).getByRole("checkbox", { name: "chrome" }));
+        expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...config, ignored_app_sources: ["KeePass.exe", "chrome"] });
+    });
+
+    it("ignores an .exe chosen from disk on Windows and explains an unrecognized one", async () => {
+        const { bridge, config, onSave, user } = renderPrivacyApps([], { picked: { source: "KeePass", icon_path: "" } }, "Win32");
+        let resolveOpen!: (value: string | null) => void;
+        vi.mocked(bridge.open).mockImplementation(() => new Promise<string | null>(resolve => { resolveOpen = resolve; }));
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const choose = await screen.findByRole("button", { name: "settings.privacyApps.choose" });
+        await waitFor(() => expect(choose).toBeEnabled());
+
+        await user.click(choose);
+        expect(bridge.open).toHaveBeenCalledExactlyOnceWith({ multiple: false,
+            filters: [{ name: "settings.privacyApps.chooseFileType", extensions: ["exe"] }] });
+        expect(choose).toBeDisabled();
+        await user.click(choose).catch(() => undefined);
+        expect(bridge.open).toHaveBeenCalledOnce();
+
+        const path = "C:\\Program Files\\KeePass\\KeePass.exe";
+        resolveOpen(path);
+        await waitFor(() => expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...config, ignored_app_sources: ["KeePass"] }));
+        expect(bridge.invoke).toHaveBeenCalledWith("app_source_option_for_file", { path });
+        await waitFor(() => expect(choose).toBeEnabled());
+
+        vi.mocked(bridge.open).mockResolvedValue("C:\\broken.exe");
+        vi.mocked(bridge.invoke).mockImplementation(async () => null);
+        await user.click(choose);
+        expect(await screen.findByRole("alert")).toHaveTextContent("settings.privacyApps.chooseFailed");
+        expect(onSave).toHaveBeenCalledOnce();
+    });
+
+    it("reports a failed save of a chosen .exe on Windows and leaves it off", async () => {
+        const { bridge, onSave, user } = renderPrivacyApps(["Mail"], { picked: { source: "KeePass", icon_path: "" } }, "Win32");
+        vi.mocked(bridge.open).mockResolvedValue("C:\\KeePass.exe");
+        onSave.mockRejectedValueOnce(new Error("disk full"));
+        await user.click(screen.getByRole("button", { name: "settings.privacyApps.manage" }));
+        const dialog = screen.getByRole("dialog");
+        const choose = await within(dialog).findByRole("button", { name: "settings.privacyApps.choose" });
+        await waitFor(() => expect(choose).toBeEnabled());
+        await user.click(choose);
+        await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("clipboard.actionFailed"));
+        await waitFor(() => expect(listedApps(dialog)).toEqual(["Mail"]));
+    });
+
+    it("keeps the Linux manager to recent sources only", async () => {
+        vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Linux x86_64");
         const bridge = createBridge();
         const { user, t } = renderLocalizedSettings(bridge);
         await user.click(screen.getByRole("button", { name: t("settings.privacyApps.manage") }));

@@ -8,7 +8,7 @@ import FileUploadIcon from "@mui/icons-material/FileUploadOutlined";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
 import { error } from "@tauri-apps/plugin-log";
 import { displayAppSource, type AppSourceOption } from "../../clipboard/appSource";
-import { isMacPlatform } from "../../shortcutDisplay";
+import { isMacPlatform, isWindowsPlatform } from "../../shortcutDisplay";
 import type { HistoryArchiveInfo, HistoryArchiveProgressPayload, SettingsBlockingOperation, SettingsSectionProps, StorageCleanupInfo, StoragePaths, TFunction } from "../settingsTypes";
 import { classes } from "../../ui/classNames";
 import { ConfirmDialog } from "../../ui/ConfirmDialog";
@@ -17,7 +17,11 @@ import { OperationStatus } from "../../ui/OperationStatus";
 import styles from "../Config.module.css";
 import AutoCleanupSettings from "./AutoCleanupSettings";
 
+// Windows can report one program in different cases, and vPaste ignores it in any of them.
+const sourceKey = (source: string) => isWindowsPlatform() ? source.trim().replace(/\.exe$/i, "").toLowerCase() : source;
+
 export default function DataSettings({ bridge, config, storagePaths, t, onSave, onBlockingOperationChange, dialogBackdropClassName }: SettingsSectionProps & { storagePaths: StoragePaths | null, onBlockingOperationChange: (operation: SettingsBlockingOperation | null) => void, dialogBackdropClassName?: string }) {
+    const canChooseApps = isMacPlatform() || isWindowsPlatform();
     const [storageDirDraft, setStorageDirDraft] = React.useState(config.storage_dir || "");
     const [cleanupDays, setCleanupDays] = React.useState<string>("");
     const [cleanupInfo, setCleanupInfo] = React.useState<StorageCleanupInfo | null>(null);
@@ -65,14 +69,14 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                 bridge.invoke<AppSourceOption[]>('list_recent_app_source_options', { days: 30 })
                     .then(setRecentAppSources)
                     .catch(e => error(`Failed to load recent app sources: ${e}`)),
-                isMacPlatform() && bridge.invoke<AppSourceOption[]>('list_running_app_source_options')
+                canChooseApps && bridge.invoke<AppSourceOption[]>('list_running_app_source_options')
                     .then(setRunningAppSources)
                     .catch(e => error(`Failed to load running apps: ${e}`)),
             ]);
         } finally {
             setPrivacyAppsLoading(false);
         }
-    }, [bridge]);
+    }, [bridge, canChooseApps]);
 
     React.useEffect(() => {
         loadRecentAppSources();
@@ -250,13 +254,16 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
     // Running apps come first; a later duplicate only fills in a missing icon.
     const appSourceMap = new Map<string, AppSourceOption>();
     for (const option of [...runningAppSources, ...recentAppSources, ...chosenAppSources]) {
-        const known = appSourceMap.get(option.source);
-        if (!known || (!known.icon_path && option.icon_path)) appSourceMap.set(option.source, option);
+        const known = appSourceMap.get(sourceKey(option.source));
+        if (!known || (!known.icon_path && option.icon_path)) {
+            appSourceMap.set(sourceKey(option.source), { ...option, source: known?.source ?? option.source });
+        }
     }
+    const isIgnored = (source: string) => ignoredAppSources.some(item => sourceKey(item) === sourceKey(source));
     const handlePrivacyAppChange = async (source: string, enabled: boolean): Promise<boolean> => {
         if (!source || privacyAppsSaving) return false;
         const previous = privacyAppsDraft;
-        const next = previous.filter(item => item !== source);
+        const next = previous.filter(item => sourceKey(item) !== sourceKey(source));
         if (enabled) next.push(source);
         if (next.length === previous.length) {
             setPrivacyAppsError(null);
@@ -289,8 +296,8 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
         try {
             const path = await bridge.open({
                 multiple: false,
-                defaultPath: "/Applications",
-                filters: [{ name: t("settings.privacyApps.chooseFileType"), extensions: ["app"] }],
+                ...(isWindowsPlatform() ? {} : { defaultPath: "/Applications" }),
+                filters: [{ name: t("settings.privacyApps.chooseFileType"), extensions: [isWindowsPlatform() ? "exe" : "app"] }],
             });
             if (typeof path !== "string" || !path) return;
             const option = await bridge.invoke<AppSourceOption | null>('app_source_option_for_file', { path });
@@ -318,8 +325,8 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
     };
 
     const managedPrivacyApps: AppSourceOption[] = [
-        ...ignoredAppSources.map(source => appSourceMap.get(source) || { source }),
-        ...Array.from(appSourceMap.values()).filter(option => !ignoredAppSources.includes(option.source)),
+        ...ignoredAppSources.map(source => ({ ...appSourceMap.get(sourceKey(source)), source })),
+        ...Array.from(appSourceMap.values()).filter(option => !isIgnored(option.source)),
     ];
 
     const cleanupRangeLabel = cleanupDays
@@ -369,13 +376,13 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                         </div>
                     </ListItem>
                     <Divider component="li" />
-                    {isMacPlatform() && (
+                    {canChooseApps && (
                         <>
                             <ListItem>
                                 <div className={styles["data-toggle-row"]}>
                                     <ListItemText
                                         primary={t("settings.hideInScreenCapture")}
-                                        secondary={t("settings.hideInScreenCapture.desc")}
+                                        secondary={t(isWindowsPlatform() ? "settings.hideInScreenCapture.descWin" : "settings.hideInScreenCapture.desc")}
                                         primaryTypographyProps={{ id: "settings-hide-in-screen-capture-label" }}
                                         secondaryTypographyProps={{ id: "settings-hide-in-screen-capture-description" }}
                                     />
@@ -633,7 +640,7 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                                 >
                                     <List dense disablePadding className={styles["privacy-manager-list"]}>
                                         {managedPrivacyApps.map(option => {
-                                            const protectedApp = ignoredAppSources.includes(option.source);
+                                            const protectedApp = isIgnored(option.source);
                                             return (
                                                 <ListItem key={option.source} className={styles["privacy-manager-item"]}>
                                                     {renderPrivacyAppIcon(option.source, option.icon_path)}
@@ -665,7 +672,8 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                         </AnimatePresence>
                         {!privacyAppsLoading && managedPrivacyApps.length > 0 && (
                             <Typography variant="body2" color="text.secondary">
-                                {t(isMacPlatform() ? "settings.privacyApps.helpMac" : "settings.privacyApps.help")}
+                                {t(isMacPlatform() ? "settings.privacyApps.helpMac"
+                                    : isWindowsPlatform() ? "settings.privacyApps.helpWin" : "settings.privacyApps.help")}
                             </Typography>
                         )}
                         {privacyAppsError && (
@@ -676,7 +684,7 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                     </Stack>
                 </DialogContent>
                 <DialogActions>
-                    {isMacPlatform() && (
+                    {canChooseApps && (
                         <Button onClick={() => void handleChooseApp()} disabled={privacyAppsLoading || privacyAppsSaving || choosingApp}>
                             {t("settings.privacyApps.choose")}
                         </Button>

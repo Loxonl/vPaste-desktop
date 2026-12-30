@@ -5209,8 +5209,18 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     require(IsWindowVisible(popup) && list.GetAt(0).as<Button>().Opacity() == 1 &&
         Automation::AutomationProperties::GetName(list.GetAt(0)) == L"剪贴板记录, 已暂停监听剪贴板");
     stage = 27809;
-    // 新托盘菜单顺序：0=Status, 1=Main, 2=Settings, 3=Separator, 4=UpdateRow, 5=Quit。
-    before = requests.size(); invoke(2); co_await NextNativeFrame();
+    // 托盘菜单顺序：0=Status, 1=Timed, 2..6=暂停选项, 7=Main, 8=Settings, 9=Separator, 10=UpdateRow, 11=Quit。
+    tray.TestOpenTimedPause();
+    before = requests.size(); invoke(3); co_await NextNativeFrame();
+    const auto timed = checkRequest(before, L"pauseFor");
+    const auto chosen = JsonObject::Parse(winrt::to_hstring(requests.back()));
+    require(chosen.GetNamedNumber(L"minutes") == 15 && chosen.GetNamedBoolean(L"paused"));
+    // 上一次暂停变更尚未返回时，状态开关不会再发出第二个请求。
+    before = requests.size(); invoke(0); co_await NextNativeFrame();
+    require(requests.size() == before);
+    finish(timed, true);
+    require(IsWindowVisible(popup) && list.GetAt(3).as<Button>().Visibility() == Visibility::Collapsed);
+    before = requests.size(); invoke(8); co_await NextNativeFrame();
     const auto settings = checkRequest(before, L"settings");
     const auto position = JsonObject::Parse(winrt::to_hstring(requests.back()));
     RECT bounds{};
@@ -5219,7 +5229,7 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
         position.GetNamedNumber(L"y") == (bounds.top + bounds.bottom) / 2);
     finish(settings, false);
     require(IsWindowVisible(popup));
-    before = requests.size(); invoke(1); co_await NextNativeFrame();
+    before = requests.size(); invoke(7); co_await NextNativeFrame();
     finish(checkRequest(before, L"showMain"), true);
     require(!IsWindowVisible(popup));
     stage = 27810;
@@ -5230,6 +5240,15 @@ winrt::Windows::Foundation::IAsyncAction CheckNativeTray(
     // The opening callback can belong to the shell, not the dock window.
     SendMessageW(popup, WM_ACTIVATE, WA_INACTIVE, 0);
     require(!IsWindowVisible(popup) && !IsWindowVisible(g_panel.window) && tray.Handle() == popup);
+    // The capture setting reaches the panel window but never the tray menu.
+    const bool savedCaptureHidden = vpaste::winui::g_captureHidden;
+    const bool captureApplied = vpaste::winui::SetCaptureHidden(true);
+    DWORD panelAffinity = 0, trayAffinity = 0;
+    require(GetWindowDisplayAffinity(g_panel.window, &panelAffinity) && GetWindowDisplayAffinity(popup, &trayAffinity) &&
+        trayAffinity == vpaste::winui::kWdaNone && (!captureApplied || panelAffinity != vpaste::winui::kWdaNone));
+    require(vpaste::winui::SetCaptureHidden(false) && GetWindowDisplayAffinity(g_panel.window, &panelAffinity) &&
+        panelAffinity == vpaste::winui::kWdaNone);
+    (void)vpaste::winui::SetCaptureHidden(savedCaptureHidden);
     g_panel.trayWindow.reset();
 }
 

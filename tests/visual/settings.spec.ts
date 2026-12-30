@@ -72,11 +72,12 @@ test.describe("settings preview", () => {
         await managerList.hover();
         await page.mouse.wheel(0, 10_000);
 
-        const mac = process.platform === "darwin";
-        const managerHelp = privacyDialog.getByText(mac
+        const linux = process.platform === "linux";
+        const managerHelp = privacyDialog.getByText(process.platform === "darwin"
             ? "列表包含正在运行的应用和最近的复制来源。找不到时，可以先打开该应用，或直接选择应用文件。"
-            : "找不到应用？请在该应用复制一次非敏感内容，再重新打开此窗口。");
-        await expect(privacyDialog.getByRole("button", { name: "选择其他应用…" })).toHaveCount(mac ? 1 : 0);
+            : linux ? "找不到应用？请在该应用复制一次非敏感内容，再重新打开此窗口。"
+                : "列表包含正在运行的应用和最近的复制来源。找不到时，可以先打开该应用，或直接选择它的 .exe 文件。");
+        await expect(privacyDialog.getByRole("button", { name: "选择其他应用…" })).toHaveCount(linux ? 0 : 1);
         await expect.poll(async () => managerList.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
         await expect(managerHelp).toBeVisible();
         await expect(page).toHaveScreenshot("settings-privacy-manager-bottom.png");
@@ -217,9 +218,9 @@ test.describe("settings preview", () => {
         await page.getByRole("tab").nth(1).click();
         await page.getByRole("button", { name: "管理保护应用" }).click();
         await expect(page.getByRole("dialog", { name: "管理保护应用" })).toBeVisible();
-        await expect(page.locator("#settings-hide-in-screen-capture-label")).toHaveCount(0);
-        await expect(page.getByRole("button", { name: "选择其他应用…" })).toHaveCount(0);
-        await expect(page.getByText("找不到应用？请在该应用复制一次非敏感内容，再重新打开此窗口。")).toBeVisible();
+        await expect(page.locator("#settings-hide-in-screen-capture-description")).toContainText("Windows 10 2004");
+        await expect(page.getByRole("button", { name: "选择其他应用…" })).toHaveCount(1);
+        await expect(page.getByText("列表包含正在运行的应用和最近的复制来源。找不到时，可以先打开该应用，或直接选择它的 .exe 文件。")).toBeVisible();
         const backdrop = page.locator(".MuiBackdrop-root");
         await expect(backdrop).toHaveCSS("top", "8px");
         await expect(backdrop).toHaveCSS("right", "8px");

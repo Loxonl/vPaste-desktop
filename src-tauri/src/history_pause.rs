@@ -13,6 +13,9 @@ use crate::CLIPBOARD_HISTORY_PAUSED;
 /// sleeps, so a due pause ends at most this long after wake.
 const TIMER_STEP: Duration = Duration::from_secs(1);
 
+/// The lengths of a timed pause that the Windows and WebView menus offer.
+const TIMED_PAUSE_MINUTES: [u64; 4] = [5, 15, 30, 60];
+
 #[derive(Clone, Copy, Debug)]
 struct Clock {
     wall: SystemTime,
@@ -122,16 +125,6 @@ impl Machine {
         self.state != PauseState::Recording
     }
 
-    fn toggle(&mut self) -> PauseState {
-        let next = if self.paused() {
-            PauseState::Recording
-        } else {
-            PauseState::PausedIndefinitely
-        };
-        self.set(next);
-        next
-    }
-
     fn tick(&mut self, generation: u64, now: Clock) -> Tick {
         let PauseState::PausedUntil(deadline) = self.state else {
             return Tick::Superseded;
@@ -149,9 +142,13 @@ impl Machine {
     }
 }
 
+/// Rounds up so that a running pause never reads as zero minutes.
+fn whole_minutes(remaining: Duration) -> u64 {
+    (remaining.as_millis() as u64).div_ceil(60_000).max(1)
+}
+
 /// What a menu shows for the current state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) enum PauseView {
     Recording,
     Paused { minutes_left: Option<u64> },
@@ -167,9 +164,8 @@ impl PauseView {
                 if remaining.is_zero() {
                     Self::Recording
                 } else {
-                    // Round up so that a running pause never reads as zero minutes.
                     Self::Paused {
-                        minutes_left: Some((remaining.as_millis() as u64).div_ceil(60_000).max(1)),
+                        minutes_left: Some(whole_minutes(remaining)),
                     }
                 }
             }
@@ -208,14 +204,35 @@ pub(crate) fn poll_pasteboard(internal: Option<isize>) -> Option<isize> {
     machine.poll(count, internal).then_some(count)
 }
 
-/// Applies one state to the tray and tells the open windows about it. Reads the flag again
+fn generation() -> u64 {
+    MACHINE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .generation
+}
+
+/// Applies one state to the tray and tells the open windows about it. Checks for a change
 /// afterwards, so that of two overlapping changes the later one is always shown last.
 fn publish(app: &AppHandle) -> bool {
     loop {
+        let shown = generation();
         let paused = CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst);
         crate::show_clipboard_history_paused(app, paused);
-        if CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst) == paused {
+        if generation() == shown {
             return paused;
+        }
+    }
+}
+
+/// Lets an open menu count down. The tray icon does not show the time left. The macOS menu
+/// reads the time when it opens, so it needs no update.
+#[cfg(not(target_os = "macos"))]
+fn publish_time_left(app: &AppHandle) {
+    loop {
+        let shown = generation();
+        crate::emit_clipboard_history_pause(app);
+        if generation() == shown {
+            return;
         }
     }
 }
@@ -231,24 +248,26 @@ pub(crate) fn set_paused(app: &AppHandle, paused: bool) -> bool {
     publish(app)
 }
 
-/// 在状态机锁内原子翻转暂停态，避免先读标志再写入之间的竞态。
-pub(crate) fn toggle(app: &AppHandle) -> bool {
-    with_machine(|machine| machine.toggle());
-    publish(app)
-}
-
 /// Pauses recording and resumes it after `duration`, unless it is changed before then.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn pause_for(app: &AppHandle, duration: Duration) {
     let deadline = Deadline::after(Clock::now(), duration);
     let generation = with_machine(|machine| machine.set(PauseState::PausedUntil(deadline)));
     publish(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        #[cfg(not(target_os = "macos"))]
+        let mut shown = whole_minutes(duration);
         loop {
             match with_machine(|machine| machine.tick(generation, Clock::now())) {
                 Tick::Superseded => return,
-                Tick::Waiting(remaining) => tokio::time::sleep(remaining.min(TIMER_STEP)).await,
+                Tick::Waiting(remaining) => {
+                    #[cfg(not(target_os = "macos"))]
+                    if whole_minutes(remaining) != shown {
+                        shown = whole_minutes(remaining);
+                        publish_time_left(&app);
+                    }
+                    tokio::time::sleep(remaining.min(TIMER_STEP)).await;
+                }
                 Tick::Resumed => {
                     log::info!("timed clipboard history pause ended");
                     publish(&app);
@@ -259,7 +278,15 @@ pub(crate) fn pause_for(app: &AppHandle, duration: Duration) {
     });
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// The length a menu asked for, if it is one that the menus offer.
+pub(crate) fn offered_duration(minutes: u64) -> Result<Duration, String> {
+    if TIMED_PAUSE_MINUTES.contains(&minutes) {
+        Ok(Duration::from_secs(minutes * 60))
+    } else {
+        Err("Unsupported pause length".into())
+    }
+}
+
 pub(crate) fn view() -> PauseView {
     let machine = MACHINE.lock().unwrap_or_else(|error| error.into_inner());
     PauseView::of(machine.state, Clock::now())
@@ -442,20 +469,16 @@ mod tests {
     }
 
     #[test]
-    fn toggle_atomically_flips_state_and_cancels_timed_pause() {
-        let start = Clock::now();
-        let mut machine = Machine::new();
-        assert_eq!(machine.toggle(), PauseState::PausedIndefinitely);
-        assert!(machine.paused());
-        assert_eq!(machine.toggle(), PauseState::Recording);
-        assert!(!machine.paused());
-
-        let timer = timed(&mut machine, start, 5 * MINUTE);
-        assert_eq!(machine.toggle(), PauseState::Recording);
-        assert_eq!(
-            machine.tick(timer, later(start, 5 * MINUTE, 5 * MINUTE)),
-            Tick::Superseded
-        );
+    fn menus_can_only_ask_for_the_offered_lengths() {
+        for minutes in [5, 15, 30, 60] {
+            assert_eq!(
+                offered_duration(minutes),
+                Ok(Duration::from_secs(minutes * 60))
+            );
+        }
+        for minutes in [0, 1, 6, 61, u64::MAX] {
+            assert!(offered_duration(minutes).is_err());
+        }
     }
 
     #[test]

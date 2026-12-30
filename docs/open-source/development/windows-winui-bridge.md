@@ -15,7 +15,7 @@ fails. Ordinary Windows `npm run dev:debug` still defaults to WebView unless
 ## Initialization and messages
 
 Rust loads the adjacent DLL and checks `vpaste_winui_protocol_version` before
-initialization. Version 15 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
+initialization. Version 17 is defined by `winui_panel/bridge.rs` and `WinUiBridge.h`.
 A missing or incompatible version is a startup error with a rebuild instruction;
 an old DLL must not silently run against a new Rust host.
 
@@ -51,6 +51,19 @@ pixels. The popup uses a 2-DIP gap at the icon edge. Clicks outside the reported
 icon rectangle use the click coordinates to cover the overflow tray.
 The tray click enters the first row with pointer focus, not a remembered
 keyboard cue. Subsequent Tab and arrow navigation keep system focus visuals.
+
+The timed-pause options open inside the popup, because a press outside this one
+window closes it. `nativeTrayState` carries `paused` and `remainingMinutes`
+(null while recording or without an end). `nativeTrayAction` returns the state
+the menu showed and, for `pauseFor`, one of 5, 15, 30 or 60 minutes. The switch
+sets the opposite of the shown state instead of toggling, so a timed pause that
+ends during the click cannot start a new pause.
+
+`vpaste_winui_set_capture_hidden` applies the screen capture setting to the
+panel, reader, queue and their system popups, open or not. A new HWND that shows
+clipboard content must be listed in `WinUiCapturePrivacy.h` and apply the setting
+before its first show. The tray menu and settings stay visible on purpose.
+`SetWindowDisplayAffinity` is best effort and is not a security boundary.
 
 Callbacks on the WinUI STA may enqueue Tauri main-thread work; they must not
 synchronously wait for that event loop when it may already be waiting for WinUI.

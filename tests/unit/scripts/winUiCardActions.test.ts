@@ -35,7 +35,7 @@ describe("WinUI card action wiring", () => {
         const expectedIds = [
             "Paste", "PastePlain", "CopyFolder", "Pin", "PinOff", "Favorite", "RemoveFavorite", "Delete",
             "Preview", "Edit", "ScanText", "Tag", "OpenFolder", "ExportImage", "CopyColor", "Add",
-            "Filter", "Update", "OpenMain", "Settings", "Quit",
+            "Filter", "Update", "OpenMain", "TimedPause", "Settings", "Quit",
         ];
         expect(manifest.icons.map((icon: { id: string }) => icon.id)).toEqual(expectedIds);
         for (const icon of manifest.icons) {

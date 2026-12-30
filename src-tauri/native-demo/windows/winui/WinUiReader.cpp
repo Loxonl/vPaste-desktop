@@ -2,6 +2,7 @@
 #include "WinUiReader.h"
 #include "WinUiResourceProbe.h"
 #include "WinUiAppearance.h"
+#include "WinUiCapturePrivacy.h"
 #include "WinUiHeaderArtwork.h"
 #include "WinUiIconMotion.h"
 #include "WinUiMotion.h"
@@ -56,6 +57,7 @@ using namespace winrt::Microsoft::UI::Xaml::Media;
 using namespace winrt::Windows::Data::Json;
 using winrt::Windows::UI::Color;
 constexpr wchar_t ReaderClass[] = L"VPasteWinUiReader";
+static_assert(ShowsClipboardContent(ReaderClass));
 constexpr UINT ReaderFrameMessage = WM_APP + 0x3F1;
 constexpr double FormHeadingInset = 12;
 constexpr auto CopyFeedbackDuration = std::chrono::milliseconds(1200);
@@ -557,6 +559,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 return 0;
             case WM_NCHITTEST: return HTCLIENT;
             case WM_ERASEBKGND: return 1;
+            case WM_SHOWWINDOW: KeepCapturePrivacyWhenShown(handle, wparam != 0); break;
             case WM_SIZE: self->Resize(); return 0;
             case WM_CLOSE:
                 self->RequestClose();
@@ -608,6 +611,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
             WS_POPUP | WS_THICKFRAME | WS_SYSMENU, 0, 0, 760, 560,
             nullptr, nullptr, GetModuleHandleW(nullptr), this);
         winrt::check_bool(window != nullptr);
+        (void)ApplyCapturePrivacyToHwnd(window, g_captureHidden);
         try {
             source = Hosting::DesktopWindowXamlSource();
             source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
@@ -2028,7 +2032,7 @@ struct Reader::Impl : std::enable_shared_from_this<Reader::Impl> {
                 auto path = ReaderText(detail, 12); ApplyStyle(path, L"VPaste.Secondary");
                 path.TextWrapping(TextWrapping::NoWrap); path.TextTrimming(TextTrimming::CharacterEllipsis);
                 if (imageCaption) path.TextAlignment(TextAlignment::Center);
-                ToolTipService::SetToolTip(path, winrt::box_value(detail)); description.Children().Append(path);
+                SetContentToolTip(path, detail); description.Children().Append(path);
             }
             description.Margin(imageCaption ? Thickness{0, 12, 0, 0} : Thickness{0, 0, 0, 8});
             if (imageCaption) Grid::SetRow(description, 1);

@@ -48,7 +48,7 @@ describe("reviewed reference artwork and native window contracts", () => {
         const rust = read("src-tauri/src/winui_panel.rs");
         expect(rust.includes('"nativeTrayAction" => tray::dispatch')).toBe(true);
         const tray = read("src-tauri/src/winui_panel/tray.rs");
-        for (const action of ["toggle_clipboard_history_paused", "show_main_panel_for_app", "open_config_window_from_source", "restart_and_install_app_update", "quit_app"]) {
+        for (const action of ["history_pause::set_paused", "history_pause::pause_for", "show_main_panel_for_app", "open_config_window_from_source", "restart_and_install_app_update", "quit_app"]) {
             expect(tray).toContain(action);
         }
     });

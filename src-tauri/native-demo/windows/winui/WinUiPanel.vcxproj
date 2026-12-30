@@ -108,6 +108,7 @@
     <ClInclude Include="WinUiIconMotion.h" />
     <ClInclude Include="WinUiGeometry.h" />
     <ClInclude Include="WinUiBridge.h" />
+    <ClInclude Include="WinUiCapturePrivacy.h" />
     <ClInclude Include="WinUiDiagnostics.h" />
     <ClInclude Include="WinUiResourceProbe.h" />
     <ClInclude Include="WinUiQueueView.h" />

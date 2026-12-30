@@ -812,23 +812,30 @@ fn insert_rich_text_if_present(
     Ok(None)
 }
 
-/// macOS 剪贴板图像选优：仅当 `com.compuserve.gif` 经逐帧解码确认为真多帧动图时才优先于 `public.png`；
-/// 单帧静态 GIF 与 `public.png` 并存时优先无损 PNG，独有单帧 GIF 仍保留原件。
-fn select_macos_pasteboard_image_bytes(board: id, limit: usize) -> Result<Option<Vec<u8>>, String> {
+/// macOS 剪贴板图像选优：仅当 `com.compuserve.gif` 经单次有界探测确认为真多帧动图时才优先于 `public.png`；
+/// 单帧静态 GIF 与 `public.png` 并存时优先无损 PNG，独有单帧 GIF 仍保留原件，并向下透传探测结果消除重复扫描。
+fn select_macos_pasteboard_image_bytes(
+    board: id,
+    limit: usize,
+) -> Result<Option<(Vec<u8>, Option<crate::gif_inspect::GifInspection>)>, String> {
     let source = pasteboard_source(board, false);
     let gif = read_pasteboard_data_from(source, &["com.compuserve.gif"], limit)?;
     let mut single_frame_gif = None;
     if let Some(bytes) = gif {
-        let kind = {
+        let inspection = {
             let _decode_guard = crate::image_preview::decode_lock()?;
-            crate::gif_inspect::classify_gif(
+            crate::gif_inspect::inspect_gif(
                 &bytes,
                 crate::clipboard_budget::ImageOperation::Automatic,
             )?
         };
-        match kind {
-            crate::gif_inspect::GifKind::ValidAnimated => return Ok(Some(bytes)),
-            crate::gif_inspect::GifKind::ValidSingleFrame => single_frame_gif = Some(bytes),
+        match inspection.kind {
+            crate::gif_inspect::GifKind::ValidAnimated => {
+                return Ok(Some((bytes, Some(inspection))));
+            }
+            crate::gif_inspect::GifKind::ValidSingleFrame => {
+                single_frame_gif = Some((bytes, Some(inspection)));
+            }
             crate::gif_inspect::GifKind::Invalid => {}
         }
     }
@@ -839,7 +846,8 @@ fn select_macos_pasteboard_image_bytes(board: id, limit: usize) -> Result<Option
         source
     };
     let fallback =
-        read_pasteboard_data_from(source, &["public.png", "public.tiff", "public.jpeg"], limit)?;
+        read_pasteboard_data_from(source, &["public.png", "public.tiff", "public.jpeg"], limit)?
+            .map(|bytes| (bytes, None));
     Ok(fallback.or(single_frame_gif))
 }
 
@@ -850,24 +858,31 @@ fn insert_image_if_present(
 ) -> Result<Option<String>, String> {
     // 先校验 NSData 长度上限，再按“真多帧 GIF > public.png > tiff/jpeg > 独有单帧 GIF”选优。
     let board: id = unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
-    let Some(bytes) =
+    let Some((bytes, gif_inspection)) =
         select_macos_pasteboard_image_bytes(board, crate::clipboard_budget::IMAGE_SOURCE_BYTES)?
     else {
         return Ok(None);
     };
-    crate::image_preview::metadata_from_bytes("", &bytes)?;
+    crate::image_preview::metadata_from_bytes_with_gif_inspection(
+        "",
+        &bytes,
+        gif_inspection.map(Ok),
+    )?;
 
     if !same_snapshot(snapshot, pasteboard_change_count()) {
         return Ok(None);
     }
     info!("New image clipboard content detected");
-    Ok(clipboard::capture_image_with_text_and_app(
-        &bytes,
-        "",
-        &app_source.name,
-        &app_source.icon_path,
-        app_source.capture_request(queue_only),
-    ))
+    Ok(
+        clipboard::capture_image_with_text_and_app_with_gif_inspection(
+            &bytes,
+            "",
+            &app_source.name,
+            &app_source.icon_path,
+            app_source.capture_request(queue_only),
+            gif_inspection,
+        ),
+    )
 }
 
 fn emit_clipboard_event(app: &AppHandle, queue_only: bool) {
@@ -1479,7 +1494,15 @@ mod tests {
             let select = |limit| select_macos_pasteboard_image_bytes(board, limit);
             let _: isize = msg_send![board, clearContents];
             crate::write_macos_pasteboard_data(board, "com.compuserve.gif", &gif).unwrap();
-            assert_eq!(select(gif.len()), Ok(Some(gif.clone())));
+            let single = select(gif.len()).unwrap().unwrap();
+            assert_eq!(single.0, gif);
+            let single_inspection = single.1.expect("单帧 GIF 必须附带单次 GifInspection");
+            assert_eq!(
+                single_inspection.kind,
+                crate::gif_inspect::GifKind::ValidSingleFrame
+            );
+            assert_eq!(single_inspection.frame_count, 1);
+            assert!(single_inspection.all_frames_verified);
 
             let mut png = std::io::Cursor::new(Vec::new());
             image::RgbaImage::new(2, 2)
@@ -1490,13 +1513,23 @@ mod tests {
                 select(gif.len()),
                 Err(crate::clipboard_budget::limit_error())
             );
-            assert_eq!(select(png.get_ref().len()), Ok(Some(png.into_inner())));
+            let png_selected = select(png.get_ref().len()).unwrap().unwrap();
+            assert_eq!(png_selected.0, png.into_inner());
+            assert_eq!(png_selected.1, None);
 
             gif.pop();
             gif.extend(frame);
             gif.push(0x3b);
             crate::write_macos_pasteboard_data(board, "com.compuserve.gif", &gif).unwrap();
-            assert_eq!(select(gif.len()), Ok(Some(gif)));
+            let animated = select(gif.len()).unwrap().unwrap();
+            assert_eq!(animated.0, gif);
+            let animated_inspection = animated.1.expect("多帧 GIF 必须附带单次 GifInspection");
+            assert_eq!(
+                animated_inspection.kind,
+                crate::gif_inspect::GifKind::ValidAnimated
+            );
+            assert_eq!(animated_inspection.frame_count, 2);
+            assert!(animated_inspection.all_frames_verified);
             let _: () = msg_send![board, releaseGlobally];
         });
     }

@@ -5076,9 +5076,14 @@ void ApplyResponse(const std::string &bytes) {
                 }
                 const auto assetPath = data.GetNamedString(L"assetPath", L"");
                 const auto mediaError = data.GetNamedString(L"mediaError", L"");
-                const bool previewLimited = allowMedia && media.GetNamedBoolean(L"previewLimited", false);
-                if (allowMedia && !assetPath.empty() && media.GetNamedBoolean(L"animationLimited", false)) {
-                    // 打通 MediaCaption，对超限静态预览的动图在底部信息区展示轻量静态预览提示。
+                const auto previewTier = media.GetNamedString(L"previewTier", L"");
+                // 严格只降不升消费后端 previewTier 契约：Level 2 强制元数据占位，Level 1 恒定静态并展示轻量提示。
+                const bool previewLimited = allowMedia &&
+                    (previewTier == L"metadataPlaceholderOnly" || media.GetNamedBoolean(L"previewLimited", false));
+                const bool staticPosterOnly = allowMedia && !previewLimited && !assetPath.empty() &&
+                    (previewTier == L"staticPosterOnly" || media.GetNamedBoolean(L"animationLimited", false));
+                if (staticPosterOnly) {
+                    // 打通 MediaCaption，对 Level 1 静态预览的动图在底部信息区展示轻量静态预览提示。
                     auto stillNote = vpaste::winui::MediaCaption(media, L"", false);
                     if (stillNote.empty()) stillNote = std::wstring{Text(L"Still preview")};
                     row.mediaNote = winrt::hstring{stillNote};
@@ -5086,13 +5091,18 @@ void ApplyResponse(const std::string &bytes) {
                 if (allowMedia && !mediaError.empty()) {
                     ClearCardImageVisual(row, true);
                     SetCardDetailState(row, CardDetailState::Failed, mediaError);
+                } else if (previewLimited) {
+                    // Level 2 元数据占位：展示图标 + 文件基名/通用标题 + 13 字节头宽高 + 格式/大小 + 降级原因，零路径泄漏且禁 Retry。
+                    ClearCardImageVisual(row, true);
+                    if (row.itemType == L"Image" && detail.empty()) {
+                        row.preview.Text(Text(L"Image"));
+                    }
+                    const auto limitedCaption = winrt::hstring{vpaste::winui::MediaCaption(
+                        media, data.GetNamedString(L"dimensions", L""), true)};
+                    SetCardDetailState(row, CardDetailState::Limited, limitedCaption);
                 } else if (!assetPath.empty() && allowMedia) {
                     // 有图路径绝不提前置 Ready，保持 Loading 直至 CompleteCardBitmap 收到 ImageOpened。
                     AttachCardBitmap(row, hash, id, assetPath, static_cast<int>(data.GetNamedNumber(L"cardPixelWidth", 480)));
-                } else if (previewLimited) {
-                    ClearCardImageVisual(row, true);
-                    const auto limitedCaption = winrt::hstring{vpaste::winui::MediaCaption(media, L"", true)};
-                    SetCardDetailState(row, CardDetailState::Limited, limitedCaption);
                 } else if (row.itemType == L"Image" && allowMedia) {
                     // Image 行收到空 assetPath 且既非 previewLimited 也无 mediaError，不得误置 Ready 留下无反馈空白卡。
                     ClearCardImageVisual(row, true);

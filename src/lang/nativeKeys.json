@@ -199,5 +199,10 @@
   "Replace & retry": "ocr.overwriteAndRetry",
   "Switched to PP-OCRv5. Your current edits have been kept.": "ocr.draftKeptNotice",
   "Download failed. Try again.": "ocr.downloadFailed",
-  "The local model is missing or damaged. Download it again.": "ocr.model_unavailable"
+  "The local model is missing or damaged. Download it again.": "ocr.model_unavailable",
+  "File too large": "clipboard.degrade.fileTooLarge",
+  "Resolution too large": "clipboard.degrade.resolutionTooLarge",
+  "Too many frames": "clipboard.degrade.tooManyFrames",
+  "Decoded memory too large": "clipboard.degrade.decodedMemoryTooLarge",
+  "Source file missing": "clipboard.degrade.sourceMissing"
 }

@@ -983,6 +983,8 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
         preview_text: String,
         content: String,
         preview_content: String,
+        /// 由后端按 MediaIntent::Card 生成的静态 PNG 缩略图路径；超限/不可解码时为空串，严禁下发原图或原始 GIF。
+        thumbnail_path: String,
         app_source: &'a str,
         time: u64,
     }
@@ -1056,12 +1058,23 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
             } else {
                 String::new()
             };
+            let thumbnail_path = if stored.item_type == "Image" {
+                let source = if !stored.preview_content.is_empty() {
+                    stored.preview_content.as_str()
+                } else {
+                    stored.content.as_str()
+                };
+                crate::media_resources::card_thumbnail_path_for_queue(source)
+            } else {
+                String::new()
+            };
             WinUiQueueItem {
                 hash: &stored.hash,
                 item_type: &stored.item_type,
                 preview_text,
                 content,
                 preview_content,
+                thumbnail_path,
                 app_source: &stored.app_source,
                 time: stored.time,
             }
@@ -1954,6 +1967,13 @@ mod tests {
                     assert_eq!(row["previewContent"], "");
                     assert_eq!(row["content"], original);
                     assert!(std::path::Path::new(&original).is_file());
+                    let thumb = row["thumbnailPath"].as_str().unwrap_or("");
+                    assert!(
+                        !thumb.is_empty()
+                            && thumb != original
+                            && crate::valid_png_cache_file(std::path::Path::new(thumb)),
+                        "WinUI 队列视图必须消费后端静态 PNG 缩略图而非原图路径"
+                    );
                 }
             };
             check_rows(&[0, 1]);

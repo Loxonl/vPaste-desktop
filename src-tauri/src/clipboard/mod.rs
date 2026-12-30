@@ -4474,6 +4474,7 @@ pub fn insert_image_with_text_and_app(
         app_source,
         app_icon_path,
         false.into(),
+        None,
     )
 }
 
@@ -4490,6 +4491,26 @@ pub fn capture_image_with_text_and_app(
         app_source,
         app_icon_path,
         context.into(),
+        None,
+    )
+}
+
+/// 采集图片入库并复用采集阶段已完成的一次性 `GifInspection`，消除采集→预热多轮重复逐帧扫描。
+pub(crate) fn capture_image_with_text_and_app_with_gif_inspection(
+    content: &Vec<u8>,
+    text_content: &str,
+    app_source: &str,
+    app_icon_path: &str,
+    context: impl Into<CaptureRequest>,
+    gif_inspection: Option<crate::gif_inspect::GifInspection>,
+) -> Option<String> {
+    insert_image_with_text_and_app_impl(
+        content,
+        text_content,
+        app_source,
+        app_icon_path,
+        context.into(),
+        gif_inspection,
     )
 }
 
@@ -4499,6 +4520,7 @@ fn insert_image_with_text_and_app_impl(
     app_source: &str,
     app_icon_path: &str,
     request: CaptureRequest,
+    gif_inspection: Option<crate::gif_inspect::GifInspection>,
 ) -> Option<String> {
     let _cleanup = crate::auto_cleanup::pause();
     if content.len() > crate::clipboard_budget::IMAGE_SOURCE_BYTES {
@@ -4513,7 +4535,11 @@ fn insert_image_with_text_and_app_impl(
     let persisted = save_captured_data(content, &hash)?;
     created_files.track(&persisted);
     let path = persisted.into_path();
-    if let Err(err) = crate::media_resources::prepare_captured_card(&path, Some(content)) {
+    if let Err(err) = crate::media_resources::prepare_captured_card_with_gif_inspection(
+        &path,
+        Some(content),
+        gif_inspection.map(Ok),
+    ) {
         error!("Failed to prepare captured image thumbnail: {err}");
     }
     let item = Item {

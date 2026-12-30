@@ -2,10 +2,13 @@
 //!
 //! 用于 Windows/macOS 剪贴板采集、写回分流与图片预览元数据统一判定：
 //! - 锁内仅使用 `validate_gif_header_budget` 执行 O(1) 魔数与逻辑画布尺寸预算预检；
-//! - 关板后使用 `classify_gif` 执行全块结构扫描至流尾 `0x3b` + 预算内逐帧 LZW 真实解码；
+//! - 超大文件降级占位使用 `peek_gif_header_from_file` 仅读取前 13 字节校验头与逻辑画布宽高；
+//! - 关板后使用 `inspect_gif` 执行单次全块结构扫描至流尾 `0x3b` + 预算内逐帧 LZW 真实解码；
 //! - 使用 `decode_gif_first_frame_rgba` 合成完整逻辑画布尺寸的第 1 帧（正确处理子帧偏移与透明背景）。
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::path::Path;
 
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageDecoder, ImageError, Limits, RgbaImage};
@@ -29,9 +32,62 @@ pub enum GifKind {
     Invalid,
 }
 
+/// 单次有界探测 `inspect_gif` 的综合输出。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GifInspection {
+    /// GIF 合法性与单帧/多帧分类。
+    pub kind: GifKind,
+    /// 逻辑画布宽度（像素）。
+    pub width: u32,
+    /// 逻辑画布高度（像素）。
+    pub height: u32,
+    /// 块扫描确认的总帧描述符数（无效时为 0）。
+    pub frame_count: u32,
+    /// 是否在播放预算内（帧数 `<= ANIMATION_FRAMES` 且累计画布像素 `<= ANIMATION_PIXELS`）
+    /// 将全部帧 LZW 解码校验通过直至迭代器返回 `None`；超播放预算截断停扫时为 `false`。
+    pub all_frames_verified: bool,
+}
+
 /// 快速判断字节切片是否具备 6 字节 GIF 魔数（`GIF87a` / `GIF89a`）。
 pub fn is_gif_header(bytes: &[u8]) -> bool {
     bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a")
+}
+
+/// 从内存前 13 字节解析合法 GIF 魔数与非零逻辑画布宽高，不做任何块扫描或像素解码。
+fn peek_gif_header_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !is_gif_header(bytes) || bytes.len() < 13 {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// O(1) 轻量文件头读取：仅打开文件读取前 13 字节校验 `GIF87a`/`GIF89a` 魔数与非零逻辑宽高。
+///
+/// 严格区分三类返回：
+/// - `Ok(Some((w, h)))`：确证具备合法 13 字节 GIF 头且宽高非零；
+/// - `Ok(None)`：确定非 GIF 文件、不足 13 字节或宽高为 0；
+/// - `Err(io_err)`：打开或读取文件时发生 I/O 错误（如权限不足、句柄异常等），严禁静默伪装为非 GIF。
+///
+/// 绝不读取第 13 字节之后的任何内容，不进入块扫描或像素解码，专用于 `> 32 MiB` 超大本地
+/// `.gif` 文件在 Level 2 元数据占位卡中准确识别格式与逻辑尺寸。
+pub fn peek_gif_header_from_file(path: &Path) -> Result<Option<(u32, u32)>, String> {
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let mut header = [0_u8; 13];
+    let mut filled = 0_usize;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => return Ok(None),
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(peek_gif_header_from_bytes(&header))
 }
 
 /// 锁内 O(1) 轻量预检：仅校验 GIF 魔数、总字节预算与逻辑屏幕尺寸预算，严禁做像素/LZW 解码。
@@ -49,11 +105,9 @@ pub fn validate_gif_header_budget(
     if bytes.len() > IMAGE_SOURCE_BYTES {
         return Err(limit_error());
     }
-    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
-    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    if width == 0 || height == 0 {
+    let Some((width, height)) = peek_gif_header_from_bytes(bytes) else {
         return Ok(None);
-    }
+    };
     validate_dimensions(width, height, operation)?;
     Ok(Some((width, height)))
 }
@@ -153,19 +207,29 @@ fn bounded_gif_decoder(
     Ok(decoder)
 }
 
-/// 关板后受限逐帧完整校验 GIF 分类（严禁仅靠 `GIF89a` / `0x21 0xf9` / `NETSCAPE2.0` 推断动画）。
-pub fn classify_gif(bytes: &[u8], operation: ImageOperation) -> Result<GifKind, String> {
+/// 单次有界探测 GIF：一次全块结构扫描 + 播放预算内逐帧 LZW 解码，
+/// 同时输出分类、逻辑画布宽高、总帧数与全帧验真标志（严禁仅靠魔数或扩展块推断动画）。
+pub fn inspect_gif(bytes: &[u8], operation: ImageOperation) -> Result<GifInspection, String> {
+    let invalid = |width, height| GifInspection {
+        kind: GifKind::Invalid,
+        width,
+        height,
+        frame_count: 0,
+        all_frames_verified: false,
+    };
+
     let Some((width, height)) = validate_gif_header_budget(bytes, operation)? else {
-        return Ok(GifKind::Invalid);
+        return Ok(invalid(0, 0));
     };
     let Some(structural_frames) = scan_gif_structural_frames(bytes, width, height) else {
-        return Ok(GifKind::Invalid);
+        return Ok(invalid(width, height));
     };
+    let frame_count = u32::try_from(structural_frames).unwrap_or(u32::MAX);
 
     let decoder = match bounded_gif_decoder(bytes, operation) {
         Ok(decoder) => decoder,
         Err(ImageError::Limits(_)) => return Err(limit_error()),
-        Err(_) => return Ok(GifKind::Invalid),
+        Err(_) => return Ok(invalid(width, height)),
     };
 
     let mut frames = decoder.into_frames();
@@ -173,18 +237,28 @@ pub fn classify_gif(bytes: &[u8], operation: ImageOperation) -> Result<GifKind, 
         match frames.next() {
             Some(Ok(_)) => {}
             Some(Err(ImageError::Limits(_))) => return Err(limit_error()),
-            Some(Err(_)) | None => return Ok(GifKind::Invalid),
+            Some(Err(_)) | None => return Ok(invalid(width, height)),
         }
         return match frames.next() {
-            None => Ok(GifKind::ValidSingleFrame),
+            None => Ok(GifInspection {
+                kind: GifKind::ValidSingleFrame,
+                width,
+                height,
+                frame_count: 1,
+                all_frames_verified: true,
+            }),
             Some(Err(ImageError::Limits(_))) => Err(limit_error()),
-            Some(_) => Ok(GifKind::Invalid),
+            Some(_) => Ok(invalid(width, height)),
         };
     }
 
-    // 多帧动图在预览预算内逐帧校验 LZW 解码无误；超过预览预算的合法长动图
-    // 需完整无错解码前段（至少 2 帧）且全块结构已验证至 0x3b 才判 ValidAnimated。
+    // 多帧动图在播放预算内（帧数 <= ANIMATION_FRAMES 且累计画布像素 <= ANIMATION_PIXELS）
+    // 逐帧校验全部 LZW 帧直至迭代器返回 None；超过播放预算的合法长动图仅完整解码前段
+    // （至少 2 帧）并标记 all_frames_verified = false，供上层降级为静态海报。
     let pixels_per_frame = u64::from(width).saturating_mul(u64::from(height)).max(1);
+    let total_animation_pixels = structural_frames.saturating_mul(pixels_per_frame);
+    let within_animation_budget =
+        structural_frames <= ANIMATION_FRAMES && total_animation_pixels <= ANIMATION_PIXELS;
     let budget_frames = ANIMATION_FRAMES.min((ANIMATION_PIXELS / pixels_per_frame).max(2));
     let check_limit = structural_frames.min(budget_frames).max(2);
 
@@ -193,22 +267,37 @@ pub fn classify_gif(bytes: &[u8], operation: ImageOperation) -> Result<GifKind, 
         match frames.next() {
             Some(Ok(_)) => decoded += 1,
             Some(Err(ImageError::Limits(_))) => return Err(limit_error()),
-            Some(Err(_)) | None => return Ok(GifKind::Invalid),
+            Some(Err(_)) | None => return Ok(invalid(width, height)),
         }
     }
 
+    let mut exhausted_cleanly = false;
     if structural_frames <= check_limit {
-        // 未达预览帧数上限时，必须消费帧迭代器直至 None，严禁忽略尾部异常扩展导致的 Err。
+        // 未触发播放截断时必须消费帧迭代器直至 None，严禁忽略尾部异常扩展导致的 Err。
         loop {
             match frames.next() {
-                None => break,
+                None => {
+                    exhausted_cleanly = true;
+                    break;
+                }
                 Some(Err(ImageError::Limits(_))) => return Err(limit_error()),
-                Some(Err(_)) | Some(Ok(_)) => return Ok(GifKind::Invalid),
+                Some(Err(_)) | Some(Ok(_)) => return Ok(invalid(width, height)),
             }
         }
     }
 
-    Ok(GifKind::ValidAnimated)
+    Ok(GifInspection {
+        kind: GifKind::ValidAnimated,
+        width,
+        height,
+        frame_count,
+        all_frames_verified: within_animation_budget && exhausted_cleanly,
+    })
+}
+
+/// 关板后受限逐帧完整校验 GIF 分类（内部复用单次 `inspect_gif` 保持平滑兼容）。
+pub fn classify_gif(bytes: &[u8], operation: ImageOperation) -> Result<GifKind, String> {
+    inspect_gif(bytes, operation).map(|inspection| inspection.kind)
 }
 
 /// 解码并合成完整逻辑画布尺寸的 GIF 第 1 帧 RGBA 图像（正确处理子帧偏移与透明背景）。
@@ -385,5 +474,100 @@ mod tests {
         assert_eq!(rgba.get_pixel(1, 0).0, [0, 0, 0, 0]);
         assert_eq!(rgba.get_pixel(0, 1).0, [0, 0, 0, 0]);
         assert_eq!(rgba.get_pixel(1, 1).0, [255, 0, 0, 255]);
+    }
+
+    /// 构造指定逻辑画布尺寸与帧数的合法轻量 GIF89a（每帧 1x1 像素），用于快速边界测试。
+    fn canvas_gif_frames(width: u16, height: u16, count: usize) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend(width.to_le_bytes());
+        gif.extend(height.to_le_bytes());
+        gif.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        for _ in 0..count {
+            gif.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0]);
+        }
+        gif.push(0x3b);
+        gif
+    }
+
+    #[test]
+    fn inspect_gif_reports_dimensions_frame_count_and_all_frames_verified_boundaries() {
+        // 200 帧在播放预算内，全部帧解码通过直至 None。
+        let ok_200 = inspect_gif(&canvas_gif_frames(4, 3, 200), ImageOperation::Automatic).unwrap();
+        assert_eq!(
+            ok_200,
+            GifInspection {
+                kind: GifKind::ValidAnimated,
+                width: 4,
+                height: 3,
+                frame_count: 200,
+                all_frames_verified: true,
+            }
+        );
+
+        // 201 帧超 ANIMATION_FRAMES（200），仍识别为合法动图但 all_frames_verified 必须为 false。
+        let over_201 =
+            inspect_gif(&canvas_gif_frames(4, 3, 201), ImageOperation::Automatic).unwrap();
+        assert_eq!(over_201.kind, GifKind::ValidAnimated);
+        assert_eq!((over_201.width, over_201.height), (4, 3));
+        assert_eq!(over_201.frame_count, 201);
+        assert!(!over_201.all_frames_verified);
+
+        // 1000x1000x64 = 64,000,000（恰好等于 ANIMATION_PIXELS）全帧验真；65 帧截断且 false。
+        let ok_64m = inspect_gif(
+            &canvas_gif_frames(1000, 1000, 64),
+            ImageOperation::Automatic,
+        )
+        .unwrap();
+        assert_eq!(ok_64m.kind, GifKind::ValidAnimated);
+        assert_eq!(ok_64m.frame_count, 64);
+        assert!(ok_64m.all_frames_verified);
+
+        let over_65m = inspect_gif(
+            &canvas_gif_frames(1000, 1000, 65),
+            ImageOperation::Automatic,
+        )
+        .unwrap();
+        assert_eq!(over_65m.kind, GifKind::ValidAnimated);
+        assert_eq!(over_65m.frame_count, 65);
+        assert!(!over_65m.all_frames_verified);
+    }
+
+    #[test]
+    fn peek_gif_header_from_file_reads_only_13_bytes_even_for_oversized_files() {
+        let root = tempfile::tempdir().unwrap();
+        let huge_gif = root.path().join("huge.gif");
+        {
+            let mut file = File::create(&huge_gif).unwrap();
+            let mut header = b"GIF89a".to_vec();
+            header.extend(2560u16.to_le_bytes());
+            header.extend(1440u16.to_le_bytes());
+            header.extend([0x80, 0, 0]);
+            std::io::Write::write_all(&mut file, &header).unwrap();
+            // 扩展为 32 MiB + 1 B 稀疏大文件，验证 O(1) 轻读头直接返回逻辑宽高而不做整文件读取。
+            file.set_len(IMAGE_SOURCE_BYTES as u64 + 1).unwrap();
+        }
+        assert_eq!(
+            peek_gif_header_from_file(&huge_gif).unwrap(),
+            Some((2560, 1440))
+        );
+
+        // 非 GIF、不足 13 字节或宽高为 0 必须返回 Ok(None)。
+        let zero_dim = root.path().join("zero.gif");
+        std::fs::write(&zero_dim, b"GIF89a\x00\x00\x10\x00\x00\x00\x00").unwrap();
+        assert_eq!(peek_gif_header_from_file(&zero_dim).unwrap(), None);
+
+        let short_file = root.path().join("short.gif");
+        std::fs::write(&short_file, b"GIF89a\x01\x00").unwrap();
+        assert_eq!(peek_gif_header_from_file(&short_file).unwrap(), None);
+
+        let png_file = root.path().join("not-gif.png");
+        std::fs::write(&png_file, b"\x89PNG\r\n\x1a\n1234567890").unwrap();
+        assert_eq!(peek_gif_header_from_file(&png_file).unwrap(), None);
+
+        // 打开/读取遇 I/O 错误（如目录或不存在路径）必须返回 Err，绝不伪装为 Ok(None)。
+        let dir_path = root.path().join("unreadable-dir");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(peek_gif_header_from_file(&dir_path).is_err());
+        assert!(peek_gif_header_from_file(&root.path().join("missing.gif")).is_err());
     }
 }

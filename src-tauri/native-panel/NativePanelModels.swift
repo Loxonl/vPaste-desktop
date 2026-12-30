@@ -346,9 +346,20 @@ struct PanelCard: Decodable {
   let rich: [PanelBlock]
   // Image, or a File holding exactly one image path (WebView imageExportSourcePath).
   var exportImage = false
+  var previewTier: String? = nil
+  var degradeReason: String? = nil
+  var frameCount: UInt32? = nil
   var previewLimited: Bool? = nil
   var sourceBytes: UInt64? = nil
-  var isPreviewLimited: Bool { previewLimited ?? false }
+  var isPreviewLimited: Bool {
+    previewTier == "metadataPlaceholderOnly" || (previewLimited ?? false)
+  }
+  var isStaticPosterOnly: Bool { previewTier == "staticPosterOnly" }
+  /// 严格只降不升消费后端 previewTier：缺 previewTier 一律保守拒绝，仅 Level 0（autoPlayOnFocus）且携带受控动图副本时允许播放。
+  var allowsGifAutoPlay: Bool {
+    guard isGif, !animationPath.isEmpty, !isPreviewLimited else { return false }
+    return previewTier == "autoPlayOnFocus"
+  }
 }
 struct PanelCards: Decodable { let cards: [PanelCard] }
 

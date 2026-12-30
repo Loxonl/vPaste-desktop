@@ -36,6 +36,7 @@ vi.mock("@tauri-apps/plugin-log", () => ({ error: vi.fn() }));
 vi.mock("@mui/icons-material/CloseRounded", () => ({ default: () => <span /> }));
 vi.mock("@mui/icons-material/DeleteOutlineRounded", () => ({ default: () => <span /> }));
 vi.mock("@mui/icons-material/DragIndicatorRounded", () => ({ default: () => <span /> }));
+vi.mock("@mui/icons-material/ImageOutlined", () => ({ default: (props: Record<string, unknown>) => <span {...props} /> }));
 vi.mock("@mui/icons-material/MoreHorizRounded", () => ({ default: () => <span /> }));
 vi.mock("@mui/icons-material/SwapVertRounded", () => ({ default: () => <span /> }));
 vi.mock("@mui/icons-material/UndoRounded", () => ({ default: () => <span /> }));
@@ -121,7 +122,7 @@ describe("PasteQueue", () => {
         expect(await screen.findByText(`Paste from queue with ${shortcut}`)).toBeVisible();
     });
 
-    it("loads image thumbnails through the history preview asset command", async () => {
+    it("loads image thumbnails through the MediaIntent::Card static preview command", async () => {
         const imageState = {
             ...state(),
             items: [{
@@ -134,8 +135,17 @@ describe("PasteQueue", () => {
         };
         tauri.invoke.mockImplementation(async (command: string) => {
             if (command === "get_paste_queue_state") return imageState;
-            if (command === "history_image_card_preview_asset_path") {
-                return "/cache/image-card-preview.png";
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: "/cache/image-card-preview.png",
+                    metadata: {
+                        width: 240,
+                        height: 180,
+                        isGif: false,
+                        previewTier: "staticImage",
+                        previewLimited: false,
+                    },
+                };
             }
             return imageState;
         });
@@ -145,31 +155,58 @@ describe("PasteQueue", () => {
         await waitFor(() => {
             const image = container.querySelector("img");
             expect(tauri.invoke).toHaveBeenCalledWith(
-                "history_image_card_preview_asset_path",
-                { path: "/history/image-hash" },
+                "resolve_history_media",
+                {
+                    path: "/history/image-hash",
+                    intent: "card",
+                    refresh: false,
+                    cardPixelWidth: 240,
+                },
             );
             expect(image).toHaveAttribute("src", "asset:///cache/image-card-preview.png");
         });
     });
 
-    it("falls back to a data URL when an image preview asset cannot be created", async () => {
+    it("falls back to a lightweight icon and never invokes history_file_data_url when preview fails or is limited", async () => {
         const imageState = {
             ...state(),
-            items: [{
-                ...items[0],
-                hash: "fallback-image",
-                itemType: ItemType.Image,
-                content: "/history/original-image.bin",
-                previewContent: "/history/fallback-image-hash",
-            }],
+            items: [
+                {
+                    ...items[0],
+                    hash: "failed-image",
+                    itemType: ItemType.Image,
+                    content: "/history/original-failed.gif",
+                    previewContent: "/history/failed-image-hash",
+                },
+                {
+                    ...items[1],
+                    hash: "limited-image",
+                    itemType: ItemType.Image,
+                    content: "/history/original-limited.gif",
+                    previewContent: "",
+                },
+            ],
         };
         tauri.invoke.mockImplementation(async (command: string, args?: { path?: string }) => {
             if (command === "get_paste_queue_state") return imageState;
-            if (command === "history_image_card_preview_asset_path") {
-                throw new Error("preview unavailable");
+            if (command === "resolve_history_media") {
+                if (args?.path === "/history/failed-image-hash") {
+                    throw new Error("preview unavailable");
+                }
+                return {
+                    assetPath: "",
+                    metadata: {
+                        width: 4096,
+                        height: 4096,
+                        isGif: true,
+                        previewTier: "metadataPlaceholderOnly",
+                        degradeReason: "fileTooLarge",
+                        previewLimited: true,
+                    },
+                };
             }
             if (command === "history_file_data_url") {
-                return `data:image/png;base64,${args?.path === "/history/fallback-image-hash" ? "preview" : "original"}`;
+                throw new Error("history_file_data_url must never be called by PasteQueue");
             }
             return imageState;
         });
@@ -177,14 +214,23 @@ describe("PasteQueue", () => {
         const { container } = render(<PasteQueue />);
 
         await waitFor(() => {
-            expect(tauri.invoke).toHaveBeenCalledWith("history_file_data_url", {
-                path: "/history/fallback-image-hash",
+            expect(tauri.invoke).toHaveBeenCalledWith("resolve_history_media", {
+                path: "/history/failed-image-hash",
+                intent: "card",
+                refresh: false,
+                cardPixelWidth: 240,
             });
-            expect(container.querySelector("img")).toHaveAttribute(
-                "src",
-                "data:image/png;base64,preview",
-            );
+            expect(tauri.invoke).toHaveBeenCalledWith("resolve_history_media", {
+                path: "/history/original-limited.gif",
+                intent: "card",
+                refresh: false,
+                cardPixelWidth: 240,
+            });
         });
+
+        expect(container.querySelectorAll("img")).toHaveLength(0);
+        expect(container.querySelectorAll("[data-queue-image-fallback='true']")).toHaveLength(2);
+        expect(tauri.invoke).not.toHaveBeenCalledWith("history_file_data_url", expect.anything());
     });
 
     it("shows useful compact content for every non-image queue item type", async () => {

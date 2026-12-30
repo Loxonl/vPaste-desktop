@@ -104,8 +104,8 @@ struct QueueItem {
     winrt::hstring itemType;
     winrt::hstring previewText;
     winrt::hstring appSource;
+    /// 仅接受后端 MediaIntent::Card 生成的受控静态 PNG 缩略图路径，严禁直挂原图或原始 GIF。
     winrt::hstring imagePath;
-    winrt::hstring imageSource;
 };
 
 winrt::hstring FileName(const winrt::hstring &path) {
@@ -929,7 +929,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             if (const auto found = rowVisuals.find(item.hash); found != rowVisuals.end()) {
                 auto visual = found->second;
                 if (visual.language == languageRevision && visual.item.itemType == item.itemType && visual.item.previewText == item.previewText &&
-                    visual.item.imagePath == item.imagePath && visual.item.imageSource == item.imageSource &&
+                    visual.item.imagePath == item.imagePath &&
                     visual.item.appSource == item.appSource) {
                     SetNext(visual, index == 0);
                     visual.paste.IsEnabled(!busy); visual.remove.IsEnabled(!busy); visual.handle.IsEnabled(!busy && !Confirming());
@@ -1054,30 +1054,24 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             const auto glyph = Glyph(TypeGlyph(item.itemType));
             glyph.FontSize(22);
             identity.Children().Append(glyph);
-            if (!item.imagePath.empty() || !item.imageSource.empty()) {
+            if (!item.imagePath.empty()) {
                 Image image;
                 image.Stretch(Stretch::Uniform);
                 image.ImageOpened([glyph](auto const &, auto const &) { glyph.Visibility(Visibility::Collapsed); });
-                const auto load = [](const Image &target, const winrt::hstring &path) {
-                    if (path.empty()) return false;
-                    try {
-                        Media::Imaging::BitmapImage bitmap;
-                        bitmap.DecodePixelWidth(76);
-                        bitmap.UriSource(LocalAssetUri(path));
-                        target.Source(bitmap);
-                        return true;
-                    } catch (const winrt::hresult_error &) {
-                        return false;
-                    }
-                };
-                const bool previewSet = item.imagePath != item.imageSource && load(image, item.imagePath);
-                if (previewSet && !item.imageSource.empty()) {
-                    image.ImageFailed([load, source = item.imageSource](auto const &sender, auto const &) mutable {
-                        load(sender.template as<Image>(), std::exchange(source, {}));
-                    });
+                // 队列视图严禁回退原图或原始 GIF：静态 PNG 加载失败时保持类型图标可见。
+                image.ImageFailed([glyph](auto const &sender, auto const &) {
+                    sender.template as<Image>().Source(nullptr);
+                    glyph.Visibility(Visibility::Visible);
+                });
+                try {
+                    Media::Imaging::BitmapImage bitmap;
+                    bitmap.DecodePixelWidth(76);
+                    bitmap.UriSource(LocalAssetUri(item.imagePath));
+                    image.Source(bitmap);
+                    identity.Children().Append(image);
+                } catch (const winrt::hresult_error &) {
+                    glyph.Visibility(Visibility::Visible);
                 }
-                // The type glyph stays visible until a local image decodes.
-                if (previewSet || load(image, item.imageSource)) identity.Children().Append(image);
             }
             Grid::SetColumn(details, 1); itemContent.Children().Append(identity); itemContent.Children().Append(details);
             position.Children().Append(QueueGrip());
@@ -1251,8 +1245,8 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
                     type,
                     preview,
                     item.GetNamedString(L"appSource", L""),
-                    type == L"Image" ? item.GetNamedString(L"previewContent", L"") : winrt::hstring{},
-                    type == L"Image" ? content : winrt::hstring{}});
+                    // 仅消费后端下发的 MediaIntent::Card 静态 PNG 缩略图路径，绝不直读 previewContent/content 原件。
+                    type == L"Image" ? item.GetNamedString(L"thumbnailPath", L"") : winrt::hstring{}});
             }
         }
 

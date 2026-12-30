@@ -221,6 +221,9 @@ const ClipboardCardComponent = forwardRef<HTMLDivElement, ClipboardCardProps>(fu
     const updateGifFormat = useCallback((gif: boolean) => {
         setIsGifFormat(gif);
     }, []);
+    useEffect(() => {
+        setIsGifFormat(false);
+    }, [item.getHash()]);
 
     const clearDragTextGesture = useCallback(() => {
         dragTextGestureRef.current = null;

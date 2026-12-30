@@ -12,6 +12,7 @@ import Button from "@mui/material/Button";
 import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import DragIndicatorRoundedIcon from "@mui/icons-material/DragIndicatorRounded";
+import ImageOutlinedIcon from "@mui/icons-material/ImageOutlined";
 import MoreHorizRoundedIcon from "@mui/icons-material/MoreHorizRounded";
 import SwapVertRoundedIcon from "@mui/icons-material/SwapVertRounded";
 import UndoRoundedIcon from "@mui/icons-material/UndoRounded";
@@ -97,67 +98,63 @@ function queueItemLabel(item: Item) {
     return item.getTextContent() || item.getContent();
 }
 
+type QueueMediaResource = {
+    assetPath: string;
+    metadata?: {
+        previewLimited?: boolean;
+        previewTier?: string;
+    };
+};
+
 function QueueImagePreview({ item }: { item: Item }) {
-    const previewPath = item.getPreviewContent();
-    const sourcePath = item.getContent();
+    const targetPath = item.getPreviewContent() || item.getContent();
     const [src, setSrc] = useState("");
-    const fallbackAttempted = useRef(false);
 
     useEffect(() => {
         let cancelled = false;
-        fallbackAttempted.current = false;
         setSrc("");
 
         const load = async () => {
             try {
-                const assetPath = await invoke<string>(
-                    "history_image_card_preview_asset_path",
-                    { path: previewPath },
-                );
-                if (!cancelled) setSrc(convertFileSrc(assetPath));
-            } catch {
-                try {
-                    const dataUrl = await invoke<string>("history_file_data_url", {
-                        path: previewPath,
-                    });
-                    if (!cancelled) setSrc(dataUrl);
-                } catch (reason) {
-                    if (!cancelled) {
-                        error(`Failed to load paste queue image preview: ${reason}`);
-                    }
+                // 队列视图统一消费后端 MediaIntent::Card 静态 PNG 缩略图，严禁回退 history_file_data_url 直读原图。
+                const resource = await invoke<QueueMediaResource>("resolve_history_media", {
+                    path: targetPath,
+                    intent: "card",
+                    refresh: false,
+                    cardPixelWidth: 240,
+                });
+                const isLimited = resource.metadata?.previewTier === "metadataPlaceholderOnly"
+                    || Boolean(resource.metadata?.previewLimited);
+                if (!cancelled) {
+                    setSrc(!isLimited && resource.assetPath ? convertFileSrc(resource.assetPath) : "");
+                }
+            } catch (reason) {
+                if (!cancelled) {
+                    setSrc("");
+                    error(`Failed to load paste queue image preview: ${reason}`);
                 }
             }
         };
 
-        if (previewPath) void load();
+        if (targetPath) void load();
         return () => {
             cancelled = true;
         };
-    }, [item.getHash(), previewPath]);
-
-    const recoverSource = () => {
-        if (fallbackAttempted.current || !sourcePath) {
-            setSrc("");
-            return;
-        }
-        fallbackAttempted.current = true;
-        setSrc("");
-        void invoke<string>("history_file_data_url", { path: sourcePath })
-            .then(setSrc)
-            .catch(reason => error(`Failed to recover paste queue image preview: ${reason}`));
-    };
+    }, [item.getHash(), targetPath]);
 
     return (
         <span className={styles.thumbnailFrame} aria-hidden="true">
-            {src && (
+            {src ? (
                 <img
                     className={styles.thumbnail}
                     src={src}
                     alt=""
                     draggable={false}
                     decoding="async"
-                    onError={recoverSource}
+                    onError={() => setSrc("")}
                 />
+            ) : (
+                <ImageOutlinedIcon fontSize="small" data-queue-image-fallback="true" />
             )}
         </span>
     );

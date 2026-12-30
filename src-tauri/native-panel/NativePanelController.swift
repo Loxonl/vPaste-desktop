@@ -1188,9 +1188,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     loadingQuery = nil
     pendingSubmit = nil
   }
+  static func isRepeatedSubmit(_ event: NSEvent?) -> Bool {
+    guard let event, event.type == .keyDown else { return false }
+    return event.isARepeat
+  }
   private func submitResult(_ operation: String = "paste", quickIndex: Int? = nil) {
     guard !busyAction, !hiding, !dragging, searchEditor?.hasMarkedText() != true,
-      NSApp.currentEvent?.isARepeat != true else { return }
+      !Self.isRepeatedSubmit(NSApp.currentEvent) else { return }
     let query = currentQuery
     if !hasCurrentResults, loadingQuery != query { reload() }
     if loadingQuery == query {

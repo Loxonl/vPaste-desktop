@@ -14,6 +14,9 @@ use super::capture_monitor::{self, CaptureMonitor};
 use super::diagnostics::{self, ReadTrace};
 use crate::clipboard;
 use crate::clipboard::windows::image_convert;
+use crate::clipboard::windows_app_source::{
+    ignores_app, is_vpaste_app_source, source_name_for_exe,
+};
 use crate::config;
 use crate::{
     CLIPBOARD_HISTORY_PAUSED, CLIPBOARD_IGNORE_CHANGES_UNTIL, CLIPBOARD_IGNORE_NEXT_CHANGE,
@@ -375,11 +378,7 @@ fn is_clipboard_history_paused() -> bool {
 }
 
 fn is_ignored_app_source(app_source: &str) -> bool {
-    !app_source.is_empty()
-        && config::get()
-            .ignored_app_sources
-            .iter()
-            .any(|source| source == app_source)
+    ignores_app(&config::get().ignored_app_sources, app_source)
 }
 
 pub fn start(app: AppHandle) {
@@ -2342,22 +2341,15 @@ fn clipboard_sequence_number() -> u32 {
     0
 }
 
+/// The executable of a running process, as Windows reports it.
 #[cfg(target_os = "windows")]
-fn clipboard_app_source() -> (AppSource, Option<PathBuf>) {
+pub(super) fn process_exe_path(pid: u32) -> Option<PathBuf> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
 
-    type Hwnd = *mut c_void;
     type Handle = *mut c_void;
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetClipboardOwner() -> Hwnd;
-        fn GetForegroundWindow() -> Hwnd;
-        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
-    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -2369,6 +2361,45 @@ fn clipboard_app_source() -> (AppSource, Option<PathBuf>) {
             size: *mut u32,
         ) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+
+    let mut buffer = [0_u16; 1024];
+    let mut size = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size) } != 0;
+    unsafe {
+        CloseHandle(process);
+    }
+    (ok && size > 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size as usize])))
+}
+
+/// The icon that a copy from this executable would record.
+#[cfg(target_os = "windows")]
+pub(super) fn icon_for_exe(name: &str, exe_path: PathBuf) -> String {
+    let mut source = AppSource {
+        name: name.to_string(),
+        icon_path: String::new(),
+        exe_path,
+    };
+    resolve_app_source_icon(&mut source);
+    source.icon_path
+}
+
+#[cfg(target_os = "windows")]
+fn clipboard_app_source() -> (AppSource, Option<PathBuf>) {
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClipboardOwner() -> Hwnd;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
     }
 
     let owner = unsafe { GetClipboardOwner() };
@@ -2389,22 +2420,9 @@ fn clipboard_app_source() -> (AppSource, Option<PathBuf>) {
         return Default::default();
     }
 
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() {
+    let Some(exe_path) = process_exe_path(pid) else {
         return Default::default();
-    }
-
-    let mut buffer = [0_u16; 1024];
-    let mut size = buffer.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size) } != 0;
-    unsafe {
-        CloseHandle(process);
-    }
-    if !ok || size == 0 {
-        return Default::default();
-    }
-
-    let exe_path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size as usize]));
+    };
     if owner.is_null() {
         // Foreground identity is not source attribution. Keep it separate so
         // it never becomes a history source, icon, or privacy-filter identity.
@@ -2427,13 +2445,8 @@ fn clipboard_app_source() -> (AppSource, Option<PathBuf>) {
         return (cached, None);
     }
 
-    let app_name = exe_path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .map(clean_app_source)
-        .filter(|name| !name.is_empty());
     (
-        app_name
+        source_name_for_exe(&exe_path)
             .map(|name| AppSource {
                 icon_path: String::new(),
                 exe_path,
@@ -2472,20 +2485,6 @@ fn resolve_app_source_icon(source: &mut AppSource) {
 #[cfg(not(target_os = "windows"))]
 fn clipboard_app_source() -> (AppSource, Option<PathBuf>) {
     (AppSource::default(), None)
-}
-
-fn is_vpaste_app_source(name: &str) -> bool {
-    name.eq_ignore_ascii_case("vPaste") || name.eq_ignore_ascii_case("vpaste")
-}
-
-fn clean_app_source(name: &str) -> String {
-    Path::new(name)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or(name)
-        .trim()
-        .trim_end_matches(".exe")
-        .to_string()
 }
 
 #[cfg(target_os = "windows")]

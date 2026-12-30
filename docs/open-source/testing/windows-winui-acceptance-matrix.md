@@ -14,6 +14,16 @@ unavailable, and `--main-ui=webview` remains available as a per-launch override.
 The historical audit batches below retain their original scope and local
 evidence; the Release memory comparison is recorded separately below.
 
+## 2026-12-29 Screen capture setting, timed pause and ignored-app picker
+
+| Evidence | Coverage and limits |
+| --- | --- |
+| **S** | The capture setting covers the WebView clipboard windows and the WinUI panel, reader, queue and system popups. Settings, release notes, onboarding and the tray stay visible. The size and transparency previews show real records in the panel's own window, so they stay hidden too. The tray offers 5, 15, 30 and 60 minutes or no end. Copies, running apps and picked `.exe` files share one name function, and ignored names match without regard to case. |
+| **U** | Pause state and countdown rounding, tray action validation, menu resizing, app names, matching and shell exclusions, the settings manager and the WebView tray menu. |
+| **X** | The Debug probes cover the capture export, the tray rows, the options and the time left. They were written without a Windows machine and have not been compiled or run. |
+| **A** | None. |
+| **M** | Pending on Windows 11. With the setting on, take a Win+Shift+S screenshot, record and share the screen with the panel, reader, editor and queue open, also after hiding and showing each again. Check a tooltip and a card menu. Check that settings and the tray stay visible. Start a 5-minute pause, watch the time left in an open menu, and confirm that recording resumes by itself. Ignore a running app and a picked `.exe`, including a Store app, then copy from each. Repeat in `--main-ui=webview`. The `*-win32.png` settings baselines need regeneration on Windows. |
+
 ## 2026-12-19 Empty history and focus loss (#517)
 
 | Evidence | Coverage and limits |

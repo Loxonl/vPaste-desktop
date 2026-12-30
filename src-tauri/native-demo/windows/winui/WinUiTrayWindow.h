@@ -11,7 +11,16 @@ namespace vpaste::winui {
 // A lazy popup on the main WinUI STA, independent of dock visibility.
 class TrayWindow {
 public:
-    using Request = std::function<std::uint64_t(wchar_t const *, POINT)>;
+    struct Action {
+        wchar_t const *name;
+        POINT point;
+        // Zero unless a timed pause was chosen.
+        int minutes;
+        // What the menu showed at the click. A timed pause can end in between,
+        // and the click must still do what its row said.
+        bool shownPaused;
+    };
+    using Request = std::function<std::uint64_t(Action const &)>;
     explicit TrayWindow(Request request);
     ~TrayWindow();
     TrayWindow(const TrayWindow &) = delete;
@@ -21,6 +30,7 @@ public:
     void Complete(std::uint64_t request, bool succeeded);
 #ifdef _DEBUG
     HWND Handle() const;
+    void TestOpenTimedPause();
     winrt::Microsoft::UI::Xaml::FrameworkElement TestRoot() const;
     friend winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::uint32_t &stage);
 #endif

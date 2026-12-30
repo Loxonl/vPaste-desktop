@@ -3,6 +3,7 @@ import { getLanguagePack } from "../lang";
 import Config from "./Config";
 import type { SettingsBridge } from "./SettingsBridge";
 import { DEFAULT_CONFIG } from "./settingsTypes";
+import { isWindowsPlatform } from "../shortcutDisplay";
 import type { UpdateState } from "../update";
 import { isPanelSize, type PanelSizeState } from "./panelSizePreview";
 import { DEFAULT_WINUI_PANEL_TRANSPARENCY, normalizeWinuiPanelTransparency, type WinuiPanelTransparencyState } from "./panelTransparencyPreview";
@@ -162,7 +163,8 @@ function createPreviewBridge(): SettingsBridge {
                 ];
                 break;
             case "list_running_app_source_options":
-                result = [{ source: "Safari", icon_path: null }, { source: "Notes", icon_path: null }];
+                result = (isWindowsPlatform() ? ["KeePass", "Notepad"] : ["Safari", "Notes"])
+                    .map(source => ({ source, icon_path: null }));
                 break;
             case "app_source_option_for_file":
                 result = { source: "1Password", icon_path: null };

@@ -85,7 +85,7 @@ pub struct Config {
     pub hover_preview_enabled: bool,
     #[serde(default = "default_true")]
     pub sensitive_content_protection: bool,
-    // Best effort, see capture_privacy.rs. Applied on macOS only for now.
+    // Best effort, see capture_privacy.rs. Applied on macOS and Windows.
     #[serde(default = "default_hide_in_screen_capture")]
     pub hide_in_screen_capture: bool,
     #[serde(default = "default_true")]

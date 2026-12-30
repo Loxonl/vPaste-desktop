@@ -2,12 +2,12 @@
 //! recordings and screen shares.
 //!
 //! This is best effort. macOS honours the request only for some capture methods, and
-//! ScreenCaptureKit on macOS 15 and later can record the windows anyway, so nothing may
-//! rely on it to protect a secret.
+//! ScreenCaptureKit on macOS 15 and later can record the windows anyway. Windows leaves the
+//! windows out from Windows 10 2004 on and shows them black before that, without a guarantee
+//! either. So nothing may rely on it to protect a secret.
 //!
-//! The setting and the list of windows are platform-neutral. Only macOS applies them today:
-//! `set_content_protected` already maps to `SetWindowDisplayAffinity` for Tauri windows on
-//! Windows, but the WinUI windows need their own call before the setting can be offered there.
+//! `set_content_protected` covers the Tauri windows on both systems; on Windows it maps to
+//! `SetWindowDisplayAffinity`. The AppKit and WinUI windows need their own call.
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 /// Settings, onboarding and release notes stay visible, so that they can be captured for
@@ -26,6 +26,8 @@ extern "C" {
     fn vpaste_native_set_capture_hidden(hidden: bool);
 }
 
+const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
 pub(crate) fn covers(label: &str) -> bool {
     CLIPBOARD_CONTENT_WINDOWS.contains(&label)
 }
@@ -33,14 +35,14 @@ pub(crate) fn covers(label: &str) -> bool {
 /// Applies the setting to a window that was just built and is not shown yet. Reads the
 /// setting only now that the window is registered, so a concurrent change reaches it too.
 pub(crate) fn protect_new_window(window: &WebviewWindow) {
-    if cfg!(target_os = "macos") && covers(window.label()) {
+    if SUPPORTED && covers(window.label()) {
         set(window, crate::config::get().hide_in_screen_capture);
     }
 }
 
 /// Applies the setting to every open window, and to the native windows opened later.
 pub(crate) fn apply(app: &AppHandle, hidden: bool) {
-    if !cfg!(target_os = "macos") {
+    if !SUPPORTED {
         return;
     }
     for (label, window) in app.webview_windows() {
@@ -54,6 +56,12 @@ pub(crate) fn apply(app: &AppHandle, hidden: bool) {
         unsafe { vpaste_native_set_capture_hidden(hidden) };
     }) {
         log::warn!("Failed to update the capture setting of the native windows: {error}");
+    }
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    if crate::winui_panel::ready() {
+        if let Err(error) = crate::winui_panel::set_capture_hidden(hidden) {
+            log::warn!("Failed to update the capture setting of the WinUI windows: {error}");
+        }
     }
 }
 

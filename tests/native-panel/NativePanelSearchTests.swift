@@ -204,6 +204,18 @@ final class NativePanelSearchTests: XCTestCase {
     }
   }
 
+  func testSubmitRepeatCheckIgnoresWindowEventsAndRejectsHeldReturn() throws {
+    let notification = try XCTUnwrap(NSEvent.otherEvent(with: .appKitDefined, location: .zero,
+      modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0))
+    XCTAssertFalse(NativePanelController.isRepeatedSubmit(notification))
+    for repeated in [false, true] {
+      let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+        isARepeat: repeated, keyCode: 36))
+      XCTAssertEqual(NativePanelController.isRepeatedSubmit(enter), repeated)
+    }
+  }
+
   func testReturnWhileDebouncingUsesNewQueryNotOldSelection() throws {
     try withPanel { controller, search, editor in
       editor.string = "bravo"

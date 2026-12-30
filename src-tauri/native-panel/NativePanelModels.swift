@@ -346,6 +346,9 @@ struct PanelCard: Decodable {
   let rich: [PanelBlock]
   // Image, or a File holding exactly one image path (WebView imageExportSourcePath).
   var exportImage = false
+  var previewLimited: Bool? = nil
+  var sourceBytes: UInt64? = nil
+  var isPreviewLimited: Bool { previewLimited ?? false }
 }
 struct PanelCards: Decodable { let cards: [PanelCard] }
 

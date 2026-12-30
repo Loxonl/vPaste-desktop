@@ -1074,7 +1074,7 @@ async fn dispatch(app: &AppHandle, r: &Request, open: u64) -> Result<Value, Stri
                 return Err("Native panel session changed".into());
             }
             let mut receipt =
-                crate::copy_history_record(app.clone(), hash.clone(), r.plain).await?;
+                crate::copy_history_record(app.clone(), hash.clone(), r.plain, None).await?;
             if r.op == "paste" {
                 let allowed = crate::check_paste_accessibility_permission().granted;
                 // Wait for the non-activating native panel to finish closing and
@@ -1523,6 +1523,8 @@ struct Card {
     display_symbol: String,
     file_format: String,
     is_gif: bool,
+    preview_limited: bool,
+    source_bytes: u64,
     rich: Vec<rich_text::Block>,
     export_image: bool,
 }
@@ -1551,6 +1553,8 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     let mut animation_path = String::new();
     let mut dimensions = String::new();
     let mut is_gif = false;
+    let mut preview_limited = false;
+    let mut source_bytes = 0;
     let mut media_width = 0;
     let mut media_height = 0;
     let file_paths = if item.item_type == ItemType::File {
@@ -1595,12 +1599,16 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
             width,
         ));
         if let Ok(media) = media {
-            dimensions = format!("{} × {}", media.metadata.width, media.metadata.height);
+            if media.metadata.width > 0 && media.metadata.height > 0 {
+                dimensions = format!("{} × {}", media.metadata.width, media.metadata.height);
+            }
             media_width = media.metadata.width;
             media_height = media.metadata.height;
+            preview_limited = media.metadata.preview_limited;
+            source_bytes = media.metadata.source_bytes;
             asset_path = media.asset_path;
-            is_gif = media.metadata.is_gif;
-            if media.metadata.is_gif && !media.metadata.animation_limited {
+            is_gif = media.metadata.has_gif_animation();
+            if media.metadata.has_gif_animation() && !media.metadata.animation_limited {
                 animation_path = path;
             }
         }
@@ -1611,6 +1619,8 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
             .unwrap_or_default(),
         ItemType::File => file_paths.join("\n"),
         ItemType::Link => item.content.replace(LinkContent::SEPARATOR, "\n"),
+        // 图片卡片绝不将内部磁盘缓存路径 item.content 写入正文 text，避免空图/受限占位泄漏内部路径。
+        ItemType::Image => item.text_content.clone(),
         _ => {
             if item.text_content.is_empty() {
                 item.content.clone()
@@ -1682,6 +1692,8 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         display_symbol,
         file_format,
         is_gif,
+        preview_limited,
+        source_bytes,
         rich,
         export_image: !export_image_source(&item.item_type, &item.content, &item.preview_content)
             .is_empty(),
@@ -1901,7 +1913,7 @@ fn is_image_path(path: &str) -> bool {
 // Copy text produced by a menu action and record it as vPaste history, as the
 // WebView does for converted colors and containing-folder paths.
 fn copy_generated_text(app: &AppHandle, text: String) -> Result<(), String> {
-    crate::copy(app.clone(), text.clone(), "Text".into(), None)?;
+    crate::copy(app.clone(), text.clone(), "Text".into(), None, None)?;
     crate::record_text_history(text);
     Ok(())
 }

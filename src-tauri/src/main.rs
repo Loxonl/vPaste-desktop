@@ -62,6 +62,7 @@ mod clipboard_budget;
 mod config;
 #[cfg(debug_assertions)]
 mod dev_memory;
+mod gif_inspect;
 mod history_pause;
 mod history_store;
 mod history_views;
@@ -9154,7 +9155,7 @@ fn mark_next_clipboard_change_as_internal() {
 }
 
 #[cfg(target_os = "windows")]
-fn image_dib_cache_path(path: &str) -> Option<PathBuf> {
+fn image_clipboard_cache_key(path: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::time::UNIX_EPOCH;
 
@@ -9170,9 +9171,30 @@ fn image_dib_cache_path(path: &str) -> Option<PathBuf> {
     hasher.update(path.as_bytes());
     hasher.update(metadata.len().to_le_bytes());
     hasher.update(modified.to_le_bytes());
-    let key = hex::encode(hasher.finalize());
+    Some(hex::encode(hasher.finalize()))
+}
 
-    Some(PathBuf::from(app_runtime_dir(&["image_clipboard_cache"])).join(format!("{key}.dib")))
+#[cfg(target_os = "windows")]
+fn image_dib_cache_path(path: &str) -> Option<PathBuf> {
+    image_clipboard_cache_key(path).map(|key| {
+        PathBuf::from(app_runtime_dir(&["image_clipboard_cache"])).join(format!("{key}.dib"))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn image_gif_frame0_dib_cache_path(path: &str) -> Option<PathBuf> {
+    image_clipboard_cache_key(path).map(|key| {
+        PathBuf::from(app_runtime_dir(&["image_clipboard_cache"]))
+            .join(format!("{key}.gif-frame0.dib"))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn image_gif_frame0_png_cache_path(path: &str) -> Option<PathBuf> {
+    image_clipboard_cache_key(path).map(|key| {
+        PathBuf::from(app_runtime_dir(&["image_clipboard_cache"]))
+            .join(format!("{key}.gif-frame0.png"))
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -9292,81 +9314,296 @@ fn cached_or_load_png_bytes(path: &str, dib_cache_path: &Path) -> Result<Option<
 }
 
 #[cfg(target_os = "windows")]
-fn copy_image_to_clipboard_fast(path: &str) -> Result<u32, String> {
-    use clipboard_win::{
-        formats::{FileList, CF_DIB, CF_DIBV5},
-        Clipboard, Setter,
-    };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WrittenClipboard {
+    sequence: u32,
+    owner: usize,
+    marker: [u8; 16],
+}
 
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+enum FastImageCopyError {
+    FallbackEligible(String),
+    Terminal(String),
+}
+
+#[cfg(target_os = "windows")]
+fn copy_windows_image_with_fallback(
+    fast: impl FnOnce() -> Result<WrittenClipboard, FastImageCopyError>,
+    fallback: impl FnOnce(String) -> Result<WrittenClipboard, String>,
+) -> Result<WrittenClipboard, String> {
+    match fast() {
+        Ok(written) => Ok(written),
+        Err(FastImageCopyError::FallbackEligible(err)) => fallback(err),
+        // 一旦命中超限、GIF 发布或已进入剪贴板发布事务，绝不触发回退二次覆写剪贴板。
+        Err(FastImageCopyError::Terminal(err)) => Err(err),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn classify_image_prepare_error(err: String) -> FastImageCopyError {
+    if clipboard_budget::is_limit_error(&err) {
+        FastImageCopyError::Terminal(err)
+    } else {
+        FastImageCopyError::FallbackEligible(err)
+    }
+}
+
+/// 图像写入剪贴板时的显式业务意图（用于区分“仅复制”与“自动粘贴到已核实目标进程”）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageWriteIntent {
+    /// 仅复制（右键复制、无自动粘贴权限回退、未知目标）：真动图严格保持原件。
+    CopyOnly,
+    /// 自动粘贴到已核实的目标窗口（面板回车/点击粘贴、快捷键粘贴、粘贴队列）。
+    AutoPaste {
+        #[cfg(target_os = "windows")]
+        target: windows_paste_focus::Target,
+    },
+    /// 预留显式静态图覆盖意图。
+    #[allow(dead_code)]
+    ForceStaticImage,
+}
+
+impl ImageWriteIntent {
+    #[cfg(target_os = "windows")]
+    fn from_auto_paste_flag(auto_paste: bool) -> Self {
+        if auto_paste {
+            if let Some(target) = windows_paste_focus::Target::recorded() {
+                return Self::AutoPaste { target };
+            }
+        }
+        Self::CopyOnly
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn from_auto_paste_flag(auto_paste: bool) -> Self {
+        if auto_paste {
+            Self::AutoPaste {}
+        } else {
+            Self::CopyOnly
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn target_is_excel(self) -> bool {
+        match self {
+            Self::AutoPaste { target } => target.is_excel(),
+            Self::CopyOnly | Self::ForceStaticImage => false,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GifClipboardWriteStrategy {
+    /// 保持原多帧动图文件发布：仅写 `CF_HDROP(.gif) + marker`，绝不混发位图/PNG，绝不读写通用缓存。
+    AnimatedGifFileOnly,
+    /// 合成首帧静态图发布（独立 `.gif-frame0.*` 缓存命名空间），按场景决定是否附带 `CF_HDROP(.png)`。
+    StaticFirstFrame { include_hdrop: bool },
+}
+
+#[cfg(target_os = "windows")]
+fn decide_gif_clipboard_write_strategy(
+    kind: gif_inspect::GifKind,
+    intent: ImageWriteIntent,
+    target_is_excel: bool,
+) -> Option<GifClipboardWriteStrategy> {
+    match kind {
+        gif_inspect::GifKind::ValidSingleFrame => {
+            // 单帧静态 GIF 本无动画可损失：自动粘贴至 Excel 时禁发 CF_HDROP，其余场景与普通静态图一致。
+            Some(GifClipboardWriteStrategy::StaticFirstFrame {
+                include_hdrop: !matches!(intent, ImageWriteIntent::AutoPaste { .. } if target_is_excel),
+            })
+        }
+        gif_inspect::GifKind::ValidAnimated => match intent {
+            // 真多帧动图仅在已核实自动粘贴至 EXCEL.EXE（或显式静态意图）时合成首帧且禁发 CF_HDROP。
+            ImageWriteIntent::AutoPaste { .. } if target_is_excel => {
+                Some(GifClipboardWriteStrategy::StaticFirstFrame {
+                    include_hdrop: false,
+                })
+            }
+            ImageWriteIntent::ForceStaticImage => {
+                Some(GifClipboardWriteStrategy::StaticFirstFrame {
+                    include_hdrop: false,
+                })
+            }
+            _ => Some(GifClipboardWriteStrategy::AnimatedGifFileOnly),
+        },
+        gif_inspect::GifKind::Invalid => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn file_starts_with_gif_header(path: &str) -> Result<bool, String> {
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let mut header = [0_u8; 6];
+    let read = file.read(&mut header).map_err(|err| err.to_string())?;
+    Ok(read == 6 && gif_inspect::is_gif_header(&header))
+}
+
+#[cfg(target_os = "windows")]
+fn prepare_gif_frame0_static_payload(
+    path: &str,
+    image_bytes: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), FastImageCopyError> {
+    let dib_cache = image_gif_frame0_dib_cache_path(path);
+    let png_cache = image_gif_frame0_png_cache_path(path);
+    if let (Some(dib_path), Some(png_path)) = (dib_cache.as_ref(), png_cache.as_ref()) {
+        if dib_path.exists() && png_path.exists() {
+            if let (Ok(dib), Ok(png)) = (
+                read_image_dib_cache(dib_path),
+                clipboard_budget::read_file_limited(png_path, clipboard_budget::IMAGE_SOURCE_BYTES),
+            ) {
+                return Ok((dib, png));
+            }
+        }
+    }
+
+    let rgba = gif_inspect::decode_gif_first_frame_rgba(
+        image_bytes,
+        clipboard_budget::ImageOperation::Restore,
+    )
+    .map_err(FastImageCopyError::Terminal)?;
+    let dib = clipboard::windows::image_convert::convert_rgba_image_to_dib(&rgba)
+        .map_err(FastImageCopyError::Terminal)?;
+    let mut png_writer = clipboard_budget::ImageWriter(Vec::new());
+    rgba.write_to(&mut png_writer, image::ImageFormat::Png)
+        .map_err(|err| FastImageCopyError::Terminal(err.to_string()))?;
+    let png = png_writer.0;
+
+    if let (Some(dib_path), Some(png_path)) = (dib_cache.as_ref(), png_cache.as_ref()) {
+        // 仅写入独立 .gif-frame0.* 命名空间，绝不触碰通用 .dib/.png/.not-png 缓存。
+        let _ = write_image_dib_cache(dib_path, &dib);
+        if let Some(parent) = png_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(png_path, &png);
+    }
+    Ok((dib, png))
+}
+
+#[cfg(target_os = "windows")]
+struct PreparedStaticImageClipboard {
+    dib: Vec<u8>,
+    dibv5: Option<Vec<u8>>,
+    legacy_dib_compatible: bool,
+    png_bytes: Option<Vec<u8>>,
+    /// 已在剪贴板锁外完成哈希与落盘准备的 PNG 临时文件路径（保留 TickTick 依赖的 CF_HDROP，且不阻塞剪贴板锁）。
+    prepared_hdrop_file: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn copy_image_to_clipboard_fast_with<FPublishGif, FPublishStatic>(
+    path: &str,
+    intent: ImageWriteIntent,
+    target_is_excel: bool,
+    publish_gif_file: FPublishGif,
+    publish_static: FPublishStatic,
+) -> Result<WrittenClipboard, FastImageCopyError>
+where
+    FPublishGif: FnOnce(&str, &[u8]) -> Result<WrittenClipboard, String>,
+    FPublishStatic:
+        FnOnce(PreparedStaticImageClipboard) -> Result<WrittenClipboard, FastImageCopyError>,
+{
     let start = Instant::now();
-    let metadata = history_image_metadata_for_path(path)?;
+    let metadata = history_image_metadata_for_path(path).map_err(classify_image_prepare_error)?;
     if metadata.source_bytes > clipboard_budget::IMAGE_SOURCE_BYTES as u64 {
-        return Err(clipboard_budget::limit_error());
+        return Err(FastImageCopyError::Terminal(clipboard_budget::limit_error()));
     }
     clipboard_budget::validate_dimensions(
         metadata.width,
         metadata.height,
         clipboard_budget::ImageOperation::Restore,
-    )?;
-    let cache_path = image_dib_cache_path(path);
-    let mut png_bytes: Option<Vec<u8>> = None;
-    let dib = if let Some(cache_path) = cache_path.as_ref() {
-        if cache_path.exists() {
-            let read_start = Instant::now();
-            let dib = read_image_dib_cache(cache_path)?;
-            info!(
-                "Read image DIB cache in {}ms, bytes={}",
-                read_start.elapsed().as_millis(),
-                dib.len()
-            );
-            dib
-        } else {
-            let convert_start = Instant::now();
-            let image_bytes =
-                clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)?;
-            if let Some(sequence) = copy_gif_bytes_to_clipboard_as_file(path, &image_bytes)? {
+    )
+    .map_err(FastImageCopyError::Terminal)?;
+
+    // 缓存前分流：在触碰任何通用 .dib/.png/.not-png 缓存前先检测 6 字节 GIF 魔数，
+    // 彻底杜绝热缓存串台与 .not-png 负缓存污染。
+    let (dib, png_bytes, include_hdrop) = if file_starts_with_gif_header(path)
+        .map_err(classify_image_prepare_error)?
+    {
+        let image_bytes =
+            clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)
+                .map_err(classify_image_prepare_error)?;
+        let kind =
+            gif_inspect::classify_gif(&image_bytes, clipboard_budget::ImageOperation::Restore)
+                .map_err(FastImageCopyError::Terminal)?;
+        match decide_gif_clipboard_write_strategy(kind, intent, target_is_excel) {
+            Some(GifClipboardWriteStrategy::AnimatedGifFileOnly) => {
+                let written =
+                    publish_gif_file(path, &image_bytes).map_err(FastImageCopyError::Terminal)?;
                 info!(
-                    "Copied GIF image as file list in {}ms",
+                    "Copied animated GIF image as file list in {}ms",
                     start.elapsed().as_millis()
                 );
-                return Ok(sequence);
+                return Ok(written);
             }
-            let dib = clipboard::windows::image_convert::convert_image_bytes_to_dib(&image_bytes)?;
-            if let Some(bytes) = png_clipboard_bytes_from_image_bytes(image_bytes) {
-                let _ = write_image_png_cache(cache_path, &bytes);
-                png_bytes = Some(bytes);
-            } else {
-                mark_image_not_png(cache_path);
+            Some(GifClipboardWriteStrategy::StaticFirstFrame { include_hdrop }) => {
+                let (dib, png) = prepare_gif_frame0_static_payload(path, &image_bytes)?;
+                (dib, Some(png), include_hdrop)
             }
-            info!(
-                "Converted image to DIB in {}ms",
-                convert_start.elapsed().as_millis()
-            );
-            let _ = write_image_dib_cache(cache_path, &dib);
-            dib
+            None => {
+                return Err(FastImageCopyError::Terminal(
+                    "Invalid GIF image cannot be restored to clipboard".to_string(),
+                ));
+            }
         }
     } else {
-        let image_bytes =
-            clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)?;
-        if let Some(sequence) = copy_gif_bytes_to_clipboard_as_file(path, &image_bytes)? {
-            info!(
-                "Copied GIF image as file list in {}ms",
-                start.elapsed().as_millis()
-            );
-            return Ok(sequence);
+        let cache_path = image_dib_cache_path(path);
+        let mut png_bytes: Option<Vec<u8>> = None;
+        let dib = if let Some(cache_path) = cache_path.as_ref() {
+            if cache_path.exists() {
+                let read_start = Instant::now();
+                let dib = read_image_dib_cache(cache_path).map_err(classify_image_prepare_error)?;
+                info!(
+                    "Read image DIB cache in {}ms, bytes={}",
+                    read_start.elapsed().as_millis(),
+                    dib.len()
+                );
+                dib
+            } else {
+                let convert_start = Instant::now();
+                let image_bytes =
+                    clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)
+                        .map_err(classify_image_prepare_error)?;
+                let dib =
+                    clipboard::windows::image_convert::convert_image_bytes_to_dib(&image_bytes)
+                        .map_err(classify_image_prepare_error)?;
+                if let Some(bytes) = png_clipboard_bytes_from_image_bytes(image_bytes) {
+                    let _ = write_image_png_cache(cache_path, &bytes);
+                    png_bytes = Some(bytes);
+                } else {
+                    mark_image_not_png(cache_path);
+                }
+                info!(
+                    "Converted image to DIB in {}ms",
+                    convert_start.elapsed().as_millis()
+                );
+                let _ = write_image_dib_cache(cache_path, &dib);
+                dib
+            }
+        } else {
+            let image_bytes =
+                clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)
+                    .map_err(classify_image_prepare_error)?;
+            let dib = clipboard::windows::image_convert::convert_image_bytes_to_dib(&image_bytes)
+                .map_err(classify_image_prepare_error)?;
+            if let Some(bytes) = png_clipboard_bytes_from_image_bytes(image_bytes) {
+                png_bytes = Some(bytes);
+            }
+            dib
+        };
+
+        if png_bytes.is_none() {
+            if let Some(cache_path) = cache_path.as_ref() {
+                png_bytes = cached_or_load_png_bytes(path, cache_path)
+                    .map_err(classify_image_prepare_error)?;
+            }
         }
-        let dib = clipboard::windows::image_convert::convert_image_bytes_to_dib(&image_bytes)?;
-        if let Some(bytes) = png_clipboard_bytes_from_image_bytes(image_bytes) {
-            png_bytes = Some(bytes);
-        }
-        dib
+        (dib, png_bytes, true)
     };
 
-    if png_bytes.is_none() {
-        if let Some(cache_path) = cache_path.as_ref() {
-            png_bytes = cached_or_load_png_bytes(path, cache_path)?;
-        }
-    }
     let dibv5 = clipboard::windows::image_convert::convert_bitmap_to_dibv5(&dib)
         .map_err(|err| {
             info!("Could not build CF_DIBV5 clipboard payload: {}", err);
@@ -9375,83 +9612,211 @@ fn copy_image_to_clipboard_fast(path: &str) -> Result<u32, String> {
         .ok();
     let legacy_dib_compatible = clipboard::windows::image_convert::legacy_dib_is_compatible(&dib)
         .map_err(|err| {
-        format!("inspect image alpha for legacy clipboard format failed: {err}")
+        classify_image_prepare_error(format!(
+            "inspect image alpha for legacy clipboard format failed: {err}"
+        ))
     })?;
 
-    let clipboard_start = Instant::now();
-    let _access = clipboard::windows::lock_clipboard_access();
-    let _clipboard = Clipboard::new_attempts(10).map_err(|err| format!("{:?}", err))?;
-    mark_next_clipboard_change_as_internal();
-    clipboard_win::raw::empty().map_err(|err| {
-        error!("Failed to clear clipboard before image restore: {:?}", err);
-        format!("{:?}", err)
-    })?;
-    let mut has_file_drop_format = false;
-    if let Some(bytes) = png_bytes.as_ref() {
-        match write_image_clipboard_file(path, bytes).and_then(|file_path| {
-            FileList
-                .write_clipboard(&[file_path])
-                .map_err(|err| format!("set image clipboard file list failed: {:?}", err))
-        }) {
-            Ok(()) => {
-                has_file_drop_format = true;
-            }
-            Err(err) => {
-                info!("Could not set image clipboard file list: {}", err);
-            }
-        }
-    }
+    // 将静态图 CF_HDROP 临时文件的哈希计算与磁盘落盘移至剪贴板锁外执行，
+    // 既保留 TickTick 依赖的 CF_HDROP 兼容，又避免持锁期间执行磁盘 I/O。
+    let prepared_hdrop_file = if include_hdrop {
+        png_bytes
+            .as_deref()
+            .and_then(|bytes| match write_image_clipboard_file(path, bytes) {
+                Ok(file_path) => Some(file_path),
+                Err(err) => {
+                    info!("Could not prepare image clipboard file list: {}", err);
+                    None
+                }
+            })
+    } else {
+        None
+    };
 
-    let mut has_dibv5_format = false;
-    if let Some(bytes) = dibv5.as_ref() {
-        match clipboard_win::raw::set_without_clear(CF_DIBV5, bytes) {
-            Ok(()) => {
-                has_dibv5_format = true;
-                if legacy_dib_compatible {
-                    if let Err(err) = clipboard_win::raw::set_without_clear(CF_DIB, &dib) {
-                        error!("Failed to set image DIB after DIBV5: {:?}", err);
-                    }
-                }
-            }
-            Err(err) => {
-                error!("Failed to set image DIBV5: {:?}", err);
-                if legacy_dib_compatible {
-                    clipboard_win::raw::set_without_clear(CF_DIB, &dib).map_err(|err| {
-                        error!("Failed to set image DIB: {:?}", err);
-                        format!("{:?}", err)
-                    })?;
-                }
-            }
-        }
-    } else if legacy_dib_compatible {
-        clipboard_win::raw::set_without_clear(CF_DIB, &dib).map_err(|err| {
-            error!("Failed to set image DIB: {:?}", err);
-            format!("{:?}", err)
-        })?;
-    }
-    let has_png_format = png_bytes.is_some();
-    if let Some(bytes) = png_bytes.as_ref() {
-        if let Some(png_format) = registered_clipboard_format("PNG") {
-            let _ = clipboard_win::raw::set_without_clear(png_format, bytes);
-        }
-    }
-    write_internal_clipboard_marker_without_open();
-    info!(
-        "Copied image to clipboard in {}ms, total {}ms, dib_bytes={}, dibv5={}, legacy_dib={}, png={}, hdrop={}",
-        clipboard_start.elapsed().as_millis(),
-        start.elapsed().as_millis(),
-        dib.len(),
-        has_dibv5_format,
+    publish_static(PreparedStaticImageClipboard {
+        dib,
+        dibv5,
         legacy_dib_compatible,
-        has_png_format,
-        has_file_drop_format
-    );
-    Ok(clipboard::windows::listen::clipboard_sequence_number())
+        png_bytes,
+        prepared_hdrop_file,
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn copy_gif_bytes_to_clipboard_as_file(path: &str, bytes: &[u8]) -> Result<Option<u32>, String> {
-    use clipboard_win::{formats::FileList, Clipboard, Setter};
+fn resolve_required_png_format(
+    has_png_bytes: bool,
+    register_png: impl FnOnce() -> Option<u32>,
+) -> Result<Option<u32>, FastImageCopyError> {
+    if !has_png_bytes {
+        return Ok(None);
+    }
+    register_png().map(Some).ok_or_else(|| {
+        FastImageCopyError::Terminal("Cannot register PNG clipboard format".to_string())
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn copy_image_to_clipboard_fast(
+    path: &str,
+    intent: ImageWriteIntent,
+) -> Result<WrittenClipboard, FastImageCopyError> {
+    use clipboard_win::{formats::FileList, Setter};
+
+    let start = Instant::now();
+    let target_is_excel = intent.target_is_excel();
+    copy_image_to_clipboard_fast_with(
+        path,
+        intent,
+        target_is_excel,
+        |gif_path, gif_bytes| {
+            copy_gif_bytes_to_clipboard_as_file(gif_path, gif_bytes)?
+                .ok_or_else(|| "GIF clipboard file restore returned no payload".to_string())
+        },
+        |prepared| {
+            // 在获取剪贴板锁之前完成 PNG 剪贴板格式注册；若计划写 PNG 但注册失败则直接中止，
+            // 绝不静默跳过 PNG 后仅凭 DIB 签发成功回执。
+            let png_format = resolve_required_png_format(prepared.png_bytes.is_some(), || {
+                registered_clipboard_format("PNG")
+            })?;
+
+            let clipboard_start = Instant::now();
+            let _access = clipboard::windows::lock_clipboard_access();
+            let clipboard = clipboard::windows::open_clipboard_for_write()
+                .map_err(FastImageCopyError::Terminal)?;
+            mark_next_clipboard_change_as_internal();
+            clipboard_win::raw::empty().map_err(|err| {
+                error!("Failed to clear clipboard before image restore: {:?}", err);
+                FastImageCopyError::Terminal(format!("{:?}", err))
+            })?;
+
+            let (published, written) = publish_windows_image_formats_with(
+                prepared.prepared_hdrop_file.as_deref(),
+                prepared.dibv5.as_deref(),
+                prepared
+                    .legacy_dib_compatible
+                    .then_some(prepared.dib.as_slice()),
+                prepared.png_bytes.as_deref(),
+                png_format,
+                |file_path| {
+                    FileList
+                        .write_clipboard(&[file_path.to_string()])
+                        .map_err(|err| format!("set image clipboard file list failed: {:?}", err))
+                },
+                |format, payload| {
+                    clipboard_win::raw::set_without_clear(format, payload).map_err(|err| {
+                        format!("Failed to set clipboard image format {format}: {:?}", err)
+                    })
+                },
+                write_internal_clipboard_marker_without_open,
+                || {
+                    // FileList、图像格式或 marker 任一步失败时必须在关板前同锁清板，绝不残留半截剪贴板或伪造成功回执。
+                    let _ = clipboard_win::raw::empty();
+                },
+                move |marker| {
+                    drop(clipboard);
+                    finish_internal_clipboard_write(marker)
+                },
+            )?;
+            info!(
+                "Copied image to clipboard in {}ms, total {}ms, dib_bytes={}, dibv5={}, legacy_dib={}, png={}, hdrop={}",
+                clipboard_start.elapsed().as_millis(),
+                start.elapsed().as_millis(),
+                prepared.dib.len(),
+                published.has_dibv5_format,
+                published.has_legacy_dib_format,
+                published.has_png_format,
+                published.has_file_drop_format
+            );
+            Ok(written)
+        },
+    )
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PublishedImageFormats {
+    has_file_drop_format: bool,
+    has_dibv5_format: bool,
+    has_legacy_dib_format: bool,
+    has_png_format: bool,
+}
+
+/// 在已打开剪贴板并清空旧数据后，按真实写入返回值发布 `FileList`、核心图像格式与内部 marker：
+/// 任一步（包括静态图 `FileList` 写入、计划写 PNG 但格式未注册、`CF_DIBV5`/`CF_DIB`/`PNG` 写入或 marker 写入）
+/// 失败时，立即同锁清板并返回 `FastImageCopyError::Terminal`，绝不写 marker、绝不签发回执。
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn publish_windows_image_formats_with<FFileList, FSet, FMarker, FClear, FFinish>(
+    hdrop_file: Option<&str>,
+    dibv5: Option<&[u8]>,
+    legacy_dib: Option<&[u8]>,
+    png_bytes: Option<&[u8]>,
+    png_format: Option<u32>,
+    mut set_file_list: FFileList,
+    mut set_format: FSet,
+    write_marker: FMarker,
+    mut clear_clipboard: FClear,
+    finish_write: FFinish,
+) -> Result<(PublishedImageFormats, WrittenClipboard), FastImageCopyError>
+where
+    FFileList: FnMut(&str) -> Result<(), String>,
+    FSet: FnMut(u32, &[u8]) -> Result<(), String>,
+    FMarker: FnOnce() -> Result<[u8; 16], String>,
+    FClear: FnMut(),
+    FFinish: FnOnce([u8; 16]) -> Result<WrittenClipboard, String>,
+{
+    let mut published = PublishedImageFormats::default();
+    let write_formats_result: Result<(), String> = (|| {
+        if let Some(file_path) = hdrop_file {
+            set_file_list(file_path)?;
+            published.has_file_drop_format = true;
+        }
+        if let Some(bytes) = dibv5 {
+            set_format(clipboard_win::formats::CF_DIBV5, bytes)?;
+            published.has_dibv5_format = true;
+        }
+        if let Some(bytes) = legacy_dib {
+            set_format(clipboard_win::formats::CF_DIB, bytes)?;
+            published.has_legacy_dib_format = true;
+        }
+        if let Some(bytes) = png_bytes {
+            let format_id =
+                png_format.ok_or_else(|| "Cannot register PNG clipboard format".to_string())?;
+            set_format(format_id, bytes)?;
+            published.has_png_format = true;
+        }
+        if !published.has_dibv5_format
+            && !published.has_legacy_dib_format
+            && !published.has_png_format
+        {
+            return Err("No clipboard image format payload was written".to_string());
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_formats_result {
+        error!("Failed to publish image clipboard formats: {}", err);
+        clear_clipboard();
+        return Err(FastImageCopyError::Terminal(err));
+    }
+
+    let marker = match write_marker() {
+        Ok(marker) => marker,
+        Err(err) => {
+            clear_clipboard();
+            return Err(FastImageCopyError::Terminal(err));
+        }
+    };
+    let written = finish_write(marker).map_err(FastImageCopyError::Terminal)?;
+    Ok((published, written))
+}
+
+#[cfg(target_os = "windows")]
+fn copy_gif_bytes_to_clipboard_as_file(
+    path: &str,
+    bytes: &[u8],
+) -> Result<Option<WrittenClipboard>, String> {
+    use clipboard_win::{formats::FileList, Setter};
     use sha2::{Digest, Sha256};
 
     let is_gif = infer::get(&bytes)
@@ -9473,18 +9838,28 @@ fn copy_gif_bytes_to_clipboard_as_file(path: &str, bytes: &[u8]) -> Result<Optio
 
     let files = vec![cache_path.to_string_lossy().to_string()];
     let _access = clipboard::windows::lock_clipboard_access();
-    let _clipboard = Clipboard::new_attempts(10).map_err(|err| format!("{:?}", err))?;
-    mark_next_clipboard_change_as_internal();
-    clipboard_win::raw::empty().map_err(|err| {
-        error!("Failed to clear clipboard before GIF restore: {:?}", err);
-        format!("{:?}", err)
-    })?;
-    FileList.write_clipboard(&files).map_err(|err| {
-        error!("Failed to set gif file list: {:?}", err);
-        format!("{:?}", err)
-    })?;
-    write_internal_clipboard_marker_without_open();
-    Ok(Some(clipboard::windows::listen::clipboard_sequence_number()))
+    let written = publish_windows_file_list_write(
+        clipboard::windows::open_clipboard_for_write,
+        mark_next_clipboard_change_as_internal,
+        || {
+            clipboard_win::raw::empty().map_err(|err| {
+                error!("Failed to clear clipboard before GIF restore: {:?}", err);
+                format!("{:?}", err)
+            })
+        },
+        || {
+            FileList.write_clipboard(&files).map_err(|err| {
+                error!("Failed to set gif file list: {:?}", err);
+                format!("{:?}", err)
+            })
+        },
+        write_internal_clipboard_marker_without_open,
+        || {
+            let _ = clipboard_win::raw::empty();
+        },
+        finish_internal_clipboard_write,
+    )?;
+    Ok(Some(written))
 }
 
 #[cfg(target_os = "windows")]
@@ -9514,9 +9889,8 @@ fn prewarm_image_clipboard_cache_path(path: &str) -> Result<bool, String> {
     if metadata.preview_limited {
         return Ok(false);
     }
-    let is_gif = infer::get(&image_bytes)
-        .map(|kind| kind.mime_type() == "image/gif")
-        .unwrap_or_else(|| path.to_ascii_lowercase().ends_with(".gif"));
+    let is_gif =
+        gif_inspect::is_gif_header(&image_bytes) || path.to_ascii_lowercase().ends_with(".gif");
     if is_gif {
         return Ok(false);
     }
@@ -9575,88 +9949,901 @@ fn registered_clipboard_format(name: &str) -> Option<u32> {
     clipboard_win::raw::register_format(name).map(|code| code.get())
 }
 
+pub(crate) const PASTE_CLIPBOARD_CHANGED_ERROR_CODE: &str = "VPASTE_CLIPBOARD_CHANGED:";
+
+pub(crate) fn paste_clipboard_changed_error() -> String {
+    format!(
+        "{}{}",
+        PASTE_CLIPBOARD_CHANGED_ERROR_CODE,
+        language::translate_current(
+            "Clipboard content changed; paste cancelled. Please try again.",
+        )
+    )
+}
+
+pub(crate) fn is_paste_clipboard_changed_error(err: &str) -> bool {
+    err.starts_with(PASTE_CLIPBOARD_CHANGED_ERROR_CODE)
+}
+
+pub(crate) fn strip_paste_error_code(err: &str) -> &str {
+    err.strip_prefix(PASTE_CLIPBOARD_CHANGED_ERROR_CODE)
+        .unwrap_or(err)
+}
+
 #[cfg(target_os = "windows")]
-fn copy_text_to_windows_clipboard(text: &str) -> Result<u32, String> {
-    let _access = clipboard::windows::lock_clipboard_access();
-    // Preserve arboard's previous short retries when another app owns the clipboard.
-    let mut opened = clipboard_win::Clipboard::new();
-    for _ in 0..5 {
-        if opened.is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        opened = clipboard_win::Clipboard::new();
+fn finish_internal_clipboard_write_with(
+    expected_owner: usize,
+    owner: usize,
+    sequence: u32,
+    marker: [u8; 16],
+) -> Result<WrittenClipboard, String> {
+    // 只要 CloseClipboard 后仍由独立写板窗口持有剪贴板且 sequence/marker 非零，即视为本次内部写入有效；
+    // 不再因系统延迟格式合成递增 sequence 而误杀写板。
+    if expected_owner == 0 || owner != expected_owner || sequence == 0 || marker == [0; 16] {
+        return Err(paste_clipboard_changed_error());
     }
-    let _clipboard = opened.map_err(|err| err.to_string())?;
+    Ok(WrittenClipboard {
+        sequence,
+        owner,
+        marker,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn finish_internal_clipboard_write(marker: [u8; 16]) -> Result<WrittenClipboard, String> {
+    let expected_owner = clipboard::windows::write_owner_window();
+    let owner = clipboard::windows::current_clipboard_owner();
+    let sequence = clipboard::windows::listen::clipboard_sequence_number();
+    finish_internal_clipboard_write_with(expected_owner, owner, sequence, marker)
+}
+
+#[cfg(target_os = "windows")]
+fn publish_windows_file_list_write<G>(
+    open: impl FnOnce() -> Result<G, String>,
+    mark_internal: impl FnOnce(),
+    empty: impl FnOnce() -> Result<(), String>,
+    write_files: impl FnOnce() -> Result<(), String>,
+    write_marker: impl FnOnce() -> Result<[u8; 16], String>,
+    clear_on_error: impl FnOnce(),
+    finish: impl FnOnce([u8; 16]) -> Result<WrittenClipboard, String>,
+) -> Result<WrittenClipboard, String> {
+    // 严格顺序：开板 → 锁内标记内部写 → EmptyClipboard 清板接管 owner → 写 FileList → 写内部 marker（任一失败同锁清板）→ 关板 → 关板后采样。
+    let clipboard = open()?;
+    mark_internal();
+    empty()?;
+    let marker = match write_files().and_then(|()| write_marker()) {
+        Ok(marker) => marker,
+        Err(err) => {
+            clear_on_error();
+            return Err(err);
+        }
+    };
+    drop(clipboard);
+    finish(marker)
+}
+
+#[cfg(target_os = "windows")]
+fn copy_text_to_windows_clipboard(text: &str) -> Result<WrittenClipboard, String> {
+    let _access = clipboard::windows::lock_clipboard_access();
+    let clipboard = clipboard::windows::open_clipboard_for_write()?;
+    mark_next_clipboard_change_as_internal();
     clipboard_win::raw::set_string(text).map_err(|err| err.to_string())?;
-    // Publish the payload and origin marker in the same clipboard transaction.
-    // Otherwise the listener can enqueue our own text between the two writes.
-    write_internal_clipboard_marker_without_open();
-    Ok(clipboard::windows::listen::clipboard_sequence_number())
+    // 在同一剪贴板事务内发布正文与内部防伪 marker，避免监听线程在两者之间回采自身写入。
+    let marker = match write_internal_clipboard_marker_without_open() {
+        Ok(marker) => marker,
+        Err(err) => {
+            let _ = clipboard_win::raw::empty();
+            return Err(err);
+        }
+    };
+    drop(clipboard);
+    finish_internal_clipboard_write(marker)
 }
 
 #[cfg(target_os = "windows")]
 fn publish_fallback<G>(
     write: impl FnOnce() -> Result<G, String>,
-    mark: impl FnOnce() -> u32,
-) -> Result<u32, String> {
-    let _held = write()?;
-    Ok(mark())
+    mark: impl FnOnce() -> Result<[u8; 16], String>,
+    finish: impl FnOnce([u8; 16]) -> Result<WrittenClipboard, String>,
+) -> Result<WrittenClipboard, String> {
+    let held = write()?;
+    let marker = mark()?;
+    drop(held);
+    finish(marker)
+}
+
+#[cfg(target_os = "windows")]
+fn write_internal_clipboard_marker_with(
+    generate: impl FnOnce() -> [u8; 16],
+    register: impl FnOnce(&str) -> Option<u32>,
+    write_format: impl FnOnce(u32, &[u8]) -> Result<(), String>,
+    update_global: impl FnOnce([u8; 16]),
+) -> Result<[u8; 16], String> {
+    let mut marker = generate();
+    if marker == [0; 16] {
+        marker[0] = 1;
+    }
+    let format = register(clipboard::windows::listen::VPASTE_INTERNAL_CLIPBOARD_FORMAT)
+        .ok_or_else(|| "Failed to register internal clipboard marker format".to_string())?;
+    write_format(format, &marker)?;
+    // 仅在剪贴板写入成功后才更新全局 marker，失败绝不污染全局状态。
+    update_global(marker);
+    Ok(marker)
+}
+
+#[cfg(target_os = "windows")]
+fn write_internal_clipboard_marker_without_open() -> Result<[u8; 16], String> {
+    write_internal_clipboard_marker_with(
+        generate_internal_clipboard_marker,
+        registered_clipboard_format,
+        |format, marker| {
+            clipboard_win::raw::set_without_clear(format, marker).map_err(|err| {
+                error!("Failed to write internal clipboard marker: {:?}", err);
+                format!("Failed to write internal clipboard marker: {:?}", err)
+            })
+        },
+        |marker| {
+            if let Ok(mut current_marker) = CLIPBOARD_INTERNAL_MARKER.lock() {
+                *current_marker = marker;
+            }
+        },
+    )
 }
 
 #[cfg(all(test, target_os = "windows"))]
 #[test]
-fn windows_receipt_fallback_keeps_owner_until_sampling() {
+fn windows_receipt_fallback_samples_after_closing_clipboard() {
     use std::cell::Cell;
-    struct Hold<'a>(&'a Cell<u32>);
+    struct Hold<'a>(&'a Cell<u32>, &'a Cell<usize>);
     impl Drop for Hold<'_> {
         fn drop(&mut self) {
-            self.0.set(9); // external B on unlock
+            // 关板后外部应用 B 立刻抢占剪贴板 owner 并推进 sequence。
+            self.0.set(9);
+            self.1.set(0xBEEF);
         }
     }
-    let current = Cell::new(7);
-    let marked = Cell::new(None);
-    let sequence = publish_fallback(
-        || Ok(Hold(&current)),
+    let current_sequence = Cell::new(7);
+    let current_owner = Cell::new(0x1234);
+    let result = publish_fallback(
+        || Ok(Hold(&current_sequence, &current_owner)),
+        || Ok([7; 16]),
+        |marker| {
+            finish_internal_clipboard_write_with(
+                0x1234,
+                current_owner.get(),
+                current_sequence.get(),
+                marker,
+            )
+        },
+    );
+    assert!(result.is_err());
+    assert!(is_paste_clipboard_changed_error(&result.unwrap_err()));
+    assert!(publish_fallback(
+        || Err::<(), _>("write failed".into()),
+        || panic!("mark should not run"),
+        |_| panic!("finish should not run"),
+    )
+    .is_err());
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_file_write_empties_clipboard_before_setting_file_list() {
+    use std::cell::RefCell;
+
+    let steps = RefCell::new(Vec::<&'static str>::new());
+    let owner = RefCell::new(0x9999usize);
+    let has_stale_text = RefCell::new(true);
+    let closed = RefCell::new(false);
+
+    struct Guard<'a>(&'a RefCell<Vec<&'static str>>, &'a RefCell<bool>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            *self.1.borrow_mut() = true;
+            self.0.borrow_mut().push("close");
+        }
+    }
+
+    let written = publish_windows_file_list_write(
         || {
-            marked.set(Some(current.get()));
-            current.get()
+            steps.borrow_mut().push("open");
+            Ok(Guard(&steps, &closed))
+        },
+        || {
+            assert!(
+                *has_stale_text.borrow(),
+                "mark_internal 必须在清板之前于锁内执行"
+            );
+            steps.borrow_mut().push("mark_internal");
+        },
+        || {
+            *has_stale_text.borrow_mut() = false;
+            *owner.borrow_mut() = 0x1234;
+            steps.borrow_mut().push("empty");
+            Ok(())
+        },
+        || {
+            assert!(
+                !*has_stale_text.borrow(),
+                "写入 FileList 前必须先清空旧剪贴板格式"
+            );
+            steps.borrow_mut().push("write_files");
+            Ok(())
+        },
+        || {
+            steps.borrow_mut().push("write_marker");
+            Ok([0xAB; 16])
+        },
+        || panic!("成功路径不应触发错误清板"),
+        |marker| {
+            assert!(*closed.borrow(), "采样回执必须在 CloseClipboard 之后执行");
+            steps.borrow_mut().push("finish");
+            finish_internal_clipboard_write_with(0x1234, *owner.borrow(), 42, marker)
         },
     )
     .unwrap();
-    let receipt = CopyReceipt {
-        sequence,
-        target: None,
-    };
-    assert_eq!(marked.get(), Some(7));
-    let mut sent = false;
-    let mut consumed = false;
-    let result = receipt
-        .require_sequence(current.get())
-        .map(|()| sent = true);
-    if result.is_ok() {
-        consumed = true;
-    }
-    assert!(!sent && !consumed);
-    assert!(publish_fallback(|| Err::<(), _>("write failed".into()), || panic!()).is_err());
+
+    assert_eq!(
+        *steps.borrow(),
+        vec![
+            "open",
+            "mark_internal",
+            "empty",
+            "write_files",
+            "write_marker",
+            "close",
+            "finish",
+        ]
+    );
+    assert_eq!(written.owner, 0x1234);
+    assert_eq!(written.sequence, 42);
+    assert_eq!(written.marker, [0xAB; 16]);
 }
 
-#[cfg(target_os = "windows")]
-fn write_internal_clipboard_marker_without_open() {
-    let marker = generate_internal_clipboard_marker();
-    if let Ok(mut current_marker) = CLIPBOARD_INTERNAL_MARKER.lock() {
-        *current_marker = marker;
-    }
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_file_list_write_clears_clipboard_before_close_on_write_or_marker_failure() {
+    use std::cell::RefCell;
 
-    match registered_clipboard_format(clipboard::windows::listen::VPASTE_INTERNAL_CLIPBOARD_FORMAT)
-    {
-        Some(format) => {
-            if let Err(err) = clipboard_win::raw::set_without_clear(format, &marker) {
-                error!("Failed to write internal clipboard marker: {:?}", err);
+    for fail_stage in ["write_files", "write_marker"] {
+        let events = RefCell::new(Vec::<&'static str>::new());
+        struct CloseGuard<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for CloseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("close");
             }
         }
-        None => error!("Failed to register internal clipboard marker format"),
+        let result = publish_windows_file_list_write(
+            || Ok(CloseGuard(&events)),
+            || {},
+            || Ok(()),
+            || {
+                if fail_stage == "write_files" {
+                    Err("file list failed".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                if fail_stage == "write_marker" {
+                    Err("marker failed".to_string())
+                } else {
+                    Ok([1; 16])
+                }
+            },
+            || events.borrow_mut().push("clear_on_error"),
+            |_| panic!("失败后不应执行 finish"),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            *events.borrow(),
+            vec!["clear_on_error", "close"],
+            "{fail_stage} 失败时必须在 CloseClipboard 前同锁清板"
+        );
     }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_image_copy_never_runs_fallback_after_terminal_or_gif_failure() {
+    let mut fallback_runs = 0usize;
+    // 1. 发布期/GIF 终态失败绝不可触发 fallback 二次覆写外部剪贴板 B。
+    let terminal = copy_windows_image_with_fallback(
+        || Err(FastImageCopyError::Terminal(paste_clipboard_changed_error())),
+        |_| {
+            fallback_runs += 1;
+            Ok(WrittenClipboard {
+                sequence: 99,
+                owner: 1,
+                marker: [1; 16],
+            })
+        },
+    );
+    assert!(terminal.is_err());
+    assert_eq!(fallback_runs, 0);
+
+    // 2. 缓存或转换准备期失败允许走 fallback 一次发布。
+    let fallback_ok = copy_windows_image_with_fallback(
+        || {
+            Err(FastImageCopyError::FallbackEligible(
+                "corrupt dib cache".into(),
+            ))
+        },
+        |_| {
+            fallback_runs += 1;
+            Ok(WrittenClipboard {
+                sequence: 100,
+                owner: 2,
+                marker: [2; 16],
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(fallback_runs, 1);
+    assert_eq!(fallback_ok.sequence, 100);
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_fast_image_publish_clears_and_returns_terminal_on_any_core_format_failure() {
+    const CF_DIB_FMT: u32 = 8;
+    const CF_DIBV5_FMT: u32 = 17;
+    const PNG_FMT: u32 = 0xC123;
+
+    // 分别注入 CF_DIBV5（含 legacy_dib=None）、CF_DIB、PNG 写格式失败，验证绝不吞错、同锁清板、不写 marker、不走 fallback。
+    let cases: [(
+        &str,
+        Option<&[u8]>,
+        Option<&[u8]>,
+        Option<&[u8]>,
+        Option<u32>,
+        u32,
+    ); 4] = [
+        (
+            "dibv5_without_legacy",
+            Some(b"v5"),
+            None,
+            Some(b"png"),
+            Some(PNG_FMT),
+            CF_DIBV5_FMT,
+        ),
+        (
+            "dibv5_with_legacy",
+            Some(b"v5"),
+            Some(b"dib"),
+            Some(b"png"),
+            Some(PNG_FMT),
+            CF_DIBV5_FMT,
+        ),
+        (
+            "legacy_dib_after_dibv5",
+            Some(b"v5"),
+            Some(b"dib"),
+            Some(b"png"),
+            Some(PNG_FMT),
+            CF_DIB_FMT,
+        ),
+        (
+            "png_after_dib",
+            Some(b"v5"),
+            Some(b"dib"),
+            Some(b"png"),
+            Some(PNG_FMT),
+            PNG_FMT,
+        ),
+    ];
+
+    for (label, dibv5, legacy_dib, png, png_fmt, fail_fmt) in cases {
+        let mut cleared = false;
+        let mut marker_written = false;
+        let mut finished = false;
+        let mut fallback_runs = 0usize;
+
+        let outer = copy_windows_image_with_fallback(
+            || {
+                publish_windows_image_formats_with(
+                    None,
+                    dibv5,
+                    legacy_dib,
+                    png,
+                    png_fmt,
+                    |_| Ok(()),
+                    |fmt, _| {
+                        if fmt == fail_fmt {
+                            Err(format!("injected format {fmt} failure"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || {
+                        marker_written = true;
+                        Ok([9; 16])
+                    },
+                    || {
+                        cleared = true;
+                    },
+                    |_| {
+                        finished = true;
+                        Ok(WrittenClipboard {
+                            sequence: 1,
+                            owner: 1,
+                            marker: [9; 16],
+                        })
+                    },
+                )
+                .map(|(_, written)| written)
+            },
+            |_| {
+                fallback_runs += 1;
+                Ok(WrittenClipboard {
+                    sequence: 2,
+                    owner: 2,
+                    marker: [2; 16],
+                })
+            },
+        );
+        assert!(outer.is_err(), "{label}: 核心格式写失败必须返回 Err");
+        assert!(cleared, "{label}: 失败时必须同锁清板");
+        assert!(!marker_written, "{label}: 失败时绝不能继续写 marker");
+        assert!(!finished, "{label}: 失败时绝不能签发成功回执");
+        assert_eq!(
+            fallback_runs, 0,
+            "{label}: 返回 Terminal 后绝不能走 fallback 二写"
+        );
+    }
+
+    // 1. 静态图 FileList 写入失败必须纳入原子发布事务：同锁清板、不写位图/marker、不签回执、绝不走 fallback 二写。
+    {
+        let mut cleared = false;
+        let mut format_calls = 0usize;
+        let mut marker_written = false;
+        let mut finished = false;
+        let mut fallback_runs = 0usize;
+        let res = copy_windows_image_with_fallback(
+            || {
+                publish_windows_image_formats_with(
+                    Some(r"C:\cache\static.png"),
+                    Some(b"v5"),
+                    Some(b"dib"),
+                    Some(b"png"),
+                    Some(PNG_FMT),
+                    |_| Err("injected FileList failure".to_string()),
+                    |_, _| {
+                        format_calls += 1;
+                        Ok(())
+                    },
+                    || {
+                        marker_written = true;
+                        Ok([3; 16])
+                    },
+                    || cleared = true,
+                    |_| {
+                        finished = true;
+                        Ok(WrittenClipboard {
+                            sequence: 10,
+                            owner: 10,
+                            marker: [3; 16],
+                        })
+                    },
+                )
+                .map(|(_, written)| written)
+            },
+            |_| {
+                fallback_runs += 1;
+                Ok(WrittenClipboard {
+                    sequence: 11,
+                    owner: 11,
+                    marker: [4; 16],
+                })
+            },
+        );
+        assert!(res.is_err());
+        assert!(cleared);
+        assert_eq!(format_calls, 0);
+        assert!(!marker_written);
+        assert!(!finished);
+        assert_eq!(fallback_runs, 0);
+    }
+
+    // 2. 计划写入 PNG 但格式注册失败（锁前预检 + 锁内兜底）：
+    //    绝不静默跳过后仅凭 DIB 签发回执，也不触发 fallback 二次覆写。
+    {
+        let mut lock_entered = false;
+        let mut fallback_runs = 0usize;
+        let prelock_res = copy_windows_image_with_fallback(
+            || {
+                let _png_fmt = resolve_required_png_format(true, || None)?;
+                lock_entered = true;
+                unreachable!()
+            },
+            |_| {
+                fallback_runs += 1;
+                unreachable!()
+            },
+        );
+        assert!(prelock_res.is_err());
+        assert!(!lock_entered);
+        assert_eq!(fallback_runs, 0);
+
+        let mut cleared = false;
+        let mut marker_written = false;
+        let mut finished = false;
+        let mut inner_fallback_runs = 0usize;
+        let inlock_res = copy_windows_image_with_fallback(
+            || {
+                publish_windows_image_formats_with(
+                    Some(r"C:\cache\static.png"),
+                    Some(b"v5"),
+                    Some(b"dib"),
+                    Some(b"png"),
+                    None, // 计划写 PNG 但格式未注册：即使已有 DIB 也绝不签发回执
+                    |_| Ok(()),
+                    |_, _| Ok(()),
+                    || {
+                        marker_written = true;
+                        Ok([5; 16])
+                    },
+                    || cleared = true,
+                    |_| {
+                        finished = true;
+                        Ok(WrittenClipboard {
+                            sequence: 12,
+                            owner: 12,
+                            marker: [5; 16],
+                        })
+                    },
+                )
+                .map(|(_, written)| written)
+            },
+            |_| {
+                inner_fallback_runs += 1;
+                unreachable!()
+            },
+        );
+        assert!(inlock_res.is_err());
+        assert!(cleared);
+        assert!(!marker_written);
+        assert!(!finished);
+        assert_eq!(inner_fallback_runs, 0);
+    }
+
+    // 零有效图像载荷（所有核心格式均缺失）也严禁写 marker 或签发回执。
+    let mut cleared = false;
+    let mut marker_written = false;
+    let empty_res = publish_windows_image_formats_with(
+        None,
+        None,
+        None,
+        None,
+        None,
+        |_| Ok(()),
+        |_, _| Ok(()),
+        || {
+            marker_written = true;
+            Ok([1; 16])
+        },
+        || {
+            cleared = true;
+        },
+        |_| {
+            Ok(WrittenClipboard {
+                sequence: 3,
+                owner: 3,
+                marker: [1; 16],
+            })
+        },
+    );
+    assert!(matches!(empty_res, Err(FastImageCopyError::Terminal(_))));
+    assert!(cleared);
+    assert!(!marker_written);
+
+    // 全部成功时返回精确的真实写出标志。
+    let (published, written) = publish_windows_image_formats_with(
+        Some(r"C:\cache\ok.png"),
+        Some(b"v5"),
+        None,
+        Some(b"png"),
+        Some(PNG_FMT),
+        |_| Ok(()),
+        |_, _| Ok(()),
+        || Ok([7; 16]),
+        || {},
+        |marker| {
+            Ok(WrittenClipboard {
+                sequence: 88,
+                owner: 42,
+                marker,
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        published,
+        PublishedImageFormats {
+            has_file_drop_format: true,
+            has_dibv5_format: true,
+            has_legacy_dib_format: false,
+            has_png_format: true,
+        }
+    );
+    assert_eq!(written.sequence, 88);
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn gif_write_strategy_matrix_and_cache_isolation_prevent_cross_contamination() {
+    let _guard = TEST_APP_DATA_LOCK.lock().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    *GLOBAL_APP_DATA_DIR.lock().unwrap() = Some(root.path().to_string_lossy().into_owned());
+
+    // 1. 严格目标进程名判定：仅匹配 excel.exe，绝不对 PPT/Word/微信一刀切。
+    assert!(windows_paste_focus::is_excel_exe_name("excel.exe"));
+    assert!(windows_paste_focus::is_excel_exe_name("EXCEL.EXE"));
+    assert!(!windows_paste_focus::is_excel_exe_name("powerpnt.exe"));
+    assert!(!windows_paste_focus::is_excel_exe_name("winword.exe"));
+    assert!(!windows_paste_focus::is_excel_exe_name("WeChat.exe"));
+
+    let target = windows_paste_focus::Target::from_raw_for_test(0x100, 1234);
+    assert_eq!(
+        decide_gif_clipboard_write_strategy(
+            gif_inspect::GifKind::ValidAnimated,
+            ImageWriteIntent::AutoPaste { target },
+            true,
+        ),
+        Some(GifClipboardWriteStrategy::StaticFirstFrame {
+            include_hdrop: false
+        })
+    );
+    assert_eq!(
+        decide_gif_clipboard_write_strategy(
+            gif_inspect::GifKind::ValidAnimated,
+            ImageWriteIntent::AutoPaste { target },
+            false,
+        ),
+        Some(GifClipboardWriteStrategy::AnimatedGifFileOnly)
+    );
+    assert_eq!(
+        decide_gif_clipboard_write_strategy(
+            gif_inspect::GifKind::ValidAnimated,
+            ImageWriteIntent::CopyOnly,
+            true,
+        ),
+        Some(GifClipboardWriteStrategy::AnimatedGifFileOnly)
+    );
+    assert_eq!(
+        decide_gif_clipboard_write_strategy(
+            gif_inspect::GifKind::ValidSingleFrame,
+            ImageWriteIntent::AutoPaste { target },
+            true,
+        ),
+        Some(GifClipboardWriteStrategy::StaticFirstFrame {
+            include_hdrop: false
+        })
+    );
+    assert_eq!(
+        decide_gif_clipboard_write_strategy(
+            gif_inspect::GifKind::ValidSingleFrame,
+            ImageWriteIntent::CopyOnly,
+            false,
+        ),
+        Some(GifClipboardWriteStrategy::StaticFirstFrame {
+            include_hdrop: true
+        })
+    );
+    assert_eq!(
+        decide_gif_clipboard_write_strategy(
+            gif_inspect::GifKind::Invalid,
+            ImageWriteIntent::CopyOnly,
+            false,
+        ),
+        None
+    );
+
+    // 2. 构造真多帧动图，先 AutoPaste(EXCEL.EXE) 生成 .gif-frame0.* 独立缓存，
+    //    紧接着 CopyOnly / 非 Excel 仍必须 100% 走 CF_HDROP(.gif) 零缓存串台且不写 .not-png。
+    let anim_path = root.path().join("animated.gif");
+    let mut anim_bytes = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut anim_bytes);
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            encoder
+                .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    3,
+                    2,
+                    image::Rgba(color),
+                )))
+                .unwrap();
+        }
+    }
+    fs::write(&anim_path, &anim_bytes).unwrap();
+    let anim_str = anim_path.to_str().unwrap();
+
+    let mut excel_called_static = false;
+    copy_image_to_clipboard_fast_with(
+        anim_str,
+        ImageWriteIntent::AutoPaste { target },
+        true,
+        |_, _| panic!("AutoPaste(EXCEL.EXE) 不应走纯 GIF 文件列表"),
+        |prepared| {
+            excel_called_static = true;
+            // 真动图粘贴到 Excel 严禁附带 CF_HDROP，且必须有合成首帧 PNG + DIBV5。
+            assert!(prepared.prepared_hdrop_file.is_none());
+            assert!(prepared.dibv5.is_some());
+            let png = prepared.png_bytes.as_ref().expect("应产出无损首帧 PNG");
+            let decoded = image::load_from_memory(png).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), (3, 2));
+            assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+            Ok(WrittenClipboard {
+                sequence: 101,
+                owner: 1,
+                marker: [1; 16],
+            })
+        },
+    )
+    .unwrap();
+    assert!(excel_called_static);
+
+    // 验证缓存命名空间严格隔离：仅生成 .gif-frame0.*，绝不生成通用 .dib/.png/.not-png。
+    let generic_dib = image_dib_cache_path(anim_str).unwrap();
+    assert!(!generic_dib.exists());
+    assert!(!image_png_cache_path(&generic_dib).exists());
+    assert!(!image_not_png_marker_path(&generic_dib).exists());
+    assert!(image_gif_frame0_dib_cache_path(anim_str).unwrap().exists());
+    assert!(image_gif_frame0_png_cache_path(anim_str).unwrap().exists());
+
+    // 紧接着同一张真动图走 CopyOnly 与 AutoPaste(非 Excel)：必须 100% 走原动图文件列表，绝不串台！
+    for intent in [
+        ImageWriteIntent::CopyOnly,
+        ImageWriteIntent::AutoPaste { target },
+    ] {
+        let mut gif_file_called = false;
+        copy_image_to_clipboard_fast_with(
+            anim_str,
+            intent,
+            false,
+            |_, bytes| {
+                gif_file_called = true;
+                assert_eq!(bytes, anim_bytes.as_slice());
+                Ok(WrittenClipboard {
+                    sequence: 102,
+                    owner: 1,
+                    marker: [2; 16],
+                })
+            },
+            |_| panic!("CopyOnly/非 Excel 真动图严禁串台走静态缓存分支"),
+        )
+        .unwrap();
+        assert!(gif_file_called);
+    }
+
+    // 真动图发布失败必须返回 Terminal，外层调度绝不走 fallback 二次覆写。
+    let mut fallback_called = false;
+    let failed_anim = copy_windows_image_with_fallback(
+        || {
+            copy_image_to_clipboard_fast_with(
+                anim_str,
+                ImageWriteIntent::CopyOnly,
+                false,
+                |_, _| Err("simulated gif publish failure".to_string()),
+                |_| unreachable!(),
+            )
+        },
+        |_| {
+            fallback_called = true;
+            unreachable!()
+        },
+    );
+    assert!(failed_anim.is_err());
+    assert!(!fallback_called);
+
+    // 3. 历史遗留单帧静态 GIF（含子帧偏移与透明背景）：
+    //    CopyOnly 走合成首帧静态图且锁外准备好 CF_HDROP(.png)，绝不写 .not-png。
+    let single_path = root.path().join("legacy-single.gif");
+    let mut single_bytes = b"GIF89a".to_vec();
+    single_bytes.extend([2, 0, 2, 0, 0x80, 0, 0, 0, 0, 0, 0, 255, 0]);
+    single_bytes.extend([0x21, 0xf9, 4, 0x01, 0, 0, 0, 0]);
+    single_bytes.extend([0x2c, 1, 0, 1, 0, 1, 0, 1, 0, 0, 2, 2, 0x4c, 0x01, 0, 0x3b]);
+    fs::write(&single_path, &single_bytes).unwrap();
+    let single_str = single_path.to_str().unwrap();
+
+    let mut single_static_called = false;
+    copy_image_to_clipboard_fast_with(
+        single_str,
+        ImageWriteIntent::CopyOnly,
+        false,
+        |_, _| panic!("单帧静态 GIF 应派生静态全格式而非仅发 GIF 文件"),
+        |prepared| {
+            single_static_called = true;
+            // 锁外应已完成 PNG 临时文件落盘准备（保留 TickTick 依赖的 CF_HDROP）。
+            let hdrop = prepared
+                .prepared_hdrop_file
+                .as_deref()
+                .expect("单帧静态 GIF 非 Excel 场景应锁外准备好 CF_HDROP(.png)");
+            assert!(Path::new(hdrop).is_file());
+            // 含透明像素时 legacy_dib_compatible 应为 false，避免老 CF_DIB 破坏透明通道。
+            assert!(!prepared.legacy_dib_compatible);
+            let decoded = image::load_from_memory(prepared.png_bytes.as_ref().unwrap())
+                .unwrap()
+                .to_rgba8();
+            assert_eq!(decoded.dimensions(), (2, 2));
+            assert_eq!(decoded.get_pixel(0, 0).0, [0, 0, 0, 0]);
+            assert_eq!(decoded.get_pixel(1, 1).0, [0, 255, 0, 255]);
+            Ok(WrittenClipboard {
+                sequence: 103,
+                owner: 1,
+                marker: [3; 16],
+            })
+        },
+    )
+    .unwrap();
+    assert!(single_static_called);
+    assert!(!image_not_png_marker_path(&image_dib_cache_path(single_str).unwrap()).exists());
+
+    // 4. 普通静态 PNG：验证锁外已准备好 CF_HDROP 文件（⑨ 锁外 I/O 优化 + 保留 TickTick 兼容）。
+    let png_path = root.path().join("static.png");
+    fs::write(&png_path, include_bytes!("../icons/32x32.png")).unwrap();
+    let png_str = png_path.to_str().unwrap();
+    let mut png_hdrop_ready_before_lock = false;
+    copy_image_to_clipboard_fast_with(
+        png_str,
+        ImageWriteIntent::CopyOnly,
+        false,
+        |_, _| unreachable!(),
+        |prepared| {
+            let hdrop = prepared
+                .prepared_hdrop_file
+                .as_deref()
+                .expect("静态 PNG 必须保留 CF_HDROP 兼容 TickTick");
+            png_hdrop_ready_before_lock = Path::new(hdrop).is_file();
+            Ok(WrittenClipboard {
+                sequence: 104,
+                owner: 1,
+                marker: [4; 16],
+            })
+        },
+    )
+    .unwrap();
+    assert!(png_hdrop_ready_before_lock);
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_marker_write_failure_aborts_internal_write() {
+    use std::cell::Cell;
+
+    let global_marker = Cell::new([0x11; 16]);
+    let failed = write_internal_clipboard_marker_with(
+        || [0x22; 16],
+        |_| Some(0xC001),
+        |_, _| Err("simulated marker write failure".to_string()),
+        |marker| global_marker.set(marker),
+    );
+    assert!(failed.is_err());
+    // 写 marker 失败绝不覆写全局 marker。
+    assert_eq!(global_marker.get(), [0x11; 16]);
+
+    // 写 marker 失败时，整个写板必须中止而不产生有效 CopyReceipt。
+    let mut finished = false;
+    let mut cleared = false;
+    let file_result = publish_windows_file_list_write(
+        || Ok(()),
+        || {},
+        || Ok(()),
+        || Ok(()),
+        || Err("simulated marker write failure".to_string()),
+        || cleared = true,
+        |_| {
+            finished = true;
+            Ok(WrittenClipboard {
+                sequence: 1,
+                owner: 1,
+                marker: [1; 16],
+            })
+        },
+    );
+    assert!(file_result.is_err());
+    assert!(cleared);
+    assert!(!finished);
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -9740,7 +10927,15 @@ fn plain_cache_file_matches_bytes(path: &Path, bytes: &[u8]) -> bool {
 }
 
 fn valid_png_cache_file(path: &Path) -> bool {
-    image::image_dimensions(path).is_ok()
+    // 在 Automatic 预算内完整解码校验缓存 PNG 像素流，避免头完好但 IDAT 截断/损坏的缓存文件被误判有效导致白卡。
+    let Ok(bytes) = clipboard_budget::read_file_limited(path, clipboard_budget::IMAGE_SOURCE_BYTES)
+    else {
+        return false;
+    };
+    if !matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Png)) {
+        return false;
+    }
+    clipboard_budget::decode_image(&bytes, clipboard_budget::ImageOperation::Automatic).is_ok()
 }
 
 fn publish_image_cache_file(
@@ -10289,9 +11484,20 @@ fn prepare_rich_formats(
         if remaining == 0 {
             return Err(clipboard_budget::limit_error());
         }
-        let bytes = clipboard_budget::read_file_limited(path, remaining)?;
+        let bytes = clipboard_budget::read_file_limited(path, remaining).map_err(|err| {
+            if clipboard_budget::is_limit_error(&err) {
+                err
+            } else {
+                // 保持读侧 fail-closed，并在报错文案明确指引用户通过右键“纯文本粘贴”降级。
+                format!(
+                    "{name} rich clipboard file is unavailable ({err}); right-click and choose Paste as Plain Text to paste plain text"
+                )
+            }
+        })?;
         if bytes.is_empty() {
-            return Err(format!("{name} rich clipboard file is empty"));
+            return Err(format!(
+                "{name} rich clipboard file is empty; right-click and choose Paste as Plain Text to paste plain text"
+            ));
         }
         remaining -= bytes.len();
         formats.push((name, bytes));
@@ -10335,9 +11541,72 @@ fn rich_write_stops_at_first_failure() {
 }
 
 #[cfg(target_os = "windows")]
-fn copy_rich_to_clipboard(text: &str, formats: RichFormats, previous: u32) -> Result<u32, String> {
-    use clipboard_win::Clipboard;
+fn publish_rich_write_with_cleanup(
+    write_text: impl FnOnce() -> Result<(), String>,
+    formats: Vec<(u32, Vec<u8>)>,
+    append: impl FnMut(u32, &[u8]) -> Result<(), String>,
+    write_marker: impl FnOnce() -> Result<[u8; 16], String>,
+    clear_on_error: impl FnOnce(),
+) -> Result<[u8; 16], String> {
+    let result = (|| {
+        publish_rich_write(write_text, formats, append)?;
+        write_marker()
+    })();
+    if result.is_err() {
+        // 写入文本、富格式或内部 marker 中途失败时立即清板，绝不残留半截纯文本与 marker。
+        clear_on_error();
+    }
+    result
+}
 
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn copy_rich_partial_write_failure_clears_half_written_clipboard() {
+    use std::cell::Cell;
+
+    let cleared = Cell::new(false);
+    let marker_written = Cell::new(false);
+    let result = publish_rich_write_with_cleanup(
+        || Ok(()),
+        vec![
+            (1, b"<b>partial</b>".to_vec()),
+            (2, br"{\rtf1 ok}".to_vec()),
+        ],
+        |code, _| {
+            if code == 1 {
+                Err("simulated HTML write failure".to_string())
+            } else {
+                Ok(())
+            }
+        },
+        || {
+            marker_written.set(true);
+            Ok([0x77; 16])
+        },
+        || cleared.set(true),
+    );
+    assert!(result.is_err());
+    assert!(cleared.get(), "HTML 写入中途失败后必须立即清板");
+    assert!(
+        !marker_written.get(),
+        "富格式写失败后绝不可继续写入内部 marker"
+    );
+
+    // 写内部 marker 失败时同样必须清板。
+    let cleared_on_marker = Cell::new(false);
+    let marker_err = publish_rich_write_with_cleanup(
+        || Ok(()),
+        vec![(1, b"<b>ok</b>".to_vec())],
+        |_, _| Ok(()),
+        || Err("marker write failed".to_string()),
+        || cleared_on_marker.set(true),
+    );
+    assert!(marker_err.is_err());
+    assert!(cleared_on_marker.get());
+}
+
+#[cfg(target_os = "windows")]
+fn copy_rich_to_clipboard(text: &str, formats: RichFormats) -> Result<WrittenClipboard, String> {
     let formats = formats
         .into_iter()
         .map(|(name, bytes)| {
@@ -10347,26 +11616,22 @@ fn copy_rich_to_clipboard(text: &str, formats: RichFormats, previous: u32) -> Re
         })
         .collect::<Result<Vec<_>, _>>()?;
     let _access = clipboard::windows::lock_clipboard_access();
-    let _clipboard = Clipboard::new_attempts(10).map_err(|err| format!("{:?}", err))?;
-    if previous != clipboard::windows::listen::clipboard_sequence_number() {
-        return Err(language::translate_current(
-            "Clipboard content changed; paste cancelled. Please try again.",
-        ));
-    }
+    let clipboard = clipboard::windows::open_clipboard_for_write()?;
     mark_next_clipboard_change_as_internal();
-    publish_rich_write(
-        || {
-            clipboard_win::raw::set_string(text).map_err(|err| format!("{err:?}"))?;
-            write_internal_clipboard_marker_without_open();
-            Ok(())
-        },
+    let marker = publish_rich_write_with_cleanup(
+        || clipboard_win::raw::set_string(text).map_err(|err| format!("{err:?}")),
         formats,
         |code, bytes| {
             clipboard_win::raw::set_without_clear(code, bytes)
                 .map_err(|err| format!("write format {code} failed: {err:?}"))
         },
+        write_internal_clipboard_marker_without_open,
+        || {
+            let _ = clipboard_win::raw::empty();
+        },
     )?;
-    Ok(clipboard::windows::listen::clipboard_sequence_number())
+    drop(clipboard);
+    finish_internal_clipboard_write(marker)
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -10590,10 +11855,13 @@ fn copy(
     item: String,
     item_type: String,
     hash: Option<String>,
+    auto_paste: Option<bool>,
 ) -> Result<CopyReceipt, String> {
     let _cleanup = auto_cleanup::pause();
     let rich_meta = clipboard::copy_meta(hash.as_deref())?;
-    let receipt = copy_with_rich_meta(app, item, item_type, rich_meta)?;
+    let intent = ImageWriteIntent::from_auto_paste_flag(auto_paste.unwrap_or(false));
+    let receipt = copy_with_rich_meta(app, item, item_type, rich_meta, intent)
+        .map_err(|err| strip_paste_error_code(&err).to_string())?;
     if let Some(hash) = hash {
         if let Err(err) = clipboard::touch(&hash) {
             error!("Failed to update clipboard item recency: {err}");
@@ -10651,22 +11919,238 @@ fn rich_declared_files_fail_closed() {
 fn windows_receipt_binds_generation() {
     let receipt = CopyReceipt {
         sequence: 7,
+        owner: 0x1234,
+        marker: [1; 16],
         target: None,
     };
     assert!(receipt.matches_sequence(7));
     assert!(!receipt.matches_sequence(8));
     assert!(!CopyReceipt {
         sequence: 0,
-        target: None
+        owner: 0x1234,
+        marker: [1; 16],
+        target: None,
     }
     .matches_sequence(0));
 }
 
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_receipt_accepts_same_owner_and_marker_when_sequence_advances_during_synthesis() {
+    let receipt = CopyReceipt {
+        sequence: 7,
+        owner: 0x1234,
+        marker: [0x5A; 16],
+        target: None,
+    };
+
+    // 1. 快路径：owner 和 sequence 均匹配，不需要重开剪贴板。
+    let mut opened = false;
+    assert!(receipt
+        .require_current_with(
+            || 0x1234,
+            || 7,
+            || {
+                opened = true;
+                Ok(())
+            },
+            || 0x1234,
+            |_| true,
+        )
+        .is_ok());
+    assert!(!opened);
+
+    // 2. 慢路径：延迟格式合成把 sequence 从 7 推进到 8 甚至锁前后继续抖动，
+    // 但锁内 owner 与 16 字节 marker 均严格匹配，必须放行。
+    let seq = std::cell::Cell::new(8);
+    assert!(receipt
+        .require_current_with(
+            || 0x1234,
+            || {
+                let current = seq.get();
+                seq.set(current + 1);
+                current
+            },
+            || Ok(()),
+            || 0x1234,
+            |expected| expected == &[0x5A; 16],
+        )
+        .is_ok());
+
+    // 3. owner 变化：直接拒单且无需开板。
+    let mut slow_opened = false;
+    let owner_changed = receipt.require_current_with(
+        || 0xBEEF,
+        || 8,
+        || {
+            slow_opened = true;
+            Ok(())
+        },
+        || 0xBEEF,
+        |_| true,
+    );
+    assert!(owner_changed.is_err());
+    assert!(is_paste_clipboard_changed_error(
+        &owner_changed.unwrap_err()
+    ));
+    assert!(!slow_opened);
+
+    // 4. owner 相同但 marker 不匹配（例如被新的内部写板覆盖）：必须拒单。
+    let marker_mismatch =
+        receipt.require_current_with(|| 0x1234, || 8, || Ok(()), || 0x1234, |_| false);
+    assert!(marker_mismatch.is_err());
+    assert!(is_paste_clipboard_changed_error(
+        &marker_mismatch.unwrap_err()
+    ));
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_receipt_slow_path_retries_transient_lock_before_rejecting() {
+    let receipt = CopyReceipt {
+        sequence: 10,
+        owner: 0x2468,
+        marker: [0x33; 16],
+        target: None,
+    };
+
+    // 前 2 次开板遇 Office/cbdhsvc 瞬时持锁失败，第 3 次成功且 owner+marker 匹配 → 放行。
+    let attempts = std::cell::Cell::new(0usize);
+    let ok = receipt.require_current_with(
+        || 0x2468,
+        || 11,
+        || {
+            clipboard::windows::open_clipboard_with_retry(6, std::time::Duration::ZERO, || {
+                let n = attempts.get() + 1;
+                attempts.set(n);
+                if n < 3 {
+                    Err("clipboard busy".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        },
+        || 0x2468,
+        |_| true,
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 3);
+
+    // 全部 6 次退避重试耗尽仍无法开板 → 拒单并标记换板/不可验证错误。
+    let exhausted = std::cell::Cell::new(0usize);
+    let err = receipt.require_current_with(
+        || 0x2468,
+        || 11,
+        || {
+            clipboard::windows::open_clipboard_with_retry(6, std::time::Duration::ZERO, || {
+                exhausted.set(exhausted.get() + 1);
+                Err::<(), _>("clipboard still busy".to_string())
+            })
+        },
+        || 0x2468,
+        |_| true,
+    );
+    assert!(err.is_err());
+    assert_eq!(exhausted.get(), 6);
+    assert!(is_paste_clipboard_changed_error(&err.unwrap_err()));
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_explicit_write_ignores_intervening_sequence_and_only_post_write_change_blocks_paste() {
+    // 模拟读盘/准备阶段后台延迟渲染把 sequence 从 10 推进到 11：
+    // 用户主动写板仍应成功落板，不被写前 sequence 变化阻断。
+    let live_sequence = std::cell::Cell::new(10u32);
+    let live_owner = std::cell::Cell::new(0x5555usize);
+    live_sequence.set(11);
+
+    let marker = publish_rich_write_with_cleanup(
+        || {
+            live_owner.set(0x7777);
+            live_sequence.set(12);
+            Ok(())
+        },
+        vec![(1, b"<b>ok</b>".to_vec())],
+        |_, _| Ok(()),
+        || Ok([0x9C; 16]),
+        || panic!("写入成功不应触发清板"),
+    )
+    .unwrap();
+    let written =
+        finish_internal_clipboard_write_with(0x7777, live_owner.get(), live_sequence.get(), marker)
+            .unwrap();
+    let receipt = CopyReceipt {
+        sequence: written.sequence,
+        owner: written.owner,
+        marker: written.marker,
+        target: None,
+    };
+
+    // 写后未换板时允许粘贴。
+    assert!(receipt
+        .require_current_with(
+            || live_owner.get(),
+            || live_sequence.get(),
+            || Ok(()),
+            || live_owner.get(),
+            |_| true,
+        )
+        .is_ok());
+
+    // 写后外部应用换板（owner 改变且 sequence 推进）时，阻断自动粘贴。
+    live_owner.set(0x8888);
+    live_sequence.set(13);
+    let err = receipt.require_current_with(
+        || live_owner.get(),
+        || live_sequence.get(),
+        || Ok(()),
+        || live_owner.get(),
+        |_| false,
+    );
+    assert!(err.is_err());
+    assert!(is_paste_clipboard_changed_error(&err.unwrap_err()));
+}
+
 #[cfg(target_os = "windows")]
-#[derive(Serialize, serde::Deserialize)]
+const RECEIPT_SLOW_PATH_ATTEMPTS: usize = 6;
+#[cfg(target_os = "windows")]
+const RECEIPT_SLOW_PATH_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 struct CopyReceipt {
     sequence: u32,
+    owner: usize,
+    marker: [u8; 16],
     target: Option<windows_paste_focus::Target>,
+}
+
+#[cfg(target_os = "windows")]
+struct OpenClipboardGuard<C, A> {
+    // 字段声明顺序决定析构顺序：必须先 CloseClipboard 再释放进程剪贴板互斥锁。
+    _clipboard: C,
+    _access: A,
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_open_clipboard_guard_closes_clipboard_before_releasing_access_lock() {
+    use std::cell::RefCell;
+
+    let drops = RefCell::new(Vec::<&'static str>::new());
+    struct DropTag<'a>(&'static str, &'a RefCell<Vec<&'static str>>);
+    impl Drop for DropTag<'_> {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+    {
+        let _guard = OpenClipboardGuard {
+            _clipboard: DropTag("clipboard", &drops),
+            _access: DropTag("access", &drops),
+        };
+    }
+    assert_eq!(*drops.borrow(), vec!["clipboard", "access"]);
 }
 
 #[cfg(target_os = "windows")]
@@ -10675,17 +12159,66 @@ impl CopyReceipt {
         self.sequence != 0 && self.sequence == current
     }
 
-    fn require_current(&self) -> Result<(), String> {
-        self.require_sequence(clipboard::windows::listen::clipboard_sequence_number())
+    fn accepts_fast_state(&self, owner: usize, sequence: u32) -> bool {
+        self.owner != 0 && owner == self.owner && self.matches_sequence(sequence)
     }
 
-    fn require_sequence(&self, current: u32) -> Result<(), String> {
-        if self.matches_sequence(current) {
+    fn accepts_slow_state(&self, owner_while_open: usize, marker_matches: bool) -> bool {
+        self.owner != 0
+            && self.marker != [0; 16]
+            && owner_while_open == self.owner
+            && marker_matches
+    }
+
+    pub(crate) fn require_current(&self) -> Result<(), String> {
+        self.require_current_with(
+            clipboard::windows::current_clipboard_owner,
+            clipboard::windows::listen::clipboard_sequence_number,
+            || {
+                let access = clipboard::windows::lock_clipboard_access();
+                let clipboard = clipboard::windows::open_clipboard_for_write_with_delay(
+                    RECEIPT_SLOW_PATH_ATTEMPTS,
+                    RECEIPT_SLOW_PATH_DELAY,
+                )?;
+                Ok(OpenClipboardGuard {
+                    _clipboard: clipboard,
+                    _access: access,
+                })
+            },
+            clipboard::windows::current_clipboard_owner,
+            clipboard::windows::listen::matches_internal_clipboard_marker,
+        )
+    }
+
+    fn require_current_with<G>(
+        &self,
+        mut read_owner: impl FnMut() -> usize,
+        mut read_sequence: impl FnMut() -> u32,
+        open_slow_path: impl FnOnce() -> Result<G, String>,
+        read_owner_while_open: impl FnOnce() -> usize,
+        matches_marker: impl FnOnce(&[u8; 16]) -> bool,
+    ) -> Result<(), String> {
+        if self.owner == 0 || self.sequence == 0 || self.marker == [0; 16] {
+            return Err(paste_clipboard_changed_error());
+        }
+        let owner = read_owner();
+        let sequence = read_sequence();
+        // 快路径：owner 与 sequence 均一致，无需重新开板。
+        if self.accepts_fast_state(owner, sequence) {
             return Ok(());
         }
-        Err(language::translate_current(
-            "Clipboard content changed; paste cancelled. Please try again.",
-        ))
+        // 慢路径前快速剪枝：剪贴板已被外部进程接管 owner，直接拒单。
+        if owner != self.owner {
+            return Err(paste_clipboard_changed_error());
+        }
+        // 慢路径：同 owner 下 sequence 被系统延迟格式合成推进时，持锁退避重试验证 owner + 16B marker。
+        let _guard = open_slow_path().map_err(|_| paste_clipboard_changed_error())?;
+        let owner_while_open = read_owner_while_open();
+        let marker_matches = matches_marker(&self.marker);
+        if self.accepts_slow_state(owner_while_open, marker_matches) {
+            return Ok(());
+        }
+        Err(paste_clipboard_changed_error())
     }
 }
 
@@ -10745,18 +12278,26 @@ fn copy_with_rich_meta(
     item: String,
     item_type: String,
     rich_meta: Option<clipboard::RichClipboardMeta>,
+    intent: ImageWriteIntent,
 ) -> Result<CopyReceipt, String> {
     #[cfg(target_os = "windows")]
     let _ = &app;
+    #[cfg(not(target_os = "windows"))]
+    let _ = intent;
     #[cfg(not(target_os = "windows"))]
     use tauri_plugin_clipboard_manager::ClipboardExt;
     #[cfg(target_os = "macos")]
     let target_pid = macos_recorded_paste_target();
 
     #[cfg(target_os = "windows")]
-    let target = windows_paste_focus::Target::recorded();
+    let target = match intent {
+        ImageWriteIntent::AutoPaste { target } => Some(target),
+        ImageWriteIntent::CopyOnly | ImageWriteIntent::ForceStaticImage => {
+            windows_paste_focus::Target::recorded()
+        }
+    };
     #[cfg(target_os = "windows")]
-    let sequence;
+    let written: WrittenClipboard;
 
     info!("Attempting to copy item of type: {}", item_type);
 
@@ -10785,49 +12326,59 @@ fn copy_with_rich_meta(
         info!("Copying image from path: {}", item);
         #[cfg(target_os = "windows")]
         {
-            sequence = copy_image_to_clipboard_fast(&item).or_else(|err| {
-                if clipboard_budget::is_limit_error(&err) {
-                    return Err(err);
-                }
-                error!("Fast image clipboard copy failed, falling back: {}", err);
-                let fallback_start = Instant::now();
-                let img = image_reader_secure(Path::new(&item)).map_err(|e| {
-                    error!("Failed to decode image: {}", e);
-                    e.to_string()
-                })?;
-                let rgba = img.into_rgba8();
-                let dib = clipboard::windows::image_convert::convert_rgba_image_to_dibv5(&rgba)?;
-                let mut png = std::io::Cursor::new(Vec::new());
-                rgba.write_to(&mut png, image::ImageFormat::Png)
-                    .map_err(|e| e.to_string())?;
-                let format = registered_clipboard_format("PNG").ok_or("Cannot register PNG")?;
-                let _access = clipboard::windows::lock_clipboard_access();
-                let sequence = publish_fallback(
-                    || {
-                        let held = clipboard_win::Clipboard::new_attempts(10)
-                            .map_err(|e| e.to_string())?;
-                        mark_internal();
-                        clipboard_win::raw::empty().map_err(|e| e.to_string())?;
-                        clipboard_win::raw::set_without_clear(format, png.get_ref())
-                            .map_err(|e| e.to_string())?;
-                        clipboard_win::raw::set_without_clear(
-                            clipboard_win::formats::CF_DIBV5,
-                            &dib,
-                        )
+            written = copy_windows_image_with_fallback(
+                || copy_image_to_clipboard_fast(&item, intent),
+                |err| {
+                    error!("Fast image clipboard copy failed, falling back: {}", err);
+                    let fallback_start = Instant::now();
+                    let img = image_reader_secure(Path::new(&item)).map_err(|e| {
+                        error!("Failed to decode image: {}", e);
+                        e.to_string()
+                    })?;
+                    let rgba = img.into_rgba8();
+                    let dib =
+                        clipboard::windows::image_convert::convert_rgba_image_to_dibv5(&rgba)?;
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    rgba.write_to(&mut png, image::ImageFormat::Png)
                         .map_err(|e| e.to_string())?;
-                        Ok(held)
-                    },
-                    || {
-                        write_internal_clipboard_marker_without_open();
-                        clipboard::windows::listen::clipboard_sequence_number()
-                    },
-                )?;
-                info!(
-                    "Fallback image clipboard copy consumed {}ms",
-                    fallback_start.elapsed().as_millis()
-                );
-                Ok::<_, String>(sequence)
-            })?;
+                    let format = registered_clipboard_format("PNG").ok_or("Cannot register PNG")?;
+                    let _access = clipboard::windows::lock_clipboard_access();
+                    let written = publish_fallback(
+                        || {
+                            let held = clipboard::windows::open_clipboard_for_write()?;
+                            mark_internal();
+                            clipboard_win::raw::empty().map_err(|e| e.to_string())?;
+                            let write_res: Result<(), String> = (|| {
+                                clipboard_win::raw::set_without_clear(format, png.get_ref())
+                                    .map_err(|e| e.to_string())?;
+                                clipboard_win::raw::set_without_clear(
+                                    clipboard_win::formats::CF_DIBV5,
+                                    &dib,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                Ok(())
+                            })();
+                            if let Err(err) = write_res {
+                                let _ = clipboard_win::raw::empty();
+                                return Err(err);
+                            }
+                            Ok(held)
+                        },
+                        || {
+                            write_internal_clipboard_marker_without_open().map_err(|err| {
+                                let _ = clipboard_win::raw::empty();
+                                err
+                            })
+                        },
+                        finish_internal_clipboard_write,
+                    )?;
+                    info!(
+                        "Fallback image clipboard copy consumed {}ms",
+                        fallback_start.elapsed().as_millis()
+                    );
+                    Ok(written)
+                },
+            )?;
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -10875,7 +12426,7 @@ fn copy_with_rich_meta(
     } else if item_type == "File" {
         #[cfg(target_os = "windows")]
         {
-            use clipboard_win::{formats::FileList, Clipboard, Setter};
+            use clipboard_win::{formats::FileList, Setter};
 
             let files = parse_file_clipboard_content(&item)?;
             let missing_paths: Vec<String> = files
@@ -10889,15 +12440,31 @@ fn copy_with_rich_meta(
                     &[("{paths}", &missing_paths.join(", "))],
                 ));
             }
-            mark_internal();
             let _access = clipboard::windows::lock_clipboard_access();
-            let _clipboard = Clipboard::new_attempts(10).map_err(|e| format!("{:?}", e))?;
-            FileList.write_clipboard(&files).map_err(|e| {
-                error!("Failed to set file list: {:?}", e);
-                format!("{:?}", e)
-            })?;
-            write_internal_clipboard_marker_without_open();
-            sequence = clipboard::windows::listen::clipboard_sequence_number();
+            written = publish_windows_file_list_write(
+                clipboard::windows::open_clipboard_for_write,
+                mark_internal,
+                || {
+                    clipboard_win::raw::empty().map_err(|e| {
+                        error!(
+                            "Failed to clear clipboard before file list restore: {:?}",
+                            e
+                        );
+                        format!("{:?}", e)
+                    })
+                },
+                || {
+                    FileList.write_clipboard(&files).map_err(|e| {
+                        error!("Failed to set file list: {:?}", e);
+                        format!("{:?}", e)
+                    })
+                },
+                write_internal_clipboard_marker_without_open,
+                || {
+                    let _ = clipboard_win::raw::empty();
+                },
+                finish_internal_clipboard_write,
+            )?;
         }
         #[cfg(target_os = "macos")]
         {
@@ -10926,43 +12493,54 @@ fn copy_with_rich_meta(
     } else {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(meta) = rich_meta.as_ref() {
-            #[cfg(target_os = "windows")]
-            let previous = clipboard::windows::listen::clipboard_sequence_number();
             #[cfg(target_os = "macos")]
             let previous = clipboard::macos::listen::pasteboard_change_count();
             let formats = prepare_rich_formats(&item, meta)?;
             info!("Copying rich text formats");
             #[cfg(target_os = "macos")]
-            mark_internal();
-            let _written = copy_rich_to_clipboard(&item, formats, previous)?;
-            #[cfg(target_os = "macos")]
-            return finish_macos_write(write, target_pid);
+            {
+                mark_internal();
+                let _written = copy_rich_to_clipboard(&item, formats, previous)?;
+                return finish_macos_write(write, target_pid);
+            }
             #[cfg(target_os = "windows")]
-            return Ok(CopyReceipt {
-                sequence: _written,
-                target,
-            });
+            {
+                let written = copy_rich_to_clipboard(&item, formats)?;
+                return Ok(CopyReceipt {
+                    sequence: written.sequence,
+                    owner: written.owner,
+                    marker: written.marker,
+                    target,
+                });
+            }
         }
         if item.len() > clipboard_budget::TEXT_CAPTURE_BYTES {
             return Err(clipboard_budget::limit_error());
         }
         info!("Copying text payload: {} bytes", item.len());
-        mark_internal();
         #[cfg(target_os = "windows")]
         {
-            sequence = copy_text_to_windows_clipboard(&item)?;
+            written = copy_text_to_windows_clipboard(&item)?;
         }
         #[cfg(not(target_os = "windows"))]
-        app.clipboard().write_text(item).map_err(|e| {
-            error!("Failed to set text: {}", e);
-            e.to_string()
-        })?;
+        {
+            mark_internal();
+            app.clipboard().write_text(item).map_err(|e| {
+                error!("Failed to set text: {}", e);
+                e.to_string()
+            })?;
+        }
     }
     info!("Copy successful");
     #[cfg(target_os = "macos")]
     return finish_macos_write(write, target_pid);
     #[cfg(target_os = "windows")]
-    return Ok(CopyReceipt { sequence, target });
+    return Ok(CopyReceipt {
+        sequence: written.sequence,
+        owner: written.owner,
+        marker: written.marker,
+        target,
+    });
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     Ok(())
 }
@@ -10997,6 +12575,17 @@ async fn copy_history_record(
     app: tauri::AppHandle,
     hash: String,
     plain_text: bool,
+    auto_paste: Option<bool>,
+) -> Result<CopyReceipt, String> {
+    let intent = ImageWriteIntent::from_auto_paste_flag(auto_paste.unwrap_or(false));
+    copy_history_record_with_intent(app, hash, plain_text, intent).await
+}
+
+pub(crate) async fn copy_history_record_with_intent(
+    app: tauri::AppHandle,
+    hash: String,
+    plain_text: bool,
+    intent: ImageWriteIntent,
 ) -> Result<CopyReceipt, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _cleanup = auto_cleanup::pause();
@@ -11018,7 +12607,8 @@ async fn copy_history_record(
         } else {
             item.content
         };
-        let receipt = copy_with_rich_meta(app, content, item_type, rich)?;
+        let receipt = copy_with_rich_meta(app, content, item_type, rich, intent)
+            .map_err(|err| strip_paste_error_code(&err).to_string())?;
         if should_touch {
             if let Err(err) = clipboard::touch(&hash) {
                 error!("Failed to update clipboard item recency: {err}");
@@ -11076,7 +12666,14 @@ async fn copy_history_item(
         let stored = clipboard::stored_history_item(&hash)?;
         let rich_meta = clipboard::restore_meta(&stored.source, plain_text)?;
         let text = clipboard::plain_text_from_stored_item(&stored)?;
-        let receipt = copy_with_rich_meta(app, text, "Text".to_string(), rich_meta)?;
+        let receipt = copy_with_rich_meta(
+            app,
+            text,
+            "Text".to_string(),
+            rich_meta,
+            ImageWriteIntent::CopyOnly,
+        )
+        .map_err(|err| strip_paste_error_code(&err).to_string())?;
         if let Err(err) = clipboard::touch(&hash) {
             error!("Failed to update clipboard item recency: {err}");
         }
@@ -11362,6 +12959,19 @@ fn paste_shortcut_inputs(
 }
 
 #[cfg(target_os = "windows")]
+fn simulate_paste_shortcut_with(
+    mut require_foreground: impl FnMut() -> Result<(), String>,
+    require_receipt: impl FnOnce() -> Result<(), String>,
+    send_inputs: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // 初验避免前台已失焦时白跑慢路径开板；回执验证后再复验，堵住等锁期间切窗导致误贴他窗。
+    require_foreground()?;
+    require_receipt()?;
+    require_foreground()?;
+    send_inputs()
+}
+
+#[cfg(target_os = "windows")]
 fn simulate_paste_shortcut(
     receipt: &CopyReceipt,
     target: windows_paste_focus::Target,
@@ -11371,17 +12981,54 @@ fn simulate_paste_shortcut(
     let inputs = paste_shortcut_inputs(virtual_key_pressed(
         windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
     ));
-    target.require_foreground()?;
-    receipt.require_current()?;
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        return Err(format!(
-            "SendInput sent {} of {} paste events",
-            sent,
-            inputs.len()
-        ));
-    }
-    Ok(())
+    simulate_paste_shortcut_with(
+        || target.require_foreground(),
+        || receipt.require_current(),
+        || {
+            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            if sent != inputs.len() as u32 {
+                return Err(format!(
+                    "SendInput sent {} of {} paste events",
+                    sent,
+                    inputs.len()
+                ));
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_simulate_paste_shortcut_aborts_send_input_when_foreground_changes_during_receipt_check()
+{
+    use std::cell::Cell;
+
+    let foreground_checks = Cell::new(0usize);
+    let send_count = Cell::new(0usize);
+    let result = simulate_paste_shortcut_with(
+        || {
+            let n = foreground_checks.get() + 1;
+            foreground_checks.set(n);
+            if n == 1 {
+                Ok(())
+            } else {
+                Err(windows_paste_focus::paste_target_lost())
+            }
+        },
+        || Ok(()),
+        || {
+            send_count.set(send_count.get() + 1);
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err(windows_paste_focus::paste_target_lost()));
+    assert_eq!(foreground_checks.get(), 2);
+    assert_eq!(
+        send_count.get(),
+        0,
+        "等锁期间切换前台窗口后绝不可触发 SendInput"
+    );
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -11395,7 +13042,11 @@ fn simulate_paste_shortcut() -> Result<(), String> {
     Ok(())
 }
 
-fn restore_paste_queue_item(app: tauri::AppHandle, hash: &str) -> Result<CopyReceipt, String> {
+fn restore_paste_queue_item(
+    app: tauri::AppHandle,
+    hash: &str,
+    #[cfg(target_os = "windows")] target: windows_paste_focus::Target,
+) -> Result<CopyReceipt, String> {
     let (item, rich_meta) = paste_queue::restore_item(hash)?;
     let (content, item_type) = match item.item_type {
         clipboard::item::ItemType::TextFile => (item.content, "Text".to_string()),
@@ -11407,7 +13058,11 @@ fn restore_paste_queue_item(app: tauri::AppHandle, hash: &str) -> Result<CopyRec
         ),
         _ => (item.content, item.item_type.to_string()),
     };
-    copy_with_rich_meta(app, content, item_type, rich_meta)
+    let intent = ImageWriteIntent::AutoPaste {
+        #[cfg(target_os = "windows")]
+        target,
+    };
+    copy_with_rich_meta(app, content, item_type, rich_meta, intent)
 }
 
 fn should_prepare_paste_queue_click_target(
@@ -11551,7 +13206,12 @@ fn process_paste_queue_request_inner(app: &tauri::AppHandle, request: PasteQueue
             )?;
             target_pid
         };
-        let _receipt = restore_paste_queue_item(app.clone(), &hash)?;
+        let _receipt = restore_paste_queue_item(
+            app.clone(),
+            &hash,
+            #[cfg(target_os = "windows")]
+            target,
+        )?;
         #[cfg(target_os = "macos")]
         prepare_paste_queue_click_target(app, request.origin, target_pid)?;
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -12952,6 +14612,56 @@ fn paste(
     )
 }
 
+#[cfg(target_os = "windows")]
+fn finalize_windows_paste_error(
+    err: String,
+    recheck_receipt: impl FnOnce() -> Result<(), String>,
+) -> String {
+    if is_paste_clipboard_changed_error(&err) {
+        return err;
+    }
+    // 任何普通 paste 失败出口都必须复核剪贴板回执：
+    // 只要已被外部换板或不可验证，一律强制转报换板错误以压制上层“请手动粘贴”提示。
+    match recheck_receipt() {
+        Ok(()) => err,
+        Err(_) => paste_clipboard_changed_error(),
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn windows_paste_error_recheck_overrides_with_clipboard_changed_unless_intact() {
+    let target_lost = windows_paste_focus::paste_target_lost();
+    let send_failed = "SendInput sent 0 of 4 paste events".to_string();
+
+    // 1. 副本明确仍在板时，保留原失败原因（允许上层提示手动粘贴）。
+    assert_eq!(
+        finalize_windows_paste_error(target_lost.clone(), || Ok(())),
+        target_lost
+    );
+    assert_eq!(
+        finalize_windows_paste_error(send_failed.clone(), || Ok(())),
+        send_failed
+    );
+
+    // 2. 等待期已换板或不可验证时，无论原错误是失焦还是 SendInput 失败，一律覆写为换板错误码。
+    for original in [target_lost, send_failed] {
+        let changed =
+            finalize_windows_paste_error(original.clone(), || Err(paste_clipboard_changed_error()));
+        assert!(is_paste_clipboard_changed_error(&changed));
+
+        let unverifiable =
+            finalize_windows_paste_error(original, || Err("clipboard locked".to_string()));
+        assert!(is_paste_clipboard_changed_error(&unverifiable));
+    }
+
+    // 3. copy 阶段去前缀校验：对外绝不暴露 VPASTE_CLIPBOARD_CHANGED: 前缀。
+    let raw = paste_clipboard_changed_error();
+    let stripped = strip_paste_error_code(&raw);
+    assert!(!stripped.starts_with(PASTE_CLIPBOARD_CHANGED_ERROR_CODE));
+    assert!(!stripped.is_empty());
+}
+
 fn paste_to_target(
     hash: &str,
     restore_alt: Option<bool>,
@@ -12960,95 +14670,102 @@ fn paste_to_target(
     #[cfg(target_os = "macos")] session: Option<u64>,
 ) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
-    #[cfg(target_os = "windows")]
-    receipt.require_current()?;
-    #[cfg(target_os = "windows")]
-    let target = receipt
-        .target
-        .ok_or_else(windows_paste_focus::paste_target_lost)?;
-    let restore_alt = restore_alt.unwrap_or(false);
-    let trigger_key = trigger_key.as_deref();
-    if !hash.is_empty() {
-        if let Err(err) = clipboard::touch(hash) {
-            error!("Failed to update clipboard item recency: {:?}", err);
-        }
-    }
-
-    // Wait for window to hide and focus to restore
-    #[cfg(target_os = "macos")]
-    let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session);
-    #[cfg(not(target_os = "macos"))]
-    let pre_restore_delay_ms = 120;
-    if pre_restore_delay_ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(pre_restore_delay_ms));
-    }
-
-    let alt_released = if restore_alt {
-        // Alt quick input is triggered while the user is often still holding Alt
-        // after Alt+V and a digit. A synthetic Alt key-up does not reliably clear
-        // the physical key state, and sending Ctrl+V while Alt is still down turns
-        // into Ctrl+Alt+V for many web inputs. Wait for the real key release.
-        wait_for_quick_input_release(trigger_key, 3000, false)
-    } else {
-        wait_for_quick_input_release(None, 450, true)
-    };
-    if !alt_released {
-        release_quick_input_keys(trigger_key);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    }
-
-    #[cfg(target_os = "windows")]
-    if windows_paste_focus::Target::recorded() != Some(target) {
-        return Err(windows_paste_focus::paste_target_lost());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let pid = receipt.target_pid.ok_or_else(macos_paste_target_lost)?;
-        if let Some(session) = session {
-            native_panel::require_closed_session(session)?;
-        }
-        if macos_recorded_paste_target() != Some(pid) {
-            return Err(macos_paste_target_lost());
-        }
-        restore_macos_paste_target(pid)?;
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    let run = || -> Result<(), String> {
         #[cfg(target_os = "windows")]
-        if windows_paste_focus::Target::external_foreground().is_some_and(|active| active != target)
-        {
+        receipt.require_current()?;
+        #[cfg(target_os = "windows")]
+        let target = receipt
+            .target
+            .ok_or_else(windows_paste_focus::paste_target_lost)?;
+        let restore_alt = restore_alt.unwrap_or(false);
+        let trigger_key = trigger_key.as_deref();
+        if !hash.is_empty() {
+            if let Err(err) = clipboard::touch(hash) {
+                error!("Failed to update clipboard item recency: {:?}", err);
+            }
+        }
+
+        // Wait for window to hide and focus to restore
+        #[cfg(target_os = "macos")]
+        let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session);
+        #[cfg(not(target_os = "macos"))]
+        let pre_restore_delay_ms = 120;
+        if pre_restore_delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(pre_restore_delay_ms));
+        }
+
+        let alt_released = if restore_alt {
+            // Alt quick input is triggered while the user is often still holding Alt
+            // after Alt+V and a digit. A synthetic Alt key-up does not reliably clear
+            // the physical key state, and sending Ctrl+V while Alt is still down turns
+            // into Ctrl+Alt+V for many web inputs. Wait for the real key release.
+            wait_for_quick_input_release(trigger_key, 3000, false)
+        } else {
+            wait_for_quick_input_release(None, 450, true)
+        };
+        if !alt_released {
+            release_quick_input_keys(trigger_key);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+
+        #[cfg(target_os = "windows")]
+        if windows_paste_focus::Target::recorded() != Some(target) {
             return Err(windows_paste_focus::paste_target_lost());
         }
-        restore_foreground_app_before_paste();
-    }
-    if restore_alt {
-        release_quick_input_keys(trigger_key);
-        std::thread::sleep(std::time::Duration::from_millis(80));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(40));
+        #[cfg(target_os = "macos")]
+        {
+            let pid = receipt.target_pid.ok_or_else(macos_paste_target_lost)?;
+            if let Some(session) = session {
+                native_panel::require_closed_session(session)?;
+            }
+            if macos_recorded_paste_target() != Some(pid) {
+                return Err(macos_paste_target_lost());
+            }
+            restore_macos_paste_target(pid)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // 先将记录的目标窗口拉回前台，再在后续统一通过 target.require_foreground() 校验前台归属，
+            // 避免 Office 多窗口/面板隐藏切换瞬态误触发前置强拒。
+            restore_foreground_app_before_paste();
+        }
+        if restore_alt {
+            release_quick_input_keys(trigger_key);
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
 
+        #[cfg(target_os = "windows")]
+        {
+            windows_paste_focus::restore_before_paste(target)?;
+            target.require_foreground()?;
+        }
+
+        if let Err(err) = simulate_paste_shortcut(
+            #[cfg(target_os = "windows")]
+            &receipt,
+            #[cfg(target_os = "windows")]
+            target,
+            #[cfg(target_os = "macos")]
+            receipt.target_pid,
+            #[cfg(target_os = "macos")]
+            receipt.change_count,
+            #[cfg(target_os = "macos")]
+            session,
+        ) {
+            error!("Failed to simulate paste shortcut: {}", err);
+            return Err(err);
+        }
+        Ok(())
+    };
     #[cfg(target_os = "windows")]
     {
-        windows_paste_focus::restore_before_paste(target)?;
-        target.require_foreground()?;
+        run().map_err(|err| finalize_windows_paste_error(err, || receipt.require_current()))
     }
-
-    if let Err(err) = simulate_paste_shortcut(
-        #[cfg(target_os = "windows")]
-        &receipt,
-        #[cfg(target_os = "windows")]
-        target,
-        #[cfg(target_os = "macos")]
-        receipt.target_pid,
-        #[cfg(target_os = "macos")]
-        receipt.change_count,
-        #[cfg(target_os = "macos")]
-        session,
-    ) {
-        error!("Failed to simulate paste shortcut: {}", err);
-        return Err(err);
+    #[cfg(not(target_os = "windows"))]
+    {
+        run()
     }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]

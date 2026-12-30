@@ -129,3 +129,8 @@ pub(super) fn request_capture() -> bool {
     // sole window owner and rechecks the actual sequence, filters, and budgets.
     unsafe { PostMessageW(HWND(window), WM_CLIPBOARDUPDATE, WPARAM(0), LPARAM(0)).is_ok() }
 }
+
+#[cfg(test)]
+pub(super) fn owner_window_for_test() -> isize {
+    CAPTURE_WINDOW.load(Ordering::SeqCst)
+}

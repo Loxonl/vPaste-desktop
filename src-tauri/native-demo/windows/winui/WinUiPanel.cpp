@@ -280,7 +280,17 @@ struct HistoryRowVisual {
     bool favorite = false;
     winrt::Microsoft::UI::Xaml::Controls::MenuFlyout contextMenu{nullptr};
     winrt::Windows::Data::Json::JsonObject pendingMenuActions{nullptr};
+    winrt::event_token pendingBitmapOpenedToken{};
+    winrt::event_token pendingBitmapFailedToken{};
+    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer bitmapLoadTimer{nullptr};
+    winrt::hstring mediaNote;
 };
+
+constexpr std::int64_t kDefaultCardBitmapLoadTimeoutMs = 2500;
+#ifdef _DEBUG
+std::int64_t g_cardBitmapLoadTimeoutMs = kDefaultCardBitmapLoadTimeoutMs;
+std::uint32_t g_cardBitmapTimeoutCount = 0;
+#endif
 
 struct Panel {
     HWND window = nullptr;
@@ -409,7 +419,7 @@ struct HistoryViewState {
     // Text changes retire in-flight requests before the next debounce dispatches.
     std::uint64_t visibleQueryId = 0, discardThrough = 0;
     double parkedOffset = 0;
-    bool resetOnShow = false, pageFailed = false;
+    bool resetOnShow = false, pageFailed = false, reconciling = false, projectionDirty = false;
 } g_historyView;
 std::optional<winrt::event_token> g_historyVerifyToken;
 winrt::Microsoft::UI::Xaml::Application::UnhandledException_revoker g_unhandledExceptionRevoker;
@@ -860,7 +870,8 @@ bool HistoryQueryBlocksActions() {
 }
 
 bool HistoryRowsCurrent() {
-    return HistoryRowsMatchSearch() && !HistoryQueryBlocksActions();
+    // 脏投影态下模型向量与控件树可能已半途失配，禁止直接执行行交互直到全量重建完成。
+    return HistoryRowsMatchSearch() && !HistoryQueryBlocksActions() && !g_historyView.projectionDirty;
 }
 
 bool HistoryRemovalRefreshPending() {
@@ -1258,6 +1269,22 @@ void SetFormatBadge(winrt::Microsoft::UI::Xaml::Controls::Border const &frame, b
     frame.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
 }
 
+void ApplyCardHeaderText(winrt::Microsoft::UI::Xaml::Controls::TextBlock const &title,
+                         winrt::Microsoft::UI::Xaml::Controls::TextBlock const &time, bool contrast) {
+    using winrt::Microsoft::UI::Xaml::Controls::TextBlock;
+    vpaste::winui::ApplyStyle(title, contrast ? L"VPaste.ContrastCardTitle" : L"VPaste.CardTitle");
+    vpaste::winui::ApplyStyle(time, contrast ? L"VPaste.ContrastCardTime" : L"VPaste.CardTime");
+    // ListViewItemPresenter 选中态可能向子内容传播前景色，非高对比度下显式固定白色本地前景色。
+    if (contrast) {
+        title.ClearValue(TextBlock::ForegroundProperty());
+        time.ClearValue(TextBlock::ForegroundProperty());
+    } else {
+        const auto ink = Brush(255, 255, 255);
+        title.Foreground(ink);
+        time.Foreground(ink);
+    }
+}
+
 void ApplyFormatBadgeColors(HistoryRowVisual const &row, bool contrast) {
     using namespace winrt::Microsoft::UI::Xaml;
     for (auto const &[badge, frame] : {std::pair{row.richBadge, row.richBadgeFrame}, std::pair{row.gifBadge, row.gifBadgeFrame}}) {
@@ -1299,7 +1326,8 @@ void SetCardRichContent(HistoryRowVisual &row, winrt::Microsoft::UI::Xaml::Contr
 void UpdateCardOutline(std::size_t index) {
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
-    if (!g_panel.history || index >= g_panel.rows.size() || index >= g_hashes.size()) return;
+    if (!g_panel.history || g_historyView.projectionDirty || index >= g_panel.rows.size() ||
+        index >= g_hashes.size() || index >= g_panel.history.Items().Size()) return;
     const auto container = g_panel.history.ContainerFromIndex(static_cast<std::uint32_t>(index)).try_as<ListViewItem>();
     const bool systemFocus = container ? container.UseSystemFocusVisuals() : vpaste::winui::HighContrastEnabled();
     const bool selected = g_queueSelectionMode
@@ -1448,7 +1476,8 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
     if (g_panel.deletionDialog) g_panel.deletionDialog.RequestedTheme(EffectivePanelTheme(g_panel.root.RequestedTheme()));
     if (g_panel.history) g_panel.history.Background(nullptr);
     if (g_panel.status) vpaste::winui::ApplyStyle(g_panel.status, L"VPaste.Secondary");
-    for (std::size_t index = 0; index < g_panel.rows.size(); ++index) {
+    const auto rowLimit = std::min(g_panel.rows.size(), g_hashes.size());
+    for (std::size_t index = 0; index < rowLimit; ++index) {
         auto &row = g_panel.rows[index];
         if (g_panel.history) {
             if (const auto container = g_panel.history.ContainerFromIndex(static_cast<std::uint32_t>(index)).try_as<winrt::Microsoft::UI::Xaml::Controls::ListViewItem>()) {
@@ -1468,7 +1497,7 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
             row.header.ClearValue(winrt::Microsoft::UI::Xaml::Controls::Border::BackgroundProperty());
             vpaste::winui::ApplyStyle(row.header, L"VPaste.ContrastCardHeader");
         } else row.header.Background(CardHeaderBrush(row));
-        vpaste::winui::ApplyStyle(row.type, contrast ? L"VPaste.ContrastCardTitle" : L"VPaste.CardTitle");
+        ApplyCardHeaderText(row.type, row.time, contrast);
         vpaste::winui::ApplyStyle(row.preview, L"VPaste.Body");
         row.preview.FontSize(13);
         if (row.imageMatte && row.itemType == L"Image") row.imageMatte.Background(contrast
@@ -1492,7 +1521,6 @@ void ApplyRowTheme(bool contrast = vpaste::winui::HighContrastEnabled()) {
             row.subtitle.FontSize(11);
             UpdateFilePresentation(row);
         }
-        vpaste::winui::ApplyStyle(row.time, contrast ? L"VPaste.ContrastCardTime" : L"VPaste.CardTime");
         if (row.detailStatus) vpaste::winui::ApplyStyle(row.detailStatus, L"VPaste.Secondary");
         row.actions.Visibility(g_queueSelectionMode
             ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
@@ -1682,7 +1710,15 @@ void UpdateHistoryState() {
     g_panel.retry.Visibility(g_historyFailed ? Visibility::Visible : Visibility::Collapsed);
     g_panel.resetFilters.Visibility(!g_historyFailed && filtered ? Visibility::Visible : Visibility::Collapsed);
     if (enteringEmpty && PanelVisible()) vpaste::winui::FadeFeedback(g_panel.emptyState);
-    g_panel.more.Visibility(g_hasMore && HistoryRowsCurrent() ? Visibility::Visible : Visibility::Collapsed);
+    // 分页加载中途异常留下脏投影时，旧行交互继续由 HistoryRowsCurrent() 禁用，
+    // 但只要仍匹配当前查询且未在加载中，必须保留“加载更多”按钮可见可点，供用户点击触发全量重建自愈。
+    const bool dirtyPageRetryAvailable = g_historyView.projectionDirty && g_historyView.pageFailed &&
+        !g_historyLoading && HistoryRowsMatchSearch() && !HistoryQueryBlocksActions();
+    const bool showMoreButton = (g_hasMore && HistoryRowsCurrent()) || dirtyPageRetryAvailable;
+    g_panel.more.Visibility(showMoreButton ? Visibility::Visible : Visibility::Collapsed);
+    if (dirtyPageRetryAvailable) {
+        g_panel.more.IsEnabled(true);
+    }
 }
 
 void UpdateHistoryCount() {
@@ -1696,6 +1732,15 @@ bool IsCardAction(winrt::Windows::Foundation::IInspectable const &source) {
     while (element && element != g_panel.history) {
         if (element.try_as<winrt::Microsoft::UI::Xaml::Controls::Primitives::ButtonBase>()) return true;
         element = winrt::Microsoft::UI::Xaml::Media::VisualTreeHelper::GetParent(element);
+    }
+    return false;
+}
+
+bool IsCardScrollControl(winrt::Windows::Foundation::IInspectable const &source) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    for (auto node = source.try_as<DependencyObject>(); node && node != g_panel.history;
+         node = Media::VisualTreeHelper::GetParent(node)) {
+        if (node.try_as<Controls::Primitives::ScrollBar>() || node.try_as<Controls::Primitives::Thumb>()) return true;
     }
     return false;
 }
@@ -1723,6 +1768,8 @@ void UpdateShortcutLabels() {
 }
 
 void SetCardDetailState(HistoryRowVisual &row, CardDetailState state, const winrt::hstring &message = L"");
+void CancelCardBitmapLoad(HistoryRowVisual &row, bool invalidateRequest = false) noexcept;
+void ClearCardImageVisual(HistoryRowVisual &row, bool restoreIcon) noexcept;
 void RequestCardDetails(const std::wstring &hash, bool refresh = false, bool force = false);
 bool CanSyncLinkPreviews();
 void ScheduleVisibleLinkPreviewSync() noexcept;
@@ -1751,10 +1798,9 @@ void ApplyBehavior(std::string const &bytes) {
             if (row.itemType != L"Link") continue;
             UpdateCardContent(row, L"");
             if (!g_behavior.linkAutoPreview) {
-                const bool hadPendingBitmap = static_cast<bool>(row.pendingBitmap);
-                row.pendingBitmap = nullptr;
-                row.image.Source(nullptr);
-                row.image.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                const bool hadPendingBitmap = static_cast<bool>(row.pendingBitmap) || static_cast<bool>(row.bitmapLoadTimer);
+                CancelCardBitmapLoad(row);
+                ClearCardImageVisual(row, false);
                 row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
                 // 关闭自动预览时清除解码中或失败的媒体状态；首次元数据加载仍继续等待返回标题与菜单。
                 if (hadPendingBitmap || row.detailState == CardDetailState::Failed ||
@@ -1762,10 +1808,8 @@ void ApplyBehavior(std::string const &bytes) {
                     SetCardDetailState(row, CardDetailState::Ready);
                 }
             } else {
-                row.pendingBitmap = nullptr;
-                row.image.Source(nullptr);
-                row.image.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-                row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                CancelCardBitmapLoad(row);
+                ClearCardImageVisual(row, true);
                 const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) ||
                     row.cardRequestId != 0;
                 if (requested && index < g_hashes.size() && SnapshotRequestCallback() != nullptr) {
@@ -1994,16 +2038,131 @@ void ScheduleEditorReturnFocus(const CardTarget &target, std::uint64_t id) {
         });
 }
 
+void CancelCardBitmapLoad(HistoryRowVisual &row, bool invalidateRequest) noexcept {
+    try {
+        if (row.bitmapLoadTimer) {
+            row.bitmapLoadTimer.Stop();
+            row.bitmapLoadTimer = nullptr;
+        }
+    } catch (...) {
+        row.bitmapLoadTimer = nullptr;
+    }
+    try {
+        if (row.pendingBitmap) {
+            if (row.pendingBitmapOpenedToken.value != 0) {
+                row.pendingBitmap.ImageOpened(row.pendingBitmapOpenedToken);
+            }
+            if (row.pendingBitmapFailedToken.value != 0) {
+                row.pendingBitmap.ImageFailed(row.pendingBitmapFailedToken);
+            }
+        }
+    } catch (...) {}
+    row.pendingBitmapOpenedToken = {};
+    row.pendingBitmapFailedToken = {};
+    row.pendingBitmap = nullptr;
+    if (invalidateRequest) {
+        row.cardRequestId = 0;
+        row.detailState = CardDetailState::Idle;
+    }
+}
+
+void ClearCardImageVisual(HistoryRowVisual &row, bool restoreIcon) noexcept {
+    using namespace winrt::Microsoft::UI::Xaml;
+    try {
+        if (row.image) {
+            row.image.Source(nullptr);
+            row.image.Opacity(1.0);
+            row.image.Visibility(Visibility::Collapsed);
+        }
+        if (row.imageMatte) {
+            row.imageMatte.Visibility(Visibility::Collapsed);
+        }
+        if (restoreIcon) {
+            if (row.itemType == L"File" && row.fileData) {
+                if (row.filePresentation) row.filePresentation.Visibility(Visibility::Visible);
+                if (row.contentIcon) row.contentIcon.Visibility(Visibility::Collapsed);
+            } else if (row.itemType != L"Link" || g_behavior.linkAutoPreview) {
+                if (row.contentIcon) row.contentIcon.Visibility(Visibility::Visible);
+            } else if (row.contentIcon) {
+                row.contentIcon.Visibility(Visibility::Collapsed);
+            }
+        }
+    } catch (...) {}
+}
+
+bool IsRetainedCardDetailComplete(HistoryRowVisual const &row) {
+    if (row.cardRequestId == 0 || row.pendingBitmap || row.bitmapLoadTimer) return false;
+    if (row.detailState == CardDetailState::Limited) return true;
+    if (row.detailState != CardDetailState::Ready) return false;
+    // 图片卡片处于 Ready 但无已显示位图属于异常空图态，绝不可继承 cardRequested=true。
+    if (row.itemType == L"Image") {
+        return row.image && row.image.Source() &&
+            row.image.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible;
+    }
+    return true;
+}
+
+void ResetIncompleteRetainedCardDetail(HistoryRowVisual &row) noexcept {
+    const auto stalePending = row.pendingBitmap;
+    CancelCardBitmapLoad(row);
+    row.cardRequestId = 0;
+    // 仅当无已绘制参考位图或位图正指向被取消的在途 pendingBitmap 时才清空视觉，
+    // 保留已在屏幕上绘出的旧参考图避免刷新瞬间闪白。
+    const bool hasCommittedBitmap = row.image && row.image.Source() &&
+        (!stalePending || row.image.Source() != stalePending);
+    if (!hasCommittedBitmap) {
+        ClearCardImageVisual(row, true);
+    }
+    try {
+        SetCardDetailState(row, CardDetailState::Idle);
+    } catch (...) {
+        row.detailState = CardDetailState::Idle;
+    }
+}
+
+void ResetIncompleteBitmapLoadAt(std::size_t index) noexcept {
+    if (index >= g_panel.rows.size()) return;
+    auto &row = g_panel.rows[index];
+    // 面板隐藏或容器回收时，即使尚未进入挂图阶段（尚无 bitmap/timer），只要仍在 Loading 等待 card 回包，
+    // 一律作废其 cardRequestId 并复位 cardRequested=false，阻断迟到旧回包挂图启表并确保重显后自动补查。
+    if (row.detailState != CardDetailState::Loading && !row.pendingBitmap && !row.bitmapLoadTimer) return;
+    ResetIncompleteRetainedCardDetail(row);
+    if (index < g_panel.cardRequested.size()) g_panel.cardRequested[index] = false;
+}
+
+void CancelPendingCardBitmapLoadsOnHide() noexcept {
+    for (std::size_t index = 0; index < g_panel.rows.size(); ++index) {
+        ResetIncompleteBitmapLoadAt(index);
+    }
+}
+
+void CancelAllCardBitmapLoads() noexcept {
+    for (auto &row : g_panel.rows) {
+        CancelCardBitmapLoad(row);
+    }
+}
+
 void SetCardDetailState(HistoryRowVisual &row, CardDetailState state, const winrt::hstring &message) {
     using namespace winrt::Microsoft::UI::Xaml;
     row.detailState = state;
     if (!row.detailFeedback) return;
-    row.detailStatus.Text(state == CardDetailState::Loading ? Text(L"Loading preview…")
-        : state == CardDetailState::Failed ? Text(L"Preview unavailable") : L"");
-    winrt::Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(row.detailStatus, winrt::box_value(message));
+    const bool showReadyNote = state == CardDetailState::Ready && !row.mediaNote.empty();
+    const winrt::hstring statusText =
+        state == CardDetailState::Loading ? Text(L"Loading preview…")
+        : state == CardDetailState::Failed ? Text(L"Preview unavailable")
+        : state == CardDetailState::Limited ? (message.empty() ? Text(L"Reduced preview") : message)
+        : showReadyNote ? row.mediaNote
+        : L"";
+    const winrt::hstring tooltipText =
+        state == CardDetailState::Limited || showReadyNote ? statusText : message;
+    row.detailStatus.Text(statusText);
+    winrt::Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(row.detailStatus, winrt::box_value(tooltipText));
     row.retryDetails.Visibility(state == CardDetailState::Failed ? Visibility::Visible : Visibility::Collapsed);
     row.retryDetails.IsEnabled(state == CardDetailState::Failed);
-    row.detailFeedback.Visibility(state == CardDetailState::Loading || state == CardDetailState::Failed ? Visibility::Visible : Visibility::Collapsed);
+    row.detailFeedback.Visibility(
+        state == CardDetailState::Loading || state == CardDetailState::Failed ||
+        state == CardDetailState::Limited || showReadyNote
+            ? Visibility::Visible : Visibility::Collapsed);
 }
 
 void ApplyNaturalImageBounds(HistoryRowVisual &row) {
@@ -2043,7 +2202,7 @@ void RequestCardDetails(const std::wstring &hash, bool refresh, bool force) {
         row->cardLinkView = g_linkPreviewView;
     }
     row->cardRequestId = SendRequest(L"card", hash, false, 0, {}, {}, 0, refresh ? L"refresh" : L"");
-    row->pendingBitmap = nullptr;
+    CancelCardBitmapLoad(*row);
     SetCardDetailState(*row, row->cardRequestId ? CardDetailState::Loading : CardDetailState::Failed,
         Text(L"Could not request this preview; retry"));
 }
@@ -2064,6 +2223,64 @@ bool LinkRowNeedsVisiblePreviewSync(std::size_t index, HistoryRowVisual const &r
         row.image.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible) return false;
     const bool requested = (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) || row.cardRequestId != 0;
     return requested && !LinkRowMatchesPreviewScope(row);
+}
+
+void RequestRealizedCardDetails(int itemIndex, winrt::Windows::Foundation::IInspectable const &item) {
+    // 列表投影 reconcile 期间或投影处于脏态时拦截容器重入回调，待提交成功复位后再补触发检查。
+    if (g_historyView.reconciling || g_historyView.projectionDirty) return;
+    if (itemIndex < 0) return;
+    const auto index = static_cast<std::size_t>(itemIndex);
+    if (index >= g_hashes.size() || index >= g_panel.rows.size() || index >= g_panel.cardRequested.size() ||
+        g_panel.rows[index].frame != item) return;
+    if (g_panel.cardRequested[index]) {
+        if (CanSyncLinkPreviews() && LinkRowNeedsVisiblePreviewSync(index, g_panel.rows[index]))
+            ScheduleVisibleLinkPreviewSync();
+        return;
+    }
+    g_panel.cardRequested[index] = true;
+    RequestCardDetails(g_hashes[index]);
+}
+
+void SyncRealizedCardDetails() {
+    if (g_historyView.reconciling || g_historyView.projectionDirty || !g_panel.history || g_panel.rows.size() != g_hashes.size()) return;
+    for (std::size_t index = 0; index < g_panel.rows.size(); ++index) {
+        const auto container = g_panel.history.ContainerFromIndex(static_cast<int>(index));
+        if (!container && !g_panel.rows[index].frame.IsLoaded()) continue;
+        RequestRealizedCardDetails(static_cast<int>(index), g_panel.rows[index].frame);
+    }
+}
+
+// 基于最长递增子序列（LIS）规划可复用旧卡片：
+// 复用集合的旧索引严格递增，保证零同帧 RemoveAt+InsertAt 重挂（免疫 0x80070057），
+// 同时将旧卡置顶时仅重建 1 张卡，其余卡片 100% 原位复用。
+std::vector<int> ComputeReusableCardPlan(std::vector<int> const &matchedOldIndices) {
+    const std::size_t n = matchedOldIndices.size();
+    std::vector<int> plan(n, -1);
+    std::vector<int> tailsOld;
+    std::vector<std::size_t> tailsPos;
+    std::vector<int> prevPos(n, -1);
+    for (std::size_t i = 0; i < n; ++i) {
+        const int oldIdx = matchedOldIndices[i];
+        if (oldIdx < 0) continue;
+        const auto it = std::lower_bound(tailsOld.begin(), tailsOld.end(), oldIdx);
+        const auto len = static_cast<std::size_t>(std::distance(tailsOld.begin(), it));
+        if (len > 0) prevPos[i] = static_cast<int>(tailsPos[len - 1]);
+        if (it == tailsOld.end()) {
+            tailsOld.push_back(oldIdx);
+            tailsPos.push_back(i);
+        } else {
+            *it = oldIdx;
+            tailsPos[len] = i;
+        }
+    }
+    if (!tailsPos.empty()) {
+        for (int cur = static_cast<int>(tailsPos.back()); cur >= 0;
+             cur = prevPos[static_cast<std::size_t>(cur)]) {
+            const auto pos = static_cast<std::size_t>(cur);
+            plan[pos] = matchedOldIndices[pos];
+        }
+    }
+    return plan;
 }
 
 void SyncVisibleLinkPreviews() {
@@ -2107,78 +2324,118 @@ void CompleteCardBitmap(const std::wstring &hash, std::uint64_t request,
 #ifdef _DEBUG
     if (vpaste::winui::TraceCardMedia()) std::fprintf(stderr, "WinUI media probe: card bitmap ready=%d\n", loaded);
 #endif
-    row->pendingBitmap = nullptr;
+    CancelCardBitmapLoad(*row);
     if (row->itemType == L"Link" && !g_behavior.linkAutoPreview) {
         // 关闭链接自动预览后，迟到的成功或失败解码回调均直接丢弃，避免污染关闭态。
-        row->image.Source(nullptr);
-        row->image.Visibility(Visibility::Collapsed);
+        ClearCardImageVisual(*row, false);
         row->contentIcon.Visibility(Visibility::Collapsed);
         SetCardDetailState(*row, CardDetailState::Ready);
         return;
     }
     if (loaded) {
-        row->image.Source(bitmap); row->image.Visibility(Visibility::Visible);
+        if ((row->imageWidth <= 0 || row->imageHeight <= 0) &&
+            bitmap.PixelWidth() > 0 && bitmap.PixelHeight() > 0) {
+            row->imageWidth = bitmap.PixelWidth();
+            row->imageHeight = bitmap.PixelHeight();
+        }
+        row->image.Source(bitmap);
+        row->image.Opacity(1.0);
+        row->image.Visibility(Visibility::Visible);
+        // 仅在 ImageOpened 真实成功后显示透明棋盘格底衬，杜绝空图/加载中遮盖类型图标。
+        if (row->imageMatte) row->imageMatte.Visibility(Visibility::Visible);
         row->contentIcon.Visibility(Visibility::Collapsed);
         if (row->filePresentation) row->filePresentation.Visibility(Visibility::Collapsed);
         ApplyNaturalImageBounds(*row);
         SetCardDetailState(*row, CardDetailState::Ready);
     } else {
-        if (row->image.Source() == bitmap) row->image.Visibility(Visibility::Collapsed);
-        if (row->image.Visibility() != Visibility::Visible) row->contentIcon.Visibility(Visibility::Visible);
-        if (row->itemType == L"File" && row->fileData) {
-            row->filePresentation.Visibility(Visibility::Visible);
-            row->contentIcon.Visibility(Visibility::Collapsed);
-        }
+        ClearCardImageVisual(*row, true);
         SetCardDetailState(*row, CardDetailState::Failed, error);
         if (row->itemType == L"Link" && !LinkRowMatchesPreviewScope(*row)) ScheduleVisibleLinkPreviewSync();
     }
+}
+
+void HandleCardBitmapTimeout(const std::wstring &hash, std::uint64_t requestId,
+    winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap) {
+    auto *row = FindCard(hash);
+    if (!row || row->cardRequestId != requestId || row->detailState != CardDetailState::Loading) return;
+    if (bitmap && row->pendingBitmap && row->pendingBitmap != bitmap && row->image.Source() != bitmap) return;
+#ifdef _DEBUG
+    ++g_cardBitmapTimeoutCount;
+#endif
+    // 挂图超时后自动撤销旧订阅、清理空位图与棋盘格，恢复类型图标并置为可重试失败态。
+    CancelCardBitmapLoad(*row);
+    ClearCardImageVisual(*row, true);
+    SetCardDetailState(*row, CardDetailState::Failed, Text(L"Preview unavailable"));
+    if (row->itemType == L"Link" && !LinkRowMatchesPreviewScope(*row)) ScheduleVisibleLinkPreviewSync();
 }
 
 void AttachCardBitmap(HistoryRowVisual &row, const std::wstring &hash, std::uint64_t requestId,
                       const winrt::hstring &assetPath, int decodePixelWidth) {
     using namespace winrt::Microsoft::UI::Xaml;
     try {
+        CancelCardBitmapLoad(row);
         winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap;
         bitmap.DecodePixelWidth(decodePixelWidth);
         row.cardRequestId = requestId;
         row.pendingBitmap = bitmap;
         SetCardDetailState(row, CardDetailState::Loading);
-        bitmap.ImageOpened([hash, requestId](auto const &sender, auto const &) {
+        row.pendingBitmapOpenedToken = bitmap.ImageOpened([hash, requestId](auto const &sender, auto const &) {
             RunSafeXamlCallback("card_bitmap_opened", [&] {
                 if (const auto img = sender.try_as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>()) {
                     CompleteCardBitmap(hash, requestId, img, true);
                 }
             });
         });
-        bitmap.ImageFailed([hash, requestId](auto const &sender, auto const &args) {
+        row.pendingBitmapFailedToken = bitmap.ImageFailed([hash, requestId](auto const &sender, auto const &args) {
             RunSafeXamlCallback("card_bitmap_failed", [&] {
                 if (const auto img = sender.try_as<winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage>()) {
                     CompleteCardBitmap(hash, requestId, img, false, args.ErrorMessage());
                 }
             });
         });
-        // WinUI URI decoding is demand-driven. Attach the source
-        // before waiting for its ImageOpened/ImageFailed event.
+        if (g_panel.root) {
+            auto timer = g_panel.root.DispatcherQueue().CreateTimer();
+#ifdef _DEBUG
+            const auto timeoutMs = g_cardBitmapLoadTimeoutMs;
+#else
+            constexpr auto timeoutMs = kDefaultCardBitmapLoadTimeoutMs;
+#endif
+            timer.Interval(std::chrono::milliseconds(timeoutMs));
+            timer.IsRepeating(false);
+            timer.Tick([hash, requestId, weakBitmap = winrt::make_weak(bitmap)](auto const &, auto const &) {
+                RunSafeXamlCallback("card_bitmap_timeout", [&] {
+                    HandleCardBitmapTimeout(hash, requestId, weakBitmap.get());
+                });
+            });
+            row.bitmapLoadTimer = timer;
+            timer.Start();
+        }
+        // WinUI URI 解码为按需驱动：挂载可见位图触发解码，但保持 Opacity=0 且隐藏 imageMatte，
+        // 直至 ImageOpened 成功才真正显图并亮出透明棋盘格，防止加载期间遮盖类型图标。
+        if (row.imageMatte) row.imageMatte.Visibility(Visibility::Collapsed);
         row.image.Source(bitmap);
+        row.image.Opacity(0.0);
         row.image.Visibility(Visibility::Visible);
         bitmap.UriSource(vpaste::winui::LocalAssetUri(assetPath));
     } catch (const winrt::hresult_error &error) {
-        row.pendingBitmap = nullptr;
-        row.image.Source(nullptr);
-        row.image.Visibility(Visibility::Collapsed);
+        CancelCardBitmapLoad(row);
+        ClearCardImageVisual(row, true);
         SetCardDetailState(row, CardDetailState::Failed, error.message());
     } catch (...) {
-        row.pendingBitmap = nullptr;
+        CancelCardBitmapLoad(row);
+        ClearCardImageVisual(row, true);
         try {
-            row.image.Source(nullptr);
-            row.image.Visibility(Visibility::Collapsed);
             SetCardDetailState(row, CardDetailState::Failed, L"");
         } catch (...) {}
     }
 }
 
+void HighlightCard(HistoryRowVisual &row, vpaste::winui::SearchTerms const &terms) {
+    for (const auto &block : {row.preview, row.subtitle, row.format}) vpaste::winui::HighlightText(block, terms);
+}
+
 void HighlightCard(HistoryRowVisual &row) {
-    for (const auto &block : {row.preview, row.subtitle, row.format}) vpaste::winui::HighlightText(block, g_highlightTerms);
+    HighlightCard(row, g_highlightTerms);
 }
 
 std::uint64_t SendCardAction(const std::wstring &operation, const std::wstring &hash,
@@ -2929,6 +3186,15 @@ void RequestMoreHistory(bool automatic = false) {
         g_historyRefreshAfterDrag = true;
         return;
     }
+    if (g_historyView.projectionDirty) {
+        // 控件树处于脏投影态：严禁按旧游标继续追加 queryMore 造成重复卡片，强制转为全量重建。
+        if (!automatic && !g_historyLoading && !HistoryRemovalRefreshPending()) {
+            g_historyView.pageFailed = false;
+            g_historyView.lastAutoCursor.reset();
+            RequestHistory();
+        }
+        return;
+    }
     if (g_hasMore && !g_historyLoading && !HistoryRemovalRefreshPending() && HistoryRowsCurrent()) {
         const auto cursor = std::tuple{g_nextPinned, g_nextPinnedAt, g_nextTime, g_nextId};
         if (automatic && cursor == std::tuple<bool, std::uint64_t, std::uint64_t, std::uint64_t>{false, 0, 0, 0}) return;
@@ -3060,18 +3326,22 @@ void BindHistoryScroll() {
     g_panel.historyScroll = scroll;
     if (g_historyView.restore) scroll.BringIntoViewOnFocusChange(false);
     g_panel.historyManipulation = scroll.DirectManipulationStarted(winrt::auto_revoke, [](auto const &, auto const &) {
-        CancelHoverPreview();
-        HistoryViewportInput();
+        RunSafeXamlCallback("history_scroll_manipulation_started", [] {
+            CancelHoverPreview();
+            HistoryViewportInput();
+        });
     });
     g_panel.historyScrollChanged = scroll.ViewChanged(winrt::auto_revoke, [](auto const &sender, auto const &args) {
-        if (g_updatingHistorySelection || !g_panel.history.IsLoaded() || !PanelVisible() ||
-            g_panel.tagManagerViewActive) return;
-        const auto scroller = sender.as<winrt::Microsoft::UI::Xaml::Controls::ScrollViewer>();
-        CancelHoverPreview();
-        UpdateCardPreviewMotion(!args.IsIntermediate());
-        if (g_historyView.restore) return;
-        g_historyView.parkedOffset = scroller.HorizontalOffset();
-        if (!args.IsIntermediate()) MaybeLoadMoreHistory();
+        RunSafeXamlCallback("history_scroll_view_changed", [&] {
+            if (g_updatingHistorySelection || !g_panel.history.IsLoaded() || !PanelVisible() ||
+                g_panel.tagManagerViewActive) return;
+            const auto scroller = sender.as<winrt::Microsoft::UI::Xaml::Controls::ScrollViewer>();
+            CancelHoverPreview();
+            UpdateCardPreviewMotion(!args.IsIntermediate());
+            if (g_historyView.restore) return;
+            g_historyView.parkedOffset = scroller.HorizontalOffset();
+            if (!args.IsIntermediate()) MaybeLoadMoreHistory();
+        });
     });
 }
 
@@ -3746,6 +4016,11 @@ bool CanDeleteHistoryCards() {
 
 void RemoveHistoryRow(std::uint32_t index) {
     using namespace winrt::Microsoft::UI::Xaml;
+    // 删卡前必须先停止该行挂图计时器、撤销 ImageOpened/ImageFailed 订阅并清零请求状态，
+    // 避免从数组与 ListView 移除后回收回调找不到原 frame 导致野定时器或迟到回调复活。
+    if (index < g_panel.rows.size()) {
+        CancelCardBitmapLoad(g_panel.rows[index], true);
+    }
     const bool selectionRemoved = g_selectedHash == g_hashes[index];
     const bool hadHistoryFocus = HistoryHasFocus();
     if (g_panel.historyScroll) g_panel.historyScroll.BringIntoViewOnFocusChange(false);
@@ -4078,6 +4353,8 @@ void ReadHistoryRemovalState(winrt::Windows::Data::Json::JsonObject const &data)
 
 void ApplyResponse(const std::string &bytes) {
     bool applyingQuery = false;
+    bool applyingQueryMore = false;
+    const char *queryStage = "query_decode";
     try {
         using namespace winrt::Windows::Data::Json;
         const auto response = JsonObject::Parse(winrt::to_hstring(bytes));
@@ -4512,6 +4789,7 @@ void ApplyResponse(const std::string &bytes) {
             if (id < g_latestHistoryRequestId || id <= g_historyView.discardThrough || g_searchComposing) return;
             if (id == g_latestHistoryRequestId && g_historyView.requestedQuery != CurrentHistoryQuery()) return;
             applyingQuery = operation == L"query";
+            applyingQueryMore = operation == L"queryMore";
         }
 #ifdef _DEBUG
         const auto responseStarted = std::chrono::steady_clock::now();
@@ -4600,7 +4878,9 @@ void ApplyResponse(const std::string &bytes) {
             }
             if (operation == L"card") {
                 for (auto &row : g_panel.rows) if (row.cardRequestId == id) {
-                    row.pendingBitmap = nullptr;
+                    CancelCardBitmapLoad(row);
+                    row.mediaNote = L"";
+                    ClearCardImageVisual(row, true);
                     SetCardDetailState(row, CardDetailState::Failed, response.GetNamedString(L"error"));
                     if (row.itemType == L"Link") ScheduleVisibleLinkPreviewSync();
                     break;
@@ -4666,159 +4946,189 @@ void ApplyResponse(const std::string &bytes) {
             // the latest history refresh. Validate its own request, not the list's.
             if (!id || id != row.cardRequestId) return;
             row.cardRequestId = id;
-            row.pendingBitmap = nullptr;
-            SetCardDetailState(row, CardDetailState::Ready);
-            if (row.itemType == L"Link" && data.GetNamedBoolean(L"linkScheduled", false) &&
-                row.cardLinkSession == g_visibleLinkPreviewSession && row.cardLinkView == g_linkPreviewView) {
-                row.linkPreviewSyncSession = row.cardLinkSession;
-                row.linkPreviewSyncView = row.cardLinkView;
-            }
-            const auto actions = data.GetNamedValue(L"actions", nullptr);
-            if (actions && actions.ValueType() == JsonValueType::Object) {
-                if (!row.contextMenu || row.contextMenu.IsOpen()) row.pendingMenuActions = actions.GetObject();
-                else vpaste::winui::UpdateCardActions(row.contextMenu, row.menu, actions.GetObject(), hash, GuardedCardAction({hash, row.recordId}));
-            }
-            row.accent = ParseColor(data.GetNamedString(L"titleColor", L""));
-            const auto headerValue = data.GetNamedValue(L"headerColor", nullptr);
-            if (headerValue && headerValue.ValueType() == JsonValueType::Object) {
-                const auto color = headerValue.GetObject();
-                row.accent = Rgb(static_cast<std::uint8_t>(color.GetNamedNumber(L"r", 0)),
-                    static_cast<std::uint8_t>(color.GetNamedNumber(L"g", 0)),
-                    static_cast<std::uint8_t>(color.GetNamedNumber(L"b", 0)));
-            }
-            row.visualType = data.GetNamedString(L"visualType", row.itemType);
-            row.type.Text(ItemTypeLabel(row.visualType));
-            const auto sourcePath = data.GetNamedString(L"appIconPath", L"");
-            row.sourceIcon.Source(nullptr);
-            row.sourceFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-            if (!sourcePath.empty()) {
-                try {
-                    winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage icon;
-                    icon.DecodePixelWidth(128);
-                    icon.UriSource(vpaste::winui::LocalAssetUri(sourcePath));
-                    row.sourceIcon.Source(icon);
-                    row.sourceFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                } catch (const winrt::hresult_error &) {
-                    row.sourceFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+            // 行级异常兜底：避免单卡组装或挂图期间抛错落入外层 catch，导致卡片停留在无图无重试的空白 Ready 态。
+            try {
+                CancelCardBitmapLoad(row);
+                row.mediaNote = L"";
+                if (row.itemType == L"Link" && data.GetNamedBoolean(L"linkScheduled", false) &&
+                    row.cardLinkSession == g_visibleLinkPreviewSession && row.cardLinkView == g_linkPreviewView) {
+                    row.linkPreviewSyncSession = row.cardLinkSession;
+                    row.linkPreviewSyncView = row.cardLinkView;
                 }
-            }
-            const bool contrast = vpaste::winui::HighContrastEnabled();
-            if (!contrast) row.header.Background(CardHeaderBrush(row));
-            ApplyFormatBadgeColors(row, contrast);
-            const auto detail = data.GetNamedString(L"displayText", L"");
-            // A successful replacement is authoritative. Retain reference
-            // content during requests/failures, not stale decoded/rich surfaces.
-            row.image.Source(nullptr);
-            row.image.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-            row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-            row.richAutoPreview.reset();
-            row.richFrame.Child(nullptr);
-            row.richFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-            const bool richText = data.GetNamedBoolean(L"isRichText", false);
-            row.isRichText = richText;
-            SetFormatBadge(row.richBadgeFrame, richText);
-            row.preview.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-            UpdateCardContent(row, detail.empty() ? row.preview.Text() : detail);
-            if (row.itemType == L"File" || row.itemType == L"Link") {
-                const auto fileCount = static_cast<int>(data.GetNamedNumber(L"fileCount", 0));
-                const auto title = fileCount > 1
-                    ? winrt::hstring{std::to_wstring(fileCount)} + Text(L" files")
-                    : data.GetNamedString(L"displayTitle", L"");
-                if (!title.empty()) row.preview.Text(title);
-                const auto subtitle = data.GetNamedString(L"displaySubtitle", L"");
-                row.subtitle.Text(subtitle);
-                row.subtitle.Visibility(subtitle.empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
-                    : winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                row.preview.MaxLines(row.itemType == L"Link" ? (g_behavior.linkAutoPreview ? 1 : 2) : 2);
-                row.format.Text(data.GetNamedString(L"fileFormat", L""));
-                row.format.Visibility(row.format.Text().empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
-                    : winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                if (row.itemType == L"File") row.contentIcon.Glyph(fileCount > 1 ? L"\uE8C8"
-                    : data.GetNamedString(L"fileKind", L"") == L"single-folder" ? L"\uE8B7" : L"\uE8A5");
-            }
-            if (row.itemType == L"File") {
-                const auto file = data.GetNamedValue(L"filePresentation", nullptr);
-                if (file && file.ValueType() == JsonValueType::Object) {
-                    row.fileData = file.GetObject();
-                    UpdateFilePresentation(row, true);
-                    row.fileInvalidBadge.Visibility(row.fileData.GetNamedBoolean(L"exists")
-                        ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed : winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                    row.filePresentation.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                    row.preview.Text(row.fileData.GetNamedString(L"path"));
-                    row.subtitle.Text(row.fileData.GetNamedString(L"secondary"));
-                    row.subtitle.Visibility(row.subtitle.Text().empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
-                        : winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                    vpaste::winui::SetContentToolTip(row.preview, row.fileData.GetNamedString(L"fullPath"));
+                const auto actions = data.GetNamedValue(L"actions", nullptr);
+                if (actions && actions.ValueType() == JsonValueType::Object) {
+                    if (!row.contextMenu || row.contextMenu.IsOpen()) row.pendingMenuActions = actions.GetObject();
+                    else vpaste::winui::UpdateCardActions(row.contextMenu, row.menu, actions.GetObject(), hash, GuardedCardAction({hash, row.recordId}));
                 }
-                row.preview.MaxLines(1); row.format.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-                row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-            }
-            const auto swatchValue = data.GetNamedValue(L"swatchColor", nullptr);
-            if (row.itemType == L"Color" && swatchValue && swatchValue.ValueType() == JsonValueType::Object) {
-                const auto swatch = swatchValue.GetObject();
-                const winrt::Windows::UI::Color color{
-                    static_cast<std::uint8_t>(swatch.GetNamedNumber(L"a", 255)),
-                    static_cast<std::uint8_t>(swatch.GetNamedNumber(L"r", 0)),
-                    static_cast<std::uint8_t>(swatch.GetNamedNumber(L"g", 0)),
-                    static_cast<std::uint8_t>(swatch.GetNamedNumber(L"b", 0))};
-                row.colorSwatch.Background(winrt::Microsoft::UI::Xaml::Media::SolidColorBrush{color});
-                row.colorSwatch.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-            }
-            const auto mediaValue = data.GetNamedValue(L"media", nullptr);
-            const auto media = mediaValue && mediaValue.ValueType() == JsonValueType::Object ? mediaValue.GetObject() : JsonObject{};
-            SetFormatBadge(row.gifBadgeFrame, data.GetNamedBoolean(L"isGif", false) ||
-                ((row.itemType == L"Image" || data.GetNamedString(L"fileKind", L"") == L"single-preview") && media.GetNamedBoolean(L"isGif", false)));
-            row.imageWidth = media.GetNamedNumber(L"width", 0); row.imageHeight = media.GetNamedNumber(L"height", 0);
-            row.linkIcon = data.GetNamedString(L"imageKind", L"") == L"icon";
-            ApplyNaturalImageBounds(row);
-            const auto dimensions = row.itemType == L"Image" || row.itemType == L"File" ? data.GetNamedString(L"dimensions", L"")
-                : row.itemType == L"Link" ? winrt::hstring{}
-                : winrt::hstring{vpaste::winui::MediaCaption(media, data.GetNamedString(L"dimensions", L""), false)};
-            row.dimensions.Text(dimensions);
-            row.dimensions.Visibility(dimensions.empty()
-                                          ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
-                                          : winrt::Microsoft::UI::Xaml::Visibility::Visible);
-            if (row.itemType == L"Image" || row.itemType == L"File") {
-                // Detail replies can arrive before the first XAML layout;
-                // the visual parent is not available yet. Retain its owner.
-                row.dimensionsFrame.Visibility(row.dimensions.Visibility());
-            }
-            if (row.itemType == L"Image") {
-                row.subtitle.Text(detail.empty() ? L"" : Text(L"Text included"));
-                row.subtitle.Visibility(detail.empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
-                    : winrt::Microsoft::UI::Xaml::Visibility::Visible);
-            }
-            const bool allowMedia = row.itemType != L"Link" || g_behavior.linkAutoPreview;
-            if (!allowMedia) {
-                row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-            }
-            const auto assetPath = data.GetNamedString(L"assetPath", L"");
-            if (!assetPath.empty() && allowMedia) {
-                AttachCardBitmap(row, hash, id, assetPath, static_cast<int>(data.GetNamedNumber(L"cardPixelWidth", 480)));
-            } else if (allowMedia && media.GetNamedBoolean(L"previewLimited", false)) SetCardDetailState(row, CardDetailState::Limited);
-            const auto mediaError = data.GetNamedString(L"mediaError", L"");
-            if (allowMedia && !mediaError.empty()) {
-                row.image.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                row.accent = ParseColor(data.GetNamedString(L"titleColor", L""));
+                const auto headerValue = data.GetNamedValue(L"headerColor", nullptr);
+                if (headerValue && headerValue.ValueType() == JsonValueType::Object) {
+                    const auto color = headerValue.GetObject();
+                    row.accent = Rgb(static_cast<std::uint8_t>(color.GetNamedNumber(L"r", 0)),
+                        static_cast<std::uint8_t>(color.GetNamedNumber(L"g", 0)),
+                        static_cast<std::uint8_t>(color.GetNamedNumber(L"b", 0)));
+                }
+                row.visualType = data.GetNamedString(L"visualType", row.itemType);
+                row.type.Text(ItemTypeLabel(row.visualType));
+                const auto sourcePath = data.GetNamedString(L"appIconPath", L"");
+                row.sourceIcon.Source(nullptr);
+                row.sourceFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                if (!sourcePath.empty()) {
+                    try {
+                        winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage icon;
+                        icon.DecodePixelWidth(128);
+                        icon.UriSource(vpaste::winui::LocalAssetUri(sourcePath));
+                        row.sourceIcon.Source(icon);
+                        row.sourceFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                    } catch (const winrt::hresult_error &) {
+                        row.sourceFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                    }
+                }
+                const bool contrast = vpaste::winui::HighContrastEnabled();
+                if (!contrast) row.header.Background(CardHeaderBrush(row));
+                ApplyFormatBadgeColors(row, contrast);
+                const auto detail = data.GetNamedString(L"displayText", L"");
+                // A successful replacement is authoritative. Retain reference
+                // content during requests/failures, not stale decoded/rich surfaces.
+                ClearCardImageVisual(row, false);
                 row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                SetCardDetailState(row, CardDetailState::Failed, mediaError);
-            }
-            const auto richValue = data.GetNamedValue(L"rich", nullptr);
-            if (richValue && richValue.ValueType() == JsonValueType::Object) {
-                const auto rich = richValue.GetObject();
-                const auto blocks = rich.GetNamedArray(L"blocks");
-                if (blocks.Size()) {
-                    SetCardRichContent(row, vpaste::winui::RenderRichContent(blocks, rich.GetNamedBoolean(L"darkCanvas", false), g_highlightTerms));
-                    row.richFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
-                    row.preview.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-                    row.mediaFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-                    row.dimensions.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                row.richAutoPreview.reset();
+                row.richFrame.Child(nullptr);
+                row.richFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                const bool richText = data.GetNamedBoolean(L"isRichText", false);
+                row.isRichText = richText;
+                SetFormatBadge(row.richBadgeFrame, richText);
+                row.preview.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                UpdateCardContent(row, detail.empty() ? row.preview.Text() : detail);
+                if (row.itemType == L"File" || row.itemType == L"Link") {
+                    const auto fileCount = static_cast<int>(data.GetNamedNumber(L"fileCount", 0));
+                    const auto title = fileCount > 1
+                        ? winrt::hstring{std::to_wstring(fileCount)} + Text(L" files")
+                        : data.GetNamedString(L"displayTitle", L"");
+                    if (!title.empty()) row.preview.Text(title);
+                    const auto subtitle = data.GetNamedString(L"displaySubtitle", L"");
+                    row.subtitle.Text(subtitle);
+                    row.subtitle.Visibility(subtitle.empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+                        : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                    row.preview.MaxLines(row.itemType == L"Link" ? (g_behavior.linkAutoPreview ? 1 : 2) : 2);
+                    row.format.Text(data.GetNamedString(L"fileFormat", L""));
+                    row.format.Visibility(row.format.Text().empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+                        : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                    if (row.itemType == L"File") row.contentIcon.Glyph(fileCount > 1 ? L"\uE8C8"
+                        : data.GetNamedString(L"fileKind", L"") == L"single-folder" ? L"\uE8B7" : L"\uE8A5");
                 }
+                if (row.itemType == L"File") {
+                    const auto file = data.GetNamedValue(L"filePresentation", nullptr);
+                    if (file && file.ValueType() == JsonValueType::Object) {
+                        row.fileData = file.GetObject();
+                        UpdateFilePresentation(row, true);
+                        row.fileInvalidBadge.Visibility(row.fileData.GetNamedBoolean(L"exists")
+                            ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                        row.filePresentation.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                        row.preview.Text(row.fileData.GetNamedString(L"path"));
+                        row.subtitle.Text(row.fileData.GetNamedString(L"secondary"));
+                        row.subtitle.Visibility(row.subtitle.Text().empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+                            : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                        vpaste::winui::SetContentToolTip(row.preview, row.fileData.GetNamedString(L"fullPath"));
+                    }
+                    row.preview.MaxLines(1); row.format.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                    row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                }
+                const auto swatchValue = data.GetNamedValue(L"swatchColor", nullptr);
+                if (row.itemType == L"Color" && swatchValue && swatchValue.ValueType() == JsonValueType::Object) {
+                    const auto swatch = swatchValue.GetObject();
+                    const winrt::Windows::UI::Color color{
+                        static_cast<std::uint8_t>(swatch.GetNamedNumber(L"a", 255)),
+                        static_cast<std::uint8_t>(swatch.GetNamedNumber(L"r", 0)),
+                        static_cast<std::uint8_t>(swatch.GetNamedNumber(L"g", 0)),
+                        static_cast<std::uint8_t>(swatch.GetNamedNumber(L"b", 0))};
+                    row.colorSwatch.Background(winrt::Microsoft::UI::Xaml::Media::SolidColorBrush{color});
+                    row.colorSwatch.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                    row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                }
+                const auto mediaValue = data.GetNamedValue(L"media", nullptr);
+                const auto media = mediaValue && mediaValue.ValueType() == JsonValueType::Object ? mediaValue.GetObject() : JsonObject{};
+                SetFormatBadge(row.gifBadgeFrame, data.GetNamedBoolean(L"isGif", false) ||
+                    ((row.itemType == L"Image" || data.GetNamedString(L"fileKind", L"") == L"single-preview") && media.GetNamedBoolean(L"isGif", false)));
+                row.imageWidth = media.GetNamedNumber(L"width", 0); row.imageHeight = media.GetNamedNumber(L"height", 0);
+                row.linkIcon = data.GetNamedString(L"imageKind", L"") == L"icon";
+                ApplyNaturalImageBounds(row);
+                const auto dimensions = row.itemType == L"Image" || row.itemType == L"File" ? data.GetNamedString(L"dimensions", L"")
+                    : row.itemType == L"Link" ? winrt::hstring{}
+                    : winrt::hstring{vpaste::winui::MediaCaption(media, data.GetNamedString(L"dimensions", L""), false)};
+                row.dimensions.Text(dimensions);
+                row.dimensions.Visibility(dimensions.empty()
+                                              ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+                                              : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                if (row.itemType == L"Image" || row.itemType == L"File") {
+                    // Detail replies can arrive before the first XAML layout;
+                    // the visual parent is not available yet. Retain its owner.
+                    row.dimensionsFrame.Visibility(row.dimensions.Visibility());
+                }
+                if (row.itemType == L"Image") {
+                    row.subtitle.Text(detail.empty() ? L"" : Text(L"Text included"));
+                    row.subtitle.Visibility(detail.empty() ? winrt::Microsoft::UI::Xaml::Visibility::Collapsed
+                        : winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                }
+                const bool allowMedia = row.itemType != L"Link" || g_behavior.linkAutoPreview;
+                if (!allowMedia) {
+                    row.contentIcon.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                }
+                const auto assetPath = data.GetNamedString(L"assetPath", L"");
+                const auto mediaError = data.GetNamedString(L"mediaError", L"");
+                const bool previewLimited = allowMedia && media.GetNamedBoolean(L"previewLimited", false);
+                if (allowMedia && !assetPath.empty() && media.GetNamedBoolean(L"animationLimited", false)) {
+                    // 打通 MediaCaption，对超限静态预览的动图在底部信息区展示轻量静态预览提示。
+                    auto stillNote = vpaste::winui::MediaCaption(media, L"", false);
+                    if (stillNote.empty()) stillNote = std::wstring{Text(L"Still preview")};
+                    row.mediaNote = winrt::hstring{stillNote};
+                }
+                if (allowMedia && !mediaError.empty()) {
+                    ClearCardImageVisual(row, true);
+                    SetCardDetailState(row, CardDetailState::Failed, mediaError);
+                } else if (!assetPath.empty() && allowMedia) {
+                    // 有图路径绝不提前置 Ready，保持 Loading 直至 CompleteCardBitmap 收到 ImageOpened。
+                    AttachCardBitmap(row, hash, id, assetPath, static_cast<int>(data.GetNamedNumber(L"cardPixelWidth", 480)));
+                } else if (previewLimited) {
+                    ClearCardImageVisual(row, true);
+                    const auto limitedCaption = winrt::hstring{vpaste::winui::MediaCaption(media, L"", true)};
+                    SetCardDetailState(row, CardDetailState::Limited, limitedCaption);
+                } else if (row.itemType == L"Image" && allowMedia) {
+                    // Image 行收到空 assetPath 且既非 previewLimited 也无 mediaError，不得误置 Ready 留下无反馈空白卡。
+                    ClearCardImageVisual(row, true);
+                    SetCardDetailState(row, CardDetailState::Failed, Text(L"Preview unavailable"));
+                } else {
+                    SetCardDetailState(row, CardDetailState::Ready);
+                }
+                const auto richValue = data.GetNamedValue(L"rich", nullptr);
+                if (richValue && richValue.ValueType() == JsonValueType::Object) {
+                    const auto rich = richValue.GetObject();
+                    const auto blocks = rich.GetNamedArray(L"blocks");
+                    if (blocks.Size()) {
+                        SetCardRichContent(row, vpaste::winui::RenderRichContent(blocks, rich.GetNamedBoolean(L"darkCanvas", false), g_highlightTerms));
+                        row.richFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
+                        row.preview.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                        row.mediaFrame.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                        row.dimensions.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                    }
+                }
+                HighlightCard(row);
+                if (row.autoPreview) row.autoPreview->ContentChanged();
+                UpdateCardPreviewMotion();
+                if (row.itemType == L"Link" && !LinkRowMatchesPreviewScope(row)) ScheduleVisibleLinkPreviewSync();
+            } catch (const winrt::hresult_error &error) {
+                CancelCardBitmapLoad(row);
+                row.mediaNote = L"";
+                ClearCardImageVisual(row, true);
+                SetCardDetailState(row, CardDetailState::Failed, error.message());
+                LogWinUiError("apply_card_response", error.code(), winrt::to_string(error.message()));
+            } catch (...) {
+                CancelCardBitmapLoad(row);
+                row.mediaNote = L"";
+                ClearCardImageVisual(row, true);
+                SetCardDetailState(row, CardDetailState::Failed, Text(L"Preview unavailable"));
+                LogWinUiError("apply_card_response", winrt::to_hresult(), "unknown exception");
             }
-            HighlightCard(row);
-            if (row.autoPreview) row.autoPreview->ContentChanged();
-            UpdateCardPreviewMotion();
-            if (row.itemType == L"Link" && !LinkRowMatchesPreviewScope(row)) ScheduleVisibleLinkPreviewSync();
             return;
         }
         if (operation == L"syncLinkPreviews") {
@@ -4890,6 +5200,17 @@ void ApplyResponse(const std::string &bytes) {
         }
 
         const auto items = data.GetNamedArray(L"items");
+        if (operation == L"queryMore" && g_historyView.projectionDirty) {
+            // 脏投影态下严禁接受增量分页响应（避免重复追加已落树卡片或误洗白 projectionDirty），
+            // 保持 projectionDirty = true 并强制触发全量重建。
+            g_historyLoading = false;
+            g_historyView.pageFailed = true;
+            g_historyView.lastAutoCursor.reset();
+            UpdateHistoryState();
+            LogWinUiDiagnostic("query_more_rejected_dirty_projection", "action=full_rebuild");
+            RequestHistory();
+            return;
+        }
         if (id > g_removalStateAfter) {
             g_committedHistoryRemovals.clear();
             if (operation == L"query" && data.HasKey(L"removalUndo")) ReadHistoryRemovalState(data);
@@ -4906,20 +5227,23 @@ void ApplyResponse(const std::string &bytes) {
                     items.RemoveAt(i - 1);
             }
         }
-        const auto previousHighlightTerms = g_highlightTerms;
+        // 将高亮词与分页游标先解析到局部变量，待卡片构建及控件提交全部成功后再原子提交，
+        // 杜绝构建期异常提前污染全局高亮词或错误推进分页游标。
+        vpaste::winui::SearchTerms nextHighlightTerms = g_highlightTerms;
         if (data.HasKey(L"highlightTerms") || operation == L"query") {
-            g_highlightTerms.clear();
+            nextHighlightTerms.clear();
             for (const auto &term : data.GetNamedArray(L"highlightTerms", JsonArray{})) {
-                if (term.ValueType() == JsonValueType::String && !term.GetString().empty()) g_highlightTerms.emplace_back(term.GetString());
-                if (g_highlightTerms.size() == 8) break;
+                if (term.ValueType() == JsonValueType::String && !term.GetString().empty()) nextHighlightTerms.emplace_back(term.GetString());
+                if (nextHighlightTerms.size() == 8) break;
             }
         }
-        const bool highlightTermsChanged = previousHighlightTerms != g_highlightTerms;
+        const bool highlightTermsChanged = nextHighlightTerms != g_highlightTerms;
+        const bool wasDirty = g_historyView.projectionDirty;
         const auto viewportOffset = HistoryOffset();
         const bool removedTabFallback = operation == L"query" && std::exchange(g_historyView.removedTabFallback, {}).has_value();
         const bool sameQuery = g_historyView.requestedQuery == g_historyView.visibleQuery;
         const bool preserveRenderedHistory = operation == L"query" &&
-            sameQuery && !highlightTermsChanged &&
+            !wasDirty && sameQuery && !highlightTermsChanged &&
             !g_panel.rows.empty() && g_panel.rows.size() == items.Size() &&
             g_historyView.renderedItems == items.Stringify();
         const bool animateResults = operation == L"query" && !g_historyView.resetOnShow &&
@@ -4941,22 +5265,39 @@ void ApplyResponse(const std::string &bytes) {
         std::wstring selectionToRestore;
         std::uint64_t recordToRestore = 0;
         int previousSelectedIndex = -1;
-        g_historyLoading = false;
-        g_historyFailed = false;
-        g_nextPinned = data.GetNamedBoolean(L"nextPinned", false);
-        g_nextPinnedAt = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextPinnedAt", 0));
-        g_nextId = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextId", 0));
-        g_nextTime = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextTime", 0));
-        g_hasMore = data.GetNamedBoolean(L"hasMore", false);
+        const bool nextPinned = data.GetNamedBoolean(L"nextPinned", false);
+        const auto nextPinnedAt = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextPinnedAt", 0));
+        const auto nextId = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextId", 0));
+        const auto nextTime = static_cast<std::uint64_t>(data.GetNamedNumber(L"nextTime", 0));
+        const bool nextHasMore = data.GetNamedBoolean(L"hasMore", false);
         // Reopening or a no-op refresh must not discard decoded images, native
         // controls and their realized containers only to reconstruct them.
         if (preserveRenderedHistory) {
+            g_highlightTerms = std::move(nextHighlightTerms);
+            g_historyLoading = false;
+            g_historyFailed = false;
+            g_nextPinned = nextPinned;
+            g_nextPinnedAt = nextPinnedAt;
+            g_nextId = nextId;
+            g_nextTime = nextTime;
+            g_hasMore = nextHasMore;
             g_pendingPinSelection.reset();
             const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
             for (std::uint32_t index = 0; index < items.Size(); ++index)
                 g_panel.rows[index].time.Text(FormatCardTime(
                     static_cast<std::uint64_t>(items.GetObjectAt(index).GetNamedNumber(L"time", 0)), now));
+            bool needSyncIncompleteDetails = false;
+            for (std::size_t index = 0; index < g_panel.rows.size(); ++index) {
+                auto &row = g_panel.rows[index];
+                // 仅当保留行已真实处于 Ready/Limited 且详情完整就绪时才保留请求状态；
+                // 对仍停在 Loading/未回包/异常空图的行重置 cardRequestId 与 cardRequested，确保补查恢复。
+                if (!IsRetainedCardDetailComplete(row)) {
+                    ResetIncompleteRetainedCardDetail(row);
+                    if (index < g_panel.cardRequested.size()) g_panel.cardRequested[index] = false;
+                    needSyncIncompleteDetails = true;
+                }
+            }
             const bool selectionChanged = resetSelection && !g_queueSelectionMode && !g_hashes.empty() && g_selectedHash != g_hashes.front();
             if (resetSelection && !g_queueSelectionMode && !g_hashes.empty()) {
                 g_updatingHistorySelection = true;
@@ -4975,11 +5316,20 @@ void ApplyResponse(const std::string &bytes) {
             CompletePendingSubmit(id);
             if (!removedTabFallback && PanelVisible() && (selectionChanged || resetViewport || editorRestored))
                 RequestSelectedPreview(L"previewSelect");
+            if (needSyncIncompleteDetails) SyncRealizedCardDetails();
             SyncVisibleLinkPreviews();
             return;
         }
-        g_historyView.renderedItems = operation == L"query" ? items.Stringify() : L"";
-        std::vector<HistoryRowVisual> retainedRows;
+        queryStage = "query_build_cards";
+        std::vector<HistoryRowVisual> newRows;
+        std::vector<std::wstring> newHashes;
+        std::vector<bool> newFavorites, newPins, newCardRequests;
+        struct ReusedRowRefresh {
+            std::size_t newIndex;
+            std::uint64_t timeMs;
+            bool resetIncompleteDetail;
+        };
+        std::vector<ReusedRowRefresh> reusedRowsToRefresh;
         g_updatingHistorySelection = true;
         if (operation == L"query") {
             if (!g_queueSelectionMode && !resetSelection) {
@@ -4990,16 +5340,44 @@ void ApplyResponse(const std::string &bytes) {
                 }
                 if (const auto selected = FindCard(selectionToRestore)) recordToRestore = selected->recordId;
             }
-            // A copied item can prepend a query while the dock is opening.
-            // Retain unchanged rendered cards/decoded bitmaps, not just the
-            // special case where the entire response is byte-for-byte equal.
-            retainedRows = std::move(g_panel.rows);
-            g_hashes.clear();
-            g_selectedHash.clear();
-            g_favorites.clear();
-            g_pinned.clear();
-            g_panel.rows.clear();
-            g_panel.cardRequested.clear();
+        }
+        // 在查询刷新时先做全量候选匹配再执行 LIS 规划；
+        // 若上一次投影因中途异常残留为脏态（wasDirty），必须跳过复用强制全量重建。
+        bool forceFullRebuild = wasDirty;
+        std::vector<int> reusablePlan(items.Size(), -1);
+        if (operation == L"query" && !forceFullRebuild && !g_panel.rows.empty()) {
+            std::vector<int> matchedOld(items.Size(), -1);
+            std::vector<bool> oldClaimed(g_panel.rows.size(), false);
+            for (std::uint32_t index = 0; index < items.Size(); ++index) {
+                const auto item = items.GetObjectAt(index);
+                const auto itemSummary = item.Stringify();
+                const bool pinned = item.GetNamedBoolean(L"pinned", false);
+                for (std::size_t oldIdx = 0; oldIdx < g_panel.rows.size(); ++oldIdx) {
+                    if (oldClaimed[oldIdx]) continue;
+                    auto const &row = g_panel.rows[oldIdx];
+                    if (row.frame && row.pinned == pinned && row.summary == itemSummary &&
+                        !(highlightTermsChanged && row.richFrame.Child())) {
+                        matchedOld[index] = static_cast<int>(oldIdx);
+                        oldClaimed[oldIdx] = true;
+                        break;
+                    }
+                }
+            }
+            reusablePlan = ComputeReusableCardPlan(matchedOld);
+            std::size_t reusedCount = 0;
+            for (int oldIdx : reusablePlan) {
+                if (oldIdx >= 0) ++reusedCount;
+            }
+            const bool hasRemovals = reusedCount < g_panel.rows.size();
+            const bool hasInsertions = reusedCount < items.Size();
+            // WinUI 3 ItemsStackPanel 直接承载 UIElement（Grid）时，同帧混合执行 RemoveAt 与 InsertAt
+            // 会导致内部虚拟化容器映射失步，引发 SelectedIndex 抛 0x80070057 及下一帧 Layout 阶段
+            // UnhandledException (0x80070057) 闪退。因此仅在纯新增、纯删除或纯原位保持时增量复用；
+            // 凡同时存在删除与新增的重排/替换刷新，统一走全量重建（Clear + Append 全新控件）彻底根治。
+            if (hasRemovals && hasInsertions) {
+                forceFullRebuild = true;
+                std::fill(reusablePlan.begin(), reusablePlan.end(), -1);
+            }
         }
         for (std::uint32_t index = 0; index < items.Size(); ++index) {
             const auto item = items.GetObjectAt(index);
@@ -5010,26 +5388,19 @@ void ApplyResponse(const std::string &bytes) {
             const auto source = item.GetNamedString(L"appSource", L"");
             const bool pinned = item.GetNamedBoolean(L"pinned", false);
             const bool favorite = item.GetNamedBoolean(L"favorite", false);
-            const auto retained = std::find_if(retainedRows.begin(), retainedRows.end(),
-                [&](auto const &row) {
-                    // Rich search ranges are embedded in its rendered runs.
-                    // Rebuild only that card when terms change; pending details
-                    // and ordinary/image cards can use the current terms in place.
-                    return row.frame && row.pinned == pinned && row.summary == itemSummary &&
-                        !(highlightTermsChanged && row.richFrame.Child());
+            newHashes.emplace_back(hash); newFavorites.push_back(favorite); newPins.push_back(pinned);
+            if (reusablePlan[index] >= 0) {
+                auto const &retained = g_panel.rows[static_cast<std::size_t>(reusablePlan[index])];
+                // 仅当保留行已真实处于 Ready/Limited 且图片就绪时才继承 cardRequested=true；
+                // 延迟对旧活控件的原地属性重置至原子提交之后，确保构建期异常强原子性。
+                const bool detailComplete = IsRetainedCardDetailComplete(retained);
+                newCardRequests.push_back(detailComplete);
+                newRows.push_back(retained);
+                reusedRowsToRefresh.push_back(ReusedRowRefresh{
+                    static_cast<std::size_t>(index),
+                    static_cast<std::uint64_t>(item.GetNamedNumber(L"time", 0)),
+                    !detailComplete,
                 });
-            if (retained != retainedRows.end()) {
-                HighlightCard(*retained);
-                retained->shortcutHint.Child().as<winrt::Microsoft::UI::Xaml::Controls::TextBlock>().Text(
-                    L"Alt+" + std::to_wstring(index + 1));
-                retained->shortcutHint.Visibility(g_altHints && index < 9
-                    ? winrt::Microsoft::UI::Xaml::Visibility::Visible : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
-                retained->time.Text(FormatCardTime(static_cast<std::uint64_t>(item.GetNamedNumber(L"time", 0)),
-                    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::system_clock::now().time_since_epoch()).count())));
-                g_hashes.emplace_back(hash); g_favorites.push_back(favorite); g_pinned.push_back(pinned);
-                g_panel.cardRequested.push_back(retained->cardRequestId != 0);
-                g_panel.rows.push_back(std::move(*retained));
                 continue;
             }
             const auto tagsArray = item.GetNamedArray(L"tags", winrt::Windows::Data::Json::JsonArray{});
@@ -5091,6 +5462,7 @@ void ApplyResponse(const std::string &bytes) {
             const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
             TextBlock timeText = MakeText(FormatCardTime(static_cast<std::uint64_t>(item.GetNamedNumber(L"time", 0)), now), 11);
+            ApplyCardHeaderText(typeText, timeText, vpaste::winui::HighContrastEnabled());
             timeText.TextWrapping(TextWrapping::NoWrap);
             titleBlock.Children().Append(timeText);
             headerContent.Children().Append(titleBlock);
@@ -5168,16 +5540,23 @@ void ApplyResponse(const std::string &bytes) {
             colorSwatch.CornerRadius(vpaste::winui::UniformRadius(4));
             colorSwatch.Visibility(Visibility::Collapsed);
             mediaArea.Children().Append(colorSwatch);
-            Image mediaImage;
-            mediaImage.Stretch(winrt::Microsoft::UI::Xaml::Media::Stretch::Uniform);
-            mediaImage.Visibility(Visibility::Collapsed);
             Border imageMatte;
-            imageMatte.Child(mediaImage);
+            // 默认隐藏透明棋盘格底衬，仅在 CompleteCardBitmap 确认 ImageOpened 成功后才显示，杜绝遮盖类型图标。
+            imageMatte.Visibility(Visibility::Collapsed);
+            imageMatte.IsHitTestVisible(false);
             if (type == L"Image") {
                 imageMatte.HorizontalAlignment(HorizontalAlignment::Center);
                 imageMatte.VerticalAlignment(VerticalAlignment::Center);
             }
             mediaArea.Children().Append(imageMatte);
+            Image mediaImage;
+            mediaImage.Stretch(winrt::Microsoft::UI::Xaml::Media::Stretch::Uniform);
+            mediaImage.Visibility(Visibility::Collapsed);
+            if (type == L"Image") {
+                mediaImage.HorizontalAlignment(HorizontalAlignment::Center);
+                mediaImage.VerticalAlignment(VerticalAlignment::Center);
+            }
+            mediaArea.Children().Append(mediaImage);
             TextBlock fileFormat = MakeText(L"", 11);
             fileFormat.HorizontalAlignment(HorizontalAlignment::Right);
             fileFormat.VerticalAlignment(VerticalAlignment::Bottom);
@@ -5279,8 +5658,9 @@ void ApplyResponse(const std::string &bytes) {
             shortcutHint.HorizontalAlignment(HorizontalAlignment::Right);
             shortcutHint.VerticalAlignment(VerticalAlignment::Bottom);
             shortcutHint.IsHitTestVisible(false);
-            shortcutHint.Visibility(g_altHints && g_hashes.size() < 9 ? Visibility::Visible : Visibility::Collapsed);
-            auto hintLabel = MakeText(winrt::hstring{L"Alt+" + std::to_wstring(g_hashes.size() + 1)}, 11);
+            const auto rowIndex = (operation == L"query" ? 0 : g_hashes.size()) + index;
+            shortcutHint.Visibility(g_altHints && rowIndex < 9 ? Visibility::Visible : Visibility::Collapsed);
+            auto hintLabel = MakeText(winrt::hstring{L"Alt+" + std::to_wstring(rowIndex + 1)}, 11);
             vpaste::winui::ApplyStyle(hintLabel, L"VPaste.Secondary"); hintLabel.FontSize(11);
             shortcutHint.Child(hintLabel);
             Automation::AutomationProperties::SetAccessibilityView(shortcutHint, Automation::Peers::AccessibilityView::Raw);
@@ -5313,6 +5693,11 @@ void ApplyResponse(const std::string &bytes) {
             cardFrame.Children().Append(surface);
             cardFrame.Children().Append(hoverBorder);
             cardFrame.Children().Append(outline);
+            cardFrame.Loaded([](auto const &sender, auto const &) {
+                RunSafeXamlCallback("history_card_loaded", [&] {
+                    RequestRealizedCardDetails(HistoryIndexFromSource(sender), sender);
+                });
+            });
             const auto rowHash = std::wstring(hash);
             const CardTarget target{rowHash, static_cast<std::uint64_t>(item.GetNamedNumber(L"id", 0))};
             const auto requestCardAction = GuardedCardAction(target);
@@ -5379,7 +5764,8 @@ void ApplyResponse(const std::string &bytes) {
             surface.DropCompleted([](auto const &sender, auto const &args) {
                 if (g_panel.cardDrag) g_panel.cardDrag->Finish(sender.as<UIElement>(), args.DropResult());
             });
-            surface.PointerPressed([](auto const &, auto const &) { g_suppressDragTap = false; });
+            surface.AddHandler(UIElement::PointerPressedEvent(), winrt::box_value(Input::PointerEventHandler{
+                [](auto const &, auto const &) { g_suppressDragTap = false; }}), true);
             pinButton.Click([target](auto const &, auto const &) {
                 if (const auto *current = FindCard(target)) {
                     TriggerPinChange(target, !current->pinned);
@@ -5412,35 +5798,40 @@ void ApplyResponse(const std::string &bytes) {
             pinButton.DoubleTapped([](auto const &, auto const &args) { args.Handled(true); });
             favoriteButton.Tapped([](auto const &, auto const &args) { args.Handled(true); });
             favoriteButton.DoubleTapped([](auto const &, auto const &args) { args.Handled(true); });
-            surface.Tapped([rowHash](auto const &, auto const &args) {
-                if (g_suppressDragTap || IsCardAction(args.OriginalSource())) return;
-                if (!g_queueSelectionMode && g_singleClickPaste) {
-                    (void)SendRequest(L"paste", rowHash);
-                } else if (const auto current = FindCard(rowHash); current && HistoryRowsCurrent()) {
-                    if (!g_queueSelectionMode) g_panel.history.SelectedIndex(static_cast<int>(current - g_panel.rows.data()));
-                    g_panel.history.ScrollIntoView(current->frame);
-                }
-            });
-            surface.DoubleTapped([rowHash](auto const &, auto const &args) {
-                if (g_suppressDragTap || IsCardAction(args.OriginalSource())) return;
-                if (!g_queueSelectionMode && !g_singleClickPaste) {
-                    (void)SendRequest(L"paste", rowHash);
-                }
-            });
+            const auto tapCard = [target](auto const &sender, auto const &args, bool doubleTap) {
+                RunSafeXamlCallback("history_card_tap", [&] {
+                    const auto source = args.OriginalSource();
+                    if (g_suppressDragTap || IsCardAction(source) || IsCardScrollControl(source)) return;
+                    const auto current = FindCard(target);
+                    if (!current || current->surface != sender) return;
+                    if (!HistoryRowsCurrent()) {
+                        LogWinUiDiagnostic("history_tap_blocked", "reason=stale_results");
+                        return;
+                    }
+                    if (!g_queueSelectionMode && doubleTap != g_singleClickPaste) {
+                        if (SendRequest(L"paste", target.hash)) args.Handled(true);
+                    } else if (!doubleTap) {
+                        if (!g_queueSelectionMode) g_panel.history.SelectedIndex(static_cast<int>(current - g_panel.rows.data()));
+                        g_panel.history.ScrollIntoView(current->frame);
+                    }
+                });
+            };
+            // 富文本/纯文本内部 ScrollViewer 可能先拦截冒泡点击事件；使用 handledEventsToo 并显式避开操作按钮与滚动条。
+            surface.AddHandler(UIElement::TappedEvent(), winrt::box_value(Input::TappedEventHandler{
+                [tapCard](auto const &sender, auto const &args) { tapCard(sender, args, false); }}), true);
+            surface.AddHandler(UIElement::DoubleTappedEvent(), winrt::box_value(Input::DoubleTappedEventHandler{
+                [tapCard](auto const &sender, auto const &args) { tapCard(sender, args, true); }}), true);
             winrt::Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
                 surface, preview.empty() ? typeLabel : preview);
 
-            g_hashes.push_back(hash.c_str());
-            g_favorites.push_back(favorite);
-            g_pinned.push_back(pinned);
-            g_panel.cardRequested.push_back(false);
-            g_panel.rows.push_back(HistoryRowVisual{
+            newCardRequests.push_back(false);
+            newRows.push_back(HistoryRowVisual{
                 surface, header, type, mediaImage, typeText, previewText, source, tagsText,
                 dimensionsText, pinButton, favoriteButton, mediaFrame, colorSwatch,
                 contentIcon, body, timeText, cardActions, sourceIcon, sourceFrame,
                 subtitleText, fileFormat, richFrame, richBadge, std::nullopt, std::move(tagIds), vpaste::winui::CardMenuExtras{}, shortcutHint});
-            UpdateCardContent(g_panel.rows.back(), preview);
-            auto &visual = g_panel.rows.back();
+            auto &visual = newRows.back();
+            UpdateCardContent(visual, preview);
             visual.gifBadge = gifBadge;
             visual.richBadgeFrame = richBadgeFrame; visual.gifBadgeFrame = gifBadgeFrame;
             visual.frame = cardFrame; visual.summary = itemSummary;
@@ -5455,50 +5846,115 @@ void ApplyResponse(const std::string &bytes) {
             visual.isRichText = item.GetNamedBoolean(L"isRichText", false);
             visual.recordId = target.recordId;
             visual.detailFeedback = detailFeedback; visual.detailStatus = detailStatus; visual.retryDetails = retryDetails;
-            HighlightCard(visual);
-            if (operation != L"query") g_panel.history.Items().Append(cardFrame);
-            if (operation == L"queryMore" && g_queueSelectionMode &&
-                std::find(g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(), rowHash) !=
-                    g_queueSelectedHashes.end()) {
-                g_panel.history.SelectedItems().Append(cardFrame);
-            }
+            HighlightCard(visual, nextHighlightTerms);
         }
         const bool hadHistoryFocus = operation == L"query" && HistoryHasFocus();
-        if (operation == L"query") {
-            // Reconcile the live vector instead of resetting it: inserting a
-            // fresh capture must not unload every existing card/container.
-            const auto controls = g_panel.history.Items();
-            for (auto index = controls.Size(); index > 0; --index) {
-                const auto frame = controls.GetAt(index - 1).as<winrt::Microsoft::UI::Xaml::FrameworkElement>();
-                if (std::none_of(g_panel.rows.begin(), g_panel.rows.end(),
-                        [&](auto const &row) { return row.frame == frame; })) controls.RemoveAt(index - 1);
-            }
-            for (std::uint32_t index = 0; index < g_panel.rows.size(); ++index) {
-                const auto frame = g_panel.rows[index].frame;
-                std::uint32_t current = 0;
-                if (controls.IndexOf(frame, current)) {
-                    if (current == index) continue;
-                    controls.RemoveAt(current);
-                }
-                controls.InsertAt(index, frame);
-            }
-            if (animateResults) for (std::size_t index = 0; index < g_panel.rows.size(); ++index)
-                AnimateResultBatch(g_panel.rows[index].frame, index);
-        }
-        UpdateHistoryCount();
-        g_panel.more.IsEnabled(g_hasMore);
-        if (operation == L"query") {
-            if (g_queueSelectionMode) {
-                for (std::size_t index = 0; index < g_hashes.size(); ++index) {
-                    if (std::find(g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(),
-                                  g_hashes[index]) != g_queueSelectedHashes.end()) {
-                        const auto item = g_panel.history.Items().GetAt(static_cast<std::uint32_t>(index));
-                        std::uint32_t selectedIndex = 0;
-                        if (!g_panel.history.SelectedItems().IndexOf(item, selectedIndex))
-                            g_panel.history.SelectedItems().Append(item);
+        queryStage = "query_reconcile_controls";
+        // 重入保护 reconciling 使用 RAII 守卫在作用域退出时自动复位；
+        // projectionDirty 专职标记控件树是否发生过半途失配，仅在完整提交后置 false，catch 绝不洗白。
+        struct ScopedReconciling {
+            bool &flag;
+            explicit ScopedReconciling(bool &target) noexcept : flag(target) { flag = true; }
+            ~ScopedReconciling() noexcept { flag = false; }
+        };
+        {
+            ScopedReconciling reconcileGuard{g_historyView.reconciling};
+            g_historyView.projectionDirty = true;
+            if (operation == L"query") {
+                // 替换旧行集合前，显式停止所有未被复用旧行的挂图超时计时器并撤销事件订阅。
+                std::vector<bool> oldReused(g_panel.rows.size(), false);
+                for (int oldIdx : reusablePlan) {
+                    if (oldIdx >= 0 && static_cast<std::size_t>(oldIdx) < oldReused.size()) {
+                        oldReused[static_cast<std::size_t>(oldIdx)] = true;
                     }
                 }
-            } else if (!g_hashes.empty()) {
+                for (std::size_t oldIdx = 0; oldIdx < g_panel.rows.size(); ++oldIdx) {
+                    if (!oldReused[oldIdx]) CancelCardBitmapLoad(g_panel.rows[oldIdx]);
+                }
+                // 先原子提交新行数据与高亮词，再 reconcile 控件并延迟刷新复用行的活控件属性。
+                g_highlightTerms = std::move(nextHighlightTerms);
+                g_panel.rows = std::move(newRows);
+                g_hashes = std::move(newHashes);
+                g_favorites = std::move(newFavorites);
+                g_pinned = std::move(newPins);
+                g_panel.cardRequested = std::move(newCardRequests);
+                g_selectedHash.clear();
+                const auto controls = g_panel.history.Items();
+                // 修改 ListView.Items()（特别是 RemoveAt 删掉原选中卡片）之前，必须先清空单选 SelectedIndex，
+                // 避免 WinUI 3 Selector 在删除活动选中 UIElement 后失步并在后续恢复 SelectedIndex 时抛 0x80070057。
+                if (!g_queueSelectionMode && g_panel.history.SelectedIndex() != -1) {
+                    g_panel.history.SelectedIndex(-1);
+                }
+                if (forceFullRebuild) {
+                    // 脏投影自愈或同时存在增删的重排场景：清空后按顺序追加全新未挂载控件，彻底免疫 ItemsStackPanel 容器失步。
+                    controls.Clear();
+                    for (auto const &row : g_panel.rows) controls.Append(row.frame);
+                } else {
+                    for (auto index = controls.Size(); index > 0; --index) {
+                        const auto frame = controls.GetAt(index - 1).as<winrt::Microsoft::UI::Xaml::FrameworkElement>();
+                        if (std::none_of(g_panel.rows.begin(), g_panel.rows.end(),
+                                [&](auto const &row) { return row.frame == frame; })) controls.RemoveAt(index - 1);
+                    }
+                    for (std::uint32_t index = 0; index < g_panel.rows.size(); ++index) {
+                        const auto frame = g_panel.rows[index].frame;
+                        if (index < controls.Size() && controls.GetAt(index) == frame) continue;
+                        controls.InsertAt(index, frame);
+                    }
+                }
+                const auto refreshNow = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+                for (auto const &ref : reusedRowsToRefresh) {
+                    auto &visual = g_panel.rows[ref.newIndex];
+                    if (ref.resetIncompleteDetail) {
+                        ResetIncompleteRetainedCardDetail(visual);
+                        if (ref.newIndex < g_panel.cardRequested.size()) g_panel.cardRequested[ref.newIndex] = false;
+                    }
+                    HighlightCard(visual);
+                    visual.shortcutHint.Child().as<winrt::Microsoft::UI::Xaml::Controls::TextBlock>().Text(
+                        L"Alt+" + std::to_wstring(ref.newIndex + 1));
+                    visual.shortcutHint.Visibility(g_altHints && ref.newIndex < 9
+                        ? winrt::Microsoft::UI::Xaml::Visibility::Visible : winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+                    visual.time.Text(FormatCardTime(ref.timeMs, refreshNow));
+                }
+                if (animateResults) for (std::size_t index = 0; index < g_panel.rows.size(); ++index)
+                    AnimateResultBatch(g_panel.rows[index].frame, index);
+            } else {
+                // queryMore 先追加控件成功再写入模型向量，杜绝 Items 与 rows 静默长度错位。
+                const auto controls = g_panel.history.Items();
+                for (std::size_t i = 0; i < newRows.size(); ++i) {
+                    const auto frame = newRows[i].frame;
+                    controls.Append(frame);
+                    g_hashes.push_back(std::move(newHashes[i]));
+                    g_favorites.push_back(newFavorites[i]);
+                    g_pinned.push_back(newPins[i]);
+                    g_panel.cardRequested.push_back(newCardRequests[i]);
+                    g_panel.rows.push_back(std::move(newRows[i]));
+                    if (g_queueSelectionMode && std::find(g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(),
+                        g_hashes.back()) != g_queueSelectedHashes.end()) g_panel.history.SelectedItems().Append(frame);
+                }
+                g_highlightTerms = std::move(nextHighlightTerms);
+            }
+            // 所有卡片构建与控件树提交均成功后，统一原子提交分页游标；
+            // 若原为脏态则只有全量 query 重建完整成功才允许清除 projectionDirty。
+            g_nextPinned = nextPinned;
+            g_nextPinnedAt = nextPinnedAt;
+            g_nextId = nextId;
+            g_nextTime = nextTime;
+            g_hasMore = nextHasMore;
+            g_historyLoading = false;
+            g_historyFailed = false;
+            if (operation == L"query" || !wasDirty) {
+                g_historyView.projectionDirty = false;
+            }
+        }
+        SyncRealizedCardDetails();
+        // 先在内存中确定目标逻辑选区，并优先完成卡片着色与状态刷新，确保任何原生选区/滚动异常
+        // 绝不会跳过 ApplyRowTheme 留下透明空白卡片，也不会将已提交的最新列表误标为查询失败。
+        std::optional<int> targetSelectedIndex;
+        std::optional<std::wstring> pendingPinTarget;
+        bool shouldScrollPendingPin = false;
+        if (operation == L"query" && !g_queueSelectionMode) {
+            if (!g_hashes.empty()) {
                 const auto pendingPin = std::exchange(g_pendingPinSelection, std::nullopt);
                 const auto preferredHash = pendingPin ? *pendingPin : selectionToRestore;
                 const auto found = std::find(g_hashes.begin(), g_hashes.end(), preferredHash);
@@ -5516,24 +5972,123 @@ void ApplyResponse(const std::string &bytes) {
                     selectedIndex = std::min(previousSelectedIndex, static_cast<int>(g_hashes.size()) - 1);
                 }
                 g_selectedHash = g_hashes[static_cast<std::size_t>(selectedIndex)];
-                g_panel.history.SelectedIndex(selectedIndex);
-                if (pendingPin && found != g_hashes.end() && g_panel.rows[selectedIndex].frame) {
-                    if (selectedIndex == 0) QueueHistoryOffset(0, id);
-                    else {
-                        HistoryViewportInput();
-                        g_panel.history.ScrollIntoView(g_panel.rows[selectedIndex].frame);
-                    }
+                targetSelectedIndex = selectedIndex;
+                if (pendingPin && found != g_hashes.end() && g_panel.rows[static_cast<std::size_t>(selectedIndex)].frame) {
+                    pendingPinTarget = *pendingPin;
+                    shouldScrollPendingPin = selectedIndex != 0;
                 }
             } else {
                 g_pendingPinSelection.reset();
             }
         }
-        if (editorTarget && SelectEditorOrigin(*editorTarget)) ScheduleEditorReturnFocus(*editorTarget, id);
-        g_updatingHistorySelection = false;
+        queryStage = "query_style_cards";
+        UpdateHistoryCount();
+        g_panel.more.IsEnabled(g_hasMore);
         UpdateQueueSelectionControls();
         UpdateHistoryState();
         ApplyRowTheme();
+        g_historyView.renderedItems = operation == L"query" ? items.Stringify() : L"";
         UpdateCardPreviewMotion();
+
+        queryStage = "query_restore_selection";
+        // 原生 ListView 在同一 UI 帧执行 RemoveAt + InsertAt 后，虚拟化容器映射可能尚未经历布局更新；
+        // 选区与滚动属于辅助视图状态，若同步调用抛出 E_INVALIDARG (0x80070057) 等 WinUI 瞬态错误，
+        // 必须退化为下一帧布局后补偿对齐，绝不可将已完整提交的最新历史列表污染为查询失败态。
+        auto scheduleDeferredSelectionSync = [queryId = id](std::wstring targetHash, bool scrollIntoView) {
+            if (!g_panel.root) return;
+            g_panel.root.DispatcherQueue().TryEnqueue(
+                winrt::Microsoft::UI::Dispatching::DispatcherQueuePriority::Normal,
+                [queryId, targetHash = std::move(targetHash), scrollIntoView]() noexcept {
+                    RunSafeXamlCallback("history_deferred_selection_sync", [&] {
+                        if (g_historyView.visibleQueryId != queryId || g_queueSelectionMode ||
+                            !HistoryRowsCurrent() || g_selectedHash != targetHash) return;
+                        const auto it = std::find(g_hashes.begin(), g_hashes.end(), targetHash);
+                        if (it == g_hashes.end()) return;
+                        const auto idx = static_cast<std::size_t>(std::distance(g_hashes.begin(), it));
+                        if (idx >= g_panel.rows.size() || idx >= g_panel.history.Items().Size()) return;
+                        const bool prevUpdating = std::exchange(g_updatingHistorySelection, true);
+                        try {
+                            g_panel.history.SelectedIndex(static_cast<int>(idx));
+                        } catch (const winrt::hresult_error &err) {
+                            LogWinUiError("query_deferred_selection_index", err.code(), winrt::to_string(err.message()));
+                            try {
+                                g_panel.history.SelectedItem(g_panel.rows[idx].frame);
+                            } catch (const winrt::hresult_error &) {}
+                        }
+                        g_updatingHistorySelection = prevUpdating;
+                        if (scrollIntoView && g_panel.rows[idx].frame) {
+                            try {
+                                HistoryViewportInput();
+                                g_panel.history.ScrollIntoView(g_panel.rows[idx].frame);
+                            } catch (const winrt::hresult_error &err) {
+                                LogWinUiError("query_deferred_selection_scroll", err.code(), winrt::to_string(err.message()));
+                            }
+                        }
+                        for (std::size_t i = 0; i < g_panel.rows.size(); ++i) UpdateCardOutline(i);
+                    });
+                });
+        };
+        if (operation == L"query") {
+            if (g_queueSelectionMode) {
+                queryStage = "query_restore_selection_queue";
+                try {
+                    for (std::size_t index = 0; index < g_hashes.size(); ++index) {
+                        if (std::find(g_queueSelectedHashes.begin(), g_queueSelectedHashes.end(),
+                                      g_hashes[index]) != g_queueSelectedHashes.end()) {
+                            const auto item = g_panel.history.Items().GetAt(static_cast<std::uint32_t>(index));
+                            std::uint32_t selectedIndex = 0;
+                            if (!g_panel.history.SelectedItems().IndexOf(item, selectedIndex))
+                                g_panel.history.SelectedItems().Append(item);
+                        }
+                    }
+                } catch (const winrt::hresult_error &err) {
+                    LogWinUiError("query_restore_selection_queue", err.code(), winrt::to_string(err.message()));
+                }
+            } else if (targetSelectedIndex.has_value()) {
+                const int selectedIndex = *targetSelectedIndex;
+                bool selectionSynced = false;
+                queryStage = "query_restore_selection_index";
+                try {
+                    g_panel.history.SelectedIndex(selectedIndex);
+                    selectionSynced = true;
+                } catch (const winrt::hresult_error &err) {
+                    // WinUI 3 ItemsStackPanel 同帧增删 UIElement 后同步设 SelectedIndex 可能抛出 0x80070057；
+                    // 严禁同帧强行重试污染容器状态，交由下一帧布局完成后补偿对齐，避免触发 FailHistoryQuery 锁死面板。
+                    char diag[160]{};
+                    std::snprintf(diag, sizeof(diag), "hr=0x%08X index=%d rows=%zu deferred=1",
+                        static_cast<unsigned>(err.code()), selectedIndex, g_panel.rows.size());
+#ifdef _DEBUG
+                    std::fprintf(stderr, "WinUI selection deferred: %s\n", diag);
+#endif
+                    LogWinUiDiagnostic("history_selection_deferred", diag);
+                    scheduleDeferredSelectionSync(g_selectedHash, shouldScrollPendingPin);
+                }
+                if (pendingPinTarget.has_value()) {
+                    queryStage = "query_restore_selection_scroll";
+                    if (selectedIndex == 0) {
+                        QueueHistoryOffset(0, id);
+                    } else if (selectionSynced && g_panel.rows[static_cast<std::size_t>(selectedIndex)].frame) {
+                        try {
+                            HistoryViewportInput();
+                            g_panel.history.ScrollIntoView(g_panel.rows[static_cast<std::size_t>(selectedIndex)].frame);
+                        } catch (const winrt::hresult_error &err) {
+                            LogWinUiError("query_restore_selection_scroll", err.code(), winrt::to_string(err.message()));
+                            scheduleDeferredSelectionSync(g_selectedHash, true);
+                        }
+                    }
+                }
+            }
+        }
+        queryStage = "query_restore_selection_editor";
+        if (editorTarget) {
+            try {
+                if (SelectEditorOrigin(*editorTarget)) ScheduleEditorReturnFocus(*editorTarget, id);
+            } catch (const winrt::hresult_error &err) {
+                LogWinUiError("query_restore_selection_editor", err.code(), winrt::to_string(err.message()));
+            }
+        }
+        g_updatingHistorySelection = false;
+        for (std::size_t i = 0; i < g_panel.rows.size(); ++i) UpdateCardOutline(i);
         if (g_pendingFavoriteBounce) {
             const auto pending = std::exchange(g_pendingFavoriteBounce, std::nullopt);
             if (const auto *card = FindCard(pending->first); card && card->favorite == pending->second && card->favoriteButton) {
@@ -5575,24 +6130,48 @@ void ApplyResponse(const std::string &bytes) {
     } catch (const winrt::hresult_error &error) {
         g_updatingHistorySelection = false;
         const auto messageText = winrt::to_string(error.message());
-        std::fprintf(stderr, "WinUI response failed: 0x%08X %s\n", static_cast<unsigned>(error.code()), messageText.c_str());
+        std::fprintf(stderr, "WinUI response failed: stage=%s hr=0x%08X %s\n", queryStage, static_cast<unsigned>(error.code()), messageText.c_str());
         LogWinUiError(
-            applyingQuery ? "receive_query_response" : "receive_response",
+            applyingQuery ? "receive_query_response" : (applyingQueryMore ? "receive_query_more_response" : "receive_response"),
             error.code(),
             messageText);
         if (g_panel.status) {
             g_panel.status.Text(error.message());
-            if (applyingQuery) FailHistoryQuery(error.message());
+            if (applyingQuery) {
+                g_historyView.renderedItems = L"";
+                LogWinUiError(queryStage, error.code());
+                FailHistoryQuery(error.message());
+            } else if (applyingQueryMore) {
+                g_historyLoading = false;
+                g_historyView.pageFailed = true;
+                g_historyView.lastAutoCursor.reset();
+                g_panel.more.IsEnabled(g_hasMore);
+                UpdateHistoryState();
+                ShowFeedback(g_panel.status.Text(), true);
+                LogWinUiError(queryStage, error.code());
+            }
         }
     } catch (...) {
         g_updatingHistorySelection = false;
         LogWinUiError(
-            applyingQuery ? "receive_query_response" : "receive_response",
+            applyingQuery ? "receive_query_response" : (applyingQueryMore ? "receive_query_more_response" : "receive_response"),
             winrt::to_hresult(),
             "unknown exception");
         if (g_panel.status) {
             g_panel.status.Text(Text(L"Could not display clipboard history"));
-            if (applyingQuery) FailHistoryQuery(g_panel.status.Text());
+            if (applyingQuery) {
+                g_historyView.renderedItems = L"";
+                LogWinUiError(queryStage, winrt::to_hresult());
+                FailHistoryQuery(g_panel.status.Text());
+            } else if (applyingQueryMore) {
+                g_historyLoading = false;
+                g_historyView.pageFailed = true;
+                g_historyView.lastAutoCursor.reset();
+                g_panel.more.IsEnabled(g_hasMore);
+                UpdateHistoryState();
+                ShowFeedback(g_panel.status.Text(), true);
+                LogWinUiError(queryStage, winrt::to_hresult());
+            }
         }
     }
 }
@@ -5804,6 +6383,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         if (!visible) {
             StopInactiveOutsideClickMonitor();
             UpdateCardPreviewMotion(false);
+            CancelPendingCardBitmapLoadsOnHide();
         }
         if (g_panel.root) g_panel.root.IsHitTestVisible(visible);
         if (!visible) CancelHoverPreview();
@@ -5876,6 +6456,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         ++g_visibleLinkPreviewSession;
     }
     if (const auto visibilityCb = SnapshotVisibilityCallback()) visibilityCb(visible);
+    if (visible) SyncRealizedCardDetails();
     if (visible) ScheduleVisibleLinkPreviewSync();
 }
 
@@ -5892,6 +6473,7 @@ void HidePanelForCardDrag() noexcept {
         StopInactiveOutsideClickMonitor();
         if (g_panel.dockRevealTimer) CancelDockReveal();
         UpdateCardPreviewMotion(false);
+        CancelPendingCardBitmapLoadsOnHide();
         if (g_panel.root) g_panel.root.IsHitTestVisible(false);
         CancelHoverPreview();
         if (!g_panel.tagManagerViewActive) g_historyView.parkedOffset = HistoryOffset();
@@ -6686,6 +7268,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_DESTROY:
         StopInactiveOutsideClickMonitor();
         CancelDockReveal();
+        CancelAllCardBitmapLoads();
         {
             std::lock_guard lock(g_stateMutex);
             if (window == g_panel.window) {
@@ -6842,6 +7425,9 @@ HRESULT CreatePanel() noexcept {
                         static_cast<unsigned long long>(snapshot.elapsedSinceResumeMs),
                         cleanMessage.c_str());
                     if (len > 0) {
+#ifdef _DEBUG
+                        std::fprintf(stderr, "WinUI unhandled_exception: %s\n", buffer);
+#endif
                         LogWinUiDiagnostic("unhandled_exception", std::string_view(buffer, static_cast<std::size_t>(len)));
                     }
                 } catch (...) {}
@@ -7374,21 +7960,17 @@ HRESULT CreatePanel() noexcept {
         g_panel.history.VerticalContentAlignment(VerticalAlignment::Top);
         g_panel.history.ContainerContentChanging([](auto const &, auto const &args) {
             RunSafeXamlCallback("history_container_content_changing", [&] {
-                if (args.InRecycleQueue()) return;
-                if (const auto container = args.ItemContainer())
-                    ApplyCardPresenterChrome(container, vpaste::winui::HighContrastEnabled());
-                const auto itemIndex = args.ItemIndex();
-                if (itemIndex < 0) return;
-                const auto index = static_cast<std::size_t>(itemIndex);
-                if (index >= g_hashes.size()) return;
-                if (index < g_panel.cardRequested.size() && g_panel.cardRequested[index]) {
-                    if (CanSyncLinkPreviews() && index < g_panel.rows.size() &&
-                        LinkRowNeedsVisiblePreviewSync(index, g_panel.rows[index])) ScheduleVisibleLinkPreviewSync();
+                if (args.InRecycleQueue()) {
+                    const auto recycledIndex = args.ItemIndex();
+                    if (recycledIndex >= 0 && static_cast<std::size_t>(recycledIndex) < g_panel.rows.size() &&
+                        g_panel.rows[static_cast<std::size_t>(recycledIndex)].frame == args.Item()) {
+                        ResetIncompleteBitmapLoadAt(static_cast<std::size_t>(recycledIndex));
+                    }
                     return;
                 }
-                if (index >= g_panel.cardRequested.size()) return;
-                g_panel.cardRequested[index] = true;
-                RequestCardDetails(g_hashes[index]);
+                if (const auto container = args.ItemContainer())
+                    ApplyCardPresenterChrome(container, vpaste::winui::HighContrastEnabled());
+                RequestRealizedCardDetails(args.ItemIndex(), args.Item());
             });
         });
         // Tunnel before ListViewItem consumes Space for its own selection.
@@ -8137,7 +8719,10 @@ void RunUiThread(bool english) noexcept {
     g_queueSelectionAddRequest = 0;
     g_queueSelectionAdding = false;
     g_queueSubmittedHashes.clear();
-    SafeCleanup("cleanup_history_rows", [] { g_panel.rows.clear(); });
+    SafeCleanup("cleanup_history_rows", [] {
+        CancelAllCardBitmapLoads();
+        g_panel.rows.clear();
+    });
     // 在 XAML 宿主和 COM 卸载之前显式释放文件图标弱引用缓存，杜绝线程退出时 TLS 晚于 CoUninitialize 释放触发 AV。
     SafeCleanup("cleanup_shared_file_icons", [] { vpaste::winui::ClearSharedFileIcons(); });
     g_linkPreviewVisible = false;

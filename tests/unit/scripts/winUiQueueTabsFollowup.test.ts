@@ -56,7 +56,9 @@ describe("queue input and category shortcut contracts", () => {
     it("reconciles unchanged visible cards across categories without rebuilding their controls", () => {
         const source = native("WinUiPanel.cpp");
         expect(source.includes("if (sameQuery) retainedRows = std::move(g_panel.rows)")).toBe(false);
-        expect(source).toContain("HighlightCard(*retained)");
+        expect(source).toContain("ComputeReusableCardPlan(");
+        expect(source).toContain("reusedRowsToRefresh");
+        expect(source).toContain("HighlightCard(visual);");
     });
 });
 

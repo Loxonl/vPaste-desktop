@@ -180,20 +180,25 @@ pub(crate) fn ensure_can_exit() -> Result<(), String> {
 }
 
 fn detach_all_records() -> Result<DeferredCleanup, String> {
+    // 严格遵守 L3 (REMOVAL_UNDO) -> L4 (UNDO) -> L5 (SQLite Immediate 事务) 锁序，
+    // 先提交删库并释放 L5，再在 L4/L3 内清空两处撤销槽，最后于锁外执行磁盘清理。
     let mut removal = lock_removal_undo();
+    let mut undo = lock_undo();
     let mut conn = db();
-    let transaction = conn.transaction().map_err(|err| err.to_string())?;
+    let transaction = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
     let mut records = ordered_records_with_conn(&transaction)?;
     transaction
         .execute("DELETE FROM paste_queue", [])
         .map_err(|err| err.to_string())?;
     transaction.commit().map_err(|err| err.to_string())?;
     drop(conn);
-    if let Some(undo) = take_undo() {
-        records.push(undo.record);
+    if let Some(entry) = undo.take() {
+        records.push(entry.record);
     }
-    if let Some(undo) = removal.take() {
-        records.push(undo.record);
+    if let Some(entry) = removal.take() {
+        records.push(entry.record);
     }
     Ok(DeferredCleanup { records })
 }
@@ -253,11 +258,13 @@ pub fn set_busy(busy: bool) {
 }
 
 pub fn set_error(hash: Option<String>, message: impl Into<String>) {
+    let raw = message.into();
+    let display = crate::strip_paste_error_code(&raw).to_string();
     *LAST_ERROR
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PasteQueueError {
         hash,
-        message: message.into(),
+        message: display,
     });
     bump_revision();
 }
@@ -494,7 +501,7 @@ pub(crate) fn capture_item_for_epoch(
     expected_epoch: u64,
 ) -> Result<(), String> {
     let incoming = record_from_capture(item, source);
-    let result = if !is_active() {
+    let result: Result<Option<QueueRecord>, String> = if !is_active() {
         Err(crate::language::translate_current(
             "Paste queue is not open",
         ))
@@ -505,7 +512,9 @@ pub(crate) fn capture_item_for_epoch(
         } else {
             (|| {
                 let mut conn = db();
-                let transaction = conn.transaction().map_err(|err| err.to_string())?;
+                let transaction = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|err| err.to_string())?;
                 let current = ordered_records_with_conn(&transaction)?;
                 let replaced = current
                     .iter()
@@ -524,19 +533,27 @@ pub(crate) fn capture_item_for_epoch(
                 let next = reorder_records(records, &next_hashes);
                 rewrite_records(&transaction, &next)?;
                 transaction.commit().map_err(|err| err.to_string())?;
-                if let Some(replaced) = replaced {
-                    cleanup_records(&[replaced]);
-                }
-                clear_error();
                 bump_revision();
-                Ok(())
+                Ok(replaced)
             })()
         }
     };
-    if result.is_err() {
-        cleanup_records(&[incoming]);
+    match result {
+        Ok(Some(replaced)) => {
+            // 释放 L1 (OPERATION) 后再在锁外清除错误并清理被替换旧队列记录的附件，避免锁嵌套。
+            clear_error();
+            cleanup_records(&[replaced]);
+            Ok(())
+        }
+        Ok(None) => {
+            clear_error();
+            Ok(())
+        }
+        Err(err) => {
+            cleanup_records(&[incoming]);
+            Err(err)
+        }
     }
-    result
 }
 
 fn record_paths(record: &QueueRecord) -> HashSet<std::path::PathBuf> {
@@ -588,19 +605,23 @@ fn lock_removal_undo() -> MutexGuard<'static, Option<RemovalUndo>> {
     allow(dead_code)
 )]
 pub(crate) fn remove_native_item(hash: &str) -> Result<DeferredCleanup, String> {
-    // Cleanup must see either the queued row or the retained snapshot.
-    let mut undo = lock_removal_undo();
-    let Some((index, record)) = detach_item(hash)? else {
-        return Ok(DeferredCleanup {
-            records: Vec::new(),
-        });
+    let cleanup = {
+        // Cleanup must see either the queued row or the retained snapshot.
+        let mut undo = lock_removal_undo();
+        let Some((index, record)) = detach_item(hash)? else {
+            return Ok(DeferredCleanup {
+                records: Vec::new(),
+            });
+        };
+        let id = bump_revision();
+        let previous = undo.replace(RemovalUndo { record, index, id });
+        DeferredCleanup {
+            records: previous.map(|entry| entry.record).into_iter().collect(),
+        }
     };
+    // 释放 L3 (REMOVAL_UNDO) 后再操作 LAST_ERROR，杜绝跨锁嵌套。
     clear_error();
-    let id = bump_revision();
-    let previous = undo.replace(RemovalUndo { record, index, id });
-    Ok(DeferredCleanup {
-        records: previous.map(|entry| entry.record).into_iter().collect(),
-    })
+    Ok(cleanup)
 }
 
 pub(crate) fn native_removal_undo() -> Option<u64> {
@@ -616,33 +637,36 @@ pub(crate) fn native_removal_undo() -> Option<u64> {
     allow(dead_code)
 )]
 pub(crate) fn undo_native_removal(id: u64) -> Result<bool, String> {
-    let mut undo = lock_removal_undo();
-    let Some(entry) = undo.as_ref().filter(|entry| entry.id == id) else {
-        return Ok(false);
-    };
-    let mut conn = db();
-    let transaction = conn.transaction().map_err(|err| err.to_string())?;
-    let mut records = ordered_records_with_conn(&transaction)?;
-    if records
-        .iter()
-        .any(|record| record.stored.hash == entry.record.stored.hash)
     {
-        return Err(crate::language::translate_current(
-            "This item is already in the paste queue",
-        ));
+        let mut undo = lock_removal_undo();
+        let Some(entry) = undo.as_ref().filter(|entry| entry.id == id) else {
+            return Ok(false);
+        };
+        let mut conn = db();
+        let transaction = conn.transaction().map_err(|err| err.to_string())?;
+        let mut records = ordered_records_with_conn(&transaction)?;
+        if records
+            .iter()
+            .any(|record| record.stored.hash == entry.record.stored.hash)
+        {
+            return Err(crate::language::translate_current(
+                "This item is already in the paste queue",
+            ));
+        }
+        if records.len() >= CAPACITY {
+            return Err(crate::language::translate_current_with(
+                "Paste queue holds up to {capacity} items",
+                &[("{capacity}", &CAPACITY.to_string())],
+            ));
+        }
+        records.insert(entry.index.min(records.len()), entry.record.clone());
+        rewrite_records(&transaction, &records)?;
+        transaction.commit().map_err(|err| err.to_string())?;
+        undo.take();
+        bump_revision();
     }
-    if records.len() >= CAPACITY {
-        return Err(crate::language::translate_current_with(
-            "Paste queue holds up to {capacity} items",
-            &[("{capacity}", &CAPACITY.to_string())],
-        ));
-    }
-    records.insert(entry.index.min(records.len()), entry.record.clone());
-    rewrite_records(&transaction, &records)?;
-    transaction.commit().map_err(|err| err.to_string())?;
-    undo.take();
+    // 释放 L3 (REMOVAL_UNDO) 与 L5 后再操作 LAST_ERROR，确保 LAST_ERROR 为独立叶子锁。
     clear_error();
-    bump_revision();
     Ok(true)
 }
 
@@ -746,23 +770,8 @@ pub fn touch(hash: &str) -> Result<usize, String> {
     .map_err(|err| err.to_string())
 }
 
-fn set_undo(record: QueueRecord) {
-    let replacement_paths = record_paths(&record);
-    let previous = UNDO
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .replace(UndoEntry {
-            record,
-            expires_at: now_ms().saturating_add(UNDO_WINDOW_MS),
-        });
-    if let Some(previous) = previous {
-        let stale_paths = record_paths(&previous.record)
-            .difference(&replacement_paths)
-            .cloned()
-            .collect();
-        clipboard::delete_unreferenced_internal_paths(stale_paths);
-    }
-    bump_revision();
+fn lock_undo() -> MutexGuard<'static, Option<UndoEntry>> {
+    UNDO.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub fn clear_undo() {
@@ -772,90 +781,155 @@ pub fn clear_undo() {
 }
 
 fn take_undo() -> Option<UndoEntry> {
-    UNDO.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
+    lock_undo().take()
 }
 
 pub(crate) fn with_undo_internal_paths<T>(
     action: impl FnOnce(HashSet<std::path::PathBuf>) -> T,
 ) -> T {
     let removal = lock_removal_undo();
-    let mut paths: HashSet<_> = UNDO
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    let undo = lock_undo();
+    let mut paths: HashSet<_> = undo
         .as_ref()
         .map(|undo| record_paths(&undo.record))
         .unwrap_or_default();
-    if let Some(undo) = removal.as_ref() {
-        paths.extend(record_paths(&undo.record));
+    if let Some(removal_undo) = removal.as_ref() {
+        paths.extend(record_paths(&removal_undo.record));
     }
     action(paths)
 }
 
-fn live_undo() -> Option<UndoEntry> {
-    let expired = {
-        let guard = UNDO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
+fn live_undo_with_before_cleanup_hook(before_cleanup: impl FnOnce()) -> Option<UndoEntry> {
+    // 将过期判定与 take() 合并到单次 L4 锁内，避免并发新写入的 UNDO 被误清。
+    let (live, expired_record) = {
+        let mut guard = lock_undo();
+        if guard
             .as_ref()
             .is_some_and(|undo| undo.expires_at <= now_ms())
+        {
+            (None, guard.take().map(|entry| entry.record))
+        } else {
+            (guard.clone(), None)
+        }
     };
-    if expired {
-        clear_undo();
+    if let Some(record) = expired_record {
+        before_cleanup();
+        cleanup_records(&[record]);
     }
-    UNDO.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+    live
 }
 
-pub fn consume(hash: &str) -> Result<(), String> {
-    let mut conn = db();
-    let transaction = conn.transaction().map_err(|err| err.to_string())?;
-    let records = ordered_records_with_conn(&transaction)?;
-    let record = records
-        .iter()
-        .find(|record| record.stored.hash == hash)
-        .cloned()
-        .ok_or_else(|| {
-            crate::language::translate_current("This item is no longer in the paste queue")
-        })?;
-    let remaining = records
-        .into_iter()
-        .filter(|record| record.stored.hash != hash)
-        .collect::<Vec<_>>();
-    rewrite_records(&transaction, &remaining)?;
-    transaction.commit().map_err(|err| err.to_string())?;
-    set_undo(record);
+fn live_undo() -> Option<UndoEntry> {
+    live_undo_with_before_cleanup_hook(|| {})
+}
+
+fn consume_with_after_commit_hook(hash: &str, after_commit: impl FnOnce()) -> Result<(), String> {
+    let stale_paths = {
+        // 严格遵守 L4 (UNDO) -> L5 (SQLite Immediate 事务) 锁序：
+        // 清理线程按 L2 -> L3 -> L4 -> L5 扫描时，记录要么仍在表中，要么已在 UNDO 槽中，零窗口且零死锁。
+        let mut undo = lock_undo();
+        let mut conn = db();
+        let transaction = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| err.to_string())?;
+        let records = ordered_records_with_conn(&transaction)?;
+        let record = records
+            .iter()
+            .find(|record| record.stored.hash == hash)
+            .cloned()
+            .ok_or_else(|| {
+                crate::language::translate_current("This item is no longer in the paste queue")
+            })?;
+        let remaining = records
+            .into_iter()
+            .filter(|record| record.stored.hash != hash)
+            .collect::<Vec<_>>();
+        rewrite_records(&transaction, &remaining)?;
+        transaction.commit().map_err(|err| err.to_string())?;
+        drop(conn);
+        after_commit();
+
+        let replacement_paths = record_paths(&record);
+        let previous = undo.replace(UndoEntry {
+            record,
+            expires_at: now_ms().saturating_add(UNDO_WINDOW_MS),
+        });
+        bump_revision();
+        previous.map(|prev| {
+            record_paths(&prev.record)
+                .difference(&replacement_paths)
+                .cloned()
+                .collect::<HashSet<_>>()
+        })
+    };
+    // 释放 L4 (UNDO) 后再清除 LAST_ERROR 并于锁外回收被替换的旧 UNDO 附件，杜绝锁环。
     clear_error();
+    if let Some(stale_paths) = stale_paths {
+        clipboard::delete_unreferenced_internal_paths(stale_paths);
+    }
     Ok(())
 }
 
+pub fn consume(hash: &str) -> Result<(), String> {
+    consume_with_after_commit_hook(hash, || {})
+}
+
 pub fn undo_consume() -> Result<bool, String> {
-    let Some(undo) = live_undo() else {
-        return Ok(false);
+    enum UndoOutcome {
+        Empty,
+        Expired(QueueRecord),
+        Restored,
+    }
+    let outcome = {
+        // 严格遵守 L4 (UNDO) -> L5 (SQLite Immediate 事务) 锁序：
+        // 事务重插成功提交后再清空 UNDO 槽；若失败则无损保留 UNDO。
+        let mut undo = lock_undo();
+        let Some(entry) = undo.as_ref() else {
+            return Ok(false);
+        };
+        if entry.expires_at <= now_ms() {
+            undo.take()
+                .map(|entry| UndoOutcome::Expired(entry.record))
+                .unwrap_or(UndoOutcome::Empty)
+        } else {
+            let record = entry.record.clone();
+            let mut conn = db();
+            let transaction = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|err| err.to_string())?;
+            let current = ordered_records_with_conn(&transaction)?;
+            let current_hashes = current
+                .iter()
+                .map(|item| item.stored.hash.clone())
+                .collect::<Vec<_>>();
+            let hashes = restored_undo_order(&current_hashes, &record.stored.hash)?;
+            let mut records = current
+                .into_iter()
+                .filter(|item| item.stored.hash != record.stored.hash)
+                .collect::<Vec<_>>();
+            records.push(record);
+            let next = reorder_records(records, &hashes);
+            rewrite_records(&transaction, &next)?;
+            transaction.commit().map_err(|err| err.to_string())?;
+            drop(conn);
+            undo.take();
+            bump_revision();
+            UndoOutcome::Restored
+        }
     };
-    let mut conn = db();
-    let transaction = conn.transaction().map_err(|err| err.to_string())?;
-    let current = ordered_records_with_conn(&transaction)?;
-    let current_hashes = current
-        .iter()
-        .map(|record| record.stored.hash.clone())
-        .collect::<Vec<_>>();
-    let hashes = restored_undo_order(&current_hashes, &undo.record.stored.hash)?;
-    let mut records = current
-        .into_iter()
-        .filter(|record| record.stored.hash != undo.record.stored.hash)
-        .collect::<Vec<_>>();
-    records.push(undo.record.clone());
-    let next = reorder_records(records, &hashes);
-    rewrite_records(&transaction, &next)?;
-    transaction.commit().map_err(|err| err.to_string())?;
-    clear_error();
-    UNDO.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    bump_revision();
-    Ok(true)
+    match outcome {
+        UndoOutcome::Empty => Ok(false),
+        UndoOutcome::Restored => {
+            // 释放 L4 (UNDO) 后再调用 clear_error()，确保绝不与 L3/L4 嵌套形成死锁环。
+            clear_error();
+            Ok(true)
+        }
+        UndoOutcome::Expired(record) => {
+            // 已过期项在释放 L4 后于锁外安全清理。
+            cleanup_records(&[record]);
+            Ok(false)
+        }
+    }
 }
 
 pub fn state() -> Result<PasteQueueState, String> {
@@ -867,21 +941,24 @@ pub fn state() -> Result<PasteQueueState, String> {
         .map(|record| clipboard::materialize_item(record.stored))
         .collect();
     let undo = live_undo();
+    // 独立语句读取并立刻释放 LAST_ERROR 锁，严禁把临时 MutexGuard 跨过 native_removal_undo() (L3)。
+    let last_error = LAST_ERROR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let removal_undo = native_removal_undo();
     Ok(PasteQueueState {
         active: is_active(),
         busy: BUSY.load(Ordering::SeqCst),
         capacity: CAPACITY,
         items,
-        error: LAST_ERROR
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone(),
+        error: last_error,
         undo_hash: undo.as_ref().map(|entry| entry.record.stored.hash.clone()),
         undo_expires_at: undo.map(|entry| entry.expires_at),
         revision,
         #[cfg(target_os = "macos")]
         activation_epoch,
-        removal_undo: native_removal_undo(),
+        removal_undo,
     })
 }
 
@@ -991,15 +1068,16 @@ pub(crate) fn winui_state_value() -> Result<serde_json::Value, String> {
         })
         .collect();
     let undo = live_undo();
+    let last_error = LAST_ERROR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     serde_json::to_value(WinUiQueueState {
         active: is_active(),
         busy: BUSY.load(Ordering::SeqCst),
         capacity: CAPACITY,
         items,
-        error: LAST_ERROR
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone(),
+        error: last_error,
         undo_hash: undo.as_ref().map(|entry| entry.record.stored.hash.clone()),
         undo_expires_at: undo.map(|entry| entry.expires_at),
         removal_undo,
@@ -1521,7 +1599,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            assert!(clipboard::copy_meta(Some("missing")).is_err());
+            assert!(clipboard::copy_meta(Some("missing")).unwrap().is_none());
             assert!(clipboard::stored_history_item("missing").is_err());
             assert!(restore_item("missing").is_err());
             assert!(clipboard::restore_meta("", false).unwrap().is_none());
@@ -1929,6 +2007,224 @@ mod tests {
                     .as_str()
                     .is_some_and(|text| text.contains("rich summary item 0")));
             }
+        });
+    }
+
+    #[test]
+    fn consume_and_concurrent_cleanup_preserve_undo_attachment_until_real_undo_restore() {
+        with_test_database(|| {
+            set_active(true);
+            let image_bytes = include_bytes!("../icons/32x32.png").to_vec();
+            let hash = clipboard::capture_image_with_text_and_app(
+                &image_bytes,
+                "undo-barrier",
+                "Preview",
+                "",
+                true,
+            )
+            .unwrap();
+            let image_path = std::path::PathBuf::from(item(&hash).unwrap().unwrap().content);
+            // 从历史表删除该行，使附件仅由粘贴队列及后续 UNDO 槽唯一引用。
+            clipboard::delete_by_hash(&hash).unwrap();
+            assert!(image_path.is_file());
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let cleanup_path = image_path.clone();
+            let cleaner = std::thread::spawn(move || {
+                entered_rx.recv().unwrap();
+                let mut set = HashSet::new();
+                set.insert(cleanup_path);
+                // 通知主线程已准备触发清理，再执行可能与 consume 交错的外部清理。
+                release_tx.send(()).unwrap();
+                clipboard::delete_unreferenced_internal_paths(set);
+            });
+
+            consume_with_after_commit_hook(&hash, || {
+                // 事务已删队列行并释放 L5，但此时仍在 L4 (UNDO) 保护内、尚未写入 UNDO 槽。
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                // 留出短暂时间窗口让清理线程到达 L4 锁争用点，验证绝无死锁且不误删。
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            })
+            .unwrap();
+
+            cleaner.join().unwrap();
+            assert!(
+                image_path.is_file(),
+                "consume 事务提交与写入 UNDO 槽之间绝不能被并发清理误删附件"
+            );
+            assert!(item(&hash).unwrap().is_none());
+
+            // 真实调用 undo_consume() 验证可完整恢复队列记录且附件可读。
+            assert!(undo_consume().unwrap());
+            assert!(item(&hash).unwrap().is_some());
+            assert_eq!(std::fs::read(&image_path).unwrap(), image_bytes);
+        });
+    }
+
+    #[test]
+    fn undo_consume_preserves_undo_slot_when_queue_restore_fails() {
+        with_test_database(|| {
+            set_active(true);
+            let mut hashes = Vec::new();
+            for index in 0..CAPACITY {
+                let hash = clipboard::capture_text_from_app(
+                    format!("undo-full-item-{index}"),
+                    "Editor",
+                    "",
+                    true,
+                )
+                .unwrap();
+                hashes.push(hash);
+            }
+            let consumed_hash = hashes[0].clone();
+            consume(&consumed_hash).unwrap();
+
+            // 再补满一条使队列达到容量上限，迫使 undo_consume 事务失败。
+            let filler_hash = clipboard::capture_text_from_app(
+                "undo-full-filler".to_string(),
+                "Editor",
+                "",
+                true,
+            )
+            .unwrap();
+            assert_eq!(ordered_hashes().unwrap().len(), CAPACITY);
+            assert!(
+                undo_consume().is_err(),
+                "队列已满时 undo_consume 必须返回错误"
+            );
+            assert!(
+                live_undo().is_some_and(|entry| entry.record.stored.hash == consumed_hash),
+                "undo_consume 失败时必须无损保留 UNDO 槽"
+            );
+
+            // 腾出一条空位后重试 undo_consume 必须恢复成功。
+            remove_item(&filler_hash).unwrap();
+            assert!(undo_consume().unwrap());
+            assert!(item(&consumed_hash).unwrap().is_some());
+            assert!(live_undo().is_none());
+        });
+    }
+
+    #[test]
+    fn live_undo_expired_cleanup_does_not_clobber_concurrent_new_undo() {
+        with_test_database(|| {
+            set_active(true);
+            let old_bytes = include_bytes!("../icons/32x32.png").to_vec();
+            let old_hash = clipboard::capture_image_with_text_and_app(
+                &old_bytes,
+                "expired-undo",
+                "Preview",
+                "",
+                true,
+            )
+            .unwrap();
+            let old_path = std::path::PathBuf::from(item(&old_hash).unwrap().unwrap().content);
+            clipboard::delete_by_hash(&old_hash).unwrap();
+            consume(&old_hash).unwrap();
+
+            let new_bytes = include_bytes!("../icons/128x128.png").to_vec();
+            let new_hash = clipboard::capture_image_with_text_and_app(
+                &new_bytes,
+                "fresh-undo",
+                "Preview",
+                "",
+                true,
+            )
+            .unwrap();
+            let new_path = std::path::PathBuf::from(item(&new_hash).unwrap().unwrap().content);
+            clipboard::delete_by_hash(&new_hash).unwrap();
+
+            // 令旧 UNDO 立即过期。
+            {
+                let mut guard = lock_undo();
+                guard.as_mut().unwrap().expires_at = 0;
+            }
+
+            // 在 live_undo 取出过期项并释放 L4 之后、执行磁盘清理之前，并发消费新项写入新 UNDO。
+            let live = live_undo_with_before_cleanup_hook(|| {
+                consume(&new_hash).unwrap();
+            });
+            assert!(live.is_none());
+            assert!(
+                !old_path.exists(),
+                "已过期且无引用的旧 UNDO 附件应被正确清理"
+            );
+            assert!(
+                new_path.is_file(),
+                "并发新写入的 UNDO 附件绝不能被过期清理误删"
+            );
+            assert_eq!(
+                live_undo().unwrap().record.stored.hash,
+                new_hash,
+                "并发新写入的 UNDO 槽绝不能被旧过期路径覆盖清空"
+            );
+        });
+    }
+
+    #[test]
+    fn state_consume_undo_and_cleanup_have_no_last_error_deadlock_cycle() {
+        with_test_database(|| {
+            set_active(true);
+            let image_bytes = include_bytes!("../icons/32x32.png").to_vec();
+            let hash = clipboard::capture_image_with_text_and_app(
+                &image_bytes,
+                "three-way-barrier",
+                "Preview",
+                "",
+                true,
+            )
+            .unwrap();
+            let image_path = std::path::PathBuf::from(item(&hash).unwrap().unwrap().content);
+            clipboard::delete_by_hash(&hash).unwrap();
+            assert!(image_path.is_file());
+
+            // 三方同步起跑高并发交错：线程 A (state + LAST_ERROR) / 线程 B (consume + undo_consume) / 线程 C (delete_unreferenced_internal_paths)。
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let rounds = 60usize;
+
+            let b_state = std::sync::Arc::clone(&barrier);
+            let h_state = hash.clone();
+            let t_state = std::thread::spawn(move || {
+                b_state.wait();
+                for i in 0..rounds {
+                    set_error(Some(h_state.clone()), format!("transient-{i}"));
+                    let _ = state().unwrap();
+                    clear_error();
+                }
+            });
+
+            let b_consume = std::sync::Arc::clone(&barrier);
+            let h_consume = hash.clone();
+            let t_consume = std::thread::spawn(move || {
+                b_consume.wait();
+                for _ in 0..rounds {
+                    consume(&h_consume).unwrap();
+                    assert!(undo_consume().unwrap());
+                }
+            });
+
+            let b_cleanup = std::sync::Arc::clone(&barrier);
+            let p_cleanup = image_path.clone();
+            let t_cleanup = std::thread::spawn(move || {
+                b_cleanup.wait();
+                for _ in 0..rounds {
+                    let mut paths = HashSet::new();
+                    paths.insert(p_cleanup.clone());
+                    clipboard::delete_unreferenced_internal_paths(paths);
+                }
+            });
+
+            t_state.join().unwrap();
+            t_consume.join().unwrap();
+            t_cleanup.join().unwrap();
+
+            assert!(
+                image_path.is_file(),
+                "三方并发交错期间不得死锁且不得误删仍在队列/UNDO 保护中的附件"
+            );
+            assert!(item(&hash).unwrap().is_some());
         });
     }
 }

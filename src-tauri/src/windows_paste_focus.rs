@@ -63,6 +63,69 @@ impl Target {
             Err(paste_target_lost())
         }
     }
+
+    /// 只读查询目标进程的可执行文件名（小写，例如 `"excel.exe"`）。
+    pub(crate) fn process_exe_name(self) -> Option<String> {
+        use std::ffi::{c_void, OsString};
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::Path;
+
+        type Handle = *mut c_void;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+            fn QueryFullProcessImageNameW(
+                process: Handle,
+                flags: u32,
+                exe_name: *mut u16,
+                size: *mut u32,
+            ) -> i32;
+            fn CloseHandle(handle: Handle) -> i32;
+        }
+
+        if self.process == 0 {
+            return None;
+        }
+        // SAFETY: 仅以只读权限查询已核实 PID 的完整镜像路径，完成后立即关闭句柄。
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, self.process) };
+        if process.is_null() {
+            return None;
+        }
+        let mut buffer = [0_u16; 1024];
+        let mut size = buffer.len() as u32;
+        let ok =
+            unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size) } != 0;
+        unsafe {
+            CloseHandle(process);
+        }
+        if !ok || size == 0 {
+            return None;
+        }
+        let path = OsString::from_wide(&buffer[..size as usize]);
+        Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.to_ascii_lowercase())
+    }
+
+    /// 判断目标窗口是否属于 Microsoft Excel（严格匹配 `"excel.exe"`，不对 PPT/Word 一刀切）。
+    pub(crate) fn is_excel(self) -> bool {
+        self.process_exe_name()
+            .as_deref()
+            .is_some_and(is_excel_exe_name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(window: usize, process: u32) -> Self {
+        Self { window, process }
+    }
+}
+
+/// 严格判断可执行文件名是否为 Microsoft Excel（不误伤 PowerPoint/Word）。
+pub(crate) fn is_excel_exe_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("excel.exe")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,20 +264,54 @@ pub fn capture_foreground() {
 }
 
 pub fn restore_before_paste(target: Target) -> Result<(), String> {
+    restore_before_paste_with_capture(target, None)
+}
+
+pub(crate) fn restore_before_paste_with_capture(
+    target: Target,
+    required_generation: Option<u64>,
+) -> Result<(), String> {
     target.require_foreground()?;
     let Some(worker) = worker() else {
+        if required_generation.is_some() {
+            return Err("Editing focus worker unavailable".to_string());
+        }
         return Ok(());
     };
-    let generation = worker.generation.load(Ordering::SeqCst);
-    if generation == 0 || worker.captured_generation.swap(0, Ordering::SeqCst) != generation {
-        return Ok(());
-    }
+    let generation = match required_generation {
+        Some(expected) => {
+            if worker.generation.load(Ordering::SeqCst) != expected
+                || worker.captured_generation.swap(0, Ordering::SeqCst) != expected
+            {
+                return Err("Original editing control is no longer available for paste".to_string());
+            }
+            expected
+        }
+        None => {
+            let current = worker.generation.load(Ordering::SeqCst);
+            if current == 0 || worker.captured_generation.swap(0, Ordering::SeqCst) != current {
+                return Ok(());
+            }
+            current
+        }
+    };
     let result = worker.call(
         RequestId { target, generation },
         Operation::Restore,
         RESTORE_BUDGET,
     );
-    match result {
+    handle_uia_restore_outcome(target, required_generation, result, |t| {
+        t.require_foreground()
+    })
+}
+
+fn handle_uia_restore_outcome(
+    target: Target,
+    required_generation: Option<u64>,
+    restore_result: Result<bool, String>,
+    recheck_foreground: impl FnOnce(Target) -> Result<(), String>,
+) -> Result<(), String> {
+    match restore_result {
         Ok(true) => {
             log::info!(
                 "Restored editing focus before paste: window={:#x}",
@@ -224,12 +321,23 @@ pub fn restore_before_paste(target: Target) -> Result<(), String> {
         }
         Ok(false) => {
             let err = "Original editing control is no longer available for paste".to_string();
-            log::warn!("Editing focus restore failed: {err}");
-            Err(err)
+            if required_generation.is_some() {
+                log::warn!("Editing focus restore failed: {err}");
+                return Err(err);
+            }
+            // 生产路径下（如 Excel 退出单元格编辑态销毁临时 Edit 控件），若顶层目标窗口确仍在当前前台则告警降级放行。
+            recheck_foreground(target)?;
+            log::warn!("Editing focus restore degraded because target window is foreground: {err}");
+            Ok(())
         }
         Err(err) => {
-            log::warn!("Editing focus restore failed: {err}");
-            Err(err)
+            if required_generation.is_some() {
+                log::warn!("Editing focus restore failed: {err}");
+                return Err(err);
+            }
+            recheck_foreground(target)?;
+            log::warn!("Editing focus restore degraded because target window is foreground: {err}");
+            Ok(())
         }
     }
 }
@@ -549,6 +657,51 @@ mod tests {
             assert!(editable_control(control_type));
         }
         assert!(!editable_control(UIA_ButtonControlTypeId));
+    }
+
+    #[test]
+    fn windows_paste_focus_degrades_when_uia_control_disconnected_but_target_window_foreground() {
+        let target = request(100, 1).target;
+
+        // 1. 生产路径（required_generation == None）：UIA 控件断开（Ok(false) / Err），但顶层窗口在前台 → 降级放行。
+        assert!(
+            handle_uia_restore_outcome(target, None, Ok(false), |_| Ok(())).is_ok(),
+            "目标窗口在前台时 UIA 控件断开应降级放行"
+        );
+        assert!(handle_uia_restore_outcome(
+            target,
+            None,
+            Err("element disconnected".to_string()),
+            |_| Ok(()),
+        )
+        .is_ok());
+
+        // 2. 生产路径：UIA 控件断开且顶层窗口已不在前台 → 坚决拒绝。
+        assert_eq!(
+            handle_uia_restore_outcome(target, None, Ok(false), |_| Err(paste_target_lost())),
+            Err(paste_target_lost())
+        );
+        assert_eq!(
+            handle_uia_restore_outcome(
+                target,
+                None,
+                Err("element disconnected".to_string()),
+                |_| Err(paste_target_lost()),
+            ),
+            Err(paste_target_lost())
+        );
+
+        // 3. 严格模式（required_generation == Some(_)）：即使顶层窗口在前台也必须严格拒绝。
+        assert!(handle_uia_restore_outcome(target, Some(1), Ok(false), |_| Ok(())).is_err());
+        assert_eq!(
+            handle_uia_restore_outcome(
+                target,
+                Some(1),
+                Err("element disconnected".to_string()),
+                |_| Ok(()),
+            ),
+            Err("element disconnected".to_string())
+        );
     }
 
     #[test]

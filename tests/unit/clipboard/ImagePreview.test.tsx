@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Item, ItemType } from "../../../src/clipboard/Item";
-import ClipboardCardPreview, { ImagePreview } from "../../../src/clipboard/ClipboardCardPreview";
+import ClipboardCardPreview, { ImagePreview, releaseHistoryMediaResources } from "../../../src/clipboard/ClipboardCardPreview";
 
 const clipboardStyles = readFileSync(
     join(process.cwd(), "src", "clipboard", "Clipboard.module.css"),
@@ -25,6 +25,10 @@ const { invokeMock } = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({
     convertFileSrc: (path: string) => `asset://${path}`,
     invoke: invokeMock,
+}));
+
+vi.mock("@tauri-apps/plugin-log", () => ({
+    error: vi.fn(),
 }));
 
 class ImmediateIntersectionObserver {
@@ -57,6 +61,7 @@ class ImmediateResizeObserver {
 describe("ImagePreview", () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        releaseHistoryMediaResources();
         vi.stubGlobal("IntersectionObserver", ImmediateIntersectionObserver);
         vi.stubGlobal("ResizeObserver", ImmediateResizeObserver);
         invokeMock.mockImplementation(async (command: string, args?: { refresh?: boolean }) => {
@@ -596,5 +601,490 @@ describe("ImagePreview", () => {
         expect(labelRule).toContain("position: absolute");
         expect(labelRule).toContain("top: calc(50% + 26px)");
         expect(labelRule).toContain("font-weight: 500");
+    });
+
+    it("hides the GIF badge and keeps static preview for single-frame GIFs", async () => {
+        const onGifFormatChange = vi.fn();
+        invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+            if (command === "history_image_metadata") {
+                return {
+                    width: 320,
+                    height: 180,
+                    isGif: true,
+                    isAnimatedGif: false,
+                    sourceBytes: 2048,
+                    previewLimited: false,
+                    animationLimited: false,
+                };
+            }
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: "C:\\cache\\single-frame-thumb.png",
+                    metadata: {
+                        width: 320,
+                        height: 180,
+                        isGif: true,
+                        isAnimatedGif: false,
+                        sourceBytes: 2048,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command} ${JSON.stringify(args)}`);
+        });
+
+        const item = new Item(
+            8,
+            "single-frame-gif-hash",
+            ItemType.Image,
+            "C:\\history\\chart.gif",
+            Date.now(),
+        );
+        const { container } = render(
+            <ImagePreview
+                item={item}
+                active={true}
+                t={((key: string) => key) as never}
+                onGifFormatChange={onGifFormatChange}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\single-frame-thumb.png",
+            );
+        });
+        // 即使文件后缀为 .gif，在初始渲染与元数据加载完成后均严禁触发动图角标 true。
+        expect(onGifFormatChange).not.toHaveBeenCalledWith(true);
+        expect(onGifFormatChange).toHaveBeenLastCalledWith(false);
+        expect(invokeMock).not.toHaveBeenCalledWith(
+            "resolve_history_media",
+            expect.objectContaining({ intent: "animated" }),
+        );
+    });
+
+    it("renders a retryable failure placeholder instead of a blank card when preview loading rejects", async () => {
+        let shouldFail = true;
+        invokeMock.mockImplementation(async (command: string, args?: { refresh?: boolean }) => {
+            if (command === "resolve_history_media") {
+                if (shouldFail) {
+                    throw new Error("corrupt cached thumbnail");
+                }
+                return {
+                    assetPath: args?.refresh ? "C:\\cache\\retried-ok.png" : "C:\\cache\\ok.png",
+                    metadata: {
+                        width: 160,
+                        height: 90,
+                        isGif: false,
+                        isAnimatedGif: false,
+                        sourceBytes: 2048,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        const item = new Item(
+            9,
+            "failed-preview-hash",
+            ItemType.Image,
+            "C:\\history\\broken-preview.bin",
+            Date.now(),
+        );
+        const { container } = render(
+            <ImagePreview
+                item={item}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-failed='true']")).not.toBeNull();
+        });
+        expect(container.querySelector("[data-image-preview-limited='true']")).toBeNull();
+        expect(container.querySelector("img")).toBeNull();
+
+        shouldFail = false;
+        const retryButton = container.querySelector("[data-image-preview-failed='true'] button") as HTMLButtonElement;
+        expect(retryButton).not.toBeNull();
+        fireEvent.click(retryButton);
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\retried-ok.png",
+            );
+        });
+        expect(container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+    });
+
+    it("ignores stale recoverImageSource responses after switching to another card", async () => {
+        let resolveStaleRecovery: ((value: unknown) => void) | null = null;
+        invokeMock.mockImplementation((command: string, args?: { path?: string; refresh?: boolean }) => {
+            if (command === "resolve_history_media") {
+                if (args?.path === "C:\\history\\card-a.bin" && args?.refresh) {
+                    return new Promise(resolve => {
+                        resolveStaleRecovery = resolve;
+                    });
+                }
+                if (args?.path === "C:\\history\\card-a.bin") {
+                    return Promise.resolve({
+                        assetPath: "C:\\cache\\card-a.png",
+                        metadata: { width: 100, height: 100, isGif: false, isAnimatedGif: false, sourceBytes: 512, previewLimited: false, animationLimited: false },
+                    });
+                }
+                if (args?.path === "C:\\history\\card-b.bin") {
+                    return Promise.resolve({
+                        assetPath: "C:\\cache\\card-b.png",
+                        metadata: { width: 200, height: 120, isGif: false, isAnimatedGif: false, sourceBytes: 1024, previewLimited: false, animationLimited: false },
+                    });
+                }
+            }
+            return Promise.reject(new Error(`Unexpected command: ${command}`));
+        });
+
+        const itemA = new Item(10, "hash-card-a", ItemType.Image, "C:\\history\\card-a.bin", Date.now());
+        const itemB = new Item(11, "hash-card-b", ItemType.Image, "C:\\history\\card-b.bin", Date.now() + 1);
+        const { container, rerender } = render(
+            <ImagePreview
+                item={itemA}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\card-a.png");
+        });
+
+        // A 卡触发 onError 发起慢速恢复，在尚未返回前切换到 B 卡。
+        fireEvent.error(container.querySelector("img")!);
+        await waitFor(() => {
+            expect(resolveStaleRecovery).not.toBeNull();
+        });
+
+        rerender(
+            <ImagePreview
+                item={itemB}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\card-b.png");
+        });
+
+        // 此时 A 卡的过期恢复回调到达，必须被身份与代际校验拦截，绝不覆盖 B 卡。
+        resolveStaleRecovery!({
+            assetPath: "C:\\cache\\stale-card-a-recovered.png",
+            metadata: { width: 100, height: 100, isGif: false, isAnimatedGif: false, sourceBytes: 512, previewLimited: false, animationLimited: false },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\card-b.png");
+    });
+
+    it("unmounts the broken image and shows retryable failure UI when recovered source errors again", async () => {
+        const item = new Item(
+            12,
+            "double-error-hash",
+            ItemType.Image,
+            "C:\\history\\double-error.bin",
+            Date.now(),
+        );
+        const { container } = render(
+            <ImagePreview
+                item={item}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\preview.png");
+        });
+
+        // 首次 onError 自动刷新恢复出新图 recovered.png。
+        fireEvent.error(container.querySelector("img")!);
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\recovered.png");
+        });
+
+        // 恢复后的新图再次触发 onError：必须卸载损坏的 <img> 并切换为可重试失败占位。
+        fireEvent.error(container.querySelector("img")!);
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-failed='true']")).not.toBeNull();
+        });
+        expect(container.querySelector("img")).toBeNull();
+        expect(container.querySelector("[data-image-preview-failed='true'] button")).not.toBeNull();
+    });
+
+    it("does not leave a blank card when toggling active while manual retry is still pending", async () => {
+        let rejectInitial = true;
+        let resolvePendingRetry: ((value: unknown) => void) | null = null;
+        invokeMock.mockImplementation((command: string, args?: { refresh?: boolean }) => {
+            if (command === "resolve_history_media") {
+                if (rejectInitial) {
+                    return Promise.reject(new Error("initial decode failed"));
+                }
+                if (args?.refresh) {
+                    return new Promise(resolve => {
+                        resolvePendingRetry = resolve;
+                    });
+                }
+                return Promise.resolve({
+                    assetPath: "C:\\cache\\active-loaded.png",
+                    metadata: {
+                        width: 240,
+                        height: 160,
+                        isGif: false,
+                        isAnimatedGif: false,
+                        sourceBytes: 2048,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                });
+            }
+            return Promise.reject(new Error(`Unexpected command: ${command}`));
+        });
+
+        const item = new Item(
+            13,
+            "retry-active-race-hash",
+            ItemType.Image,
+            "C:\\history\\retry-active-race.bin",
+            Date.now(),
+        );
+        const { container, rerender } = render(
+            <ImagePreview
+                item={item}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-failed='true']")).not.toBeNull();
+        });
+
+        // 点击 Retry 挂起 refresh 请求，随后同卡切换 active=true。
+        rejectInitial = false;
+        fireEvent.click(container.querySelector("[data-image-preview-failed='true'] button")!);
+        await waitFor(() => {
+            expect(resolvePendingRetry).not.toBeNull();
+        });
+
+        rerender(
+            <ImagePreview
+                item={item}
+                active={true}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        // 新 active 主加载必须正常发出并渲染，绝不被旧重试标志拦截成白卡。
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\active-loaded.png",
+            );
+        });
+        expect(container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+
+        // 随后旧 Retry 恢复迟到回包，必须被新代际校验忽略，不得覆盖已渲染的新图。
+        resolvePendingRetry!({
+            assetPath: "C:\\cache\\stale-retry.png",
+            metadata: {
+                width: 240,
+                height: 160,
+                isGif: false,
+                isAnimatedGif: false,
+                sourceBytes: 2048,
+                previewLimited: false,
+                animationLimited: false,
+            },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(container.querySelector("img")).toHaveAttribute(
+            "src",
+            "asset://C:\\cache\\active-loaded.png",
+        );
+        expect(container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+    });
+
+    it("propagates previewLimited from secondary or recovery media loads without showing retry", async () => {
+        invokeMock.mockImplementation(async (command: string, args?: { path?: string; refresh?: boolean }) => {
+            if (command === "resolve_history_media") {
+                if (args?.refresh || args?.path === "C:\\history\\limited-preview.png") {
+                    return {
+                        assetPath: "",
+                        metadata: {
+                            width: 12000,
+                            height: 6000,
+                            isGif: true,
+                            isAnimatedGif: true,
+                            sourceBytes: 38 * 1024 * 1024,
+                            previewLimited: true,
+                            animationLimited: true,
+                        },
+                    };
+                }
+                return {
+                    assetPath: "C:\\cache\\initial-ok.png",
+                    metadata: {
+                        width: 200,
+                        height: 100,
+                        isGif: false,
+                        isAnimatedGif: false,
+                        sourceBytes: 1024,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        // 场景 A：secondary previewPath 返回 previewLimited=true，主加载必须透传受限占位而非失败按钮。
+        const secondaryItem = new Item(
+            14,
+            "secondary-limited-hash",
+            ItemType.Image,
+            "C:\\history\\secondary-limited-source.bin",
+            Date.now(),
+            "",
+            "C:\\history\\limited-preview.png",
+        );
+        const { container, rerender } = render(
+            <ImagePreview
+                item={secondaryItem}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-limited='true']")).not.toBeNull();
+        });
+        expect(container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+        expect(container.querySelector("img")).toBeNull();
+
+        // 场景 B：onError 自动恢复刷新返回 previewLimited=true，同样透传受限占位且不显示 Retry。
+        const recoveryItem = new Item(
+            15,
+            "recovery-limited-hash",
+            ItemType.Image,
+            "C:\\history\\recovery-limited-source.bin",
+            Date.now() + 1,
+        );
+        rerender(
+            <ImagePreview
+                item={recoveryItem}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\initial-ok.png",
+            );
+        });
+        fireEvent.error(container.querySelector("img")!);
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-limited='true']")).not.toBeNull();
+        });
+        expect(container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+        expect(container.querySelector("img")).toBeNull();
+    });
+
+    it("remounts the image element when auto recovery returns the same URL and falls back to retryable error", async () => {
+        let initialReject = true;
+        const sameAssetPath = "C:\\cache\\same-digest-preview.png";
+        invokeMock.mockImplementation(async (command: string, args?: { refresh?: boolean }) => {
+            if (command === "resolve_history_media") {
+                if (initialReject) {
+                    return Promise.reject(new Error("initial cache unavailable"));
+                }
+                if (args?.refresh) {
+                    return {
+                        assetPath: sameAssetPath,
+                        metadata: {
+                            width: 180,
+                            height: 120,
+                            isGif: false,
+                            isAnimatedGif: false,
+                            sourceBytes: 2048,
+                            previewLimited: false,
+                            animationLimited: false,
+                        },
+                    };
+                }
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        const item = new Item(
+            16,
+            "same-url-recovery-hash",
+            ItemType.Image,
+            "C:\\history\\same-url-source.bin",
+            Date.now(),
+        );
+        const { container } = render(
+            <ImagePreview
+                item={item}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        // 1. 首次拒绝 -> 展示失败占位与 Retry 按钮。
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-failed='true'] button")).not.toBeNull();
+        });
+
+        // 2. 点击 Retry 返回刷新路径 P。
+        initialReject = false;
+        fireEvent.click(container.querySelector("[data-image-preview-failed='true'] button")!);
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute("src", `asset://${sameAssetPath}`);
+        });
+        const firstImg = container.querySelector("img")!;
+
+        // 3. 触发 onError -> 自动 refresh 再次返回同一个 URL P，必须强制卸载旧坏 <img> 并重新挂载全新 <img>。
+        fireEvent.error(firstImg);
+        await waitFor(() => {
+            const currentImg = container.querySelector("img");
+            expect(currentImg).not.toBeNull();
+            expect(currentImg).not.toBe(firstImg);
+            expect(currentImg).toHaveAttribute("src", `asset://${sameAssetPath}`);
+        });
+
+        // 4. 新挂载的 <img> 再次出错 -> 彻底卸载坏图并展示失败占位与可点击 Retry 按钮，不陷永久白卡。
+        fireEvent.error(container.querySelector("img")!);
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-failed='true']")).not.toBeNull();
+        });
+        expect(container.querySelector("img")).toBeNull();
+        expect(container.querySelector("[data-image-preview-failed='true'] button")).not.toBeNull();
     });
 });

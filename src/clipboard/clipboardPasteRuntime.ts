@@ -13,10 +13,34 @@ type PasteAccessibilityPermissionStatus = {
     needs_settings: boolean;
 };
 
+export const PASTE_CLIPBOARD_CHANGED_ERROR_CODE = "VPASTE_CLIPBOARD_CHANGED:";
+
 type CopyReceipt =
     | { changeCount: number; targetPid: number | null }
-    | { sequence: number; target: { window: number; process: number } | null }
+    | {
+        sequence: number;
+        owner: number;
+        marker: number[];
+        target: { window: number; process: number } | null;
+    }
     | null;
+
+function rawErrorMessage(pasteError: unknown): string {
+    if (pasteError instanceof Error) return pasteError.message;
+    return String(pasteError);
+}
+
+export function isClipboardChangedPasteError(pasteError: unknown): boolean {
+    return rawErrorMessage(pasteError).startsWith(PASTE_CLIPBOARD_CHANGED_ERROR_CODE);
+}
+
+export function formatPasteErrorMessage(pasteError: unknown): string {
+    const message = rawErrorMessage(pasteError);
+    if (message.startsWith(PASTE_CLIPBOARD_CHANGED_ERROR_CODE)) {
+        return message.slice(PASTE_CLIPBOARD_CHANGED_ERROR_CODE.length);
+    }
+    return pasteError instanceof Error ? String(pasteError) : message;
+}
 
 type PasteCommandArgs = {
     hash: string;
@@ -89,7 +113,10 @@ export function createClipboardPasteRuntime(
         try {
             await invoke("paste", receipt ? { ...args, receipt } : args);
         } catch (pasteError) {
-            await showPasteFallbackNotice();
+            // 剪贴板已被外部替换导致粘贴中止时，严禁弹出通用“请手动粘贴”提示误导用户误贴外部内容。
+            if (!isClipboardChangedPasteError(pasteError)) {
+                await showPasteFallbackNotice();
+            }
             throw pasteError;
         }
     };
@@ -116,20 +143,32 @@ export function createClipboardPasteRuntime(
                 return;
             }
             options.selectItem(hash);
-            if (restoreAlt) {
+            const isAutoPasteImage = info.itemType === "Image" && hasPermission;
+            if (restoreAlt && !isAutoPasteImage) {
                 await options.hideWindow();
                 await waitForQuickInputModifierRelease(triggerKey);
             }
-            const hide = info.itemType === "Image" && hasPermission && !restoreAlt ? options.hideWindow() : null;
-            const receipt = await invoke<CopyReceipt>("copy_history_record", { hash, plainText });
-            if (hide) await hide;
-            else if (hasPermission && !restoreAlt) await options.hideWindow();
+            // 图像自动粘贴（含 Alt+数字 快捷路径）统一先等待后端在已锁定目标窗口下完成写板拿回执，再隐藏窗口并等待修饰键释放。
+            const receipt = await invoke<CopyReceipt>("copy_history_record", {
+                hash,
+                plainText,
+                ...(hasPermission ? { autoPaste: true } : {}),
+            });
+            if (isAutoPasteImage && restoreAlt) {
+                await options.hideWindow();
+                await waitForQuickInputModifierRelease(triggerKey);
+            } else if (hasPermission && !restoreAlt) {
+                await options.hideWindow();
+            }
             if (!hasPermission) { await finishCopyWithoutAutoPaste(restoreAlt); return; }
             await invokePaste({ hash, restoreAlt, triggerKey }, receipt);
             await options.refreshHistory();
         } catch (pasteError) {
             error(`Failed to copy/paste history record: ${pasteError}`);
-            options.showToast(options.t("clipboard.actionFailed", { error: String(pasteError) }), "error");
+            options.showToast(
+                options.t("clipboard.actionFailed", { error: formatPasteErrorMessage(pasteError) }),
+                "error",
+            );
         }
     };
 
@@ -177,7 +216,8 @@ export function createClipboardPasteRuntime(
 
         try {
             const copyHash = plainText ? null : hash;
-            if (restoreAlt) {
+            const isAutoPasteImage = itemType === "Image" && hasPermission;
+            if (restoreAlt && !isAutoPasteImage) {
                 await options.hideWindow();
                 await waitForQuickInputModifierRelease(triggerKey);
             }
@@ -190,13 +230,18 @@ export function createClipboardPasteRuntime(
                 if (hasPermission && !restoreAlt) {
                     await options.hideWindow();
                 }
-            } else if (itemType === "Image" && hasPermission && !restoreAlt) {
-                const hidePromise = options.hideWindow();
-                receipt = await invoke<CopyReceipt>("copy", { item: content, itemType, hash: copyHash });
-                await hidePromise;
             } else {
-                receipt = await invoke<CopyReceipt>("copy", { item: content, itemType, hash: copyHash });
-                if (hasPermission && !restoreAlt) {
+                // 图像自动粘贴（含 Alt+数字 快捷路径）与普通路径统一先写板拿回执再隐藏窗口，避免并发 hideWindow 干扰目标窗口状态。
+                receipt = await invoke<CopyReceipt>("copy", {
+                    item: content,
+                    itemType,
+                    hash: copyHash,
+                    ...(hasPermission ? { autoPaste: true } : {}),
+                });
+                if (isAutoPasteImage && restoreAlt) {
+                    await options.hideWindow();
+                    await waitForQuickInputModifierRelease(triggerKey);
+                } else if (hasPermission && !restoreAlt) {
                     await options.hideWindow();
                 }
             }
@@ -210,7 +255,7 @@ export function createClipboardPasteRuntime(
             error(`Failed to copy/paste: ${pasteError}`);
             options.showToast(
                 options.t("clipboard.actionFailed", {
-                    error: String(pasteError),
+                    error: formatPasteErrorMessage(pasteError),
                 }),
                 "error",
             );
@@ -258,7 +303,7 @@ export function createClipboardPasteRuntime(
             error(`Failed to paste plain text: ${pasteError}`);
             options.showToast(
                 options.t("clipboard.actionFailed", {
-                    error: String(pasteError),
+                    error: formatPasteErrorMessage(pasteError),
                 }),
                 "error",
             );

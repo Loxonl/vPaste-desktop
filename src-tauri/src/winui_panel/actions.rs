@@ -90,7 +90,7 @@ pub(super) async fn dispatch(
                     }
                     crate::containing_folder_path(item.content)?
                 };
-                crate::copy(app, text.clone(), "Text".into(), None)?;
+                crate::copy(app, text.clone(), "Text".into(), None, None)?;
                 crate::record_text_history(text);
                 Ok(json!({"message":"Copied"}))
             }

@@ -33,6 +33,7 @@ pub mod color;
 pub(crate) mod db;
 pub(crate) mod editor;
 mod excel;
+mod rich_equivalence;
 
 #[cfg(any(test, target_os = "macos"))]
 fn select_file_paths(
@@ -1188,14 +1189,19 @@ pub(crate) fn copy_meta(hash: Option<&str>) -> Result<Option<RichClipboardMeta>,
     let Some(hash) = hash.filter(|hash| !hash.is_empty()) else {
         return Ok(None);
     };
-    let source: Option<String> = db::try_db()
+    let source: Option<Option<String>> = db::try_db()
         .map_err(|err| err.to_string())?
         .query_row(
             "SELECT source FROM clipboard WHERE hash=?1",
             [hash],
             |row| row.get(0),
         )
+        .optional()
         .map_err(|err| err.to_string())?;
+    // 若历史记录已被后台清理删除则返回 Ok(None)，仅当行存在且元数据损坏时返回 Err。
+    let Some(source) = source else {
+        return Ok(None);
+    };
     restore_meta(source.as_deref().unwrap_or_default(), false)
 }
 
@@ -2040,18 +2046,113 @@ fn body_inner_html(raw: &str) -> String {
         .to_string()
 }
 
-fn wrap_excel_table_fragment(fragment: String) -> String {
-    let lower = fragment.to_ascii_lowercase();
-    if lower.contains("<table") {
-        return fragment;
-    }
-    if lower.contains("<td") || lower.contains("<th") {
-        if lower.contains("<tr") {
-            return format!("<table><tbody>{}</tbody></table>", fragment);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExcelOuterTableWrap {
+    /// 片段外层直接出现 <col>/<colgroup>/<tbody>/<thead>/<tfoot>，需包裹 <table>...</table>。
+    Table,
+    /// 片段外层直接出现 <tr>（无外层 <table>），需包裹 <table><tbody>...</tbody></table>。
+    TableBody,
+    /// 片段外层直接出现裸 <td>/<th>（无外层 <table>/<tr>），需包裹 <table><tbody><tr>...</tr></tbody></table>。
+    TableRow,
+}
+
+/// 按真实 HTML 词法扫描片段最外层的首个表格相关开始标签（跳过 <!-- --> 注释与 Office <![...]> 条件注释）。
+/// 解决 Excel 带图片单元格内嵌 <span style='mso-ignore:vglayout2'><table>...</table></span> 时，
+/// 旧版子串 contains("<table") 误判已有外层表而漏包外层 <tr>/<td> 导致卡片表格解体、样式全丢的问题。
+fn detect_unwrapped_excel_table_kind(fragment: &str) -> Option<ExcelOuterTableWrap> {
+    let bytes = fragment.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
         }
-        return format!("<table><tbody><tr>{}</tr></tbody></table>", fragment);
+        // 跳过标准 HTML 注释 <!-- ... -->
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = fragment[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        // 跳过 Office 条件注释 / 声明（如 <![if !vml]> / <![endif]> / <!DOCTYPE ...>）
+        if i + 1 < bytes.len() && bytes[i + 1] == b'!' {
+            if let Some(end) = fragment[i + 2..].find('>') {
+                i += 2 + end + 1;
+                continue;
+            }
+            break;
+        }
+        // 跳过结束标签 </...> 与处理指令 <?...>
+        if i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'?') {
+            if let Some(end) = fragment[i + 2..].find('>') {
+                i += 2 + end + 1;
+                continue;
+            }
+            break;
+        }
+        let name_start = i + 1;
+        if name_start < bytes.len() && bytes[name_start].is_ascii_alphabetic() {
+            let mut name_end = name_start + 1;
+            while name_end < bytes.len()
+                && (bytes[name_end].is_ascii_alphanumeric()
+                    || matches!(bytes[name_end], b'-' | b':'))
+            {
+                name_end += 1;
+            }
+            let tag = &fragment[name_start..name_end];
+            if tag.eq_ignore_ascii_case("table") {
+                return None;
+            }
+            if tag.eq_ignore_ascii_case("col")
+                || tag.eq_ignore_ascii_case("colgroup")
+                || tag.eq_ignore_ascii_case("tbody")
+                || tag.eq_ignore_ascii_case("thead")
+                || tag.eq_ignore_ascii_case("tfoot")
+            {
+                return Some(ExcelOuterTableWrap::Table);
+            }
+            if tag.eq_ignore_ascii_case("tr") {
+                return Some(ExcelOuterTableWrap::TableBody);
+            }
+            if tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th") {
+                return Some(ExcelOuterTableWrap::TableRow);
+            }
+            // 跳过该开始标签的属性区域（尊重单双引号内的 '>'）
+            i = name_end;
+            let mut quote = 0u8;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if quote != 0 {
+                    if b == quote {
+                        quote = 0;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = b;
+                } else if b == b'>' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
     }
-    fragment
+    None
+}
+
+fn wrap_excel_table_fragment(fragment: String) -> String {
+    match detect_unwrapped_excel_table_kind(&fragment) {
+        Some(ExcelOuterTableWrap::Table) => format!("<table>{}</table>", fragment),
+        Some(ExcelOuterTableWrap::TableBody) => {
+            format!("<table><tbody>{}</tbody></table>", fragment)
+        }
+        Some(ExcelOuterTableWrap::TableRow) => {
+            format!("<table><tbody><tr>{}</tr></tbody></table>", fragment)
+        }
+        None => fragment,
+    }
 }
 
 pub(crate) fn file_url_to_path(src: &str) -> Option<PathBuf> {
@@ -2658,8 +2759,11 @@ pub(crate) fn internal_paths_for_stored_item(stored: &StoredItem) -> HashSet<Pat
     .collect()
 }
 
-fn cleanup_candidates(days: u64, include_protected: bool) -> Result<Vec<CleanupCandidate>, String> {
-    let conn = db();
+fn cleanup_candidates_with_conn(
+    conn: &rusqlite::Connection,
+    days: u64,
+    include_protected: bool,
+) -> Result<Vec<CleanupCandidate>, String> {
     let mut query =
         "SELECT id, hash, item_type, content, source FROM clipboard WHERE 1=1".to_string();
     if !include_protected {
@@ -2688,6 +2792,11 @@ fn cleanup_candidates(days: u64, include_protected: bool) -> Result<Vec<CleanupC
     .collect::<Result<Vec<_>, _>>()
     .map_err(|err| err.to_string())?;
     Ok(candidates)
+}
+
+fn cleanup_candidates(days: u64, include_protected: bool) -> Result<Vec<CleanupCandidate>, String> {
+    let conn = db();
+    cleanup_candidates_with_conn(&conn, days, include_protected)
 }
 
 fn internal_paths_for_candidates(candidates: &[CleanupCandidate]) -> HashSet<PathBuf> {
@@ -2726,7 +2835,13 @@ fn internal_paths_referenced_by_survivors(
         }
     }
     retained_paths.retain(|path| paths_to_check.contains(path));
-    for candidate in cleanup_candidates(0, true)? {
+    // 使用单条连接上的单个 Deferred 只读事务连续扫描 clipboard 与 paste_queue，
+    // 保证 WAL 级跨表一致性快照，同时避免同线程在持有外部锁时占用多条连接池连接。
+    let mut conn = db::try_db().map_err(|err| err.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(|err| err.to_string())?;
+    for candidate in cleanup_candidates_with_conn(&tx, 0, true)? {
         if candidate_ids.contains(&candidate.id) {
             continue;
         }
@@ -2738,32 +2853,36 @@ fn internal_paths_referenced_by_survivors(
             Some(&targets),
         ));
         if retained_paths.len() == paths_to_check.len() {
-            break;
+            return Ok(retained_paths);
         }
     }
-    let conn = db();
-    let mut statement = conn
-        .prepare("SELECT hash, item_type, content, source FROM paste_queue")
-        .map_err(|err| err.to_string())?;
-    let queue_rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(|err| err.to_string())?;
-    for row in queue_rows {
-        let (hash, item_type, content, source) = row.map_err(|err| err.to_string())?;
-        retained_paths.extend(internal_paths_for_cleanup(
-            &item_type,
-            &hash,
-            &content,
-            &source,
-            Some(&targets),
-        ));
+    {
+        let mut statement = tx
+            .prepare("SELECT hash, item_type, content, source FROM paste_queue")
+            .map_err(|err| err.to_string())?;
+        let queue_rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|err| err.to_string())?;
+        for row in queue_rows {
+            let (hash, item_type, content, source) = row.map_err(|err| err.to_string())?;
+            retained_paths.extend(internal_paths_for_cleanup(
+                &item_type,
+                &hash,
+                &content,
+                &source,
+                Some(&targets),
+            ));
+            if retained_paths.len() == paths_to_check.len() {
+                break;
+            }
+        }
     }
     Ok(retained_paths)
 }
@@ -3046,6 +3165,37 @@ pub fn insert_with_source_and_app(
     )
 }
 
+fn cleanup_replaced_history_paths(
+    replaced_old: Option<StoredItem>,
+    persisted_actual: Option<StoredItem>,
+    item: &Item,
+    source: &str,
+) {
+    let Some(replaced_old) = replaced_old else {
+        return;
+    };
+    let new_paths: HashSet<PathBuf> = if let Some(actual) = persisted_actual {
+        internal_paths_for_stored_item(&actual)
+    } else {
+        internal_paths_for_cleanup(
+            &item.item_type.to_string(),
+            &item.hash,
+            &item.content,
+            source,
+            None,
+        )
+        .into_iter()
+        .collect()
+    };
+    let stale_paths: HashSet<PathBuf> = internal_paths_for_stored_item(&replaced_old)
+        .difference(&new_paths)
+        .cloned()
+        .collect();
+    if !stale_paths.is_empty() {
+        delete_unreferenced_internal_paths(stale_paths);
+    }
+}
+
 fn insert_history_item(
     item: &Item,
     search_content: &str,
@@ -3054,29 +3204,221 @@ fn insert_history_item(
     app_icon_path: &str,
     upgrade_from: Option<&str>,
 ) -> bool {
+    let (stored, replaced_old, persisted_actual) = insert_history_item_with_replaced(
+        item,
+        search_content,
+        source,
+        app_source,
+        app_icon_path,
+        upgrade_from,
+    );
+    if stored {
+        cleanup_replaced_history_paths(replaced_old, persisted_actual, item, source);
+    }
+    stored
+}
+
+/// 等价复用既有历史行时，在 `Immediate` 事务内执行快照 CAS 校验所需的预期字段。
+#[derive(Clone, Copy)]
+struct EquivalentRowSnapshot<'a> {
+    id: usize,
+    hash: &'a str,
+    source: &'a str,
+    content: &'a str,
+    app_source: &'a str,
+    source_bundle_id: &'a str,
+}
+
+fn insert_history_item_with_replaced(
+    item: &Item,
+    search_content: &str,
+    source: &str,
+    app_source: &str,
+    app_icon_path: &str,
+    upgrade_from: Option<&str>,
+) -> (bool, Option<StoredItem>, Option<StoredItem>) {
+    insert_history_item_with_replaced_mode(
+        item,
+        search_content,
+        source,
+        app_source,
+        app_icon_path,
+        upgrade_from,
+        None,
+    )
+}
+
+fn insert_history_item_with_replaced_mode(
+    item: &Item,
+    search_content: &str,
+    source: &str,
+    app_source: &str,
+    app_icon_path: &str,
+    upgrade_from: Option<&str>,
+    expected_snapshot: Option<EquivalentRowSnapshot<'_>>,
+) -> (bool, Option<StoredItem>, Option<StoredItem>) {
     let _cleanup = crate::auto_cleanup::pause();
-    let existing_count = match try_count_by_hash(&item.hash) {
+    let start = Instant::now();
+    let mut conn = match db::try_db() {
+        Ok(conn) => conn,
+        Err(err) => {
+            error!("打开历史数据库失败（写入剪贴板记录）: {err}");
+            return (false, None, None);
+        }
+    };
+    // 将存在性判定、旧行快照读取、UPDATE/INSERT 与真实落库行读回合并到同一个 Immediate 事务，
+    // 确保事务内原子一致且事务提交并释放 L5 后再执行外部磁盘清理。
+    let tx = match conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!("开启历史数据库写入事务失败: {err}");
+            return (false, None, None);
+        }
+    };
+    if let Some(expected) = expected_snapshot {
+        // 等价复用旧行路径：在同一个 Immediate 事务内逐字段执行快照 CAS 校验，
+        // 只要旧行已被并发删除或被精确捕获/升级改写了 source(P->Q)/hash/content/来源，立即中止回滚，
+        // 由调用方平滑回退至常规新建/精确捕获流程，绝不写回失效旧路径。
+        let current = match tx
+            .query_row(
+                "select * from clipboard where id = ?1",
+                [expected.id as i64],
+                read_stored_item,
+            )
+            .optional()
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return (false, None, None),
+            Err(err) => {
+                error!("等价更新事务内校验旧行快照失败，中止本次更新: {err}");
+                return (false, None, None);
+            }
+        };
+        if current.id != expected.id
+            || current.hash != expected.hash
+            || current.source != expected.source
+            || current.content != expected.content
+            || current.app_source != expected.app_source
+            || current.source_metadata.bundle_id != expected.source_bundle_id
+        {
+            return (false, None, None);
+        }
+        let stored_source = source.to_string();
+        let stored_content = item.content.clone();
+        let stored_preview_content = item.preview_content.clone();
+        let updated = match tx.execute(
+            "update clipboard
+                set time = ?1, hash = ?11,
+                    search_index = 0,
+                    app_source = case when ?9 = 1 or source_is_remote = 1 or ?2 <> '' then ?2 else app_source end,
+                    app_icon_path = case when ?9 = 1 or source_is_remote = 1 or ?3 <> '' then ?3 else app_icon_path end,
+                    title_color = case when ?9 = 1 or source_is_remote = 1 then '' else title_color end,
+                    source_bundle_id = case when ?9 = 1 or source_is_remote = 1 or ?10 <> '' or ?2 <> '' then ?10 else source_bundle_id end,
+                    source_is_remote = ?9,
+                    source = case when ?5 = 'Image' then ?4 when ?4 <> '' then ?4 else source end,
+                    content = case when ?5 = 'Link' then content else ?7 end,
+                    preview_content = case when ?5 = 'Link' then preview_content else ?8 end
+              where id = ?12
+                and hash = ?6
+                and source = ?13
+                and content = ?14
+                and app_source = ?15
+                and source_bundle_id = ?16",
+            rusqlite::params![
+                item.time.to_string(),
+                app_source,
+                app_icon_path,
+                stored_source,
+                item.item_type.to_string(),
+                expected.hash,
+                stored_content,
+                stored_preview_content,
+                item.source_metadata.is_remote,
+                item.source_metadata.bundle_id,
+                item.hash,
+                expected.id as i64,
+                expected.source,
+                expected.content,
+                expected.app_source,
+                expected.source_bundle_id,
+            ],
+        ) {
+            Ok(rows) => rows,
+            Err(err) => {
+                error!("failed to update clipboard item metadata: {err}");
+                return (false, None, None);
+            }
+        };
+        if updated != 1 {
+            return (false, None, None);
+        }
+        let persisted_actual = match tx
+            .query_row(
+                "select * from clipboard where id = ?1",
+                [expected.id as i64],
+                read_stored_item,
+            )
+            .optional()
+        {
+            Ok(actual) => actual,
+            Err(err) => {
+                error!("读回更新后的剪贴板记录失败，回滚本次更新: {err}");
+                return (false, None, None);
+            }
+        };
+        if let Err(err) = tx.commit() {
+            error!("提交剪贴板更新事务失败: {err}");
+            return (false, None, None);
+        }
+        drop(conn);
+        if let Some(actual) = persisted_actual.as_ref() {
+            let row_id = actual.id as u64;
+            engine::insert_with_pin(
+                &captured_item_search_content(item, search_content, source, app_source),
+                &item.hash,
+                &row_id,
+                item.time,
+                actual.pinned,
+                actual.pinned_at,
+            );
+        }
+        return (true, Some(current), persisted_actual);
+    }
+
+    let existing_count: i64 = match tx.query_row(
+        "SELECT COUNT(*) FROM clipboard WHERE hash = ?1",
+        [&item.hash],
+        |row| row.get(0),
+    ) {
         Ok(count) => count,
         Err(err) => {
             error!("写入历史前查询重复哈希失败，跳过本次写入: {err}");
-            return false;
+            return (false, None, None);
         }
     };
     if let Some(previous_hash) = (existing_count > 0)
         .then_some(item.hash.as_str())
         .or(upgrade_from)
     {
-        let conn = match db::try_db() {
-            Ok(conn) => conn,
+        // 在 UPDATE 替换旧行之前记录被替换旧行；真实 DB 错误直接中止，不得静默吞掉。
+        let replaced_old = match tx
+            .query_row(
+                "select * from clipboard where hash = ?1",
+                [previous_hash],
+                read_stored_item,
+            )
+            .optional()
+        {
+            Ok(old) => old,
             Err(err) => {
-                error!("打开历史数据库失败（更新已有剪贴板记录）: {err}");
-                return false;
+                error!("读取待更新剪贴板旧记录失败，中止本次更新: {err}");
+                return (false, None, None);
             }
         };
         let stored_source = source.to_string();
         let stored_content = item.content.clone();
         let stored_preview_content = item.preview_content.clone();
-        let state = conn.execute(
+        let updated = match tx.execute(
             "update clipboard
                 set time = ?1, hash = ?11,
                     search_index = 0,
@@ -3102,52 +3444,61 @@ fn insert_history_item(
                 item.source_metadata.bundle_id,
                 item.hash,
             ],
-        );
-        return match state {
-            Ok(0) => false,
-            Ok(_) => {
-                if previous_hash != item.hash {
-                    engine::delete(previous_hash);
-                }
-                if let Ok((row_id, pinned, pinned_at)) = conn.query_row(
-                    "select id, coalesce(pinned, 0), coalesce(pinned_at, 0) from clipboard where hash = ?1",
-                    [&item.hash],
-                    |row| Ok((row.get::<_, u64>(0)?, row.get::<_, i64>(1)? != 0, row.get::<_, u64>(2)?)),
-                ) {
-                    engine::insert_with_pin(
-                        &captured_item_search_content(item, search_content, source, app_source),
-                        &item.hash,
-                        &row_id,
-                        item.time,
-                        pinned,
-                        pinned_at,
-                    );
-                }
-                true
-            }
+        ) {
+            Ok(rows) => rows,
             Err(err) => {
                 error!("failed to update clipboard item metadata: {err}");
-                false
+                return (false, None, None);
             }
         };
+        if updated == 0 {
+            return (false, None, None);
+        }
+        // 在同一事务内读回真实落库行（含 Link 保留原 content、空 source 保留原 source 及置顶字段）。
+        let persisted_actual = match tx
+            .query_row(
+                "select * from clipboard where hash = ?1",
+                [&item.hash],
+                read_stored_item,
+            )
+            .optional()
+        {
+            Ok(actual) => actual,
+            Err(err) => {
+                error!("读回更新后的剪贴板记录失败，回滚本次更新: {err}");
+                return (false, None, None);
+            }
+        };
+        if let Err(err) = tx.commit() {
+            error!("提交剪贴板更新事务失败: {err}");
+            return (false, None, None);
+        }
+        drop(conn);
+        if previous_hash != item.hash {
+            engine::delete(previous_hash);
+        }
+        if let Some(actual) = persisted_actual.as_ref() {
+            let row_id = actual.id as u64;
+            engine::insert_with_pin(
+                &captured_item_search_content(item, search_content, source, app_source),
+                &item.hash,
+                &row_id,
+                item.time,
+                actual.pinned,
+                actual.pinned_at,
+            );
+        }
+        return (true, replaced_old, persisted_actual);
     }
-    let start = Instant::now();
 
     let insert_sql = "
                         insert into clipboard(hash,content,preview_content,time,title_color,item_type,icon,source,app_source,app_icon_path,search_index,source_is_remote,source_bundle_id)
                                       values(:hash,:content,:preview_content,:time,:title_color,:item_type,:icon,:source,:app_source,:app_icon_path,:search_index,:source_is_remote,:source_bundle_id)
                             ";
-    let conn = match db::try_db() {
-        Ok(conn) => conn,
-        Err(err) => {
-            error!("打开历史数据库失败（插入新剪贴板记录）: {err}");
-            return false;
-        }
-    };
     let stored_content = item.content.clone();
     let stored_preview_content = item.preview_content.clone();
     let stored_source = source.to_string();
-    let state = conn.prepare(insert_sql).and_then(|mut statement| {
+    let state = tx.prepare(insert_sql).and_then(|mut statement| {
         statement.execute(&[
             (":hash", &item.hash),
             (":content", &stored_content),
@@ -3169,9 +3520,14 @@ fn insert_history_item(
     });
     if let Err(err) = state {
         error!("failed to insert clipboard item: {err}");
-        return false;
+        return (false, None, None);
     }
-    let row_id = conn.last_insert_rowid() as u64;
+    let row_id = tx.last_insert_rowid() as u64;
+    if let Err(err) = tx.commit() {
+        error!("提交剪贴板插入事务失败: {err}");
+        return (false, None, None);
+    }
+    drop(conn);
 
     engine::insert(
         &captured_item_search_content(item, search_content, source, app_source),
@@ -3181,7 +3537,7 @@ fn insert_history_item(
     );
     info!("insert item all :{}", start.elapsed().as_millis());
     crate::auto_cleanup::request();
-    true
+    (true, None, None)
 }
 
 fn captured_item_search_content(
@@ -3256,36 +3612,16 @@ fn store_captured_item(
     context: CaptureContext,
     upgrade_from: Option<&str>,
 ) -> bool {
-    let store_history = || {
-        insert_history_item(
-            item,
-            search_content,
-            source,
-            app_source,
-            app_icon_path,
-            upgrade_from,
-        )
-    };
+    let (history_stored, replaced_old, persisted_actual) = insert_history_item_with_replaced(
+        item,
+        search_content,
+        source,
+        app_source,
+        app_icon_path,
+        upgrade_from,
+    );
     if let Some(epoch) = context.queue_epoch {
-        let replacement_paths = internal_paths_for_cleanup(
-            &item.item_type.to_string(),
-            &item.hash,
-            &item.content,
-            source,
-            None,
-        )
-        .into_iter()
-        .collect::<HashSet<_>>();
-        let replaced_history = db()
-            .query_row(
-                "select * from clipboard where hash = ?1",
-                [&item.hash],
-                read_stored_item,
-            )
-            .optional()
-            .ok()
-            .flatten();
-        let history_stored = store_history();
+        // 队列开启场景下，必须先写入 paste_queue 再回收旧路径，防止误删刚被队列引用的附件。
         let queue_stored = match crate::paste_queue::capture_item_for_epoch(item, source, epoch) {
             Ok(()) => true,
             Err(err) => {
@@ -3298,18 +3634,60 @@ fn store_captured_item(
             }
         };
         if history_stored {
-            if let Some(replaced_history) = replaced_history {
-                let stale_paths = internal_paths_for_stored_item(&replaced_history)
-                    .difference(&replacement_paths)
-                    .filter(|path| path.is_file())
-                    .cloned()
-                    .collect();
-                delete_unreferenced_internal_paths(stale_paths);
-            }
+            cleanup_replaced_history_paths(replaced_old, persisted_actual, item, source);
         }
         history_stored || queue_stored
     } else {
-        store_history()
+        if history_stored {
+            cleanup_replaced_history_paths(replaced_old, persisted_actual, item, source);
+        }
+        history_stored
+    }
+}
+
+/// 等价命中既有历史记录时的保旧原件更新与完整入队路径。
+///
+/// 返回 `None` 表示进入 `Immediate` 事务时目标旧行快照 CAS 失配（被并发删除、改路径 P->Q、升级或改来源），
+/// 调用方需安全回退至常规新建/精确捕获流程，绝不写回失效旧路径；
+/// 返回 `Some(stored)` 表示已在事务内原子更新旧行（置顶并保留 id/pinned/label/tags/原附件）并在队列开启时独立入队。
+fn store_equivalent_existing_item(
+    item: &Item,
+    search_content: &str,
+    source: &str,
+    app_source: &str,
+    app_icon_path: &str,
+    context: CaptureContext,
+    expected_snapshot: EquivalentRowSnapshot<'_>,
+) -> Option<bool> {
+    let (history_stored, replaced_old, persisted_actual) = insert_history_item_with_replaced_mode(
+        item,
+        search_content,
+        source,
+        app_source,
+        app_icon_path,
+        None,
+        Some(expected_snapshot),
+    );
+    if !history_stored {
+        return None;
+    }
+    if let Some(epoch) = context.queue_epoch {
+        let queue_stored = match crate::paste_queue::capture_item_for_epoch(item, source, epoch) {
+            Ok(()) => true,
+            Err(err) => {
+                if crate::paste_queue::is_active()
+                    && crate::paste_queue::activation_epoch() == epoch
+                {
+                    crate::paste_queue::set_error(Some(item.hash.clone()), err);
+                }
+                false
+            }
+        };
+        cleanup_replaced_history_paths(replaced_old, persisted_actual, item, source);
+        Some(history_stored || queue_stored)
+    } else {
+        cleanup_replaced_history_paths(replaced_old, persisted_actual, item, source);
+        Some(true)
     }
 }
 
@@ -3485,6 +3863,186 @@ fn compatible_rich_capture(
     found
 }
 
+/// 等价匹配命中的唯一既有富文本历史记录（含读取时刻完整快照，用于事务内 CAS 防并发改路径写回失效附件）。
+struct EquivalentRichMatch {
+    expected_id: usize,
+    hash: String,
+    source: String,
+    content: String,
+    preview_content: String,
+    app_source: String,
+    source_bundle_id: String,
+    item_type: ItemType,
+}
+
+/// 在受限候选集内执行保守白名单富文本等价匹配（Track A-1）。
+///
+/// 仅在精确哈希查询与既有 `compatible_rich_capture` 均未命中时调用：
+/// - 硬门禁：非空白完整纯文本逐字节一致、同源非空身份校验、格式存在集合完全一致、路径受限历史目录、
+///   遵守 `RICH_CAPTURE_BYTES` 预算、回读校验旧行原始 `rich_text_history_hash`、若有 `PNG` 需 100% 原始字节相等；
+/// - 唯一性护栏：有且仅有 1 条候选命中等价指纹才返回 `Some`，命中 `>= 2` 条或触及 `LIMIT 9` 立即放弃返回 `None`。
+#[allow(clippy::too_many_arguments)]
+fn equivalent_rich_capture(
+    hash: &str,
+    text: &str,
+    preview: &str,
+    html: Option<&[u8]>,
+    rtf: Option<&[u8]>,
+    png: Option<&[u8]>,
+    app_source: &str,
+    bundle_id: &str,
+) -> Option<EquivalentRichMatch> {
+    if is_semantically_blank_text(text)
+        || (html.is_none() && rtf.is_none())
+        || (app_source.trim().is_empty() && bundle_id.trim().is_empty())
+        || try_count_by_hash(hash).ok()? != 0
+    {
+        return None;
+    }
+
+    // 先在纯内存校验并计算新载荷的等价指纹，不满足外部图片或词法护栏时零数据库/磁盘 I/O 直接返回。
+    let incoming_fp = rich_equivalence::rich_equivalence_fingerprint(text, html, rtf, png)?;
+
+    let conn = db::try_db().ok()?;
+    let mut statement = conn.prepare_cached(RICH_CANDIDATES).ok()?;
+    let rows = statement.query_map([preview], read_stored_item).ok()?;
+    let mut found: Option<EquivalentRichMatch> = None;
+
+    for (index, row) in rows.enumerate() {
+        // 拥挤预览直接放弃，防止无界附件读取放大。
+        if index == 8 {
+            return None;
+        }
+        let row = row.ok()?;
+        let Some(meta) = rich_meta_from_source(&row.source) else {
+            continue;
+        };
+        if meta.version != 1
+            || !matches!(row.item_type.as_str(), "Text" | "TextFile" | "Link")
+            || meta.html_path.is_empty() != html.is_none()
+            || meta.rtf_path.is_empty() != rtf.is_none()
+            || meta.png_path.is_empty() != png.is_none()
+        {
+            continue;
+        }
+        if !rich_equivalence::same_trusted_source(
+            app_source,
+            bundle_id,
+            &row.app_source,
+            &row.source_metadata.bundle_id,
+        ) {
+            continue;
+        }
+        if row.item_type == "TextFile" && !is_path_inside_history_storage(Path::new(&row.content)) {
+            continue;
+        }
+        if (!meta.html_path.is_empty()
+            && !is_path_inside_history_storage(Path::new(&meta.html_path)))
+            || (!meta.rtf_path.is_empty()
+                && !is_path_inside_history_storage(Path::new(&meta.rtf_path)))
+            || (!meta.png_path.is_empty()
+                && !is_path_inside_history_storage(Path::new(&meta.png_path)))
+        {
+            continue;
+        }
+        if plain_text_from_stored_item(&row).ok().as_deref() != Some(text) {
+            continue;
+        }
+
+        let Some(mut remaining_budget) =
+            crate::clipboard_budget::RICH_CAPTURE_BYTES.checked_sub(text.len())
+        else {
+            continue;
+        };
+
+        let old_html = if meta.html_path.is_empty() {
+            None
+        } else {
+            let Ok(bytes) =
+                crate::clipboard_budget::read_file_limited(&meta.html_path, remaining_budget)
+            else {
+                continue;
+            };
+            remaining_budget = remaining_budget.saturating_sub(bytes.len());
+            Some(bytes)
+        };
+        let old_rtf = if meta.rtf_path.is_empty() {
+            None
+        } else {
+            let Ok(bytes) =
+                crate::clipboard_budget::read_file_limited(&meta.rtf_path, remaining_budget)
+            else {
+                continue;
+            };
+            remaining_budget = remaining_budget.saturating_sub(bytes.len());
+            Some(bytes)
+        };
+        let old_png = if meta.png_path.is_empty() {
+            None
+        } else {
+            // 若存在伴随 PNG，提前核对长度并要求原始字节 100% 相等。
+            let expected_png = png?;
+            if history_store::file_len(&meta.png_path).ok() != Some(expected_png.len() as u64)
+                || expected_png.len() > remaining_budget
+            {
+                continue;
+            }
+            let Ok(bytes) =
+                crate::clipboard_budget::read_file_limited(&meta.png_path, expected_png.len())
+            else {
+                continue;
+            };
+            if bytes.as_slice() != expected_png {
+                continue;
+            }
+            Some(bytes)
+        };
+
+        // 核验旧行磁盘附件完整性与原始历史主键一致，防止复用已损坏或错位附件。
+        if rich_text_history_hash(
+            text,
+            old_html.as_deref(),
+            old_rtf.as_deref(),
+            old_png.as_deref(),
+        ) != row.hash
+        {
+            continue;
+        }
+
+        let Some(old_fp) = rich_equivalence::rich_equivalence_fingerprint(
+            text,
+            old_html.as_deref(),
+            old_rtf.as_deref(),
+            old_png.as_deref(),
+        ) else {
+            continue;
+        };
+        if old_fp != incoming_fp {
+            continue;
+        }
+
+        // 候选集中出现 >= 2 条等价匹配时存在歧义，立即放弃合并。
+        if found.is_some() {
+            return None;
+        }
+        let Ok(item_type) = ItemType::from_str(&row.item_type) else {
+            continue;
+        };
+        found = Some(EquivalentRichMatch {
+            expected_id: row.id,
+            hash: row.hash,
+            source: row.source,
+            content: row.content,
+            preview_content: row.preview_content,
+            app_source: row.app_source,
+            source_bundle_id: row.source_metadata.bundle_id,
+            item_type,
+        });
+    }
+
+    found
+}
+
 fn rich_format_storage_key(
     hash: &str,
     html: Option<&[u8]>,
@@ -3605,8 +4163,9 @@ fn insert_rich_text_from_app_impl(
         .then(|| normalized_plain_text.to_string());
 
     let preview_content: String = plain_text.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
-    let mut hash =
+    let original_hash =
         rich_text_history_hash(&plain_text, html.as_deref(), rtf.as_deref(), png.as_deref());
+    let mut hash = original_hash.clone();
     let mut upgrade_from = None;
     let had_rtf = rtf.is_some();
     if let Some(html) = html.as_deref().filter(|_| png.is_none()) {
@@ -3619,6 +4178,61 @@ fn insert_rich_text_from_app_impl(
             None => {}
         }
     }
+    // 仅在精确哈希与单侧缺 RTF 兼容均未命中时，执行保守白名单等价匹配（保旧原件复用 + 完整事务更新与入队）。
+    if upgrade_from.is_none() && hash == original_hash {
+        if let Some(matched) = equivalent_rich_capture(
+            &hash,
+            &plain_text,
+            &preview_content,
+            html.as_deref(),
+            rtf.as_deref(),
+            png.as_deref(),
+            app_source,
+            &request.source_metadata.bundle_id,
+        ) {
+            let existing_hash = matched.hash.clone();
+            let expected_snapshot = EquivalentRowSnapshot {
+                id: matched.expected_id,
+                hash: &matched.hash,
+                source: &matched.source,
+                content: &matched.content,
+                app_source: &matched.app_source,
+                source_bundle_id: &matched.source_bundle_id,
+            };
+            let item = Item {
+                id: 0,
+                content: matched.content.clone(),
+                preview_content: matched.preview_content.clone(),
+                text_content: String::new(),
+                rich_html: String::new(),
+                app_source: app_source.to_string(),
+                app_icon_path: app_icon_path.to_string(),
+                source_metadata: request.source_metadata.clone(),
+                hash: existing_hash.clone(),
+                title_color: String::new(),
+                item_type: matched.item_type,
+                time: request.context.time,
+                search_index: 1,
+                label: 0,
+                pinned: false,
+                pinned_at: 0,
+                tags: Vec::new(),
+            };
+            if let Some(stored) = store_equivalent_existing_item(
+                &item,
+                &plain_text,
+                &matched.source,
+                app_source,
+                app_icon_path,
+                request.context,
+                expected_snapshot,
+            ) {
+                return stored.then_some(existing_hash);
+            }
+            // 若旧行在进入事务前被并发删除或被并发改写 source(P->Q)/hash/content/来源，
+            // 快照 CAS 失配后平滑回落到下方常规新建/精确捕获流程，绝不写回失效旧路径。
+        }
+    }
     let storage_key = rich_format_storage_key(
         &hash,
         html.as_deref(),
@@ -3626,20 +4240,41 @@ fn insert_rich_text_from_app_impl(
         png.as_deref(),
         request.context.queue_epoch.is_some(),
     );
+    let mut created_files = NewlyCreatedFilesGuard::new();
+    let mut save_attachment = |bytes: Option<&Vec<u8>>, ext: &str| -> Result<String, String> {
+        let Some(bytes) = bytes else {
+            return Ok(String::new());
+        };
+        let persisted = save_rich_format_to_disk(bytes, &storage_key, ext)?;
+        created_files.track(&persisted);
+        Ok(persisted.into_path())
+    };
+    let html_path = match save_attachment(html.as_ref(), "cf_html") {
+        Ok(path) => path,
+        Err(err) => {
+            error!("保存富文本 HTML 附件失败，中止本次入库: {err}");
+            return None;
+        }
+    };
+    let rtf_path = match save_attachment(rtf.as_ref(), "rtf") {
+        Ok(path) => path,
+        Err(err) => {
+            error!("保存富文本 RTF 附件失败，清理未入库附件并中止: {err}");
+            return None;
+        }
+    };
+    let png_path = match save_attachment(png.as_ref(), "png") {
+        Ok(path) => path,
+        Err(err) => {
+            error!("保存富文本 PNG 附件失败，清理未入库附件并中止: {err}");
+            return None;
+        }
+    };
     let meta = RichClipboardMeta {
         version: 1,
-        html_path: html
-            .as_ref()
-            .map(|bytes| save_rich_format_to_disk(bytes, &storage_key, "cf_html"))
-            .unwrap_or_default(),
-        rtf_path: rtf
-            .as_ref()
-            .map(|bytes| save_rich_format_to_disk(bytes, &storage_key, "rtf"))
-            .unwrap_or_default(),
-        png_path: png
-            .as_ref()
-            .map(|bytes| save_rich_format_to_disk(bytes, &storage_key, "png"))
-            .unwrap_or_default(),
+        html_path,
+        rtf_path,
+        png_path,
     };
     // Never replace a valid row if writing its richer attachments failed.
     if upgrade_from.is_some() || had_rtf != rtf.is_some() {
@@ -3647,7 +4282,9 @@ fn insert_rich_text_from_app_impl(
             (&meta.html_path, html.as_deref()?),
             (&meta.rtf_path, rtf.as_deref()?),
         ] {
-            if crate::clipboard_budget::read_file_limited(path, bytes.len()).ok()? != bytes {
+            if crate::clipboard_budget::read_file_limited(path, bytes.len()).ok()
+                != Some(bytes.to_vec())
+            {
                 return None;
             }
         }
@@ -3658,10 +4295,9 @@ fn insert_rich_text_from_app_impl(
         serde_json::to_string(&meta).unwrap_or_default()
     );
     let (content, item_type) = if plain_text.len() > LARGE_TEXT_THRESHOLD_BYTES {
-        (
-            save_captured_data(plain_text.as_bytes(), &hash)?,
-            ItemType::TextFile,
-        )
+        let persisted = save_captured_data(plain_text.as_bytes(), &hash)?;
+        created_files.track(&persisted);
+        (persisted.into_path(), ItemType::TextFile)
     } else if let Some(url) = link_url {
         (url, ItemType::Link)
     } else {
@@ -3687,7 +4323,7 @@ fn insert_rich_text_from_app_impl(
         tags: Vec::new(),
     };
     let hash = item.hash.clone();
-    store_captured_item(
+    let stored = store_captured_item(
         &item,
         &plain_text,
         &source,
@@ -3695,8 +4331,13 @@ fn insert_rich_text_from_app_impl(
         app_icon_path,
         request.context,
         upgrade_from.as_deref(),
-    )
-    .then_some(hash)
+    );
+    if stored {
+        created_files.commit();
+        Some(hash)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn insert_test_room_rich_text(
@@ -3707,9 +4348,13 @@ pub(crate) fn insert_test_room_rich_text(
     time: u64,
 ) {
     let _cleanup = crate::auto_cleanup::pause();
+    let Ok(html_file) = save_rich_format_to_disk(&html, &hash, "html") else {
+        return;
+    };
+    let html_path = html_file.into_path();
     let meta = RichClipboardMeta {
         version: 1,
-        html_path: save_rich_format_to_disk(&html, &hash, "html"),
+        html_path,
         rtf_path: String::new(),
         png_path: String::new(),
     };
@@ -3720,10 +4365,10 @@ pub(crate) fn insert_test_room_rich_text(
     );
     let preview_content = plain_text.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
     let (content, item_type) = if plain_text.len() > LARGE_TEXT_THRESHOLD_BYTES {
-        let Some(path) = save_captured_data(plain_text.as_bytes(), &hash) else {
+        let Some(persisted) = save_captured_data(plain_text.as_bytes(), &hash) else {
             return;
         };
-        (path, ItemType::TextFile)
+        (persisted.into_path(), ItemType::TextFile)
     } else {
         (plain_text.clone(), ItemType::Text)
     };
@@ -3770,11 +4415,11 @@ fn insert_text_from_app_impl(
     let content = normalized_color.unwrap_or(content);
     let hash = calculate_xxhash64(content.as_bytes());
     let preview_content = content.chars().take(CARD_TEXT_PREVIEW_CHARS).collect();
+    let mut created_files = NewlyCreatedFilesGuard::new();
     let (stored_content, item_type) = if content.len() > LARGE_TEXT_THRESHOLD_BYTES {
-        (
-            save_captured_data(content.as_bytes(), &hash)?,
-            ItemType::TextFile,
-        )
+        let persisted = save_captured_data(content.as_bytes(), &hash)?;
+        created_files.track(&persisted);
+        (persisted.into_path(), ItemType::TextFile)
     } else {
         (content.clone(), convert_type(&content))
     };
@@ -3799,7 +4444,7 @@ fn insert_text_from_app_impl(
         tags: Vec::new(),
     };
     let hash = item.hash.clone();
-    store_captured_item(
+    let stored = store_captured_item(
         &item,
         &content,
         "",
@@ -3807,8 +4452,13 @@ fn insert_text_from_app_impl(
         app_icon_path,
         request.context,
         None,
-    )
-    .then_some(hash)
+    );
+    if stored {
+        created_files.commit();
+        Some(hash)
+    } else {
+        None
+    }
 }
 
 #[allow(dead_code)]
@@ -3859,7 +4509,10 @@ fn insert_image_with_text_and_app_impl(
         return None;
     }
     let hash = calculate_xxhash64(content);
-    let path = save_captured_data(content, &hash)?;
+    let mut created_files = NewlyCreatedFilesGuard::new();
+    let persisted = save_captured_data(content, &hash)?;
+    created_files.track(&persisted);
+    let path = persisted.into_path();
     if let Err(err) = crate::media_resources::prepare_captured_card(&path, Some(content)) {
         error!("Failed to prepare captured image thumbnail: {err}");
     }
@@ -3893,9 +4546,12 @@ fn insert_image_with_text_and_app_impl(
         None,
     );
     if saved {
+        created_files.commit();
         crate::image_ocr::captured(&hash);
+        Some(hash)
+    } else {
+        None
     }
-    saved.then_some(hash)
 }
 
 pub fn capture_file_from_app(
@@ -3976,44 +4632,134 @@ fn rich_formats_dir() -> PathBuf {
     PathBuf::from(history_storage_dir()).join("rich_formats")
 }
 
-fn save_rich_format_to_disk(data: &[u8], hash: &str, extension: &str) -> String {
-    let dir = rich_formats_dir();
-    if !dir.exists() {
-        if let Err(e) = fs::create_dir_all(&dir) {
-            error!("创建富格式文件夹时出错: {}", e);
-        }
-    }
-    let file_path = dir.join(format!("{}.{}", hash, extension));
-    if !file_path.exists() {
-        if let Err(e) = history_store::write_file(&file_path, data) {
-            error!("写入富格式文件时出错: {}", e);
-        }
-    }
-    native_path_string(&file_path)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PersistedFile {
+    Created(String),
+    Reused(String),
 }
 
-fn save_captured_data(data: &[u8], hash: &str) -> Option<String> {
-    save_to_disk(data, hash)
+impl PersistedFile {
+    pub(crate) fn into_path(self) -> String {
+        match self {
+            Self::Created(path) | Self::Reused(path) => path,
+        }
+    }
+
+    fn created_path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Created(path) => Some(PathBuf::from(path)),
+            Self::Reused(_) => None,
+        }
+    }
+}
+
+/// 追踪本次写入链路中真正新建的内部附件文件；若中途失败或未提交，
+/// 在 Drop 时通过 `delete_unreferenced_internal_paths` 安全回滚回收孤儿文件，
+/// 避免并发场景下误删已被其他记录复用入库的共享文件。
+struct NewlyCreatedFilesGuard {
+    paths: HashSet<PathBuf>,
+    committed: bool,
+}
+
+impl NewlyCreatedFilesGuard {
+    fn new() -> Self {
+        Self {
+            paths: HashSet::new(),
+            committed: false,
+        }
+    }
+
+    fn track(&mut self, persisted: &PersistedFile) {
+        if let Some(path) = persisted.created_path() {
+            self.paths.insert(path);
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for NewlyCreatedFilesGuard {
+    fn drop(&mut self) {
+        if !self.committed && !self.paths.is_empty() {
+            delete_unreferenced_internal_paths(std::mem::take(&mut self.paths));
+        }
+    }
+}
+
+fn persist_file_atomically(
+    dir: &Path,
+    file_path: &Path,
+    data: &[u8],
+) -> Result<PersistedFile, String> {
+    use std::io::Write;
+
+    if data.is_empty() {
+        return Err("cannot persist empty clipboard payload".to_string());
+    }
+    if let Ok(meta) = fs::metadata(file_path) {
+        if meta.is_file() && meta.len() > 0 {
+            return Ok(PersistedFile::Reused(native_path_string(file_path)));
+        }
+    }
+    fs::create_dir_all(dir)
+        .map_err(|error| format!("failed to create storage directory: {error}"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|error| format!("failed to create temp file: {error}"))?;
+    temp.write_all(data)
+        .map_err(|error| format!("failed to write temp file: {error}"))?;
+    match temp.persist_noclobber(file_path) {
+        Ok(_) => Ok(PersistedFile::Created(native_path_string(file_path))),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match fs::metadata(file_path) {
+                Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                    Ok(PersistedFile::Reused(native_path_string(file_path)))
+                }
+                Ok(meta) if meta.is_file() && meta.len() == 0 => {
+                    // 历史遗留 0 字节占位文件：使用同目录临时文件原子覆盖修复。
+                    error.file.persist(file_path).map_err(|err| {
+                        format!("failed to atomically replace zero-byte file: {}", err.error)
+                    })?;
+                    Ok(PersistedFile::Created(native_path_string(file_path)))
+                }
+                _ => Err(format!(
+                    "failed to persist file atomically: {}",
+                    error.error
+                )),
+            }
+        }
+        Err(error) => Err(format!(
+            "failed to persist file atomically: {}",
+            error.error
+        )),
+    }
+}
+
+fn save_rich_format_to_disk(
+    data: &[u8],
+    hash: &str,
+    extension: &str,
+) -> Result<PersistedFile, String> {
+    let dir = rich_formats_dir();
+    let file_path = dir.join(format!("{}.{}", hash, extension));
+    persist_file_atomically(&dir, &file_path, data)
+}
+
+fn save_to_disk_persisted(data: &[u8], hash: &str) -> Result<PersistedFile, String> {
+    let dir = data_dir();
+    let path = dir.join(hash);
+    persist_file_atomically(&dir, &path, data)
+}
+
+fn save_captured_data(data: &[u8], hash: &str) -> Option<PersistedFile> {
+    save_to_disk_persisted(data, hash)
         .map_err(|error| error!("Failed to store captured clipboard file: {error}"))
         .ok()
 }
 
 pub(crate) fn save_to_disk(data: &[u8], hash: &str) -> Result<String, String> {
-    use std::io::Write;
-
-    let dir = data_dir();
-    let path = dir.join(hash);
-    if !path.is_file() {
-        fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|error| error.to_string())?;
-        temp.write_all(data).map_err(|error| error.to_string())?;
-        if let Err(error) = temp.persist_noclobber(&path) {
-            if error.error.kind() != std::io::ErrorKind::AlreadyExists || !path.is_file() {
-                return Err(error.error.to_string());
-            }
-        }
-    }
-    Ok(native_path_string(&path))
+    save_to_disk_persisted(data, hash).map(PersistedFile::into_path)
 }
 
 #[cfg(test)]
@@ -4421,7 +5167,9 @@ mod tests {
         let bold = "<b>★</b>".as_bytes();
         insert_test_room_rich_text(old.clone(), "★".into(), bold.to_vec(), "", 1);
         let mut meta = rich_clipboard_meta(&old).unwrap();
-        meta.html_path = save_rich_format_to_disk(bold, &old, "cf_html");
+        meta.html_path = save_rich_format_to_disk(bold, &old, "cf_html")
+            .unwrap()
+            .into_path();
         db().execute(
             "UPDATE clipboard SET source=?1 WHERE hash=?2",
             rusqlite::params![
@@ -4608,6 +5356,388 @@ mod tests {
         );
         crate::paste_queue::set_active(false);
         assert!(Path::new(&rich_clipboard_meta(&queued).unwrap().rtf_path).is_file());
+
+        // 扩展验证 V-09：先 HTML 后 HTML+RTF 升级后，无引用旧 .cf_html 及大文本旧 data/ 文件立即回收；
+        // 删除唯一可见行后导出归档不含已删旧文件；而存在队列/撤销引用时旧文件受到保护不被误删。
+        let large_text = "L".repeat(LARGE_TEXT_THRESHOLD_BYTES + 32);
+        let large_html = b"<b>large-upgrade</b>".to_vec();
+        let large_rtf = br"{\rtf1 large-upgrade}".to_vec();
+        let old_hash = capture_rich_text_from_app(
+            large_text.clone(),
+            Some(large_html.clone()),
+            None,
+            None,
+            "Word",
+            "",
+            CaptureContext {
+                time: 100,
+                queue_epoch: None,
+            },
+        )
+        .unwrap();
+        let old_meta = rich_clipboard_meta(&old_hash).unwrap();
+        let old_stored = stored_history_item(&old_hash).unwrap();
+        let old_html_path = PathBuf::from(&old_meta.html_path);
+        let old_data_path = PathBuf::from(&old_stored.content);
+        assert!(old_html_path.is_file());
+        assert!(old_data_path.is_file());
+
+        // 无队列引用时升级替换旧行 → 旧 .cf_html 与旧大文本 data/ 文件立即回收。
+        let upgraded_hash = capture_rich_text_from_app(
+            large_text.clone(),
+            Some(large_html.clone()),
+            Some(large_rtf.clone()),
+            None,
+            "Word",
+            "",
+            CaptureContext {
+                time: 101,
+                queue_epoch: None,
+            },
+        )
+        .unwrap();
+        assert_ne!(upgraded_hash, old_hash);
+        assert!(
+            !old_html_path.exists(),
+            "升级替换旧行后无引用旧 .cf_html 必须被安全回收"
+        );
+        assert!(
+            !old_data_path.exists(),
+            "升级替换旧行后无引用旧大文本 data/ 文件必须被安全回收"
+        );
+        let upgraded_meta = rich_clipboard_meta(&upgraded_hash).unwrap();
+        assert!(Path::new(&upgraded_meta.html_path).is_file());
+        assert!(Path::new(&upgraded_meta.rtf_path).is_file());
+
+        // 删除该唯一可见行后导出归档，验证归档内不含已删旧文件。
+        delete_by_hash(&upgraded_hash).unwrap();
+        let archive_file = app_data.path().join("exported.vpaste");
+        crate::history_archive::export_history_archive_impl(
+            None,
+            archive_file.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let archive_bytes = fs::read(&archive_file).unwrap();
+        let archive_text = String::from_utf8_lossy(&archive_bytes);
+        assert!(
+            !archive_text.contains(old_html_path.file_name().unwrap().to_str().unwrap()),
+            "归档中绝不应泄漏已回收的旧 .cf_html"
+        );
+        assert!(
+            !archive_text.contains(old_data_path.file_name().unwrap().to_str().unwrap()),
+            "归档中绝不应泄漏已回收的旧 data/ 文件"
+        );
+
+        // 队列引用保护：开启队列捕获仅 HTML 条目后，再升级为 HTML+RTF，队列引用的旧 .cf_html 必须受保护不被误删。
+        crate::paste_queue::set_active(true);
+        let q_html = b"<b>queued-upgrade</b>".to_vec();
+        let q_rtf = br"{\rtf1 queued-upgrade}".to_vec();
+        let q_old_hash = capture_rich_text_from_app(
+            "queued-upgrade".into(),
+            Some(q_html.clone()),
+            None,
+            None,
+            "Word",
+            "",
+            true,
+        )
+        .unwrap();
+        let q_old_meta = crate::paste_queue::rich_clipboard_meta(&q_old_hash).unwrap();
+        let q_old_html_path = PathBuf::from(&q_old_meta.html_path);
+        assert!(q_old_html_path.is_file());
+        let q_new_hash = capture_rich_text_from_app(
+            "queued-upgrade".into(),
+            Some(q_html),
+            Some(q_rtf),
+            None,
+            "Word",
+            "",
+            true,
+        )
+        .unwrap();
+        assert_ne!(q_new_hash, q_old_hash);
+        assert!(
+            q_old_html_path.is_file(),
+            "粘贴队列仍引用旧条目时，旧 .cf_html 必须受保护不被误删"
+        );
+        crate::paste_queue::set_active(false);
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn save_rich_format_to_disk_failure_does_not_persist_broken_row() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        // 在 rich_formats 路径位置放一个普通文件，制造目录创建/落盘必败。
+        let blocking_file = app_data.path().join("rich_formats");
+        fs::write(&blocking_file, b"not-a-directory").unwrap();
+
+        let saved = capture_rich_text_from_app(
+            "cannot-persist".into(),
+            Some(b"<b>cannot-persist</b>".to_vec()),
+            Some(br"{\rtf1 cannot-persist}".to_vec()),
+            None,
+            "Word",
+            "",
+            false,
+        );
+        assert!(saved.is_none(), "富格式写盘失败必须中止且不返回 hash");
+        let count: i64 = db()
+            .query_row("SELECT count(*) FROM clipboard", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "富格式写盘失败绝不可写入断链脏记录入库");
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn persist_file_rejects_empty_and_atomically_replaces_zero_byte_file() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+
+        assert!(
+            save_rich_format_to_disk(&[], "empty-rich", "cf_html").is_err(),
+            "save_rich_format_to_disk 必须显式拒绝空数据"
+        );
+        assert!(
+            save_to_disk(&[], "empty-data").is_err(),
+            "save_to_disk 必须显式拒绝空数据"
+        );
+
+        // 预先制造 0 字节损坏占位文件，验证原子覆盖并返回 Created。
+        fs::create_dir_all(rich_formats_dir()).unwrap();
+        let zero_rich = rich_formats_dir().join("zero-rich.cf_html");
+        fs::write(&zero_rich, b"").unwrap();
+        let persisted_rich = save_rich_format_to_disk(b"<b>ok</b>", "zero-rich", "cf_html")
+            .expect("0 字节富格式文件应被原子覆盖");
+        assert!(matches!(persisted_rich, PersistedFile::Created(_)));
+        assert_eq!(fs::read(&zero_rich).unwrap(), b"<b>ok</b>");
+
+        // 再次写入已有非空文件应返回 Reused。
+        let reused_rich = save_rich_format_to_disk(b"<b>ok</b>", "zero-rich", "cf_html").unwrap();
+        assert!(matches!(reused_rich, PersistedFile::Reused(_)));
+
+        // data/ 下同理验证 0 字节覆盖与非空复用。
+        fs::create_dir_all(data_dir()).unwrap();
+        let zero_data = data_dir().join("zero-data");
+        fs::write(&zero_data, b"").unwrap();
+        let persisted_data =
+            save_to_disk_persisted(b"payload", "zero-data").expect("0 字节大文件应被原子覆盖");
+        assert!(matches!(persisted_data, PersistedFile::Created(_)));
+        assert_eq!(fs::read(&zero_data).unwrap(), b"payload");
+        let reused_data = save_to_disk_persisted(b"payload", "zero-data").unwrap();
+        assert!(matches!(reused_data, PersistedFile::Reused(_)));
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn newly_created_files_guard_cleans_orphans_on_large_text_or_db_failure_without_touching_reused(
+    ) {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        // 1. 阻塞 data 目录使大文本落盘失败，验证前面已新建的富文本附件被 RAII 守卫全部回收。
+        let large_text = "A".repeat(LARGE_TEXT_THRESHOLD_BYTES + 128);
+        let blocking_data = app_data.path().join("data");
+        fs::write(&blocking_data, b"block-data-dir").unwrap();
+        let res = capture_rich_text_from_app(
+            large_text.clone(),
+            Some(b"<b>large-rich-fail</b>".to_vec()),
+            Some(br"{\rtf1 large-rich-fail}".to_vec()),
+            None,
+            "Word",
+            "",
+            false,
+        );
+        assert!(res.is_none(), "大文本落盘失败时必须中止整条富文本入库");
+        let remaining_rich: Vec<_> = fs::read_dir(rich_formats_dir())
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        assert!(
+            remaining_rich.is_empty(),
+            "大文本落盘失败后，前面新建的 .cf_html/.rtf 孤儿必须被回收，实际残留: {remaining_rich:?}"
+        );
+        fs::remove_file(&blocking_data).unwrap();
+
+        // 2. 先正常入库一条大文本记录（作为已存在复用目标），再通过 DB 触发器模拟后续 INSERT 全失败。
+        let reused_text = "R".repeat(LARGE_TEXT_THRESHOLD_BYTES + 64);
+        let reused_hash = insert_text_from_app(reused_text.clone(), "Notes", "").unwrap();
+        let reused_data_path = data_dir().join(&reused_hash);
+        assert!(reused_data_path.is_file());
+
+        db().execute_batch(
+            "CREATE TRIGGER fail_all_clipboard_inserts
+             BEFORE INSERT ON clipboard
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated insert failure');
+             END;",
+        )
+        .unwrap();
+
+        // 富文本（含大文本 + 富格式）因 DB 失败回滚：新建 .cf_html/.rtf 与 data/ 文件全部回收。
+        let failed_rich_text = "B".repeat(LARGE_TEXT_THRESHOLD_BYTES + 256);
+        let failed_rich_hash = rich_text_history_hash(
+            &failed_rich_text,
+            Some(b"<b>db-fail</b>"),
+            Some(br"{\rtf1 db-fail}"),
+            None,
+        );
+        let failed_rich_data = data_dir().join(&failed_rich_hash);
+        assert!(capture_rich_text_from_app(
+            failed_rich_text,
+            Some(b"<b>db-fail</b>".to_vec()),
+            Some(br"{\rtf1 db-fail}".to_vec()),
+            None,
+            "Word",
+            "",
+            false,
+        )
+        .is_none());
+        assert!(
+            !failed_rich_data.exists(),
+            "DB 失败时新建的富文本大文本文件必须被回收"
+        );
+        let remaining_rich_after_db: Vec<_> = fs::read_dir(rich_formats_dir())
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        assert!(
+            remaining_rich_after_db.is_empty(),
+            "DB 失败时新建的富格式附件必须全部被回收"
+        );
+
+        // 纯大文本与图片在 DB 失败时同样回收新建 data/ 文件，且已有复用文件完好无损。
+        let failed_plain = "C".repeat(LARGE_TEXT_THRESHOLD_BYTES + 300);
+        let failed_plain_hash = calculate_xxhash64(failed_plain.as_bytes());
+        assert!(insert_text_from_app(failed_plain, "Notes", "").is_none());
+        assert!(!data_dir().join(&failed_plain_hash).exists());
+
+        let failed_image = include_bytes!("../../icons/32x32.png").to_vec();
+        let failed_image_hash = calculate_xxhash64(&failed_image);
+        assert!(insert_image_with_text_and_app(&failed_image, "", "Preview", "").is_none());
+        assert!(!data_dir().join(&failed_image_hash).exists());
+        assert!(
+            reused_data_path.is_file(),
+            "已有存活记录引用的 data/ 文件绝不能被误删"
+        );
+
+        db().execute("DROP TRIGGER fail_all_clipboard_inserts", [])
+            .unwrap();
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn insert_history_upgrade_aborts_on_db_read_error_without_deleting_old_files() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        let old_hash = capture_rich_text_from_app(
+            "upgrade-abort-sample".into(),
+            Some(b"<b>old</b>".to_vec()),
+            None,
+            None,
+            "Word",
+            "",
+            false,
+        )
+        .unwrap();
+        let old_html = PathBuf::from(rich_clipboard_meta(&old_hash).unwrap().html_path);
+        assert!(old_html.is_file());
+
+        // 将 item_type 置为 NULL，使 SELECT replaced_old 的 read_stored_item 返回真实 rusqlite 类型解码错误。
+        db().execute(
+            "UPDATE clipboard SET item_type = NULL WHERE hash = ?1",
+            [&old_hash],
+        )
+        .unwrap();
+        let dummy_item = Item {
+            id: 0,
+            content: "upgrade-abort-sample".into(),
+            preview_content: "upgrade-abort-sample".into(),
+            text_content: String::new(),
+            rich_html: String::new(),
+            app_source: "Word".into(),
+            app_icon_path: String::new(),
+            source_metadata: SourceMetadata::default(),
+            hash: "new-upgraded-hash".into(),
+            title_color: String::new(),
+            item_type: ItemType::Text,
+            time: current_timestamp_millis(),
+            search_index: 1,
+            label: 0,
+            pinned: false,
+            pinned_at: 0,
+            tags: Vec::new(),
+        };
+        let (stored, replaced, actual) = insert_history_item_with_replaced(
+            &dummy_item,
+            "upgrade-abort-sample",
+            "",
+            "Word",
+            "",
+            Some(&old_hash),
+        );
+        assert!(
+            !stored && replaced.is_none() && actual.is_none(),
+            "读取 replaced_old 遇到真实 DB 错误时不得吞错继续更新"
+        );
+        assert!(old_html.is_file(), "中止更新时旧附件必须完好保留");
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn copy_meta_returns_none_for_evicted_hash_and_err_for_corrupted_meta() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        // 1. 已清理删除的 hash 不应因 QueryReturnedNoRows 报错，返回 Ok(None)。
+        let evicted = insert_text_from_app("to-be-evicted".into(), "App", "").unwrap();
+        delete_by_hash(&evicted).unwrap();
+        assert!(copy_meta(Some(&evicted)).unwrap().is_none());
+
+        // 2. 行存在但 source 元数据损坏时，仍严格返回 Err。
+        let existing = insert_text_from_app("corrupted-meta".into(), "App", "").unwrap();
+        db().execute(
+            "UPDATE clipboard SET source = ?1 WHERE hash = ?2",
+            rusqlite::params!["vpaste-rich:{broken-json", existing],
+        )
+        .unwrap();
+        assert!(copy_meta(Some(&existing)).is_err());
         reset_test_storage_config();
     }
 
@@ -5002,6 +6132,116 @@ mod tests {
         let preview = read_rich_html_fragment(rich_path.to_str().unwrap()).unwrap();
         assert_eq!(preview.matches("data:image/").count(), 1);
         assert!(preview.contains("<img width=451 height=269 src=\"data:image/png;base64,AA==\""));
+    }
+
+    #[test]
+    fn excel_table_with_embedded_image_nested_layout_table_keeps_outer_table_and_styles() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let image_path = root.path().join("clip_image002.png");
+        fs::write(&image_path, include_bytes!("../../icons/32x32.png")).unwrap();
+        let image_url = reqwest::Url::from_file_path(&image_path).unwrap();
+
+        // 模拟 Excel 复制“带图片 + 多格式单元格”时的真实 CF_HTML：
+        // StartFragment..EndFragment 外层为裸 <tr>/<td>，带图单元格内部嵌套 mso-ignore:vglayout2 的 <table>。
+        let fragment = format!(
+            "<tr height=20><td class=xl65>标题A</td><td align=left valign=top><!--[if gte vml 1]><v:shape><v:imagedata src=\"file:///missing/clip_image001.png\"/></v:shape><![endif]--><![if !vml]><span style='mso-ignore:vglayout;position:absolute'><img width=32 height=32 src=\"{image_url}\"></span><![endif]><span style='mso-ignore:vglayout2'><table cellpadding=0 cellspacing=0><tr><td class=xl66>带图格</td></tr></table></span></td></tr><tr height=20><td class=xl66>行2A</td><td class=xl65>行2B</td></tr>"
+        );
+        let html_doc = format!(
+            "<html><head><style>.xl65{{color:red;font-weight:700;background:yellow}} .xl66{{color:blue}}</style></head><body><table><!--StartFragment-->{fragment}<!--EndFragment--></table></body></html>"
+        );
+        let start_fragment =
+            html_doc.find("<!--StartFragment-->").unwrap() + "<!--StartFragment-->".len();
+        let end_fragment = html_doc.find("<!--EndFragment-->").unwrap();
+        let header_placeholder = format!(
+            "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+            0, 0, 0, 0
+        );
+        let offset = header_placeholder.len();
+        let cf_html = format!(
+            "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n{html_doc}",
+            offset,
+            offset + html_doc.len(),
+            offset + start_fragment,
+            offset + end_fragment,
+        );
+        let rich_path = root.path().join("excel-with-image.cf_html");
+        history_store::write_file(&rich_path, cf_html.as_bytes()).unwrap();
+
+        let render = rich_render_from_path(rich_path.to_str().unwrap()).unwrap();
+        assert_eq!(render.resources.len(), 1);
+        assert!(render.html.contains("<table><tbody><tr height=20>"));
+        // 用真实 HTML5 解析器验证外层 2x2 表格结构与单元格样式类未被剥离。
+        let parsed = scraper::Html::parse_fragment(&render.html);
+        let outer_table = parsed
+            .select(&scraper::Selector::parse("table").unwrap())
+            .next()
+            .expect("外层 Excel 表格必须存在");
+        let direct_rows: Vec<_> = outer_table
+            .select(&scraper::Selector::parse("tr").unwrap())
+            .filter(|tr| {
+                tr.ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .find(|el| el.value().name() == "table")
+                    .is_some_and(|t| t.id() == outer_table.id())
+            })
+            .collect();
+        assert_eq!(direct_rows.len(), 2, "外层表格必须保留完整两行");
+        let row0_cells: Vec<_> = direct_rows[0]
+            .children()
+            .filter_map(scraper::ElementRef::wrap)
+            .filter(|el| el.value().name() == "td")
+            .collect();
+        assert_eq!(row0_cells.len(), 2, "首行必须保留完整两列");
+        assert_eq!(row0_cells[0].value().attr("class"), Some("xl65"));
+        assert!(row0_cells[1]
+            .select(&scraper::Selector::parse("img").unwrap())
+            .next()
+            .and_then(|img| img.value().attr("src"))
+            .is_some_and(|src| src.starts_with("vpaste-rich-image:")));
+
+        // 同时验证 WebView 路径 read_rich_html_fragment 同样正确包裹外层表格。
+        let web_preview = read_rich_html_fragment(rich_path.to_str().unwrap()).unwrap();
+        assert!(web_preview.contains("<table><tbody><tr height=20>"));
+        assert!(web_preview.contains("data:image/png;base64,"));
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn wrap_excel_table_fragment_handles_comments_cols_and_outer_tables() {
+        // 注释里的 <table> 不能阻止外层 <tr> 包裹。
+        assert_eq!(
+            wrap_excel_table_fragment("<!-- <table> --><tr><td>A</td></tr>".into()),
+            "<table><tbody><!-- <table> --><tr><td>A</td></tr></tbody></table>"
+        );
+        // 带 <col> 的 Excel 片段用 <table>...</table> 包裹以保留列定义。
+        assert_eq!(
+            wrap_excel_table_fragment(
+                "<col width=72><tr><td><span><table><tr><td>B</td></tr></table></span></td></tr>"
+                    .into()
+            ),
+            "<table><col width=72><tr><td><span><table><tr><td>B</td></tr></table></span></td></tr></table>"
+        );
+        // 裸单元格内嵌 <table> 必须包裹为 <table><tbody><tr>...</tr></tbody></table>。
+        assert_eq!(
+            wrap_excel_table_fragment("<td><span><table><tr><td>B</td></tr></table></span></td>".into()),
+            "<table><tbody><tr><td><span><table><tr><td>B</td></tr></table></span></td></tr></tbody></table>"
+        );
+        // 外层已有 <table> 或普通正文不得重复包裹。
+        assert_eq!(
+            wrap_excel_table_fragment("<p>前文</p><table><tr><td>A</td></tr></table>".into()),
+            "<p>前文</p><table><tr><td>A</td></tr></table>"
+        );
+        assert_eq!(
+            wrap_excel_table_fragment("<p>纯段落</p>".into()),
+            "<p>纯段落</p>"
+        );
     }
 
     #[test]
@@ -6583,6 +7823,1298 @@ mod tests {
 
         engine::shutdown_runtime_for_tests();
         *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() = None;
+    }
+
+    fn wrap_test_cf_html(body: &str, trailing: &[u8]) -> Vec<u8> {
+        let frag_start = body.find("<!--StartFragment-->").unwrap_or(0);
+        let frag_end = body
+            .find("<!--EndFragment-->")
+            .map(|i| i + "<!--EndFragment-->".len())
+            .unwrap_or(body.len());
+        let placeholder = format!(
+            "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+            0, 0, 0, 0
+        );
+        let start_html = placeholder.len();
+        let end_html = start_html + body.len();
+        let header = format!(
+            "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+            start_html,
+            end_html,
+            start_html + frag_start,
+            start_html + frag_end
+        );
+        let mut out = Vec::with_capacity(end_html + trailing.len());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(body.as_bytes());
+        out.extend_from_slice(trailing);
+        out
+    }
+
+    #[test]
+    fn word_equivalent_rich_captures_dedup_preserve_metadata_and_enqueue_in_paste_queue() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+        crate::paste_queue::set_active(false);
+        let _ = crate::paste_queue::clear();
+
+        let html_body = "<html><head><link rel=File-List href=\"file:///C:/Temp/msohtmlclip1/01/filelist.xml\"><style>.p{font-weight:700}</style></head><body><!--StartFragment--><p class=p>AuditWordText-001</p><!--EndFragment--></body></html>";
+        let html_1 = wrap_test_cf_html(html_body, b"");
+        let html_2 = wrap_test_cf_html(html_body, b"\0\0");
+        let html_3 = wrap_test_cf_html(html_body, b"\0");
+
+        let rtf_1 = concat!(
+            "{\\rtf1\\ansi\\deff0",
+            "{\\*\\rsidtbl \\rsid100001\\rsid200002}",
+            "{\\*\\xmlnstbl {\\xmlns1 http://schemas.microsoft.com/office/word/2003/wordml}}",
+            "{\\*\\datastore 010500000200000071f44f9700000000}",
+            "\\pard\\b\\insrsid3959082 AuditWordText-001\\par}\0"
+        )
+        .as_bytes()
+        .to_vec();
+        let rtf_2 = concat!(
+            "{\\rtf1\\ansi\\deff0",
+            "{\\*\\rsidtbl \\rsid100001\\rsid300003}",
+            "{\\*\\xmlnstbl {\\xmlns1 http://schemas.microsoft.\r\ncom/office/word/2003/wordml}}",
+            "{\\*\\datastore 010500000200000099f44f9700000000}",
+            "\\pard\\b\\insrsid15606852 AuditWordText-001\\par}\0"
+        )
+        .as_bytes()
+        .to_vec();
+        let rtf_3 = concat!(
+            "{\\rtf1\\ansi\\deff0",
+            "{\\*\\rsidtbl \\rsid100001\\rsid400004}",
+            "{\\*\\xmlnstbl {\\xmlns1 http://schemas.microsoft.com/office/word/2003/wordml}}",
+            "{\\*\\datastore 0105000002000000bef44f9700000000}",
+            "\\pard\\b\\insrsid7632896\r\nAuditWordText-001\\par}\0"
+        )
+        .as_bytes()
+        .to_vec();
+
+        // 第 1 次复制入库。
+        let h1 = capture_rich_text_from_app(
+            "AuditWordText-001".into(),
+            Some(html_1),
+            Some(rtf_1.clone()),
+            None,
+            "WINWORD",
+            "",
+            CaptureContext {
+                time: 1_000,
+                queue_epoch: None,
+            },
+        )
+        .unwrap();
+        let row1: (i64, String) = db()
+            .query_row(
+                "SELECT id, source FROM clipboard WHERE hash = ?1",
+                [&h1],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let meta1 = rich_meta_from_source(&row1.1).unwrap();
+        // 为首条记录打上置顶与标签，验证等价命中时 100% 保留。
+        db().execute(
+            "UPDATE clipboard SET pinned = 1, pinned_at = 555, label = 3 WHERE hash = ?1",
+            [&h1],
+        )
+        .unwrap();
+
+        // 第 2 次复制（仅动态噪声变化，队列关闭）：应复用到同一 hash 并刷新 time，保留 id/pinned/label/原附件。
+        let h2 = capture_rich_text_from_app(
+            "AuditWordText-001".into(),
+            Some(html_2),
+            Some(rtf_2),
+            None,
+            "WINWORD",
+            "",
+            CaptureContext {
+                time: 2_000,
+                queue_epoch: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(h2, h1);
+        let total_rows: i64 = db()
+            .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 1);
+        let (id2, time2, pinned2, pinned_at2, label2, source2): (i64, u64, bool, u64, u64, String) =
+            db().query_row(
+                "SELECT id, time, pinned, pinned_at, label, source FROM clipboard WHERE hash = ?1",
+                [&h1],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(id2, row1.0);
+        assert_eq!(time2, 2_000);
+        assert!(pinned2);
+        assert_eq!(pinned_at2, 555);
+        assert_eq!(label2, 3);
+        assert_eq!(source2, row1.1);
+        assert_eq!(fs::read(&meta1.rtf_path).unwrap(), rtf_1);
+
+        // 第 3 次复制（粘贴队列开启）：必须走完整入库+入队路径，不能仅 touch 漏入队！
+        crate::paste_queue::set_active(true);
+        let epoch = crate::paste_queue::activation_epoch();
+        let h3 = capture_rich_text_from_app(
+            "AuditWordText-001".into(),
+            Some(html_3),
+            Some(rtf_3),
+            None,
+            "WINWORD",
+            "",
+            CaptureContext {
+                time: 3_000,
+                queue_epoch: Some(epoch),
+            },
+        )
+        .unwrap();
+        assert_eq!(h3, h1);
+        let total_rows_after_queue: i64 = db()
+            .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total_rows_after_queue, 1);
+        let queued = crate::paste_queue::ordered_hashes().unwrap();
+        assert_eq!(queued, vec![h1.clone()]);
+
+        crate::paste_queue::set_active(false);
+        let _ = crate::paste_queue::clear();
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn word_equivalent_shppict_with_jittering_nonshppict_dedups_while_different_images_stay_separate(
+    ) {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 两次不同图片故意共享相同的 msohtmlclip 临时路径，验证仅凭 RTF 自包含 shppict 判定，绝不重读外部路径误并。
+        let html = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><p>WordImgDoc</p><v:imagedata src=\"file:///C:/Temp/msohtmlclip1/01/clip_image001.png\"/><!--EndFragment--></body></html>",
+            b"",
+        );
+        let rtf_img_a_1 = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid101}{\\*\\datastore 010500001111}\\insrsid101{\\*\\shppict{\\pict\\pngblip 89504e4701020304}}{\\nonshppict{\\pict\\wmetafile8 aaaa1111}}WordImgDoc\\par}\0".to_vec();
+        let rtf_img_a_2 = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid202}{\\*\\datastore 010500002222}\\insrsid202{\\*\\shppict{\\pict\\pngblip 89504e4701020304}}{\\nonshppict{\\pict\\wmetafile8 bbbb9999}}WordImgDoc\\par}\0".to_vec();
+        let rtf_img_b = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid303}{\\*\\datastore 010500003333}\\insrsid303{\\*\\shppict{\\pict\\pngblip 89504e47ffffffff}}{\\nonshppict{\\pict\\wmetafile8 aaaa1111}}WordImgDoc\\par}\0".to_vec();
+
+        let h_a1 = insert_rich_text_from_app(
+            "WordImgDoc".into(),
+            Some(html.clone()),
+            Some(rtf_img_a_1),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_a2 = insert_rich_text_from_app(
+            "WordImgDoc".into(),
+            Some(html.clone()),
+            Some(rtf_img_a_2),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_b = insert_rich_text_from_app(
+            "WordImgDoc".into(),
+            Some(html),
+            Some(rtf_img_b),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+
+        assert_eq!(h_a1, h_a2);
+        assert_ne!(h_a1, h_b);
+        let total_rows: i64 = db()
+            .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 2);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn equivalent_rich_capture_rejects_semantic_cross_app_ambiguous_and_external_unverified_cases()
+    {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 1. 跨应用与匿名空来源绝不误合并。
+        let html = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><p>SameText</p><!--EndFragment--></body></html>",
+            b"",
+        );
+        let rtf_1 = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid1}SameText}".to_vec();
+        let rtf_2 = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid2}SameText}".to_vec();
+        let h_word = insert_rich_text_from_app(
+            "SameText".into(),
+            Some(html.clone()),
+            Some(rtf_1.clone()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_chrome = insert_rich_text_from_app(
+            "SameText".into(),
+            Some(html.clone()),
+            Some(rtf_2.clone()),
+            None,
+            "chrome",
+            "",
+        )
+        .unwrap();
+        let h_anon = insert_rich_text_from_app(
+            "SameText".into(),
+            Some(html.clone()),
+            Some(b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid3}SameText}".to_vec()),
+            None,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_word, h_chrome);
+        assert_ne!(h_word, h_anon);
+        assert_ne!(h_chrome, h_anon);
+
+        // 2. 同应用不同样式 / 不同 \binN（内嵌 \0） / 孤立 nonshppict 绝不误合并。
+        let h_bold = insert_rich_text_from_app(
+            "Styled".into(),
+            Some(html.clone()),
+            Some(b"{\\rtf1\\ansi\\b Styled}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_italic = insert_rich_text_from_app(
+            "Styled".into(),
+            Some(html.clone()),
+            Some(b"{\\rtf1\\ansi\\i Styled}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_bold, h_italic);
+
+        let mut bin_a = b"{\\rtf1\\ansi{\\pict\\bin5 ".to_vec();
+        bin_a.extend_from_slice(b"A\0}x1");
+        bin_a.extend_from_slice(b"}BinDoc}");
+        let mut bin_b = b"{\\rtf1\\ansi{\\pict\\bin5 ".to_vec();
+        bin_b.extend_from_slice(b"A\0}x2");
+        bin_b.extend_from_slice(b"}BinDoc}");
+        let h_bin_a =
+            insert_rich_text_from_app("BinDoc".into(), None, Some(bin_a), None, "WINWORD", "")
+                .unwrap();
+        let h_bin_b =
+            insert_rich_text_from_app("BinDoc".into(), None, Some(bin_b), None, "WINWORD", "")
+                .unwrap();
+        assert_ne!(h_bin_a, h_bin_b);
+
+        // 3. HTML 引用外部 msohtmlclip 图片且无自包含 PNG/RTF 嵌图时绝不误合并。
+        let ext_html_1 = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><img src=\"file:///C:/Temp/msohtmlclip1/01/clip_image001.png\"/><!--EndFragment--></body></html>",
+            b"",
+        );
+        let ext_html_2 = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><img src=\"file:///C:/Temp/msohtmlclip1/01/clip_image001.png\"/><!--EndFragment--></body></html>",
+            b"\0",
+        );
+        let h_ext1 = insert_rich_text_from_app(
+            "ExtImg".into(),
+            Some(ext_html_1),
+            Some(b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid1}ExtImg}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_ext2 = insert_rich_text_from_app(
+            "ExtImg".into(),
+            Some(ext_html_2),
+            Some(b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid2}ExtImg}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_ext1, h_ext2);
+
+        // 4. 歧义护栏：当库中已存在 2 条等价历史候选时，新捕获必须放弃合并并独立建行。
+        let amb_html = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><p>AmbiguousDoc</p><!--EndFragment--></body></html>",
+            b"",
+        );
+        let amb_rtf_1 = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid11}AmbiguousDoc}".to_vec();
+        let amb_rtf_2 = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid22}AmbiguousDoc}".to_vec();
+        let amb_rtf_3 = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid33}AmbiguousDoc}".to_vec();
+        // 先绕过等价匹配人工写入两条不同原始 hash 的遗留等价历史行。
+        let hash_amb_1 =
+            rich_text_history_hash("AmbiguousDoc", Some(&amb_html), Some(&amb_rtf_1), None);
+        let hash_amb_2 =
+            rich_text_history_hash("AmbiguousDoc", Some(&amb_html), Some(&amb_rtf_2), None);
+        for (h, rtf_bytes) in [(&hash_amb_1, &amb_rtf_1), (&hash_amb_2, &amb_rtf_2)] {
+            let hp = save_rich_format_to_disk(&amb_html, h, "cf_html")
+                .unwrap()
+                .into_path();
+            let rp = save_rich_format_to_disk(rtf_bytes, h, "rtf")
+                .unwrap()
+                .into_path();
+            let src = format!(
+                "{}{}",
+                RICH_META_PREFIX,
+                serde_json::to_string(&RichClipboardMeta {
+                    version: 1,
+                    html_path: hp,
+                    rtf_path: rp,
+                    png_path: String::new(),
+                })
+                .unwrap()
+            );
+            db().execute(
+                "INSERT INTO clipboard(hash,content,preview_content,time,title_color,item_type,icon,source,app_source,app_icon_path,search_index,source_is_remote,source_bundle_id)
+                 VALUES (?1,'AmbiguousDoc','AmbiguousDoc',100,'','Text','',?2,'WINWORD','',0,0,'')",
+                rusqlite::params![h, src],
+            )
+            .unwrap();
+        }
+        let h_amb_3 = insert_rich_text_from_app(
+            "AmbiguousDoc".into(),
+            Some(amb_html),
+            Some(amb_rtf_3),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_amb_3, hash_amb_1);
+        assert_ne!(h_amb_3, hash_amb_2);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn store_equivalent_existing_item_refuses_insert_when_row_was_concurrently_deleted() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        let item = Item {
+            id: 0,
+            content: "DeletedDoc".into(),
+            preview_content: "DeletedDoc".into(),
+            text_content: String::new(),
+            rich_html: String::new(),
+            app_source: "WINWORD".into(),
+            app_icon_path: String::new(),
+            source_metadata: SourceMetadata::default(),
+            hash: "missing-existing-hash".into(),
+            title_color: String::new(),
+            item_type: ItemType::Text,
+            time: 1_234,
+            search_index: 1,
+            label: 0,
+            pinned: false,
+            pinned_at: 0,
+            tags: Vec::new(),
+        };
+        let res = store_equivalent_existing_item(
+            &item,
+            "DeletedDoc",
+            "vpaste-rich:{\"version\":1,\"html_path\":\"stale\",\"rtf_path\":\"stale\",\"png_path\":\"\"}",
+            "WINWORD",
+            "",
+            CaptureContext {
+                time: 1_234,
+                queue_epoch: None,
+            },
+            EquivalentRowSnapshot {
+                id: 999_999,
+                hash: "missing-existing-hash",
+                source: "vpaste-rich:{\"version\":1,\"html_path\":\"stale\",\"rtf_path\":\"stale\",\"png_path\":\"\"}",
+                content: "DeletedDoc",
+                app_source: "WINWORD",
+                source_bundle_id: "",
+            },
+        );
+        // 目标旧行已被并发删除时，绝不可 INSERT 写入悬空旧附件路径。
+        assert_eq!(res, None);
+        assert_eq!(count_by_hash(&"missing-existing-hash".to_string()), 0);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn raw_html_comment_fake_cf_html_offsets_stay_separate_from_capture_entry() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 裸 HTML 含伪造注释 StartHTML:0 EndHTML:0（非 Version: 开头），必须原样保留并保持不同 href 分卡。
+        let h_a = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(b"<!--StartHTML:0 EndHTML:0--><a href=\"a\">Doc</a>".to_vec()),
+            None,
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_b = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(b"<!--StartHTML:0 EndHTML:0--><a href=\"b\">Doc</a>".to_vec()),
+            None,
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_a, h_b);
+        let total: i64 = db()
+            .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 2);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn html_quoted_gt_multi_url_and_empty_pict_or_plain_bin_reject_merge_from_capture_entry() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 1. 属性引号内含 '>' 的外部本地图片 + 仅改 \insrsid 号：外部图不可被提前截断，无自含图必须拒并。
+        let quoted_gt_html = b"<img alt=\">\" src=\"file:///a.png\">Doc".to_vec();
+        let h1 = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(quoted_gt_html.clone()),
+            Some(b"{\\rtf1\\insrsid1 Doc}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h2 = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(quoted_gt_html),
+            Some(b"{\\rtf1\\insrsid2 Doc}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h1, h2);
+
+        // 2. 单标签内联多 url(...) + 仅 1 张合法 RTF 嵌图（证据 1 < 2）：必须拒并。
+        let multi_url_html =
+            b"<div style=\"background:url(file:///a.png), url('clip_image002.png')\">MultiUrl</div>"
+                .to_vec();
+        let h3 = insert_rich_text_from_app(
+            "MultiUrl".into(),
+            Some(multi_url_html.clone()),
+            Some(b"{\\rtf1\\insrsid1{\\pict\\pngblip 89504e47}MultiUrl}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h4 = insert_rich_text_from_app(
+            "MultiUrl".into(),
+            Some(multi_url_html),
+            Some(b"{\\rtf1\\insrsid2{\\pict\\pngblip 89504e47}MultiUrl}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h3, h4);
+
+        // 3. 空 {\pict} 与正文普通 \binN 均不可充当外部本地图片的自包含证据：必须拒并。
+        let ext_html = b"<img src=\"file:///a.png\">EmptyPict".to_vec();
+        let h5 = insert_rich_text_from_app(
+            "EmptyPict".into(),
+            Some(ext_html.clone()),
+            Some(b"{\\rtf1\\insrsid1{\\pict}\\bin4 ABCD EmptyPict}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h6 = insert_rich_text_from_app(
+            "EmptyPict".into(),
+            Some(ext_html),
+            Some(b"{\\rtf1\\insrsid2{\\pict}\\bin4 ABCD EmptyPict}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h5, h6);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn shppict_empty_shell_intervening_tokens_and_negative_insrsid_stay_separate_from_capture_entry(
+    ) {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 1. 空壳 {\*\shppict{\pict}} 不得折叠紧随 {\nonshppict}。
+        let h_empty_1 = insert_rich_text_from_app(
+            "ShellDoc".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict}}{\\nonshppict{\\pict\\wmetafile8 1111}}ShellDoc}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_empty_2 = insert_rich_text_from_app(
+            "ShellDoc".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict}}{\\nonshppict{\\pict\\wmetafile8 2222}}ShellDoc}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_empty_1, h_empty_2);
+
+        // 2. 有效 shppict 与 nonshppict 间夹空格、\bin 或 \* 均断配不折叠。
+        for (label, sep) in [
+            ("SepSpace", b" " as &[u8]),
+            ("SepBin", b"\\bin1 X"),
+            ("SepStar", b"\\*"),
+        ] {
+            let mut rtf_1 = b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}".to_vec();
+            rtf_1.extend_from_slice(sep);
+            rtf_1.extend_from_slice(b"{\\nonshppict{\\pict\\wmetafile8 1111}}");
+            rtf_1.extend_from_slice(label.as_bytes());
+            rtf_1.push(b'}');
+
+            let mut rtf_2 = b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}".to_vec();
+            rtf_2.extend_from_slice(sep);
+            rtf_2.extend_from_slice(b"{\\nonshppict{\\pict\\wmetafile8 2222}}");
+            rtf_2.extend_from_slice(label.as_bytes());
+            rtf_2.push(b'}');
+
+            let ha =
+                insert_rich_text_from_app(label.into(), None, Some(rtf_1), None, "WINWORD", "")
+                    .unwrap();
+            let hb =
+                insert_rich_text_from_app(label.into(), None, Some(rtf_2), None, "WINWORD", "")
+                    .unwrap();
+            assert_ne!(ha, hb);
+        }
+
+        // 3. 负号参数 \insrsid-1 原样保留，绝不与 \insrsid-2 或 \insrsid1 合并。
+        let h_neg_1 = insert_rich_text_from_app(
+            "NegRsid".into(),
+            None,
+            Some(b"{\\rtf1\\insrsid-1 NegRsid}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_neg_2 = insert_rich_text_from_app(
+            "NegRsid".into(),
+            None,
+            Some(b"{\\rtf1\\insrsid-2 NegRsid}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_neg_1, h_neg_2);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn equivalent_snapshot_cas_rejects_stale_path_when_concurrent_update_mutates_source() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+        crate::paste_queue::set_active(true);
+        let _ = crate::paste_queue::clear();
+        let epoch = crate::paste_queue::activation_epoch();
+
+        let html = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><p>CasDoc</p><!--EndFragment--></body></html>",
+            b"",
+        );
+        let rtf_p = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid101}\\insrsid101 CasDoc}".to_vec();
+        let rtf_next = b"{\\rtf1\\ansi{\\*\\rsidtbl \\rsid202}\\insrsid202 CasDoc}".to_vec();
+
+        // 1. 写入初始记录，其磁盘附件为路径 P。
+        let h_initial = insert_rich_text_from_app(
+            "CasDoc".into(),
+            Some(html.clone()),
+            Some(rtf_p),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let meta_p = rich_clipboard_meta(&h_initial).unwrap();
+        assert!(Path::new(&meta_p.rtf_path).exists());
+
+        // 2. 在事务前读取等价候选，拿到指向旧路径 P 的快照。
+        let incoming_hash = rich_text_history_hash("CasDoc", Some(&html), Some(&rtf_next), None);
+        let matched = equivalent_rich_capture(
+            &incoming_hash,
+            "CasDoc",
+            "CasDoc",
+            Some(&html),
+            Some(&rtf_next),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let snapshot_p = EquivalentRowSnapshot {
+            id: matched.expected_id,
+            hash: &matched.hash,
+            source: &matched.source,
+            content: &matched.content,
+            app_source: &matched.app_source,
+            source_bundle_id: &matched.source_bundle_id,
+        };
+
+        // 3. 模拟并发更新在进入事务前把该行 source 从 P 改为新路径 Q，并清理失效旧文件 P。
+        let html_q = save_rich_format_to_disk(&html, "concurrent-q", "cf_html")
+            .unwrap()
+            .into_path();
+        let rtf_q = save_rich_format_to_disk(&rtf_next, "concurrent-q", "rtf")
+            .unwrap()
+            .into_path();
+        let source_q = format!(
+            "{}{}",
+            RICH_META_PREFIX,
+            serde_json::to_string(&RichClipboardMeta {
+                version: 1,
+                html_path: html_q.clone(),
+                rtf_path: rtf_q.clone(),
+                png_path: String::new(),
+            })
+            .unwrap()
+        );
+        db().execute(
+            "UPDATE clipboard SET source = ?1 WHERE id = ?2",
+            rusqlite::params![&source_q, matched.expected_id as i64],
+        )
+        .unwrap();
+        let _ = fs::remove_file(&meta_p.html_path);
+        let _ = fs::remove_file(&meta_p.rtf_path);
+        assert!(!Path::new(&meta_p.rtf_path).exists());
+
+        // 4. 用陈旧快照 P 执行事务更新：CAS 必须失配返回 None，绝不将失效 P 写回 DB 或入队！
+        let stale_item = Item {
+            id: 0,
+            content: matched.content.clone(),
+            preview_content: matched.preview_content.clone(),
+            text_content: String::new(),
+            rich_html: String::new(),
+            app_source: "WINWORD".into(),
+            app_icon_path: String::new(),
+            source_metadata: SourceMetadata::default(),
+            hash: matched.hash.clone(),
+            title_color: String::new(),
+            item_type: matched.item_type,
+            time: 9_999,
+            search_index: 1,
+            label: 0,
+            pinned: false,
+            pinned_at: 0,
+            tags: Vec::new(),
+        };
+        let cas_res = store_equivalent_existing_item(
+            &stale_item,
+            "CasDoc",
+            &matched.source,
+            "WINWORD",
+            "",
+            CaptureContext {
+                time: 9_999,
+                queue_epoch: Some(epoch),
+            },
+            snapshot_p,
+        );
+        assert_eq!(cas_res, None);
+
+        // 确认 DB 中仍完好保持路径 Q（文件存在），队列未被塞入断链路径 P。
+        let persisted_source: String = db()
+            .query_row(
+                "SELECT source FROM clipboard WHERE id = ?1",
+                [matched.expected_id as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_source, source_q);
+        assert!(Path::new(&html_q).exists());
+        assert!(Path::new(&rtf_q).exists());
+        assert!(crate::paste_queue::ordered_hashes().unwrap().is_empty());
+
+        // 5. 模拟调用方回退至常规采集入口：写入完整新附件且无任何断链路径。
+        let fallback_hash = capture_rich_text_from_app(
+            "CasDoc".into(),
+            Some(html),
+            Some(rtf_next),
+            None,
+            "WINWORD",
+            "",
+            CaptureContext {
+                time: 10_000,
+                queue_epoch: Some(epoch),
+            },
+        )
+        .unwrap();
+        let fallback_meta = rich_clipboard_meta(&fallback_hash).unwrap();
+        assert!(Path::new(&fallback_meta.html_path).exists());
+        assert!(Path::new(&fallback_meta.rtf_path).exists());
+
+        crate::paste_queue::set_active(false);
+        let _ = crate::paste_queue::clear();
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn cf_html_premature_start_html_and_oob_fragments_stay_separate_from_capture_entry() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 变体 ① 捕获入口反例：未验证的 StartHTML=55 落在完整头部中间且 Fragment 越界，必须保留 2 条独立记录。
+        let spoofed_a = b"Version:0.9\r\nStartHTML:0000000055\r\nEndHTML:0000000056\r\nStartFragment:0000000105\r\nEndFragment:0000000124\r\n<a href=\"a\">Doc</a>".to_vec();
+        let spoofed_b = b"Version:0.9\r\nStartHTML:0000000055\r\nEndHTML:0000000056\r\nStartFragment:0000000105\r\nEndFragment:0000000124\r\n<a href=\"b\">Doc</a>".to_vec();
+        let h_a =
+            insert_rich_text_from_app("Doc".into(), Some(spoofed_a), None, None, "WINWORD", "")
+                .unwrap();
+        let h_b =
+            insert_rich_text_from_app("Doc".into(), Some(spoofed_b), None, None, "WINWORD", "")
+                .unwrap();
+        assert_ne!(h_a, h_b);
+
+        // EndHTML 后跟非空白尾正文同样必须拒并，保留 2 条独立记录。
+        let trail_a = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><p>Trail</p><!--EndFragment--></body></html>",
+            b"<b>tailA</b>",
+        );
+        let trail_b = wrap_test_cf_html(
+            "<html><body><!--StartFragment--><p>Trail</p><!--EndFragment--></body></html>",
+            b"<b>tailB</b>",
+        );
+        let h_ta =
+            insert_rich_text_from_app("Trail".into(), Some(trail_a), None, None, "WINWORD", "")
+                .unwrap();
+        let h_tb =
+            insert_rich_text_from_app("Trail".into(), Some(trail_b), None, None, "WINWORD", "")
+                .unwrap();
+        assert_ne!(h_ta, h_tb);
+
+        let total: i64 = db()
+            .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 4);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn rtf_pict_junk_hex_and_css_escaped_quotes_stay_separate_from_capture_entry() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 变体 ②-A 捕获入口反例：被非法字符 X 隔开的 XAXBX 绝不可计为有效自包含图，必须保留 2 条记录。
+        let img_html = b"<img src=\"file:///a.png\">Doc".to_vec();
+        let h_hex1 = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(img_html.clone()),
+            Some(b"{\\rtf1\\insrsid1{\\pict\\pngblip XAXBX}Doc}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_hex2 = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(img_html),
+            Some(b"{\\rtf1\\insrsid2{\\pict\\pngblip XAXBX}Doc}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_hex1, h_hex2);
+
+        // 变体 ②-B 捕获入口反例：CSS 单引号内含转义 \' 必须准确计出 2 个 url(...)，单张 1x1 PNG 证据不足必须保留 2 条。
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([7, 8, 9, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let valid_png = png_buf.into_inner();
+
+        let escaped_css_html = b"<style>p{background:url('file:///a\\'b.png'),url('file:///c.png')}</style><p>CssDoc</p>".to_vec();
+        let h_css1 = insert_rich_text_from_app(
+            "CssDoc".into(),
+            Some(escaped_css_html.clone()),
+            Some(b"{\\rtf1\\insrsid1 CssDoc}".to_vec()),
+            Some(valid_png.clone()),
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_css2 = insert_rich_text_from_app(
+            "CssDoc".into(),
+            Some(escaped_css_html),
+            Some(b"{\\rtf1\\insrsid2 CssDoc}".to_vec()),
+            Some(valid_png),
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_css1, h_css2);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn empty_nonshppict_and_sentinel_injection_never_collide_with_folded_fallback_from_capture_entry(
+    ) {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 变体 ③ 捕获入口反例：空 {\nonshppict} 与合法回退图 {\nonshppict{\pict\wmetafile8 1111}} 必须保留 2 条独立记录。
+        let h_empty = insert_rich_text_from_app(
+            "Doc".into(),
+            None,
+            Some(b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}{\\nonshppict}Doc}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_valid_1 = insert_rich_text_from_app(
+            "Doc".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}{\\nonshppict{\\pict\\wmetafile8 1111}}Doc}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_empty, h_valid_1);
+
+        // 两份均带合法回退图的真实 Word 样本仍正确合并到同一条记录。
+        let h_valid_2 = insert_rich_text_from_app(
+            "Doc".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}{\\nonshppict{\\pict\\wmetafile8 2222}}Doc}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_eq!(h_valid_2, h_valid_1);
+
+        // 原始字节内注入 \x1f\x01 绝对无法伪造折叠哨兵，必须独立建为第 3 条记录。
+        let mut forged = b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}".to_vec();
+        forged.extend_from_slice(&[0x1F, 0x01]);
+        forged.extend_from_slice(b"Doc}");
+        let h_forged =
+            insert_rich_text_from_app("Doc".into(), None, Some(forged), None, "WINWORD", "")
+                .unwrap();
+        assert_ne!(h_forged, h_empty);
+        assert_ne!(h_forged, h_valid_1);
+
+        let total: i64 = db()
+            .query_row("SELECT COUNT(*) FROM clipboard", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 3);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn rtf_pict_mixed_bin_and_hex_stays_separate_from_capture_entry() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        // 微修 A 捕获入口反例：\bin1 X 后混入 hex（无论奇数 A 或偶数 AA）均判非法，不得触发回退组折叠。
+        let h_odd_1 = insert_rich_text_from_app(
+            "Doc".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin1 XA}}{\\nonshppict{\\pict\\wmetafile8 1111}}Doc}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_odd_2 = insert_rich_text_from_app(
+            "Doc".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin1 XA}}{\\nonshppict{\\pict\\wmetafile8 2222}}Doc}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_odd_1, h_odd_2);
+
+        let h_even_1 = insert_rich_text_from_app(
+            "MixEven".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin1 XAA}}{\\nonshppict{\\pict\\wmetafile8 1111}}MixEven}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_even_2 = insert_rich_text_from_app(
+            "MixEven".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin1 XAA}}{\\nonshppict{\\pict\\wmetafile8 2222}}MixEven}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_even_1, h_even_2);
+
+        // R5 核心反例：高清 {\pict} 含零长度 \bin0 后接 hex AA，以及回退 {\nonshppict} 含 \bin0 AA 均判非法不折叠。
+        let h_bin0_hd_1 = insert_rich_text_from_app(
+            "BinZeroHd".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin0 AA}}{\\nonshppict{\\pict\\wmetafile8 1111}}BinZeroHd}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_bin0_hd_2 = insert_rich_text_from_app(
+            "BinZeroHd".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin0 AA}}{\\nonshppict{\\pict\\wmetafile8 2222}}BinZeroHd}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_bin0_hd_1, h_bin0_hd_2);
+
+        let h_bin0_fb_1 = insert_rich_text_from_app(
+            "BinZeroFb".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}{\\nonshppict{\\pict\\wmetafile8\\bin0 AA}}BinZeroFb}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_bin0_fb_2 = insert_rich_text_from_app(
+            "BinZeroFb".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip 89504e47}}{\\nonshppict{\\pict\\wmetafile8\\bin0 BB}}BinZeroFb}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_bin0_fb_1, h_bin0_fb_2);
+
+        // 纯合法 \bin4 仍正常放行并合并紧随合法回退组。
+        let h_pure_1 = insert_rich_text_from_app(
+            "PureBin".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin4 ABCD}}{\\nonshppict{\\pict\\wmetafile8 1111}}PureBin}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_pure_2 = insert_rich_text_from_app(
+            "PureBin".into(),
+            None,
+            Some(
+                b"{\\rtf1{\\*\\shppict{\\pict\\pngblip\\bin4 ABCD}}{\\nonshppict{\\pict\\wmetafile8 2222}}PureBin}"
+                    .to_vec(),
+            ),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_eq!(h_pure_1, h_pure_2);
+
+        reset_test_storage_config();
+    }
+
+    #[test]
+    fn html_attr_entity_encoded_css_url_and_unknown_entity_stay_separate_from_capture_entry() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app_data = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(app_data.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: app_data.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([21, 32, 43, 255]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+        let valid_png = png_buf.into_inner();
+
+        // 微修 B 捕获入口反例：内联 style 含 &#x75;rl(...) 与 &#117;rl(...) 必须严格解码计数 2 处外部图，单 PNG 拒并。
+        let hex_entity_html =
+            b"<p style=\"background:url(file:///a.png),&#x75;rl(file:///b.png)\">Doc</p>".to_vec();
+        let h_hex_1 = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(hex_entity_html.clone()),
+            Some(b"{\\rtf1\\insrsid1 Doc}".to_vec()),
+            Some(valid_png.clone()),
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_hex_2 = insert_rich_text_from_app(
+            "Doc".into(),
+            Some(hex_entity_html),
+            Some(b"{\\rtf1\\insrsid2 Doc}".to_vec()),
+            Some(valid_png.clone()),
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_hex_1, h_hex_2);
+
+        let dec_entity_html =
+            b"<p style=\"background:url(file:///a.png),&#117;rl(file:///b.png)\">DecDoc</p>"
+                .to_vec();
+        let h_dec_1 = insert_rich_text_from_app(
+            "DecDoc".into(),
+            Some(dec_entity_html.clone()),
+            Some(b"{\\rtf1\\insrsid1 DecDoc}".to_vec()),
+            Some(valid_png.clone()),
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_dec_2 = insert_rich_text_from_app(
+            "DecDoc".into(),
+            Some(dec_entity_html),
+            Some(b"{\\rtf1\\insrsid2 DecDoc}".to_vec()),
+            Some(valid_png),
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_dec_1, h_dec_2);
+
+        // 未知/无分号实体触发 fail-closed 拒并，而正常 Word &quot; 实体仍正常合并。
+        let bad_entity_html = b"<p style=\"color:red;&unknown;\">BadEnt</p>".to_vec();
+        let h_bad_1 = insert_rich_text_from_app(
+            "BadEnt".into(),
+            Some(bad_entity_html.clone()),
+            Some(b"{\\rtf1\\insrsid1 BadEnt}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_bad_2 = insert_rich_text_from_app(
+            "BadEnt".into(),
+            Some(bad_entity_html),
+            Some(b"{\\rtf1\\insrsid2 BadEnt}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_ne!(h_bad_1, h_bad_2);
+
+        let good_entity_html = b"<p style=\"font-family:&quot;Calibri&quot;\">GoodEnt</p>".to_vec();
+        let h_good_1 = insert_rich_text_from_app(
+            "GoodEnt".into(),
+            Some(good_entity_html.clone()),
+            Some(b"{\\rtf1\\insrsid1 GoodEnt}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        let h_good_2 = insert_rich_text_from_app(
+            "GoodEnt".into(),
+            Some(good_entity_html),
+            Some(b"{\\rtf1\\insrsid2 GoodEnt}".to_vec()),
+            None,
+            "WINWORD",
+            "",
+        )
+        .unwrap();
+        assert_eq!(h_good_1, h_good_2);
+
+        reset_test_storage_config();
     }
 }
 

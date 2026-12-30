@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { error } from "@tauri-apps/plugin-log";
+import Button from "@mui/material/Button";
 import WarningAmberOutlinedIcon from "@mui/icons-material/WarningAmberOutlined";
 import LinkOutlinedIcon from "@mui/icons-material/LinkOutlined";
 import styles from "./Clipboard.module.css";
@@ -16,7 +17,6 @@ import { useRichPreviewCanvas } from "./useRichPreviewCanvas";
 import {
     compactPath,
     isSingleImageFileItem,
-    itemHasGifFormat,
     parseFilePaths,
     parseLinkContent,
     type FilePreviewInfo,
@@ -33,6 +33,7 @@ type HistoryImageMetadata = {
     width: number;
     height: number;
     isGif: boolean;
+    isAnimatedGif?: boolean;
     sourceBytes?: number;
     previewLimited?: boolean;
     animationLimited?: boolean;
@@ -109,14 +110,6 @@ async function loadHistoryPreviewSrc(path: string): Promise<string> {
     if (cached !== undefined) return cached;
     try { return (await loadHistoryMedia(path, "card")).assetPath; }
     catch (reason) { error(`Failed to load image preview: ${reason}`); return ""; }
-}
-
-async function loadHistoryOriginalSrc(path: string): Promise<string> {
-    if (!path) return "";
-    const cached = cachedValue(historyOriginalSrcCache, path);
-    if (cached !== undefined) return cached;
-    try { return (await loadHistoryMedia(path, "animated")).assetPath; }
-    catch (reason) { error(`Failed to load animated preview: ${reason}`); return ""; }
 }
 
 async function loadHistoryImageMetadata(path: string): Promise<HistoryImageMetadata> {
@@ -308,11 +301,18 @@ export function ImagePreview({
     const [naturalSize, setNaturalSize] = useState<{ width: number, height: number } | null>(null);
     const [stageSize, setStageSize] = useState<{ width: number, height: number }>({ width: 0, height: 0 });
     const [imageSrc, setImageSrc] = useState(() => cachedValue(historyPreviewSrcCache, previewCacheKey(previewPath)) || "");
+    // 每次应用新加载或恢复结果时递增尝试序号，确保恢复返回相同 URL 时也会卸载旧坏 <img> 并重新挂载触发加载。
+    const [imageAttempt, setImageAttempt] = useState(0);
     const [previewLimited, setPreviewLimited] = useState(Boolean(initialMetadata?.previewLimited));
+    const [loadFailed, setLoadFailed] = useState(false);
     const [sourceBytes, setSourceBytes] = useState(initialMetadata?.sourceBytes || 0);
     const [isVisible, setIsVisible] = useState(false);
     const stageRef = useRef<HTMLDivElement>(null);
-    const fallbackAttemptedRef = useRef(false);
+    // 仅追踪当前卡片是否已因 <img> onError 触发过一次自动刷新恢复，避免损坏新图再次出错时无限重试或常驻坏图。
+    const autoRecoveredRef = useRef(false);
+    const stableIdentityRef = useRef(stableIdentity);
+    const requestGenerationRef = useRef(0);
+    stableIdentityRef.current = stableIdentity;
     const width = naturalSize?.width || 0;
     const height = naturalSize?.height || 0;
     const stageWidth = stageSize.width;
@@ -363,12 +363,15 @@ export function ImagePreview({
         setImageSrc(cachedValue(historyPreviewSrcCache, previewCacheKey(previewPath)) || "");
         setNaturalSize(naturalSizeFromMetadata(cachedMetadata));
         setPreviewLimited(Boolean(cachedMetadata?.previewLimited));
+        setLoadFailed(false);
         setSourceBytes(cachedMetadata?.sourceBytes || 0);
-        onGifFormatChange(itemHasGifFormat(item));
+        // 严禁凭文件后缀 .gif 猜测亮标，仅在后端元数据明确证实为真多帧动图时展示 GIF 角标。
+        onGifFormatChange(cachedMetadata?.isAnimatedGif === true);
     }, [stableIdentity, sourcePath, previewPath, onGifFormatChange]);
 
     useEffect(() => {
-        fallbackAttemptedRef.current = false;
+        autoRecoveredRef.current = false;
+        requestGenerationRef.current += 1;
     }, [stableIdentity]);
 
     useEffect(() => {
@@ -376,25 +379,86 @@ export function ImagePreview({
 
         let cancelled = false;
         let timeout = 0;
-        if (!sourcePath) return;
+        if (!sourcePath) {
+            setImageSrc("");
+            setLoadFailed(true);
+            return;
+        }
+        const identity = stableIdentity;
+        const requestId = ++requestGenerationRef.current;
+        const isCurrentRequest = () =>
+            !cancelled && stableIdentityRef.current === identity && requestGenerationRef.current === requestId;
+
+        const applyLoadedResource = (resource: MediaResource) => {
+            if (!isCurrentRequest()) return;
+            const metadata = resource.metadata;
+            const limited = Boolean(metadata?.previewLimited);
+            onGifFormatChange(metadata?.isAnimatedGif === true);
+            setNaturalSize(naturalSizeFromMetadata(metadata));
+            setSourceBytes(metadata?.sourceBytes || 0);
+            if (limited) {
+                setPreviewLimited(true);
+                setLoadFailed(false);
+                setImageSrc("");
+                return;
+            }
+            setPreviewLimited(false);
+            if (resource.assetPath) {
+                setLoadFailed(false);
+                setImageSrc(resource.assetPath);
+                setImageAttempt(attempt => attempt + 1);
+            } else {
+                setImageSrc("");
+                setLoadFailed(true);
+            }
+        };
+
+        const resolveMediaResource = async (
+            targetPath: string,
+            intent: "card" | "animated",
+            fallbackMetadata: HistoryImageMetadata,
+        ): Promise<MediaResource> => {
+            const cachedSrc = intent === "card"
+                ? cachedValue(historyPreviewSrcCache, previewCacheKey(targetPath))
+                : cachedValue(historyOriginalSrcCache, targetPath);
+            if (cachedSrc !== undefined) {
+                const cachedMeta = cachedValue(historyImageMetadataCache, targetPath) ?? fallbackMetadata;
+                return { assetPath: cachedSrc, metadata: cachedMeta };
+            }
+            return loadHistoryMedia(targetPath, intent);
+        };
 
         const load = (metadata: HistoryImageMetadata) => {
             if (metadata.previewLimited) return;
-            const loadOriginal = metadata.isGif && active && !metadata.animationLimited;
-            const loader = loadOriginal ? loadHistoryOriginalSrc : loadHistoryPreviewSrc;
-            loader(loadOriginal ? sourcePath : previewPath)
-                .then(src => {
-                    if (!cancelled && !fallbackAttemptedRef.current) setImageSrc(src);
+            // 仅对后端明确证实为真多帧动图加载原图播放，单帧静态 GIF 或未证实旧元数据走静态缩略图；
+            // 所有加载路径完整透传后端返回的 metadata.previewLimited，杜绝覆盖受限标记。
+            const isAnimatedGif = metadata.isAnimatedGif === true;
+            const loadOriginal = isAnimatedGif && active && !metadata.animationLimited;
+            void resolveMediaResource(
+                loadOriginal ? sourcePath : previewPath,
+                loadOriginal ? "animated" : "card",
+                metadata,
+            )
+                .then(applyLoadedResource)
+                .catch(reason => {
+                    error(`Failed to load image preview: ${reason}`);
+                    if (!isCurrentRequest()) return;
+                    setPreviewLimited(false);
+                    setImageSrc("");
+                    setLoadFailed(true);
                 });
         };
 
         const loadWithMetadata = (metadata: HistoryImageMetadata) => {
-            if (cancelled) return;
-            if (!cancelled) {
-                onGifFormatChange(metadata.isGif);
-                setPreviewLimited(Boolean(metadata.previewLimited));
-                setSourceBytes(metadata.sourceBytes || 0);
-                if (metadata.previewLimited) setImageSrc("");
+            if (!isCurrentRequest()) return;
+            const isAnimatedGif = metadata.isAnimatedGif === true;
+            onGifFormatChange(isAnimatedGif);
+            setPreviewLimited(Boolean(metadata.previewLimited));
+            setSourceBytes(metadata.sourceBytes || 0);
+            if (metadata.previewLimited) {
+                setLoadFailed(false);
+                setImageSrc("");
+                return;
             }
             if (active) {
                 timeout = window.setTimeout(() => load(metadata), ACTIVE_IMAGE_LOAD_DELAY_MS);
@@ -405,12 +469,17 @@ export function ImagePreview({
 
         void loadHistoryImageMetadata(sourcePath)
             .then(metadata => {
-                if (!cancelled) {
-                    setNaturalSize(naturalSizeFromMetadata(metadata));
-                }
+                if (!isCurrentRequest()) return;
+                setNaturalSize(naturalSizeFromMetadata(metadata));
                 loadWithMetadata(metadata);
             })
-            .catch(() => loadWithMetadata({ width: 0, height: 0, isGif: false }));
+            .catch(reason => {
+                error(`Failed to load image metadata: ${reason}`);
+                if (!isCurrentRequest()) return;
+                setPreviewLimited(false);
+                setImageSrc("");
+                setLoadFailed(true);
+            });
 
         return () => {
             cancelled = true;
@@ -418,17 +487,60 @@ export function ImagePreview({
         };
     }, [stableIdentity, sourcePath, previewPath, isVisible, active, onGifFormatChange, pixelWidth]);
 
-    const recoverImageSource = () => {
-        if (!sourcePath || previewLimited || fallbackAttemptedRef.current) return;
-        fallbackAttemptedRef.current = true;
+    const recoverImageSource = (manualRetry = false) => {
+        if (!sourcePath || previewLimited) return;
+        if (manualRetry) {
+            autoRecoveredRef.current = false;
+            setLoadFailed(false);
+        }
+        const identity = stableIdentity;
+        const requestId = ++requestGenerationRef.current;
         historyPreviewSrcCache.delete(previewCacheKey(previewPath));
         historyOriginalSrcCache.delete(sourcePath);
+        historyImageMetadataCache.delete(sourcePath);
         void loadHistoryMedia(sourcePath, "card", true)
             .then(resource => {
-                setPreviewLimited(Boolean(resource.metadata.previewLimited));
-                setImageSrc(resource.assetPath);
+                // 校验卡片身份与请求代际，防止过期恢复回调覆盖已切换的新卡片。
+                if (stableIdentityRef.current !== identity || requestGenerationRef.current !== requestId) return;
+                onGifFormatChange(resource.metadata.isAnimatedGif === true);
+                setNaturalSize(naturalSizeFromMetadata(resource.metadata));
+                setSourceBytes(resource.metadata.sourceBytes || 0);
+                if (resource.metadata.previewLimited) {
+                    setPreviewLimited(true);
+                    setLoadFailed(false);
+                    setImageSrc("");
+                    return;
+                }
+                setPreviewLimited(false);
+                if (resource.assetPath) {
+                    setLoadFailed(false);
+                    setImageSrc(resource.assetPath);
+                    setImageAttempt(attempt => attempt + 1);
+                } else {
+                    setImageSrc("");
+                    setLoadFailed(true);
+                }
             })
-            .catch(e => error(`Failed to recover history image preview: ${e}`));
+            .catch(e => {
+                error(`Failed to recover history image preview: ${e}`);
+                if (stableIdentityRef.current !== identity || requestGenerationRef.current !== requestId) return;
+                setPreviewLimited(false);
+                setImageSrc("");
+                setLoadFailed(true);
+            });
+    };
+
+    const handleImageError = () => {
+        if (!sourcePath || previewLimited) return;
+        if (!autoRecoveredRef.current) {
+            autoRecoveredRef.current = true;
+            recoverImageSource(false);
+            return;
+        }
+        // 自动刷新恢复出的新图再次加载失败时，立即卸载损坏的 <img> 并切入可重试失败占位。
+        requestGenerationRef.current += 1;
+        setImageSrc("");
+        setLoadFailed(true);
     };
 
     return (
@@ -436,13 +548,14 @@ export function ImagePreview({
             <div className={classes(styles, "image-preview-stage")} ref={stageRef}>
                 {imageSrc && (
                     <HistoryMediaImage
+                        key={`${stableIdentity}:${imageAttempt}`}
                         src={imageSrc}
                         alt=""
                         draggable={false}
                         decoding="async"
                         className={classes(styles, "image-preview-img transparency-grid")}
                         style={imageStyle}
-                        onError={recoverImageSource}
+                        onError={handleImageError}
                     />
                 )}
                 {previewLimited && (
@@ -450,6 +563,24 @@ export function ImagePreview({
                         <WarningAmberOutlinedIcon />
                         <span>{t("clipboard.largeImagePreview")}</span>
                         {sourceBytes > 0 && <small>{formatByteSize(sourceBytes)}</small>}
+                    </div>
+                )}
+                {!previewLimited && loadFailed && !imageSrc && (
+                    <div className={classes(styles, "image-preview-limited")} data-image-preview-failed="true">
+                        <WarningAmberOutlinedIcon />
+                        <span>{t("clipboard.previewItemFailed", { error: "" }).trim()}</span>
+                        <Button
+                            size="small"
+                            variant="text"
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onDoubleClick={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                recoverImageSource(true);
+                            }}
+                        >
+                            {t("common.retry")}
+                        </Button>
                     </div>
                 )}
                 {naturalSize && (

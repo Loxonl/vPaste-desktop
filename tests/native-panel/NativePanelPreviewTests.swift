@@ -166,4 +166,93 @@ final class NativePanelPreviewTests: XCTestCase {
     XCTAssertFalse(accessibility.contains(missingPath))
     XCTAssertTrue(accessibility.contains("Preview unavailable"))
   }
+
+  func testPreviewTierLevel1StillHintAndLevel2DegradePlaceholderWithoutPathLeak() {
+    _ = NSApplication.shared
+    let view = PanelCardView(frame: NSRect(x: 0, y: 0, width: 220, height: 230))
+    defer { view.releaseContent() }
+
+    // Level 1（staticPosterOnly）：在尺寸胶囊追加 Still preview，且绝不允许自动播放。
+    let level1Gif = PanelCard(
+      hash: "level1-static-poster", itemType: "Image", text: "", source: "Safari",
+      sourceIcon: "", remote: false, time: 0, color: "", favorite: false, tags: [],
+      assetPath: "/tmp/nonexistent-poster-placeholder.png", animationPath: "",
+      dimensions: "1920 × 1080", mediaWidth: 1920, mediaHeight: 1080,
+      displayTitle: "", displaySubtitle: "", displaySymbol: "", fileFormat: "GIF",
+      isGif: true, rich: [], exportImage: true,
+      previewTier: "staticPosterOnly", degradeReason: "tooManyFrames", frameCount: 201,
+      previewLimited: false, sourceBytes: 8_388_608)
+    XCTAssertTrue(level1Gif.isStaticPosterOnly)
+    XCTAssertFalse(level1Gif.allowsGifAutoPlay)
+
+    view.configure(level1Gif, placeholder: "", media: PanelMedia(), scale: 1,
+      query: "", selected: true)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertFalse(view.cardDimensionsHidden)
+    XCTAssertTrue(view.cardDimensionsText.contains("1920 × 1080"))
+    XCTAssertTrue(view.cardDimensionsText.contains("Still preview"))
+
+    // Level 2（metadataPlaceholderOnly）：展示 13 字节头读出的宽高、GIF、体积与原因，零路径泄漏。
+    let secretFilePath = "/Users/demo/Private/oversized-animation.gif"
+    let level2Gif = PanelCard(
+      hash: "level2-huge-gif", itemType: "File", text: secretFilePath, source: "Finder",
+      sourceIcon: "", remote: false, time: 0, color: "", favorite: false, tags: [],
+      assetPath: "", animationPath: "", dimensions: "2560 × 1440", mediaWidth: 2560,
+      mediaHeight: 1440, displayTitle: "oversized-animation.gif",
+      displaySubtitle: secretFilePath, displaySymbol: "doc.fill", fileFormat: "GIF",
+      isGif: false, rich: [], exportImage: true,
+      previewTier: "metadataPlaceholderOnly", degradeReason: "fileTooLarge", frameCount: 0,
+      previewLimited: true, sourceBytes: 34_603_008)
+    XCTAssertTrue(level2Gif.isPreviewLimited)
+    XCTAssertFalse(level2Gif.allowsGifAutoPlay)
+
+    view.configure(level2Gif, placeholder: "", media: PanelMedia(), scale: 1,
+      query: "", selected: false)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertTrue(view.cardTextScrollHidden)
+    XCTAssertFalse(view.cardKindIconHidden)
+    XCTAssertEqual(view.cardDetailTitleText, "oversized-animation.gif")
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("GIF"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("2560 × 1440"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("33 MB"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("Reduced preview"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("File too large"))
+    XCTAssertFalse(view.cardDetailSubtitleText.contains("/Users/demo/Private"))
+    let accessibility = view.accessibilityLabel() ?? ""
+    XCTAssertFalse(accessibility.contains("/Users/demo/Private"))
+    XCTAssertTrue(accessibility.contains("File too large"))
+
+    // 防御校验：1) 缺 previewTier 默认保守拒绝播放；2) 即使脏数据残留旧 assetPath，L2 也必须最先拦截进入占位绝不加载旧图。
+    let missingTierGif = PanelCard(
+      hash: "missing-tier-gif", itemType: "Image", text: "", source: "Safari",
+      sourceIcon: "", remote: false, time: 0, color: "", favorite: false, tags: [],
+      assetPath: "/tmp/poster.png", animationPath: "/tmp/anim.gif",
+      dimensions: "100 × 100", mediaWidth: 100, mediaHeight: 100,
+      displayTitle: "", displaySubtitle: "", displaySymbol: "", fileFormat: "GIF",
+      isGif: true, rich: [], exportImage: true,
+      previewTier: nil, degradeReason: nil, frameCount: nil,
+      previewLimited: false, sourceBytes: 1024)
+    XCTAssertFalse(missingTierGif.allowsGifAutoPlay)
+
+    let staleAssetL2 = PanelCard(
+      hash: "stale-asset-l2", itemType: "Image", text: "", source: "Safari",
+      sourceIcon: "", remote: false, time: 0, color: "", favorite: false, tags: [],
+      assetPath: "/tmp/stale-old-poster.png", animationPath: "",
+      dimensions: "4096 × 4096", mediaWidth: 4096, mediaHeight: 4096,
+      displayTitle: "", displaySubtitle: "", displaySymbol: "", fileFormat: "GIF",
+      isGif: false, rich: [], exportImage: true,
+      previewTier: "metadataPlaceholderOnly", degradeReason: "resolutionTooLarge", frameCount: 0,
+      previewLimited: true, sourceBytes: 2048)
+    view.configure(staleAssetL2, placeholder: "", media: PanelMedia(), scale: 1,
+      query: "", selected: false)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    XCTAssertTrue(view.cardImageHidden)
+    XCTAssertFalse(view.cardKindIconHidden)
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("GIF"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("4096 × 4096"))
+    XCTAssertTrue(view.cardDetailSubtitleText.contains("Resolution too large"))
+  }
 }

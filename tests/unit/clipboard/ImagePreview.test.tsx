@@ -1087,4 +1087,507 @@ describe("ImagePreview", () => {
         expect(container.querySelector("img")).toBeNull();
         expect(container.querySelector("[data-image-preview-failed='true'] button")).not.toBeNull();
     });
+
+    it("keeps Level 1 staticPosterOnly GIFs strictly static with still-preview hint even when active", async () => {
+        const onGifFormatChange = vi.fn();
+        invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: "C:\\cache\\level1-poster.png",
+                    metadata: {
+                        schemaVersion: 2,
+                        width: 2500,
+                        height: 1000,
+                        isGif: true,
+                        isAnimatedGif: true,
+                        frameCount: 201,
+                        allFramesVerified: false,
+                        previewTier: "staticPosterOnly",
+                        degradeReason: "tooManyFrames",
+                        sourceBytes: 8 * 1024 * 1024,
+                        // 刻意给兼容旧布尔置 false，验证前端严格服从 previewTier 只降不升。
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command} ${JSON.stringify(args)}`);
+        });
+
+        const item = new Item(
+            17,
+            "level1-static-poster-hash",
+            ItemType.Image,
+            "C:\\history\\level1-201.gif",
+            Date.now(),
+        );
+        const { container } = render(
+            <ImagePreview
+                item={item}
+                active={true}
+                t={((key: string) => key) as never}
+                onGifFormatChange={onGifFormatChange}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\level1-poster.png",
+            );
+        });
+        // 等待超过 140ms 防抖，断言绝不自行升档发起 intent: "animated"。
+        await new Promise(resolve => window.setTimeout(resolve, 200));
+        expect(invokeMock).not.toHaveBeenCalledWith(
+            "resolve_history_media",
+            expect.objectContaining({ intent: "animated" }),
+        );
+        expect(onGifFormatChange).toHaveBeenLastCalledWith(true);
+        const badge = container.querySelector("[data-image-preview-tier='staticPosterOnly']");
+        expect(badge).not.toBeNull();
+        expect(badge).toHaveTextContent("2500 x 1000 · clipboard.stillPreview");
+    });
+
+    it("renders complete Level 2 metadataPlaceholderOnly details with 13-byte header size and degrade reason", async () => {
+        const secretPath = "C:\\Users\\demo\\AppData\\Local\\vPaste\\data\\secret-hash-001";
+        invokeMock.mockImplementation(async (command: string) => {
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: "",
+                    metadata: {
+                        schemaVersion: 2,
+                        width: 1920,
+                        height: 1080,
+                        isGif: true,
+                        isAnimatedGif: false,
+                        frameCount: 0,
+                        allFramesVerified: false,
+                        previewTier: "metadataPlaceholderOnly",
+                        degradeReason: "fileTooLarge",
+                        sourceBytes: 34_603_008,
+                        previewLimited: false,
+                        animationLimited: true,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        const item = new Item(
+            18,
+            "level2-placeholder-hash",
+            ItemType.Image,
+            secretPath,
+            Date.now(),
+        );
+        const { container } = render(
+            <ImagePreview
+                item={item}
+                active={true}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("[data-image-preview-tier='metadataPlaceholderOnly']")).not.toBeNull();
+        });
+        const placeholder = container.querySelector("[data-image-preview-tier='metadataPlaceholderOnly']")!;
+        expect(placeholder).toHaveAttribute("data-degrade-reason", "fileTooLarge");
+        expect(placeholder).toHaveTextContent("clipboard.largeImagePreview");
+        expect(placeholder).toHaveTextContent("clipboard.gifFormat");
+        expect(placeholder).toHaveTextContent("1920 × 1080");
+        expect(placeholder).toHaveTextContent("33 MB");
+        expect(placeholder).toHaveTextContent("clipboard.degrade.fileTooLarge");
+        expect(placeholder.textContent).not.toContain(secretPath);
+        expect(container.querySelector("img")).toBeNull();
+        expect(invokeMock).not.toHaveBeenCalledWith(
+            "resolve_history_media",
+            expect.objectContaining({ intent: "animated" }),
+        );
+    });
+
+    it("loads single .gif FilePreview via static card intent without unconditional refresh or animated escalation", async () => {
+        invokeMock.mockImplementation(async (command: string) => {
+            if (command === "file_preview_info") {
+                return {
+                    kind: "single-preview",
+                    paths: ["C:\\Downloads\\huge-clip.gif"],
+                    exists: true,
+                    missing_paths: [],
+                    display_path: "C:\\Downloads\\huge-clip.gif",
+                    secondary_text: "",
+                    extension: "GIF",
+                    preview_path: "C:\\Downloads\\huge-clip.gif",
+                    image_width: 1920,
+                    image_height: 1080,
+                };
+            }
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: "C:\\cache\\file-gif-poster.png",
+                    metadata: {
+                        schemaVersion: 2,
+                        width: 1920,
+                        height: 1080,
+                        isGif: true,
+                        isAnimatedGif: true,
+                        frameCount: 250,
+                        allFramesVerified: false,
+                        previewTier: "staticPosterOnly",
+                        degradeReason: "tooManyFrames",
+                        sourceBytes: 12 * 1024 * 1024,
+                        previewLimited: false,
+                        animationLimited: true,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        const item = new Item(
+            19,
+            "file-gif-level1-hash",
+            ItemType.File,
+            JSON.stringify(["C:\\Downloads\\huge-clip.gif"]),
+            Date.now(),
+        );
+        const { container } = render(
+            <ClipboardCardPreview
+                item={item}
+                active={true}
+                refreshKey={0}
+                searchQuery=""
+                mediaPlaybackReady={true}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\file-gif-poster.png",
+            );
+        });
+        expect(invokeMock).toHaveBeenCalledWith("resolve_history_media", {
+            path: "C:\\Downloads\\huge-clip.gif",
+            intent: "card",
+            refresh: false,
+            cardPixelWidth: 240,
+        });
+        expect(invokeMock).not.toHaveBeenCalledWith(
+            "resolve_history_media",
+            expect.objectContaining({ intent: "animated" }),
+        );
+        expect(container.querySelector("[data-image-preview-tier='staticPosterOnly']"))
+            .toHaveTextContent("1920 x 1080 · clipboard.stillPreview");
+    });
+
+    it("notifies onGifFormatChange for animated File GIFs (201 frames) and keeps single-frame File GIFs false", async () => {
+        const onGifFormatChange = vi.fn();
+        let animated = true;
+        invokeMock.mockImplementation(async (command: string) => {
+            if (command === "file_preview_info") {
+                return {
+                    kind: "single-preview",
+                    paths: [animated ? "C:\\Downloads\\frames-201.gif" : "C:\\Downloads\\single.gif"],
+                    exists: true,
+                    missing_paths: [],
+                    display_path: animated ? "C:\\Downloads\\frames-201.gif" : "C:\\Downloads\\single.gif",
+                    secondary_text: "",
+                    extension: "GIF",
+                    preview_path: animated ? "C:\\Downloads\\frames-201.gif" : "C:\\Downloads\\single.gif",
+                    image_width: 640,
+                    image_height: 480,
+                };
+            }
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: animated ? "C:\\cache\\frames-201.png" : "C:\\cache\\single.png",
+                    metadata: {
+                        schemaVersion: 2,
+                        width: 640,
+                        height: 480,
+                        isGif: true,
+                        isAnimatedGif: animated,
+                        frameCount: animated ? 201 : 1,
+                        allFramesVerified: !animated,
+                        previewTier: animated ? "staticPosterOnly" : "staticImage",
+                        degradeReason: animated ? "tooManyFrames" : "none",
+                        sourceBytes: 1024 * 1024,
+                        previewLimited: false,
+                        animationLimited: animated,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        const animatedItem = new Item(
+            20,
+            "file-gif-201-badge-hash",
+            ItemType.File,
+            JSON.stringify(["C:\\Downloads\\frames-201.gif"]),
+            Date.now(),
+        );
+        const { rerender } = render(
+            <ClipboardCardPreview
+                item={animatedItem}
+                active={false}
+                refreshKey={0}
+                searchQuery=""
+                mediaPlaybackReady={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={onGifFormatChange}
+            />,
+        );
+        await waitFor(() => {
+            expect(onGifFormatChange).toHaveBeenLastCalledWith(true);
+        });
+
+        animated = false;
+        const singleItem = new Item(
+            21,
+            "file-gif-single-badge-hash",
+            ItemType.File,
+            JSON.stringify(["C:\\Downloads\\single.gif"]),
+            Date.now() + 1,
+        );
+        rerender(
+            <ClipboardCardPreview
+                item={singleItem}
+                active={false}
+                refreshKey={0}
+                searchQuery=""
+                mediaPlaybackReady={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={onGifFormatChange}
+            />,
+        );
+        await waitFor(() => {
+            expect(onGifFormatChange).toHaveBeenLastCalledWith(false);
+        });
+    });
+
+    it("recovers once on FilePreview img error and replaces broken img with retryable placeholder on second error", async () => {
+        const refreshedAsset = "C:\\cache\\file-refreshed.png";
+        invokeMock.mockImplementation(async (command: string, args?: { refresh?: boolean }) => {
+            if (command === "file_preview_info") {
+                return {
+                    kind: "single-preview",
+                    paths: ["C:\\Downloads\\photo.png"],
+                    exists: true,
+                    missing_paths: [],
+                    display_path: "C:\\Downloads\\photo.png",
+                    secondary_text: "",
+                    extension: "PNG",
+                    preview_path: "C:\\Downloads\\photo.png",
+                    image_width: 400,
+                    image_height: 300,
+                };
+            }
+            if (command === "resolve_history_media") {
+                return {
+                    assetPath: args?.refresh ? refreshedAsset : "C:\\cache\\file-initial.png",
+                    metadata: {
+                        schemaVersion: 2,
+                        width: 400,
+                        height: 300,
+                        isGif: false,
+                        isAnimatedGif: false,
+                        frameCount: 0,
+                        allFramesVerified: false,
+                        previewTier: "staticImage",
+                        degradeReason: "none",
+                        sourceBytes: 4096,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                };
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        const item = new Item(
+            22,
+            "file-preview-img-error-hash",
+            ItemType.File,
+            JSON.stringify(["C:\\Downloads\\photo.png"]),
+            Date.now(),
+        );
+        const { container } = render(
+            <ClipboardCardPreview
+                item={item}
+                active={false}
+                refreshKey={0}
+                searchQuery=""
+                mediaPlaybackReady={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\file-initial.png",
+            );
+        });
+
+        // 首次 <img> 加载错误：自动发起一次 refresh=true 恢复。
+        fireEvent.error(container.querySelector("img")!);
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute("src", `asset://${refreshedAsset}`);
+        });
+        expect(invokeMock).toHaveBeenCalledWith("resolve_history_media", {
+            path: "C:\\Downloads\\photo.png",
+            intent: "card",
+            refresh: true,
+            cardPixelWidth: 240,
+        });
+
+        // 刷新后再次出错：必须彻底卸载坏 <img>，切换到可重试失败占位。
+        fireEvent.error(container.querySelector("img")!);
+        await waitFor(() => {
+            expect(container.querySelector("[data-file-preview-failed='true']")).not.toBeNull();
+        });
+        expect(container.querySelector("img")).toBeNull();
+        expect(container.querySelector("[data-file-preview-failed='true'] button")).not.toBeNull();
+    });
+
+    it("refuses animated escalation when previewTier is missing and renders non-retryable SourceMissing L2 placeholders", async () => {
+        invokeMock.mockImplementation(async (command: string, args?: { path?: string }) => {
+            if (command === "resolve_history_media" && args?.path === "C:\\history\\missing-tier.gif") {
+                return {
+                    assetPath: "C:\\cache\\missing-tier-poster.png",
+                    metadata: {
+                        width: 320,
+                        height: 240,
+                        isGif: true,
+                        isAnimatedGif: true,
+                        sourceBytes: 1024,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                };
+            }
+            if (command === "resolve_history_media" && args?.path === "C:\\history\\gone-image.gif") {
+                return {
+                    assetPath: "",
+                    metadata: {
+                        schemaVersion: 2,
+                        width: 0,
+                        height: 0,
+                        isGif: true,
+                        isAnimatedGif: false,
+                        frameCount: 0,
+                        allFramesVerified: false,
+                        previewTier: "metadataPlaceholderOnly",
+                        degradeReason: "sourceMissing",
+                        sourceBytes: 0,
+                        previewLimited: true,
+                        animationLimited: true,
+                    },
+                };
+            }
+            if (command === "file_preview_info") {
+                return {
+                    kind: "single-preview",
+                    paths: ["C:\\Downloads\\deleted.gif"],
+                    exists: false,
+                    missing_paths: ["C:\\Downloads\\deleted.gif"],
+                    display_path: "C:\\Downloads\\deleted.gif",
+                    secondary_text: "",
+                    extension: "GIF",
+                    preview_path: "C:\\Downloads\\deleted.gif",
+                    image_width: null,
+                    image_height: null,
+                };
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        });
+
+        // 1. 缺 previewTier 的旧元数据：保守拒绝动图播放，绝不升格发 intent: "animated"。
+        const missingTierItem = new Item(
+            23,
+            "missing-tier-gif-hash",
+            ItemType.Image,
+            "C:\\history\\missing-tier.gif",
+            Date.now(),
+        );
+        const { container, rerender } = render(
+            <ImagePreview
+                item={missingTierItem}
+                active={true}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+        await waitFor(() => {
+            expect(container.querySelector("img")).toHaveAttribute(
+                "src",
+                "asset://C:\\cache\\missing-tier-poster.png",
+            );
+        });
+        await new Promise(resolve => window.setTimeout(resolve, 200));
+        expect(invokeMock).not.toHaveBeenCalledWith(
+            "resolve_history_media",
+            expect.objectContaining({ intent: "animated" }),
+        );
+
+        // 2. 历史 Image 缺源返回 SourceMissing L2：明确不可重试，绝不渲染 Retry 按钮。
+        const missingImageItem = new Item(
+            24,
+            "missing-source-image-hash",
+            ItemType.Image,
+            "C:\\history\\gone-image.gif",
+            Date.now() + 1,
+        );
+        rerender(
+            <ImagePreview
+                item={missingImageItem}
+                active={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+        await waitFor(() => {
+            const placeholder = container.querySelector("[data-image-preview-tier='metadataPlaceholderOnly']");
+            expect(placeholder).not.toBeNull();
+            expect(placeholder).toHaveAttribute("data-degrade-reason", "sourceMissing");
+            expect(placeholder).toHaveTextContent("clipboard.degrade.sourceMissing");
+        });
+        expect(container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+        expect(container.querySelector("button")).toBeNull();
+
+        // 3. 单图 File 源文件缺失（exists: false）：直接进入 SourceMissing L2 占位，无 Retry。
+        const missingFileItem = new Item(
+            25,
+            "missing-source-file-hash",
+            ItemType.File,
+            JSON.stringify(["C:\\Downloads\\deleted.gif"]),
+            Date.now() + 2,
+        );
+        const { container: fileContainer } = render(
+            <ClipboardCardPreview
+                item={missingFileItem}
+                active={false}
+                refreshKey={0}
+                searchQuery=""
+                mediaPlaybackReady={false}
+                t={((key: string) => key) as never}
+                onGifFormatChange={vi.fn()}
+            />,
+        );
+        await waitFor(() => {
+            const placeholder = fileContainer.querySelector("[data-image-preview-tier='metadataPlaceholderOnly']");
+            expect(placeholder).not.toBeNull();
+            expect(placeholder).toHaveAttribute("data-degrade-reason", "sourceMissing");
+            expect(placeholder).toHaveTextContent("deleted.gif");
+            expect(placeholder).toHaveTextContent("clipboard.degrade.sourceMissing");
+        });
+        expect(fileContainer.querySelector("img")).toBeNull();
+        expect(fileContainer.querySelector("button")).toBeNull();
+    });
 });

@@ -6858,13 +6858,30 @@ fn build_file_preview_info(content: String) -> Result<FilePreviewInfo, String> {
     } else {
         String::new()
     };
+    // 红线 09：此处处于 MEDIA_WORK（2 许可）信号量之外，严禁对整个 .gif 执行同步全量逐帧解码；
+    // 仅做 O(1) 轻量文件头尺寸读取（GIF 走 13 字节轻读头，其余普通图片走文件头尺寸读取），
+    // 完整的 GIF 帧分类与四维分级统一留待 resolve_for_card_width 在 MEDIA_WORK 限流内完成。
     let image_dimensions = if !preview_path.is_empty() {
-        image_preview::metadata_for_path(&preview_path)
-            .ok()
-            .filter(|metadata| {
-                !metadata.preview_limited && metadata.width > 0 && metadata.height > 0
-            })
-            .map(|metadata| (metadata.width, metadata.height))
+        if lower_extension == "gif" {
+            gif_inspect::peek_gif_header_from_file(Path::new(&preview_path))
+                .ok()
+                .flatten()
+        } else if history_store::file_len(&preview_path)
+            .is_ok_and(|len| len <= image_preview::CARD_PREVIEW_MAX_SOURCE_BYTES)
+        {
+            image::image_dimensions(&preview_path)
+                .ok()
+                .filter(|&(width, height)| {
+                    width > 0
+                        && height > 0
+                        && width <= image_preview::CARD_PREVIEW_MAX_DIMENSION
+                        && height <= image_preview::CARD_PREVIEW_MAX_DIMENSION
+                        && u64::from(width).saturating_mul(u64::from(height))
+                            <= image_preview::CARD_PREVIEW_MAX_PIXELS
+                })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -10990,21 +11007,22 @@ fn image_preview_asset_path(path: &str) -> Result<String, String> {
 }
 
 fn image_preview_asset_from_bytes(path: &str, bytes: &[u8]) -> Result<String, String> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
+    use sha2::{Digest, Sha256};
 
-    let extension = image_extension_from_bytes(&bytes);
-    let mut hasher = DefaultHasher::new();
-    "preview-asset-v3".hash(&mut hasher);
-    path.hash(&mut hasher);
-    // The URL must change even when an edited file retains the same byte length.
-    bytes.hash(&mut hasher);
+    let extension = image_extension_from_bytes(bytes);
+    let mut hasher = Sha256::new();
+    hasher.update(b"preview-asset-v4");
+    hasher.update((path.len() as u64).to_le_bytes());
+    hasher.update(path.as_bytes());
+    // 使用 SHA-256 内容摘要命名受控预览副本，彻底封堵同长度同 mtime 原位修改命中旧路径。
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
     let cache_dir = PathBuf::from(app_runtime_dir(&["image_preview_cache"]));
     fs::create_dir_all(&cache_dir).map_err(|err| err.to_string())?;
-    let cache_path = cache_dir.join(format!("{:x}.{}", hasher.finish(), extension));
-    if !plain_cache_file_matches_bytes(&cache_path, &bytes) {
-        publish_image_cache_file(&cache_path, &bytes, |candidate| {
-            plain_cache_file_matches_bytes(candidate, &bytes)
+    let cache_path = cache_dir.join(format!("{}.{}", hex::encode(hasher.finalize()), extension));
+    if !plain_cache_file_matches_bytes(&cache_path, bytes) {
+        publish_image_cache_file(&cache_path, bytes, |candidate| {
+            plain_cache_file_matches_bytes(candidate, bytes)
         })?;
     }
     Ok(cache_path.to_string_lossy().to_string())
@@ -11192,12 +11210,30 @@ mod image_cache_tests {
 
         let cache_path = image_metadata_cache_path(&source).unwrap();
         assert!(cache_path.exists());
-        fs::write(&cache_path, r#"{"width":9,"height":8,"isGif":true}"#).unwrap();
+        // 写入符合当前 schemaVersion=2 的缓存应命中持久化读取。
+        fs::write(
+            &cache_path,
+            format!(
+                r#"{{"schemaVersion":2,"width":9,"height":8,"isGif":false,"isAnimatedGif":false,"frameCount":1,"allFramesVerified":false,"previewTier":"staticImage","degradeReason":"none","sourceBytes":{},"previewLimited":false,"animationLimited":false}}"#,
+                png.len()
+            ),
+        )
+        .unwrap();
 
         let cached = history_image_metadata_for_path(&source).unwrap();
         assert_eq!(cached.width, 9);
         assert_eq!(cached.height, 8);
-        assert!(cached.is_gif);
+        assert!(!cached.is_gif);
+
+        // 写入缺少 schemaVersion 的旧版 v7 缓存必须强制全量重算并回写 schemaVersion=2。
+        fs::write(&cache_path, r#"{"width":9,"height":8,"isGif":true}"#).unwrap();
+        let recomputed = history_image_metadata_for_path(&source).unwrap();
+        assert_eq!(
+            recomputed.schema_version,
+            image_preview::HISTORY_IMAGE_METADATA_SCHEMA_VERSION
+        );
+        assert_eq!((recomputed.width, recomputed.height), (3, 2));
+        assert!(!recomputed.is_gif);
     }
 
     #[test]

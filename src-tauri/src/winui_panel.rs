@@ -2255,6 +2255,13 @@ async fn query_card(
                     }
                     if info.kind == "single-preview" && !info.preview_path.is_empty() {
                         media_path = Some(info.preview_path.clone());
+                    } else if !info.exists
+                        && file_count == 1
+                        && crate::is_image_preview_extension(&info.extension)
+                        && !info.display_path.is_empty()
+                    {
+                        // 缺失单图 File 同样走受控媒体通道，统一产出 Level 2 SourceMissing 占位（禁 Retry）。
+                        media_path = Some(info.display_path.clone());
                     }
                     info.paths
                         .iter()

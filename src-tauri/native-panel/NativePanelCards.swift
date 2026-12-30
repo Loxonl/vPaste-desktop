@@ -294,15 +294,19 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   var queueCheckVisible: Bool { !queueCheck.isHidden }
   private var showsLinkMedia: Bool { card?.itemType == "Link" && linkAutoPreview }
-  // 图片卡片或超限单图文件卡片在无可见缩略图（或异步解码返回 nil）时，统一走原生轻量占位视图，绝不回落至 textScroll 暴露内部路径。
+  // 优先拦截 Level 2（previewTier == metadataPlaceholderOnly 或 previewLimited）：
+  // 即使脏数据残留旧 assetPath 也一律进入原生轻量占位视图，绝不加载残留旧图或回落至 textScroll 暴露内部路径。
   private var showsMediaPlaceholder: Bool {
     guard let card else { return false }
+    if card.isPreviewLimited && (card.itemType == "Image" || card.itemType == "File") {
+      return true
+    }
     if mediaLoadFailed && (card.itemType == "Image" || card.itemType == "File") {
       return true
     }
     let hasVisibleAsset = !card.assetPath.isEmpty && (card.itemType != "Link" || linkAutoPreview)
     if hasVisibleAsset { return false }
-    return card.itemType == "Image" || (card.itemType == "File" && card.isPreviewLimited)
+    return card.itemType == "Image"
   }
   var linkMediaVisible: Bool { showsLinkMedia }
   var linkTitleFrame: NSRect { detailTitle.frame }
@@ -316,6 +320,19 @@ final class PanelCardView: NSView, NSDraggingSource {
   var cardDetailSubtitleHidden: Bool { detailSubtitle.isHidden }
   var cardDetailTitleText: String { detailTitle.stringValue }
   var cardDetailSubtitleText: String { detailSubtitle.stringValue }
+  var cardDimensionsText: String { dimensions.stringValue }
+  var cardDimensionsHidden: Bool { dimensions.isHidden }
+  private static func degradeReasonLabel(_ reason: String?) -> String? {
+    switch reason {
+    case "fileTooLarge": return PanelLanguage.text("File too large")
+    case "resolutionTooLarge": return PanelLanguage.text("Resolution too large")
+    case "tooManyFrames": return PanelLanguage.text("Too many frames")
+    case "decodedMemoryTooLarge": return PanelLanguage.text("Decoded memory too large")
+    case "sourceMissing": return PanelLanguage.text("Source file missing")
+    case "decodeFailed": return PanelLanguage.text("Preview unavailable")
+    default: return nil
+    }
+  }
   private func applyMediaPlaceholder(for card: PanelCard) {
     // 统一渲染空路径/受限/解码失败的原生 AppKit 占位视图，并同步安全无障碍标签（零路径泄漏）。
     image.image = nil
@@ -334,12 +351,22 @@ final class PanelCardView: NSView, NSDraggingSource {
       : ""
     detailTitle.stringValue = fileBaseName.isEmpty ? PanelLanguage.text("Image") : fileBaseName
     var details: [String] = []
+    if card.isGif || card.fileFormat.caseInsensitiveCompare("GIF") == .orderedSame {
+      details.append("GIF")
+    }
     if !card.dimensions.isEmpty { details.append(card.dimensions) }
     if let bytes = card.sourceBytes, bytes > 0 {
       let formatted = Self.formatByteSize(bytes)
       if !formatted.isEmpty { details.append(formatted) }
     }
-    details.append(PanelLanguage.text(card.isPreviewLimited ? "Reduced preview" : "Preview unavailable"))
+    if card.isPreviewLimited {
+      details.append(PanelLanguage.text("Reduced preview"))
+      if let reason = Self.degradeReasonLabel(card.degradeReason) {
+        details.append(reason)
+      }
+    } else {
+      details.append(PanelLanguage.text("Preview unavailable"))
+    }
     detailSubtitle.stringValue = details.joined(separator: " · ")
     detailTitle.usesSingleLineMode = true
     detailTitle.cell?.wraps = false
@@ -903,12 +930,23 @@ final class PanelCardView: NSView, NSDraggingSource {
         headerGradientEnd = PanelStyle.headerContrast(PanelStyle.rgb(0x66c2ff))
       }
     }
-    let hasVisibleAsset = !card.assetPath.isEmpty && (card.itemType != "Link" || linkAutoPreview)
+    // 优先拦截 Level 2：一旦后端判定 metadataPlaceholderOnly / previewLimited，绝不加载任何残留旧 assetPath。
+    let forceLimitedPlaceholder =
+      card.isPreviewLimited && (card.itemType == "Image" || card.itemType == "File")
+    let hasVisibleAsset =
+      !forceLimitedPlaceholder && !card.assetPath.isEmpty && (card.itemType != "Link" || linkAutoPreview)
     let compactLink = card.itemType == "Link" && !linkAutoPreview
-    let mediaPlaceholder = !hasVisibleAsset
-      && (card.itemType == "Image" || (card.itemType == "File" && card.isPreviewLimited))
-    dimensions.stringValue = card.dimensions
-    dimensions.isHidden = card.dimensions.isEmpty || card.itemType == "Link" || mediaPlaceholder
+    let mediaPlaceholder = forceLimitedPlaceholder || (!hasVisibleAsset && card.itemType == "Image")
+    // Level 1（staticPosterOnly）在尺寸胶囊追加轻量 Still preview 提示。
+    let dimensionBadgeText: String = {
+      if card.isStaticPosterOnly {
+        let still = PanelLanguage.text("Still preview")
+        return card.dimensions.isEmpty ? still : "\(card.dimensions) · \(still)"
+      }
+      return card.dimensions
+    }()
+    dimensions.stringValue = dimensionBadgeText
+    dimensions.isHidden = dimensionBadgeText.isEmpty || card.itemType == "Link" || mediaPlaceholder
     let finderIcon = !mediaPlaceholder && card.itemType == "File" && card.displaySymbol != "doc.on.doc"
     kindIcon.isHidden = !(mediaPlaceholder || card.itemType == "File" || showsLinkMedia) || hasVisibleAsset
     kindIcon.imageScaling = finderIcon ? .scaleProportionallyUpOrDown : .scaleProportionallyDown
@@ -1137,7 +1175,8 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   private func updateAnimation() {
     gif.stop()
-    guard selected, let card, !card.animationPath.isEmpty else { return }
+    // 严格只降不升：仅当后端判定 Level 0（autoPlayOnFocus）并下发受控副本路径时才播放。
+    guard selected, let card, card.allowsGifAutoPlay else { return }
     let hash = card.hash
     gif.start(path: card.animationPath, pixels: 480) { [weak self] value in
       guard self?.card?.hash == hash else { return }

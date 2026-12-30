@@ -29,15 +29,80 @@ const historyPreviewSrcCache = new Map<string, string>();
 const historyOriginalSrcCache = new Map<string, string>();
 const historyImageMetadataCache = new Map<string, HistoryImageMetadata>();
 
+export type GifPreviewTier =
+    | "staticImage"
+    | "autoPlayOnFocus"
+    | "staticPosterOnly"
+    | "metadataPlaceholderOnly";
+
+export type GifDegradeReason =
+    | "none"
+    | "fileTooLarge"
+    | "resolutionTooLarge"
+    | "tooManyFrames"
+    | "decodedMemoryTooLarge"
+    | "decodeFailed"
+    | "sourceMissing";
+
 type HistoryImageMetadata = {
+    schemaVersion?: number;
     width: number;
     height: number;
     isGif: boolean;
     isAnimatedGif?: boolean;
+    frameCount?: number;
+    allFramesVerified?: boolean;
+    previewTier?: GifPreviewTier;
+    degradeReason?: GifDegradeReason;
     sourceBytes?: number;
     previewLimited?: boolean;
     animationLimited?: boolean;
 };
+
+function isMetadataPlaceholder(metadata: HistoryImageMetadata | undefined): boolean {
+    return metadata?.previewTier === "metadataPlaceholderOnly" || Boolean(metadata?.previewLimited);
+}
+
+function isStaticPosterOnly(metadata: HistoryImageMetadata | undefined): boolean {
+    return !isMetadataPlaceholder(metadata)
+        && (metadata?.previewTier === "staticPosterOnly" || Boolean(metadata?.animationLimited));
+}
+
+function allowsGifAutoplay(metadata: HistoryImageMetadata | undefined): boolean {
+    if (!metadata || metadata.isAnimatedGif !== true) return false;
+    if (isMetadataPlaceholder(metadata) || isStaticPosterOnly(metadata)) return false;
+    // 防御缺口收口：缺少 previewTier 一律保守拒绝，绝不自行升格播放。
+    return metadata.previewTier === "autoPlayOnFocus";
+}
+
+function degradeReasonText(reason: GifDegradeReason | undefined, t: TFunction): string {
+    switch (reason) {
+        case "fileTooLarge": return t("clipboard.degrade.fileTooLarge");
+        case "resolutionTooLarge": return t("clipboard.degrade.resolutionTooLarge");
+        case "tooManyFrames": return t("clipboard.degrade.tooManyFrames");
+        case "decodedMemoryTooLarge": return t("clipboard.degrade.decodedMemoryTooLarge");
+        case "sourceMissing": return t("clipboard.degrade.sourceMissing");
+        case "decodeFailed": return t("clipboard.previewItemFailed", { error: "" }).trim();
+        default: return "";
+    }
+}
+
+function buildPlaceholderSummary(
+    metadata: HistoryImageMetadata | undefined,
+    dimensions: { width: number; height: number } | null,
+    t: TFunction,
+): string {
+    const parts: string[] = [];
+    if (metadata?.isGif) parts.push(t("clipboard.gifFormat"));
+    if (dimensions && dimensions.width > 0 && dimensions.height > 0) {
+        parts.push(`${dimensions.width} × ${dimensions.height}`);
+    }
+    const sizeText = formatByteSize(metadata?.sourceBytes);
+    if (sizeText) parts.push(sizeText);
+    const reasonText = degradeReasonText(metadata?.degradeReason, t);
+    if (reasonText) parts.push(reasonText);
+    return parts.join(" · ");
+}
 
 type MediaResource = { assetPath: string; metadata: HistoryImageMetadata };
 const mediaPending = new Map<string, Promise<MediaResource>>();
@@ -303,9 +368,10 @@ export function ImagePreview({
     const [imageSrc, setImageSrc] = useState(() => cachedValue(historyPreviewSrcCache, previewCacheKey(previewPath)) || "");
     // 每次应用新加载或恢复结果时递增尝试序号，确保恢复返回相同 URL 时也会卸载旧坏 <img> 并重新挂载触发加载。
     const [imageAttempt, setImageAttempt] = useState(0);
-    const [previewLimited, setPreviewLimited] = useState(Boolean(initialMetadata?.previewLimited));
+    const [previewLimited, setPreviewLimited] = useState(isMetadataPlaceholder(initialMetadata));
+    const [staticPosterOnly, setStaticPosterOnly] = useState(isStaticPosterOnly(initialMetadata));
+    const [imageMetadata, setImageMetadata] = useState<HistoryImageMetadata | undefined>(initialMetadata);
     const [loadFailed, setLoadFailed] = useState(false);
-    const [sourceBytes, setSourceBytes] = useState(initialMetadata?.sourceBytes || 0);
     const [isVisible, setIsVisible] = useState(false);
     const stageRef = useRef<HTMLDivElement>(null);
     // 仅追踪当前卡片是否已因 <img> onError 触发过一次自动刷新恢复，避免损坏新图再次出错时无限重试或常驻坏图。
@@ -362,9 +428,10 @@ export function ImagePreview({
         const cachedMetadata = cachedValue(historyImageMetadataCache, sourcePath);
         setImageSrc(cachedValue(historyPreviewSrcCache, previewCacheKey(previewPath)) || "");
         setNaturalSize(naturalSizeFromMetadata(cachedMetadata));
-        setPreviewLimited(Boolean(cachedMetadata?.previewLimited));
+        setImageMetadata(cachedMetadata);
+        setPreviewLimited(isMetadataPlaceholder(cachedMetadata));
+        setStaticPosterOnly(isStaticPosterOnly(cachedMetadata));
         setLoadFailed(false);
-        setSourceBytes(cachedMetadata?.sourceBytes || 0);
         // 严禁凭文件后缀 .gif 猜测亮标，仅在后端元数据明确证实为真多帧动图时展示 GIF 角标。
         onGifFormatChange(cachedMetadata?.isAnimatedGif === true);
     }, [stableIdentity, sourcePath, previewPath, onGifFormatChange]);
@@ -392,10 +459,11 @@ export function ImagePreview({
         const applyLoadedResource = (resource: MediaResource) => {
             if (!isCurrentRequest()) return;
             const metadata = resource.metadata;
-            const limited = Boolean(metadata?.previewLimited);
+            const limited = isMetadataPlaceholder(metadata);
             onGifFormatChange(metadata?.isAnimatedGif === true);
+            setImageMetadata(metadata);
             setNaturalSize(naturalSizeFromMetadata(metadata));
-            setSourceBytes(metadata?.sourceBytes || 0);
+            setStaticPosterOnly(isStaticPosterOnly(metadata));
             if (limited) {
                 setPreviewLimited(true);
                 setLoadFailed(false);
@@ -429,11 +497,10 @@ export function ImagePreview({
         };
 
         const load = (metadata: HistoryImageMetadata) => {
-            if (metadata.previewLimited) return;
-            // 仅对后端明确证实为真多帧动图加载原图播放，单帧静态 GIF 或未证实旧元数据走静态缩略图；
-            // 所有加载路径完整透传后端返回的 metadata.previewLimited，杜绝覆盖受限标记。
-            const isAnimatedGif = metadata.isAnimatedGif === true;
-            const loadOriginal = isAnimatedGif && active && !metadata.animationLimited;
+            if (isMetadataPlaceholder(metadata)) return;
+            // 严格只降不升消费后端 previewTier：仅 Level 0（autoPlayOnFocus）允许加载 animated，
+            // Level 1（staticPosterOnly）与单帧 GIF 恒定走 card 静态首帧。
+            const loadOriginal = active && allowsGifAutoplay(metadata);
             void resolveMediaResource(
                 loadOriginal ? sourcePath : previewPath,
                 loadOriginal ? "animated" : "card",
@@ -444,6 +511,7 @@ export function ImagePreview({
                     error(`Failed to load image preview: ${reason}`);
                     if (!isCurrentRequest()) return;
                     setPreviewLimited(false);
+                    setStaticPosterOnly(false);
                     setImageSrc("");
                     setLoadFailed(true);
                 });
@@ -453,9 +521,10 @@ export function ImagePreview({
             if (!isCurrentRequest()) return;
             const isAnimatedGif = metadata.isAnimatedGif === true;
             onGifFormatChange(isAnimatedGif);
-            setPreviewLimited(Boolean(metadata.previewLimited));
-            setSourceBytes(metadata.sourceBytes || 0);
-            if (metadata.previewLimited) {
+            setImageMetadata(metadata);
+            setPreviewLimited(isMetadataPlaceholder(metadata));
+            setStaticPosterOnly(isStaticPosterOnly(metadata));
+            if (isMetadataPlaceholder(metadata)) {
                 setLoadFailed(false);
                 setImageSrc("");
                 return;
@@ -503,9 +572,10 @@ export function ImagePreview({
                 // 校验卡片身份与请求代际，防止过期恢复回调覆盖已切换的新卡片。
                 if (stableIdentityRef.current !== identity || requestGenerationRef.current !== requestId) return;
                 onGifFormatChange(resource.metadata.isAnimatedGif === true);
+                setImageMetadata(resource.metadata);
                 setNaturalSize(naturalSizeFromMetadata(resource.metadata));
-                setSourceBytes(resource.metadata.sourceBytes || 0);
-                if (resource.metadata.previewLimited) {
+                setStaticPosterOnly(isStaticPosterOnly(resource.metadata));
+                if (isMetadataPlaceholder(resource.metadata)) {
                     setPreviewLimited(true);
                     setLoadFailed(false);
                     setImageSrc("");
@@ -559,10 +629,17 @@ export function ImagePreview({
                     />
                 )}
                 {previewLimited && (
-                    <div className={classes(styles, "image-preview-limited")} data-image-preview-limited="true">
+                    <div
+                        className={classes(styles, "image-preview-limited")}
+                        data-image-preview-limited="true"
+                        data-image-preview-tier="metadataPlaceholderOnly"
+                        data-degrade-reason={imageMetadata?.degradeReason || "none"}
+                    >
                         <WarningAmberOutlinedIcon />
                         <span>{t("clipboard.largeImagePreview")}</span>
-                        {sourceBytes > 0 && <small>{formatByteSize(sourceBytes)}</small>}
+                        {buildPlaceholderSummary(imageMetadata, naturalSize, t) && (
+                            <small>{buildPlaceholderSummary(imageMetadata, naturalSize, t)}</small>
+                        )}
                     </div>
                 )}
                 {!previewLimited && loadFailed && !imageSrc && (
@@ -583,9 +660,15 @@ export function ImagePreview({
                         </Button>
                     </div>
                 )}
-                {naturalSize && (
-                    <div className={classes(styles, "image-resolution preview-metadata")}>
-                        {`${naturalSize.width} x ${naturalSize.height}`}
+                {!previewLimited && (naturalSize || staticPosterOnly) && (
+                    <div
+                        className={classes(styles, "image-resolution preview-metadata")}
+                        data-image-preview-tier={staticPosterOnly ? "staticPosterOnly" : (imageMetadata?.previewTier || "staticImage")}
+                    >
+                        {[
+                            naturalSize ? `${naturalSize.width} x ${naturalSize.height}` : "",
+                            staticPosterOnly ? t("clipboard.stillPreview") : "",
+                        ].filter(Boolean).join(" · ")}
                     </div>
                 )}
             </div>
@@ -601,20 +684,27 @@ function FilePreview({
     refreshKey,
     searchQuery,
     t,
+    onGifFormatChange,
 }: {
     item: Item;
     refreshKey: number;
     searchQuery: string;
     t: TFunction;
+    onGifFormatChange: (isGif: boolean) => void;
 }) {
     const pixelWidth = useCardPreviewPixelWidth();
     const [previewInfo, setPreviewInfo] = useState<FilePreviewInfo | null>(null);
     const [isVisible, setIsVisible] = useState(false);
     const [imageSize, setImageSize] = useState<{ width: number, height: number } | null>(null);
     const [previewSrc, setPreviewSrc] = useState("");
+    const [imageAttempt, setImageAttempt] = useState(0);
     const [previewLimited, setPreviewLimited] = useState(false);
-    const [sourceBytes, setSourceBytes] = useState(0);
+    const [loadFailed, setLoadFailed] = useState(false);
+    const [staticPosterOnly, setStaticPosterOnly] = useState(false);
+    const [fileMediaMetadata, setFileMediaMetadata] = useState<HistoryImageMetadata | undefined>(undefined);
     const previewRef = useRef<HTMLDivElement>(null);
+    const autoRecoveredRef = useRef(false);
+    const requestGenerationRef = useRef(0);
     const fallbackPaths = parseFilePaths(item.getContent());
     const firstPath = previewInfo?.display_path || fallbackPaths[0] || item.getContent();
     const fileName = firstPath.split(/[\\/]/).filter(Boolean).pop() || "";
@@ -625,12 +715,27 @@ function FilePreview({
             : "FILE"
     );
     const isImageFile = isSingleImageFileItem(item);
-    const isGifFile = extension.toLowerCase() === "gif";
     const isMultiple = previewInfo?.kind === "multiple" || fallbackPaths.length > 1;
     const isInvalid = previewInfo ? !previewInfo.exists : false;
+    const isMissingImageFile = isInvalid && isImageFile && !isMultiple;
     const displayedImageSize = previewInfo?.image_width && previewInfo?.image_height
         ? { width: previewInfo.image_width, height: previewInfo.image_height }
         : imageSize;
+    const effectiveMetadata: HistoryImageMetadata | undefined = fileMediaMetadata ?? (
+        isMissingImageFile
+            ? {
+                width: 0,
+                height: 0,
+                isGif: extension.toLowerCase() === "gif",
+                isAnimatedGif: false,
+                previewTier: "metadataPlaceholderOnly",
+                degradeReason: "sourceMissing",
+                previewLimited: true,
+                animationLimited: true,
+            }
+            : undefined
+    );
+    const effectivePreviewLimited = previewLimited || isMissingImageFile;
 
     useEffect(() => {
         const element = previewRef.current;
@@ -679,39 +784,160 @@ function FilePreview({
     }, [item.getHash(), isVisible, refreshKey]);
 
     useEffect(() => {
+        onGifFormatChange(false);
+        autoRecoveredRef.current = false;
+        requestGenerationRef.current += 1;
+    }, [item.getHash(), onGifFormatChange]);
+
+    useEffect(() => {
         setImageSize(null);
         setPreviewSrc("");
         let cancelled = false;
+        autoRecoveredRef.current = false;
         setPreviewLimited(false);
-        if (previewInfo?.preview_path) {
-            void loadHistoryMedia(previewInfo.preview_path, isGifFile ? "animated" : "card", true)
+        setLoadFailed(false);
+        setStaticPosterOnly(false);
+        setFileMediaMetadata(undefined);
+        const requestId = ++requestGenerationRef.current;
+        if (previewInfo?.preview_path && previewInfo.exists) {
+            // PR-2：统一消费后端 MediaIntent::Card 静态首帧与 previewTier 契约（禁止无条件 animated + refresh=true）。
+            void loadHistoryMedia(previewInfo.preview_path, "card", refreshKey > 0)
                 .then(resource => {
-                    if (cancelled) return;
-                    setPreviewSrc(resource.assetPath);
-                    setPreviewLimited(Boolean(resource.metadata.previewLimited));
-                    setSourceBytes(resource.metadata.sourceBytes || 0);
+                    if (cancelled || requestGenerationRef.current !== requestId) return;
+                    const limited = isMetadataPlaceholder(resource.metadata);
+                    // 严格依据后端真动图元数据回调 GIF 角标，绝不凭文件后缀猜测。
+                    onGifFormatChange(resource.metadata.isAnimatedGif === true);
+                    setFileMediaMetadata(resource.metadata);
+                    setPreviewLimited(limited);
+                    setStaticPosterOnly(isStaticPosterOnly(resource.metadata));
                     setImageSize(naturalSizeFromMetadata(resource.metadata));
+                    if (limited) {
+                        setPreviewSrc("");
+                        setLoadFailed(false);
+                    } else if (resource.assetPath) {
+                        setPreviewSrc(resource.assetPath);
+                        setImageAttempt(attempt => attempt + 1);
+                        setLoadFailed(false);
+                    } else {
+                        setPreviewSrc("");
+                        setLoadFailed(true);
+                    }
                 })
-                .catch(reason => error(`Failed to load file image preview: ${reason}`));
+                .catch(reason => {
+                    error(`Failed to load file image preview: ${reason}`);
+                    if (cancelled || requestGenerationRef.current !== requestId) return;
+                    onGifFormatChange(false);
+                    setPreviewSrc("");
+                    setPreviewLimited(false);
+                    setStaticPosterOnly(false);
+                    setLoadFailed(true);
+                });
+        } else {
+            onGifFormatChange(false);
         }
         return () => {
             cancelled = true;
         };
-    }, [item.getHash(), previewInfo?.preview_path, isGifFile, refreshKey, pixelWidth]);
+    }, [item.getHash(), previewInfo?.preview_path, refreshKey, pixelWidth, onGifFormatChange]);
+
+    const recoverFileImageSource = (manualRetry = false) => {
+        const targetPath = previewInfo?.preview_path;
+        if (!targetPath || effectivePreviewLimited) return;
+        if (manualRetry) {
+            autoRecoveredRef.current = false;
+            setLoadFailed(false);
+        }
+        const requestId = ++requestGenerationRef.current;
+        historyPreviewSrcCache.delete(previewCacheKey(targetPath));
+        historyOriginalSrcCache.delete(targetPath);
+        historyImageMetadataCache.delete(targetPath);
+        void loadHistoryMedia(targetPath, "card", true)
+            .then(resource => {
+                if (requestGenerationRef.current !== requestId) return;
+                const limited = isMetadataPlaceholder(resource.metadata);
+                onGifFormatChange(resource.metadata.isAnimatedGif === true);
+                setFileMediaMetadata(resource.metadata);
+                setImageSize(naturalSizeFromMetadata(resource.metadata));
+                setStaticPosterOnly(isStaticPosterOnly(resource.metadata));
+                if (limited) {
+                    setPreviewLimited(true);
+                    setLoadFailed(false);
+                    setPreviewSrc("");
+                    return;
+                }
+                setPreviewLimited(false);
+                if (resource.assetPath) {
+                    setLoadFailed(false);
+                    setPreviewSrc(resource.assetPath);
+                    setImageAttempt(attempt => attempt + 1);
+                } else {
+                    setPreviewSrc("");
+                    setLoadFailed(true);
+                }
+            })
+            .catch(reason => {
+                error(`Failed to recover file image preview: ${reason}`);
+                if (requestGenerationRef.current !== requestId) return;
+                setPreviewLimited(false);
+                setPreviewSrc("");
+                setLoadFailed(true);
+            });
+    };
+
+    const handleFileImageError = () => {
+        if (!previewInfo?.preview_path || effectivePreviewLimited) return;
+        if (!autoRecoveredRef.current) {
+            autoRecoveredRef.current = true;
+            recoverFileImageSource(false);
+            return;
+        }
+        // 恢复后再次出错时立即卸载坏 <img> 并切入可重试失败占位，杜绝残留坏图。
+        requestGenerationRef.current += 1;
+        setPreviewSrc("");
+        setLoadFailed(true);
+    };
 
     return (
         <div className={classes(styles, `file-preview ${isInvalid ? 'invalid' : ''}`)} ref={previewRef}>
             <div className={classes(styles, `file-preview-stage ${isImageFile ? 'image-file-stage' : ''}`)}>
-                {previewLimited ? (
-                    <div className={classes(styles, "image-preview-limited")} data-image-preview-limited="true">
+                {effectivePreviewLimited ? (
+                    <div
+                        className={classes(styles, "image-preview-limited")}
+                        data-image-preview-limited="true"
+                        data-image-preview-tier="metadataPlaceholderOnly"
+                        data-degrade-reason={effectiveMetadata?.degradeReason || "none"}
+                    >
                         <WarningAmberOutlinedIcon />
-                        <span>{t("clipboard.largeImagePreview")}</span>
-                        {sourceBytes > 0 && <small>{formatByteSize(sourceBytes)}</small>}
+                        <span>{fileName || t("clipboard.largeImagePreview")}</span>
+                        {buildPlaceholderSummary(effectiveMetadata, displayedImageSize, t) && (
+                            <small>{buildPlaceholderSummary(effectiveMetadata, displayedImageSize, t)}</small>
+                        )}
+                    </div>
+                ) : loadFailed && !previewSrc && previewInfo?.kind === "single-preview" ? (
+                    <div
+                        className={classes(styles, "image-preview-limited")}
+                        data-image-preview-failed="true"
+                        data-file-preview-failed="true"
+                    >
+                        <WarningAmberOutlinedIcon />
+                        <span>{t("clipboard.previewItemFailed", { error: "" }).trim()}</span>
+                        <Button
+                            size="small"
+                            variant="text"
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onDoubleClick={(event) => event.stopPropagation()}
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                recoverFileImageSource(true);
+                            }}
+                        >
+                            {t("common.retry")}
+                        </Button>
                     </div>
                 ) : previewInfo?.kind === "single-preview" && previewInfo.preview_path && previewSrc ? (
                     <>
                         <HistoryMediaImage
-                            key={previewSrc}
+                            key={`${previewSrc}:${imageAttempt}`}
                             className={classes(styles, `file-preview-image ${isImageFile ? 'transparency-grid' : ''}`)}
                             src={previewSrc}
                             draggable={false}
@@ -722,10 +948,17 @@ function FilePreview({
                                     height: event.currentTarget.naturalHeight,
                                 });
                             }}
+                            onError={handleFileImageError}
                         />
-                        {displayedImageSize && (
-                            <div className={classes(styles, "image-resolution file-image-resolution preview-metadata")}>
-                                {`${displayedImageSize.width} x ${displayedImageSize.height}`}
+                        {(displayedImageSize || staticPosterOnly) && (
+                            <div
+                                className={classes(styles, "image-resolution file-image-resolution preview-metadata")}
+                                data-image-preview-tier={staticPosterOnly ? "staticPosterOnly" : (fileMediaMetadata?.previewTier || "staticImage")}
+                            >
+                                {[
+                                    displayedImageSize ? `${displayedImageSize.width} x ${displayedImageSize.height}` : "",
+                                    staticPosterOnly ? t("clipboard.stillPreview") : "",
+                                ].filter(Boolean).join(" · ")}
                             </div>
                         )}
                     </>
@@ -902,7 +1135,15 @@ export default function ClipboardCardPreview({
         return <LinkPreview item={item} searchQuery={searchQuery} linkAutoPreview={linkAutoPreview} />;
     }
     if (item.getType() === ItemType.File) {
-        return <FilePreview item={item} refreshKey={refreshKey} searchQuery={searchQuery} t={t} />;
+        return (
+            <FilePreview
+                item={item}
+                refreshKey={refreshKey}
+                searchQuery={searchQuery}
+                t={t}
+                onGifFormatChange={onGifFormatChange}
+            />
+        );
     }
     if (item.isRichText()) {
         return <RichTextPreview item={item} active={active} searchQuery={searchQuery} />;

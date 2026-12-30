@@ -212,6 +212,17 @@ winrt::Windows::Foundation::Size NaturalImageBounds(double width, double height,
     return {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
 }
 
+std::wstring MediaDegradeReasonLabel(winrt::Windows::Data::Json::JsonObject const &media) {
+    const auto reason = media.GetNamedString(L"degradeReason", L"");
+    if (reason == L"fileTooLarge") return std::wstring{Localized(L"File too large")};
+    if (reason == L"resolutionTooLarge") return std::wstring{Localized(L"Resolution too large")};
+    if (reason == L"tooManyFrames") return std::wstring{Localized(L"Too many frames")};
+    if (reason == L"decodedMemoryTooLarge") return std::wstring{Localized(L"Decoded memory too large")};
+    if (reason == L"sourceMissing") return std::wstring{Localized(L"Source file missing")};
+    if (reason == L"decodeFailed") return std::wstring{Localized(L"Preview unavailable")};
+    return {};
+}
+
 std::wstring MediaCaption(winrt::Windows::Data::Json::JsonObject const &media,
     winrt::hstring const &dimensions, bool includeFormat) {
     std::wstring caption{dimensions};
@@ -230,9 +241,17 @@ std::wstring MediaCaption(winrt::Windows::Data::Json::JsonObject const &media,
         label << std::fixed << std::setprecision(bytes >= 10 || unit == 0 ? 0 : 1) << bytes << L" " << units[unit];
         append(label.str());
     }
-    if (media.GetNamedBoolean(L"previewLimited", false)) append(Localized(L"Reduced preview"));
-    else if (media.GetNamedBoolean(L"isGif", false) && media.GetNamedBoolean(L"animationLimited", false))
-        append(Localized(L"Still preview"));
+    const auto previewTier = media.GetNamedString(L"previewTier", L"");
+    const bool isPlaceholder = previewTier == L"metadataPlaceholderOnly" || media.GetNamedBoolean(L"previewLimited", false);
+    const bool isStillPoster = !isPlaceholder &&
+        (previewTier == L"staticPosterOnly" ||
+            (media.GetNamedBoolean(L"isGif", false) && media.GetNamedBoolean(L"animationLimited", false)));
+    if (isPlaceholder) {
+        append(std::wstring{Localized(L"Reduced preview")});
+        append(MediaDegradeReasonLabel(media));
+    } else if (isStillPoster) {
+        append(std::wstring{Localized(L"Still preview")});
+    }
     return caption;
 }
 #ifdef _DEBUG

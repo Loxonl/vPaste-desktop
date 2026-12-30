@@ -1523,6 +1523,9 @@ struct Card {
     display_symbol: String,
     file_format: String,
     is_gif: bool,
+    preview_tier: crate::image_preview::GifPreviewTier,
+    degrade_reason: crate::image_preview::GifDegradeReason,
+    frame_count: u32,
     preview_limited: bool,
     source_bytes: u64,
     rich: Vec<rich_text::Block>,
@@ -1553,6 +1556,10 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     let mut animation_path = String::new();
     let mut dimensions = String::new();
     let mut is_gif = false;
+    let mut media_format = String::new();
+    let mut preview_tier = crate::image_preview::GifPreviewTier::StaticImage;
+    let mut degrade_reason = crate::image_preview::GifDegradeReason::None;
+    let mut frame_count = 0_u32;
     let mut preview_limited = false;
     let mut source_bytes = 0;
     let mut media_width = 0;
@@ -1577,7 +1584,11 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
     };
     let link = (item.item_type == ItemType::Link).then(|| LinkContent::parse(&item.content));
     let path = match item.item_type {
-        ItemType::Image => Some(item.preview_content.clone()),
+        ItemType::Image => Some(if item.preview_content.is_empty() {
+            item.content.clone()
+        } else {
+            item.preview_content.clone()
+        }),
         ItemType::File if crate::is_image_preview_extension(&file_format) => {
             file_path.to_str().map(str::to_owned)
         }
@@ -1591,26 +1602,128 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         _ => None,
     };
     if let Some(path) = path.filter(|s| !s.is_empty()) {
-        // This worker uses the same Rust disk thumbnails as the main WebView.
-        let media = tauri::async_runtime::block_on(media_resources::resolve_for_card_width(
-            path.clone(),
-            MediaIntent::Card,
-            false,
-            width,
-        ));
+        // 统一通过受控媒体通道解析静态卡片缩略图；Image 历史项若 preview_content 失效或缺失则回退校验 item.content。
+        let resolve_card = |target: String| {
+            tauri::async_runtime::block_on(media_resources::resolve_for_card_width(
+                target,
+                MediaIntent::Card,
+                false,
+                width,
+            ))
+        };
+        let (media, resolved_source) = match resolve_card(path.clone()) {
+            result
+                if item.item_type == ItemType::Image
+                    && !item.content.is_empty()
+                    && item.content != path
+                    && matches!(
+                        &result,
+                        Err(_)
+                            | Ok(media_resources::MediaResource {
+                                metadata: crate::image_preview::HistoryImageMetadata {
+                                    degrade_reason:
+                                        crate::image_preview::GifDegradeReason::SourceMissing,
+                                    ..
+                                },
+                                ..
+                            })
+                    ) =>
+            {
+                (resolve_card(item.content.clone()), item.content.clone())
+            }
+            result => (result, path),
+        };
+        let apply_metadata = |meta: &crate::image_preview::HistoryImageMetadata,
+                              dimensions: &mut String,
+                              media_width: &mut u32,
+                              media_height: &mut u32,
+                              preview_tier: &mut crate::image_preview::GifPreviewTier,
+                              degrade_reason: &mut crate::image_preview::GifDegradeReason,
+                              frame_count: &mut u32,
+                              preview_limited: &mut bool,
+                              source_bytes: &mut u64,
+                              is_gif: &mut bool,
+                              media_format: &mut String| {
+            *dimensions = if meta.width > 0 && meta.height > 0 {
+                format!("{} × {}", meta.width, meta.height)
+            } else {
+                String::new()
+            };
+            *media_width = meta.width;
+            *media_height = meta.height;
+            *preview_tier = meta.preview_tier;
+            *degrade_reason = meta.degrade_reason;
+            *frame_count = meta.frame_count;
+            *preview_limited = meta.preview_limited;
+            *source_bytes = meta.source_bytes;
+            // 分离真动图角标状态（is_gif）与真实文件格式（media_format），确保历史超限 GIF 占位仍准确展示 GIF 格式。
+            *is_gif = meta.has_gif_animation();
+            *media_format = if meta.is_gif {
+                "GIF".to_string()
+            } else {
+                String::new()
+            };
+        };
         if let Ok(media) = media {
-            if media.metadata.width > 0 && media.metadata.height > 0 {
-                dimensions = format!("{} × {}", media.metadata.width, media.metadata.height);
+            // 严格仅在 Level 0（AutoPlayOnFocus）执行单次不可变快照复核与海报一致性收敛：
+            // 若源摘要变更或降级（如 L0 -> L1 / L2），自动失效旧 Card 缓存并基于同一快照重建新海报或降 L2 清空旧图。
+            let (final_media, reconciled_animation) = if media.metadata.allows_gif_autoplay() {
+                tauri::async_runtime::block_on(
+                    media_resources::reconcile_display_card_with_animation(
+                        resolved_source,
+                        media,
+                        width,
+                    ),
+                )
+            } else {
+                (media, String::new())
+            };
+            apply_metadata(
+                &final_media.metadata,
+                &mut dimensions,
+                &mut media_width,
+                &mut media_height,
+                &mut preview_tier,
+                &mut degrade_reason,
+                &mut frame_count,
+                &mut preview_limited,
+                &mut source_bytes,
+                &mut is_gif,
+                &mut media_format,
+            );
+            if preview_tier == crate::image_preview::GifPreviewTier::MetadataPlaceholderOnly
+                || preview_limited
+            {
+                asset_path.clear();
+                animation_path.clear();
+            } else {
+                asset_path = final_media.asset_path;
+                animation_path = if final_media.metadata.allows_gif_autoplay() {
+                    reconciled_animation
+                } else {
+                    String::new()
+                };
             }
-            media_width = media.metadata.width;
-            media_height = media.metadata.height;
-            preview_limited = media.metadata.preview_limited;
-            source_bytes = media.metadata.source_bytes;
-            asset_path = media.asset_path;
-            is_gif = media.metadata.has_gif_animation();
-            if media.metadata.has_gif_animation() && !media.metadata.animation_limited {
-                animation_path = path;
-            }
+        } else if !std::path::Path::new(&resolved_source).exists()
+            && matches!(item.item_type, ItemType::Image | ItemType::File)
+        {
+            let missing =
+                crate::image_preview::HistoryImageMetadata::source_missing(&resolved_source);
+            apply_metadata(
+                &missing,
+                &mut dimensions,
+                &mut media_width,
+                &mut media_height,
+                &mut preview_tier,
+                &mut degrade_reason,
+                &mut frame_count,
+                &mut preview_limited,
+                &mut source_bytes,
+                &mut is_gif,
+                &mut media_format,
+            );
+            asset_path.clear();
+            animation_path.clear();
         }
     }
     let text = match item.item_type {
@@ -1661,6 +1774,8 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
                         .unwrap_or_else(|| url.to_string())
                 });
             (title, url.to_string(), "link".to_string(), String::new())
+        } else if item.item_type == ItemType::Image {
+            (String::new(), String::new(), String::new(), media_format)
         } else {
             (String::new(), String::new(), String::new(), String::new())
         };
@@ -1692,6 +1807,9 @@ fn display_card(hash: &str, width: u32) -> Result<(Card, Option<clipboard::item:
         display_symbol,
         file_format,
         is_gif,
+        preview_tier,
+        degrade_reason,
+        frame_count,
         preview_limited,
         source_bytes,
         rich,
@@ -2372,5 +2490,320 @@ mod tests {
             drag_link_html("https://example.com/?a=1&b=\"2\"<"),
             "https://example.com/?a=1&amp;b=&quot;2&quot;&lt;"
         );
+    }
+
+    #[test]
+    fn display_card_enforces_preview_tier_and_controlled_animation_copy_only() {
+        use crate::image_preview::{GifDegradeReason, GifPreviewTier};
+
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let _cleanup = crate::auto_cleanup::pause();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        let make_gif = |width: u16, height: u16, frames: usize| {
+            let mut gif = b"GIF89a".to_vec();
+            gif.extend(width.to_le_bytes());
+            gif.extend(height.to_le_bytes());
+            gif.extend([0x80, 0, 0, 0, 0, 0, 255, 0, 0]);
+            for _ in 0..frames {
+                gif.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0]);
+            }
+            gif.push(0x3b);
+            gif
+        };
+
+        // Level 0：合法真多帧动图 -> animation_path 非空且必为受控副本（不等于原盘文件）。
+        let level0_file = root.path().join("level0.gif");
+        std::fs::write(&level0_file, make_gif(4, 4, 2)).unwrap();
+        let level0_str = level0_file.to_string_lossy().into_owned();
+        let level0_hash =
+            clipboard::capture_file_from_app(&vec![level0_str.clone()], "Finder", "", false)
+                .unwrap();
+        let (level0_card, _) = display_card(&level0_hash, 240).unwrap();
+        assert_eq!(level0_card.preview_tier, GifPreviewTier::AutoPlayOnFocus);
+        assert_eq!(level0_card.degrade_reason, GifDegradeReason::None);
+        assert_eq!(level0_card.frame_count, 2);
+        assert!(level0_card.is_gif);
+        assert!(!level0_card.asset_path.is_empty());
+        assert!(!level0_card.animation_path.is_empty());
+        assert_ne!(
+            level0_card.animation_path, level0_str,
+            "Level 0 动图必须交付受控预览副本，严禁直交原盘路径"
+        );
+        assert!(std::path::Path::new(&level0_card.animation_path).is_file());
+
+        // Level 1（201 帧）：animation_path 强制为空，仅下发静态首帧 asset_path。
+        let level1_file = root.path().join("level1-201.gif");
+        std::fs::write(&level1_file, make_gif(4, 4, 201)).unwrap();
+        let level1_hash = clipboard::capture_file_from_app(
+            &vec![level1_file.to_string_lossy().into_owned()],
+            "Finder",
+            "",
+            false,
+        )
+        .unwrap();
+        let (level1_card, _) = display_card(&level1_hash, 240).unwrap();
+        assert_eq!(level1_card.preview_tier, GifPreviewTier::StaticPosterOnly);
+        assert_eq!(level1_card.degrade_reason, GifDegradeReason::TooManyFrames);
+        assert_eq!(level1_card.frame_count, 201);
+        assert!(level1_card.is_gif);
+        assert!(!level1_card.asset_path.is_empty());
+        assert!(
+            level1_card.animation_path.is_empty(),
+            "Level 1 静态海报严禁下发 animationPath"
+        );
+
+        // Level 2（> 32 MiB 本地 .gif）：13 字节头读出宽高，asset_path 与 animation_path 均为空。
+        let level2_file = root.path().join("level2-huge.gif");
+        {
+            let mut file = std::fs::File::create(&level2_file).unwrap();
+            let mut header = b"GIF89a".to_vec();
+            header.extend(1920u16.to_le_bytes());
+            header.extend(1080u16.to_le_bytes());
+            header.extend([0x80, 0, 0]);
+            std::io::Write::write_all(&mut file, &header).unwrap();
+            file.set_len(crate::image_preview::CARD_PREVIEW_MAX_SOURCE_BYTES + 1)
+                .unwrap();
+        }
+        let level2_hash = clipboard::capture_file_from_app(
+            &vec![level2_file.to_string_lossy().into_owned()],
+            "Finder",
+            "",
+            false,
+        )
+        .unwrap();
+        let (level2_card, _) = display_card(&level2_hash, 240).unwrap();
+        assert_eq!(
+            level2_card.preview_tier,
+            GifPreviewTier::MetadataPlaceholderOnly
+        );
+        assert_eq!(level2_card.degrade_reason, GifDegradeReason::FileTooLarge);
+        assert!(level2_card.preview_limited);
+        assert_eq!(level2_card.dimensions, "1920 × 1080");
+        assert!(level2_card.asset_path.is_empty());
+        assert!(
+            level2_card.animation_path.is_empty(),
+            "Level 2 占位严禁下发 animationPath"
+        );
+
+        // 4. 先缓存双帧 GIF -> 同长同 mtime 改头为 4096x4096（超限 L2）：
+        //    display_card 经 Animated 二次复核降级后必须整份替换元数据并强制清空旧 assetPath 与 animationPath！
+        let mut live_gif = make_gif(4, 4, 2);
+        let mut oversized_header_gif = make_gif(4096, 4096, 2);
+        let same_len = live_gif.len().max(oversized_header_gif.len());
+        live_gif.resize(same_len, 0);
+        oversized_header_gif.resize(same_len, 0);
+
+        let mutable_file = root.path().join("mutable-to-l2.gif");
+        std::fs::write(&mutable_file, &live_gif).unwrap();
+        let stamp = std::fs::metadata(&mutable_file)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let mutable_hash = clipboard::capture_file_from_app(
+            &vec![mutable_file.to_string_lossy().into_owned()],
+            "Finder",
+            "",
+            false,
+        )
+        .unwrap();
+        let (before_swap, _) = display_card(&mutable_hash, 240).unwrap();
+        assert_eq!(before_swap.preview_tier, GifPreviewTier::AutoPlayOnFocus);
+        assert!(!before_swap.asset_path.is_empty());
+        assert!(!before_swap.animation_path.is_empty());
+
+        std::fs::write(&mutable_file, &oversized_header_gif).unwrap();
+        assert_eq!(
+            std::fs::metadata(&mutable_file).unwrap().len(),
+            same_len as u64
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&mutable_file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+
+        let (after_swap, _) = display_card(&mutable_hash, 240).unwrap();
+        assert_eq!(
+            after_swap.preview_tier,
+            GifPreviewTier::MetadataPlaceholderOnly
+        );
+        assert_eq!(
+            after_swap.degrade_reason,
+            GifDegradeReason::ResolutionTooLarge
+        );
+        assert!(after_swap.preview_limited);
+        assert_eq!(after_swap.dimensions, "4096 × 4096");
+        assert!(
+            after_swap.asset_path.is_empty(),
+            "Animated 二次复核降为 L2 时必须同步清空旧 Card 热命中的 asset_path"
+        );
+        assert!(after_swap.animation_path.is_empty());
+
+        // 5. 历史 Image（无后缀缓存文件）为 4096x4096 超限 GIF：不亮动图角标但 file_format 仍保留 "GIF"。
+        let image_l2_hash = clipboard::capture_image_with_text_and_app(
+            &oversized_header_gif,
+            "",
+            "Safari",
+            "",
+            false,
+        )
+        .unwrap();
+        let (image_l2_card, _) = display_card(&image_l2_hash, 240).unwrap();
+        assert_eq!(
+            image_l2_card.preview_tier,
+            GifPreviewTier::MetadataPlaceholderOnly
+        );
+        assert!(!image_l2_card.is_gif);
+        assert_eq!(image_l2_card.file_format, "GIF");
+        assert_eq!(image_l2_card.dimensions, "4096 × 4096");
+        assert!(image_l2_card.asset_path.is_empty());
+        assert!(image_l2_card.animation_path.is_empty());
+    }
+
+    #[test]
+    fn display_card_rebuilds_green_poster_on_l0_to_l1_and_clears_stale_asset_on_corrupt_swap() {
+        use crate::image_preview::{GifDegradeReason, GifPreviewTier};
+
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let _cleanup = crate::auto_cleanup::pause();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        crate::clipboard::db::init();
+
+        let encode_solid_gif = |width: u32, height: u32, rgba0: [u8; 4], rgba1: [u8; 4]| {
+            let mut out = Vec::new();
+            {
+                let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+                for rgba in [rgba0, rgba1] {
+                    encoder
+                        .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                            width,
+                            height,
+                            image::Rgba(rgba),
+                        )))
+                        .unwrap();
+                }
+            }
+            out
+        };
+
+        let mut red_a = encode_solid_gif(4, 4, [255, 0, 0, 255], [0, 0, 255, 255]);
+        let mut green_b_4097 = encode_solid_gif(4097, 2, [0, 255, 0, 255], [0, 220, 40, 255]);
+        let mut corrupt_c = b"GIF89a\x04\x00\x04\x00\x80\x00\x00\x00\x00\x00\xff\x00\x00\x2c\x00\x00\x00\x00\x04\x00\x04\x00\x00\x02\x02\xff\xff".to_vec();
+
+        let same_len = red_a.len().max(green_b_4097.len()).max(corrupt_c.len());
+        red_a.resize(same_len, 0);
+        green_b_4097.resize(same_len, 0);
+        corrupt_c.resize(same_len, 0);
+
+        // 1. 4x4 红双帧 A 经 display_card 缓存热 Card A -> 同长同 mtime 换 4097x2 绿双帧 B：
+        //    必须同步重建 B 的绿色静态海报 PNG 并清空 animation_path，绝不沿用旧红图。
+        let l1_file = root.path().join("appkit-l0-to-l1.gif");
+        std::fs::write(&l1_file, &red_a).unwrap();
+        let l1_stamp = std::fs::metadata(&l1_file).unwrap().modified().unwrap();
+        let l1_hash = clipboard::capture_file_from_app(
+            &vec![l1_file.to_string_lossy().into_owned()],
+            "Finder",
+            "",
+            false,
+        )
+        .unwrap();
+
+        let (before_l1, _) = display_card(&l1_hash, 240).unwrap();
+        assert_eq!(before_l1.preview_tier, GifPreviewTier::AutoPlayOnFocus);
+        assert!(!before_l1.asset_path.is_empty());
+        assert!(!before_l1.animation_path.is_empty());
+        let before_px = image::open(&before_l1.asset_path)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0;
+        assert!(before_px[0] >= 240 && before_px[1] <= 15);
+
+        std::fs::write(&l1_file, &green_b_4097).unwrap();
+        assert_eq!(std::fs::metadata(&l1_file).unwrap().len(), same_len as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&l1_file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(l1_stamp))
+            .unwrap();
+
+        let (after_l1, _) = display_card(&l1_hash, 240).unwrap();
+        assert_eq!(after_l1.preview_tier, GifPreviewTier::StaticPosterOnly);
+        assert_eq!(
+            after_l1.degrade_reason,
+            GifDegradeReason::ResolutionTooLarge
+        );
+        assert_eq!(after_l1.dimensions, "4097 × 2");
+        assert!(after_l1.animation_path.is_empty());
+        assert!(!after_l1.asset_path.is_empty());
+        assert_ne!(after_l1.asset_path, before_l1.asset_path);
+        let after_px = image::open(&after_l1.asset_path)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0;
+        assert!(
+            after_px[0] <= 15 && after_px[1] >= 240 && after_px[2] <= 15,
+            "AppKit L0->L1 降级后 asset_path 解码像素必须为绿色而非旧红图，实际={after_px:?}"
+        );
+
+        // 2. 4x4 红双帧 A 经 display_card 缓存热 Card A -> 同长同 mtime 换损坏 GIF C：
+        //    必须降级 L2 并清空 asset_path 与 animation_path，绝不残留旧红图。
+        let corrupt_file = root.path().join("appkit-l0-to-corrupt.gif");
+        std::fs::write(&corrupt_file, &red_a).unwrap();
+        let corrupt_stamp = std::fs::metadata(&corrupt_file)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let corrupt_hash = clipboard::capture_file_from_app(
+            &vec![corrupt_file.to_string_lossy().into_owned()],
+            "Finder",
+            "",
+            false,
+        )
+        .unwrap();
+        let (before_corrupt, _) = display_card(&corrupt_hash, 240).unwrap();
+        assert!(!before_corrupt.asset_path.is_empty());
+
+        std::fs::write(&corrupt_file, &corrupt_c).unwrap();
+        assert_eq!(
+            std::fs::metadata(&corrupt_file).unwrap().len(),
+            same_len as u64
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&corrupt_file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(corrupt_stamp))
+            .unwrap();
+
+        let (after_corrupt, _) = display_card(&corrupt_hash, 240).unwrap();
+        assert_eq!(
+            after_corrupt.preview_tier,
+            GifPreviewTier::MetadataPlaceholderOnly
+        );
+        assert_eq!(after_corrupt.degrade_reason, GifDegradeReason::DecodeFailed);
+        assert!(after_corrupt.preview_limited);
+        assert!(
+            after_corrupt.asset_path.is_empty(),
+            "替换为损坏 GIF 降 L2 后必须清空 asset_path，绝不残留旧红 A"
+        );
+        assert!(after_corrupt.animation_path.is_empty());
     }
 }

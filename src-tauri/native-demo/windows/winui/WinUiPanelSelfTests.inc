@@ -9624,7 +9624,113 @@ winrt::Windows::Foundation::IAsyncAction TestGifCardPreviewPr1Regressions(
         for (int frame = 0; frame < 15; ++frame) co_await NextNativeFrame();
         winrt::check_hresult(!FindCard(L"pr1-delete-me") && g_cardBitmapTimeoutCount == timeoutBeforeDelete ? S_OK : E_FAIL);
     }
-    std::fprintf(stderr, "WinUI PR-1 gif card preview regressions passed: stage=%u\n", stage);
+
+    // 3408: PR-2 契约回归：验证 previewTier Level 1 静态提示、Level 2 含 13 字节头宽高与降级原因的完整占位（零 Retry），
+    // 以及 WinUiQueueView 严格只消费后端静态 thumbnailPath，绝不回退直读 content/previewContent 原图。
+    stage = 3408;
+    {
+        auto pr2Query = JsonObject::Parse(LR"({"op":"query","data":{"items":[
+            {"hash":"pr2-level1","itemType":"Image","previewText":""},
+            {"hash":"pr2-level2","itemType":"Image","previewText":""},
+            {"hash":"pr2-missing","itemType":"Image","previewText":""}]}})");
+        sendQuery(pr2Query);
+        co_await NextNativeFrame();
+
+        // Level 1 (staticPosterOnly)：加载静态首帧并显示 Still preview，无 Retry。
+        RequestCardDetails(L"pr2-level1", true);
+        const auto level1Req = FindCard(L"pr2-level1")->cardRequestId;
+        auto level1Data = JsonObject::Parse(
+            LR"({"dimensions":"1920 × 1080","cardPixelWidth":240,"isGif":true,"media":{"schemaVersion":2,"width":1920,"height":1080,"isGif":true,"frameCount":201,"allFramesVerified":false,"previewTier":"staticPosterOnly","degradeReason":"tooManyFrames","format":"GIF","sourceBytes":8388608,"previewLimited":false,"animationLimited":true}})");
+        level1Data.Insert(L"assetPath", JsonValue::CreateStringValue(pngPath));
+        sendCard(L"pr2-level1", level1Req, level1Data);
+        co_await AwaitCardDetailState(L"pr2-level1", level1Req, CardDetailState::Ready);
+        {
+            auto *row = FindCard(L"pr2-level1");
+            const auto noteText = std::wstring{row->detailStatus.Text()};
+            const auto expectedStill = std::wstring{Text(L"Still preview")};
+            winrt::check_hresult(row->imageMatte.Visibility() == Visibility::Visible &&
+                row->detailFeedback.Visibility() == Visibility::Visible &&
+                noteText.find(expectedStill) != std::wstring::npos &&
+                row->retryDetails.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        }
+
+        // Level 2 (metadataPlaceholderOnly)：展示 13 字节头读出的宽高、GIF、体积与降级原因，无路径/哈希泄漏且禁 Retry。
+        RequestCardDetails(L"pr2-level2", true);
+        const auto level2Req = FindCard(L"pr2-level2")->cardRequestId;
+        auto level2Data = JsonObject::Parse(
+            LR"({"dimensions":"1920 × 1080","cardPixelWidth":240,"isGif":false,"media":{"schemaVersion":2,"width":1920,"height":1080,"isGif":false,"frameCount":0,"allFramesVerified":false,"previewTier":"metadataPlaceholderOnly","degradeReason":"fileTooLarge","format":"GIF","sourceBytes":34603008,"previewLimited":true,"animationLimited":true}})");
+        sendCard(L"pr2-level2", level2Req, level2Data);
+        {
+            auto *row = FindCard(L"pr2-level2");
+            const auto statusText = std::wstring{row->detailStatus.Text()};
+            const auto expectedReason = std::wstring{Text(L"File too large")};
+            winrt::check_hresult(row->detailState == CardDetailState::Limited &&
+                row->preview.Text() == Text(L"Image") &&
+                row->imageMatte.Visibility() == Visibility::Collapsed &&
+                row->contentIcon.Visibility() == Visibility::Visible &&
+                row->detailFeedback.Visibility() == Visibility::Visible &&
+                statusText.find(L"1920 × 1080") != std::wstring::npos &&
+                statusText.find(L"GIF") != std::wstring::npos &&
+                statusText.find(expectedReason) != std::wstring::npos &&
+                row->retryDetails.Visibility() == Visibility::Collapsed &&
+                !row->retryDetails.IsEnabled() ? S_OK : E_FAIL);
+        }
+
+        // Level 2 (sourceMissing)：缺失源文件统一进不可重试 L2 占位，明确展示 Source file missing 且禁 Retry。
+        RequestCardDetails(L"pr2-missing", true);
+        const auto missingReq = FindCard(L"pr2-missing")->cardRequestId;
+        auto missingData = JsonObject::Parse(
+            LR"({"dimensions":"","cardPixelWidth":240,"isGif":false,"media":{"schemaVersion":2,"width":0,"height":0,"isGif":false,"frameCount":0,"allFramesVerified":false,"previewTier":"metadataPlaceholderOnly","degradeReason":"sourceMissing","format":"GIF","sourceBytes":0,"previewLimited":true,"animationLimited":true}})");
+        sendCard(L"pr2-missing", missingReq, missingData);
+        {
+            auto *row = FindCard(L"pr2-missing");
+            const auto statusText = std::wstring{row->detailStatus.Text()};
+            const auto expectedMissing = std::wstring{Text(L"Source file missing")};
+            winrt::check_hresult(row->detailState == CardDetailState::Limited &&
+                row->imageMatte.Visibility() == Visibility::Collapsed &&
+                row->contentIcon.Visibility() == Visibility::Visible &&
+                row->detailFeedback.Visibility() == Visibility::Visible &&
+                statusText.find(expectedMissing) != std::wstring::npos &&
+                row->retryDetails.Visibility() == Visibility::Collapsed &&
+                !row->retryDetails.IsEnabled() ? S_OK : E_FAIL);
+        }
+
+        // WinUiQueueView 队列缩略图隔离：无 thumbnailPath 时即使给了 content/previewContent 原图也不挂 Image；
+        // 提供受控静态 PNG thumbnailPath 时才挂载 Image。
+        if (g_panel.queueView) {
+            auto queueState = JsonObject::Parse(LR"({"revision":9901,"busy":false,"capacity":100,"undoHash":null})");
+            JsonArray queueItems;
+            auto rawOnly = JsonObject::Parse(LR"({"hash":"q-raw-only","itemType":"Image","appSource":"Test"})");
+            rawOnly.Insert(L"content", JsonValue::CreateStringValue(pngPath));
+            rawOnly.Insert(L"previewContent", JsonValue::CreateStringValue(pngPath));
+            rawOnly.Insert(L"thumbnailPath", JsonValue::CreateStringValue(L""));
+            queueItems.Append(rawOnly);
+
+            auto thumbReady = JsonObject::Parse(LR"({"hash":"q-thumb-ready","itemType":"Image","appSource":"Test"})");
+            thumbReady.Insert(L"content", JsonValue::CreateStringValue(L"Z:\\never-load-original.gif"));
+            thumbReady.Insert(L"previewContent", JsonValue::CreateStringValue(L"Z:\\never-load-preview.gif"));
+            thumbReady.Insert(L"thumbnailPath", JsonValue::CreateStringValue(pngPath));
+            queueItems.Append(thumbReady);
+            queueState.Insert(L"items", queueItems);
+
+            g_panel.queueView->SetState(queueState);
+            co_await NextNativeFrame();
+            const auto queueRoot = g_panel.queueView->Root().as<Grid>();
+            const auto queueRows = queueRoot.Children().GetAt(1).as<ScrollViewer>().Content().as<StackPanel>();
+            winrt::check_hresult(queueRows.Children().Size() == 2 ? S_OK : E_FAIL);
+            const auto rowIdentityChildren = [&](std::uint32_t idx) {
+                return queueRows.Children().GetAt(idx).as<Border>().Child().as<Grid>()
+                    .Children().GetAt(0).as<Button>().Content().as<Grid>()
+                    .Children().GetAt(0).as<Grid>().Children();
+            };
+            // 第 0 行无 thumbnailPath：绝不回退加载 content/previewContent，只保留类型图标 1 个子节点。
+            winrt::check_hresult(rowIdentityChildren(0).Size() == 1 ? S_OK : E_FAIL);
+            // 第 1 行有静态 thumbnailPath：挂载 Image 子节点（类型图标 + Image = 2）。
+            winrt::check_hresult(rowIdentityChildren(1).Size() == 2 &&
+                rowIdentityChildren(1).GetAt(1).try_as<Image>() != nullptr ? S_OK : E_FAIL);
+        }
+    }
+    std::fprintf(stderr, "WinUI PR-1/PR-2 gif card preview regressions passed: stage=%u\n", stage);
 }
 
 extern "C" __declspec(dllexport) int32_t vpaste_winui_test_shell_parity(std::uint32_t *stage) noexcept {

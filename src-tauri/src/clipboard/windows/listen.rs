@@ -1183,12 +1183,12 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
     let mut png = snapshot.png.take();
     let gif = snapshot.gif.take();
 
-    // 关板后（decode_lock 保护下）对剪贴板 GIF 执行限额逐帧分类，严禁仅靠魔数抢占静态 PNG/DIB。
+    // 关板后（decode_lock 保护下）对剪贴板 GIF 执行单次有界探测，并将结果透传给预热避免多轮重复 LZW 扫描。
     let (mut animated_gif, mut single_frame_gif) = match gif {
         Some(bytes) => {
-            let kind = {
+            let inspection = {
                 let _decode_guard = crate::image_preview::decode_lock()?;
-                crate::gif_inspect::classify_gif(
+                crate::gif_inspect::inspect_gif(
                     &bytes,
                     crate::clipboard_budget::ImageOperation::Automatic,
                 )
@@ -1200,9 +1200,9 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
                     }
                 })?
             };
-            match kind {
-                crate::gif_inspect::GifKind::ValidAnimated => (Some(bytes), None),
-                crate::gif_inspect::GifKind::ValidSingleFrame => (None, Some(bytes)),
+            match inspection.kind {
+                crate::gif_inspect::GifKind::ValidAnimated => (Some((bytes, inspection)), None),
+                crate::gif_inspect::GifKind::ValidSingleFrame => (None, Some((bytes, inspection))),
                 crate::gif_inspect::GifKind::Invalid => (None, None),
             }
         }
@@ -1210,14 +1210,17 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
     };
 
     if html.is_none() && rtf.is_none() {
-        if let Some(gif) = animated_gif.take() {
-            return Ok(clipboard::capture_image_with_text_and_app(
-                &gif,
-                text_content.as_deref().unwrap_or(""),
-                &app_source.name,
-                &app_source.icon_path,
-                context,
-            ));
+        if let Some((gif, inspection)) = animated_gif.take() {
+            return Ok(
+                clipboard::capture_image_with_text_and_app_with_gif_inspection(
+                    &gif,
+                    text_content.as_deref().unwrap_or(""),
+                    &app_source.name,
+                    &app_source.icon_path,
+                    context,
+                    Some(inspection),
+                ),
+            );
         }
     }
 
@@ -1285,39 +1288,49 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
 
         // 真多帧动图优先（但当富文本含真实正文/表格时绝不吞掉富文本）。
         if !has_meaningful_text {
-            if let Some(gif) = animated_gif.take() {
-                return Ok(clipboard::capture_image_with_text_and_app(
-                    &gif,
-                    text_content.as_deref().unwrap_or(""),
-                    &app_source.name,
-                    &app_source.icon_path,
-                    context,
-                ));
+            if let Some((gif, inspection)) = animated_gif.take() {
+                return Ok(
+                    clipboard::capture_image_with_text_and_app_with_gif_inspection(
+                        &gif,
+                        text_content.as_deref().unwrap_or(""),
+                        &app_source.name,
+                        &app_source.icon_path,
+                        context,
+                        Some(inspection),
+                    ),
+                );
             }
         }
 
         enum LocalGifState {
             None,
-            Animated(Vec<u8>),
-            SingleFrame(Vec<u8>),
+            Animated(Vec<u8>, crate::gif_inspect::GifInspection),
+            SingleFrame(Vec<u8>, crate::gif_inspect::GifInspection),
             Invalid,
         }
 
-        let local_gif_state = if local_images.len() == 1
+        // 对唯一本地图片且无正文场景，除 `.gif` 后缀外，还通过 O(1) 13 字节轻读头识别伪后缀 GIF
+        // （如 `img src="file:///.../a.png"` 但真实字节为 GIF），统一走单次 `inspect_gif` 分类并透传。
+        let is_local_gif_candidate = local_images.len() == 1
             && !has_meaningful_text
-            && local_images[0]
+            && (local_images[0]
                 .extension()
                 .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
-        {
+                || matches!(
+                    crate::gif_inspect::peek_gif_header_from_file(&local_images[0]),
+                    Ok(Some(_))
+                ));
+
+        let local_gif_state = if is_local_gif_candidate {
             match crate::clipboard_budget::read_file_limited(
                 &local_images[0],
                 crate::clipboard_budget::IMAGE_SOURCE_BYTES,
             ) {
                 Ok(bytes) => {
-                    let kind = {
+                    let inspection = {
                         let _decode_guard = crate::image_preview::decode_lock()?;
-                        crate::gif_inspect::classify_gif(
+                        crate::gif_inspect::inspect_gif(
                             &bytes,
                             crate::clipboard_budget::ImageOperation::Automatic,
                         )
@@ -1329,12 +1342,12 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
                             }
                         })?
                     };
-                    match kind {
+                    match inspection.kind {
                         crate::gif_inspect::GifKind::ValidAnimated => {
-                            LocalGifState::Animated(bytes)
+                            LocalGifState::Animated(bytes, inspection)
                         }
                         crate::gif_inspect::GifKind::ValidSingleFrame => {
-                            LocalGifState::SingleFrame(bytes)
+                            LocalGifState::SingleFrame(bytes, inspection)
                         }
                         crate::gif_inspect::GifKind::Invalid => {
                             info!("discard invalid local HTML GIF candidate before fallback");
@@ -1350,7 +1363,7 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
         } else {
             LocalGifState::None
         };
-        let has_animated_local_gif = matches!(local_gif_state, LocalGifState::Animated(_));
+        let has_animated_local_gif = matches!(local_gif_state, LocalGifState::Animated(_, _));
         let has_valid_local_images =
             !local_images.is_empty() && !matches!(local_gif_state, LocalGifState::Invalid);
 
@@ -1406,21 +1419,27 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
                 LocalGifState::Invalid => {
                     // 损坏的本地 .gif 已在三态分类中被排除，不再原样采入，继续回落至有效剪贴板位图/单帧图兜底。
                 }
-                LocalGifState::Animated(image_bytes) | LocalGifState::SingleFrame(image_bytes) => {
-                    crate::image_preview::metadata_from_bytes(
+                LocalGifState::Animated(image_bytes, inspection)
+                | LocalGifState::SingleFrame(image_bytes, inspection) => {
+                    // 复用单次 inspect_gif 探测结果，直接透传给入库预热，消除采集期重复逐帧 LZW 扫描。
+                    crate::image_preview::metadata_from_bytes_with_gif_inspection(
                         &local_images[0].to_string_lossy(),
                         &image_bytes,
+                        Some(Ok(inspection)),
                     )?;
                     if has_animated_local_gif {
                         info!("preserve local animated GIF clipboard image before bitmap fallback");
                     }
-                    return Ok(clipboard::capture_image_with_text_and_app(
-                        &image_bytes,
-                        "",
-                        &app_source.name,
-                        &app_source.icon_path,
-                        context,
-                    ));
+                    return Ok(
+                        clipboard::capture_image_with_text_and_app_with_gif_inspection(
+                            &image_bytes,
+                            "",
+                            &app_source.name,
+                            &app_source.icon_path,
+                            context,
+                            Some(inspection),
+                        ),
+                    );
                 }
                 LocalGifState::None => {
                     let image_bytes = crate::clipboard_budget::read_file_limited(
@@ -1428,17 +1447,55 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
                         crate::clipboard_budget::IMAGE_SOURCE_BYTES,
                     )
                     .map_err(|err| format!("read local html image failed: {}", err))?;
-                    crate::image_preview::metadata_from_bytes(
-                        &local_images[0].to_string_lossy(),
-                        &image_bytes,
-                    )?;
-                    return Ok(clipboard::capture_image_with_text_and_app(
-                        &image_bytes,
-                        "",
-                        &app_source.name,
-                        &app_source.icon_path,
-                        context,
-                    ));
+                    // 防御性兜底：若文件在嗅探后被替换为真 GIF 字节（或头字节不足 13 字节的损坏 GIF），
+                    // 同样按真实字节魔数走单次 inspect_gif 分类并透传，绝不传 None 触发二次扫描。
+                    if crate::gif_inspect::is_gif_header(&image_bytes) {
+                        let inspection = {
+                            let _decode_guard = crate::image_preview::decode_lock()?;
+                            crate::gif_inspect::inspect_gif(
+                                &image_bytes,
+                                crate::clipboard_budget::ImageOperation::Automatic,
+                            )
+                            .map_err(|err| {
+                                if crate::clipboard_budget::is_limit_error(&err) {
+                                    crate::clipboard_budget::capture_limit_error()
+                                } else {
+                                    err
+                                }
+                            })?
+                        };
+                        if inspection.kind == crate::gif_inspect::GifKind::Invalid {
+                            info!("discard invalid local HTML GIF payload before capture");
+                        } else {
+                            crate::image_preview::metadata_from_bytes_with_gif_inspection(
+                                &local_images[0].to_string_lossy(),
+                                &image_bytes,
+                                Some(Ok(inspection)),
+                            )?;
+                            return Ok(
+                                clipboard::capture_image_with_text_and_app_with_gif_inspection(
+                                    &image_bytes,
+                                    "",
+                                    &app_source.name,
+                                    &app_source.icon_path,
+                                    context,
+                                    Some(inspection),
+                                ),
+                            );
+                        }
+                    } else {
+                        crate::image_preview::metadata_from_bytes(
+                            &local_images[0].to_string_lossy(),
+                            &image_bytes,
+                        )?;
+                        return Ok(clipboard::capture_image_with_text_and_app(
+                            &image_bytes,
+                            "",
+                            &app_source.name,
+                            &app_source.icon_path,
+                            context,
+                        ));
+                    }
                 }
             }
         }
@@ -1494,18 +1551,21 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
             Ok(captured) => return Ok(captured),
             Err(err) if crate::clipboard_budget::is_limit_error(&err) => return Err(err),
             Err(err) => {
-                if let Some(gif) = single_frame_gif.take() {
+                if let Some((gif, inspection)) = single_frame_gif.take() {
                     info!(
                         "bitmap capture failed (non-limit: {}), falling back to single-frame GIF original",
                         err
                     );
-                    return Ok(clipboard::capture_image_with_text_and_app(
-                        &gif,
-                        text_content.as_deref().unwrap_or(""),
-                        &app_source.name,
-                        &app_source.icon_path,
-                        context,
-                    ));
+                    return Ok(
+                        clipboard::capture_image_with_text_and_app_with_gif_inspection(
+                            &gif,
+                            text_content.as_deref().unwrap_or(""),
+                            &app_source.name,
+                            &app_source.icon_path,
+                            context,
+                            Some(inspection),
+                        ),
+                    );
                 }
                 return Err(err);
             }
@@ -1513,14 +1573,17 @@ fn parse_snapshot_inner(snapshot: &mut ClipboardSnapshot) -> Result<Option<Strin
     }
 
     // 单帧独有 GIF：采集层原样保留 .gif 原件（不做无增益转码、保留外拖契约），由 B-2 写回层按需派生静态格式。
-    if let Some(gif) = single_frame_gif.take() {
-        return Ok(clipboard::capture_image_with_text_and_app(
-            &gif,
-            text_content.as_deref().unwrap_or(""),
-            &app_source.name,
-            &app_source.icon_path,
-            context,
-        ));
+    if let Some((gif, inspection)) = single_frame_gif.take() {
+        return Ok(
+            clipboard::capture_image_with_text_and_app_with_gif_inspection(
+                &gif,
+                text_content.as_deref().unwrap_or(""),
+                &app_source.name,
+                &app_source.icon_path,
+                context,
+                Some(inspection),
+            ),
+        );
     }
 
     if let Some(files) = snapshot.files.take() {
@@ -3564,11 +3627,8 @@ mod tests {
             assert_eq!(item.item_type, clipboard::item::ItemType::Image);
             let stored = crate::history_store::read_file(&item.content).unwrap();
             assert_eq!(image::load_from_memory(&stored).unwrap().to_rgba8(), pixels);
-            let key = crate::image_preview::source_cache_key(&item.content).unwrap();
-            let thumbnail = crate::image_preview::card_preview_cache_path_for_key(&format!(
-                "{key}:card-240x180"
-            ))
-            .unwrap();
+            let thumbnail =
+                crate::media_resources::card_cache_path_for_bytes(&stored, 240).unwrap();
             assert!(crate::valid_png_cache_file(&thumbnail));
             assert_eq!(image::image_dimensions(&thumbnail).unwrap(), (240, 180));
 
@@ -6871,6 +6931,90 @@ mod tests {
         assert_eq!(
             crate::history_store::read_file(&stored_anim.content).unwrap(),
             anim_gif
+        );
+    }
+
+    #[test]
+    fn local_html_spoofed_extension_gif_without_bitmap_passes_single_inspection_to_capture() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config::default());
+        clipboard::db::init();
+        let context = clipboard::CaptureContext::from(false);
+
+        let to_file_url = |p: &Path| format!("file:///{}", p.to_string_lossy().replace('\\', "/"));
+
+        // 1. HTML 仅含 `img src="file:///.../spoofed.png"` 且真实字节为双帧动图 GIF、无剪贴板位图：
+        // 必须按真实魔数单次分类并透传，保留完整动图字节且写入 schema_version = 2 / AutoPlayOnFocus 元数据。
+        let spoofed_anim_path = root.path().join("spoofed-anim.png");
+        let anim_gif = test_encode_gif(&[[12, 34, 56, 255], [200, 120, 40, 255]]);
+        fs::write(&spoofed_anim_path, &anim_gif).unwrap();
+        let spoofed_anim_html = format!(
+            r#"<html><body><img src="{}"/></body></html>"#,
+            to_file_url(&spoofed_anim_path)
+        )
+        .into_bytes();
+
+        let anim_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(spoofed_anim_html),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_anim = clipboard::try_get_by_hash(&anim_hash).unwrap();
+        assert_eq!(stored_anim.item_type, clipboard::item::ItemType::Image);
+        assert_eq!(
+            crate::history_store::read_file(&stored_anim.content).unwrap(),
+            anim_gif
+        );
+        let anim_meta = crate::image_preview::metadata_for_path(&stored_anim.content).unwrap();
+        assert_eq!(
+            anim_meta.schema_version,
+            crate::image_preview::HISTORY_IMAGE_METADATA_SCHEMA_VERSION
+        );
+        assert!(anim_meta.is_gif);
+        assert_eq!(anim_meta.is_animated_gif, Some(true));
+        assert_eq!(anim_meta.frame_count, 2);
+        assert!(anim_meta.all_frames_verified);
+        assert_eq!(
+            anim_meta.preview_tier,
+            crate::image_preview::GifPreviewTier::AutoPlayOnFocus
+        );
+
+        // 2. HTML 仅含 `img src="file:///.../spoofed-single.png"` 且真实字节为单帧 GIF、无位图：
+        // 必须走单次分类并归入 StaticImage（is_animated_gif == Some(false)）。
+        let spoofed_single_path = root.path().join("spoofed-single.png");
+        let single_gif = test_encode_gif(&[[90, 80, 70, 255]]);
+        fs::write(&spoofed_single_path, &single_gif).unwrap();
+        let spoofed_single_html = format!(
+            r#"<html><body><img src="{}"/></body></html>"#,
+            to_file_url(&spoofed_single_path)
+        )
+        .into_bytes();
+
+        let single_hash = parse_snapshot(&mut ClipboardSnapshot {
+            context: Some(context),
+            html: Some(spoofed_single_html),
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+        let stored_single = clipboard::try_get_by_hash(&single_hash).unwrap();
+        assert_eq!(stored_single.item_type, clipboard::item::ItemType::Image);
+        assert_eq!(
+            crate::history_store::read_file(&stored_single.content).unwrap(),
+            single_gif
+        );
+        let single_meta = crate::image_preview::metadata_for_path(&stored_single.content).unwrap();
+        assert!(single_meta.is_gif);
+        assert_eq!(single_meta.is_animated_gif, Some(false));
+        assert_eq!(single_meta.frame_count, 1);
+        assert_eq!(
+            single_meta.preview_tier,
+            crate::image_preview::GifPreviewTier::StaticImage
         );
     }
 

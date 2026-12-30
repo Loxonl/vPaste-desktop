@@ -86,7 +86,22 @@ pub(super) async fn resolve_image_card(
         preview
     };
     match resolve_for_card_width(path.clone(), MediaIntent::Card, refresh, width).await {
-        Err(_) if !original.is_empty() && original != path => {
+        result
+            if !original.is_empty()
+                && original != path
+                && matches!(
+                    &result,
+                    Err(_)
+                        | Ok(crate::media_resources::MediaResource {
+                            metadata: crate::image_preview::HistoryImageMetadata {
+                                degrade_reason:
+                                    crate::image_preview::GifDegradeReason::SourceMissing,
+                                ..
+                            },
+                            ..
+                        })
+                ) =>
+        {
             resolve_for_card_width(original.clone(), MediaIntent::Card, refresh, width)
                 .await
                 .map(|media| (media, original))
@@ -311,10 +326,15 @@ mod tests {
     #[test]
     fn media_details_preserve_dimensions_budget_flags_and_original_byte_size() {
         let metadata = crate::image_preview::HistoryImageMetadata {
+            schema_version: crate::image_preview::HISTORY_IMAGE_METADATA_SCHEMA_VERSION,
             width: 24,
             height: 16,
             is_gif: true,
             is_animated_gif: Some(true),
+            frame_count: 201,
+            all_frames_verified: false,
+            preview_tier: crate::image_preview::GifPreviewTier::MetadataPlaceholderOnly,
+            degrade_reason: crate::image_preview::GifDegradeReason::FileTooLarge,
             source_bytes: 4096,
             preview_limited: true,
             animation_limited: true,
@@ -325,17 +345,38 @@ mod tests {
         assert_eq!(details["sourceBytes"], 4096);
         assert_eq!(details["previewLimited"], true);
         assert_eq!(details["animationLimited"], true);
+        assert_eq!(details["previewTier"], "metadataPlaceholderOnly");
+        assert_eq!(details["degradeReason"], "fileTooLarge");
+        assert_eq!(details["frameCount"], 201);
         assert_eq!(details["isGif"], true);
         assert_eq!(details["format"], "GIF");
+        // Level 1 静态海报动图透传 previewTier=staticPosterOnly、degradeReason 与 frameCount。
+        let level1_gif = crate::image_preview::HistoryImageMetadata {
+            preview_tier: crate::image_preview::GifPreviewTier::StaticPosterOnly,
+            degrade_reason: crate::image_preview::GifDegradeReason::TooManyFrames,
+            preview_limited: false,
+            animation_limited: true,
+            ..metadata
+        };
+        let level1_details = media_details(&level1_gif, "long.gif");
+        assert_eq!(level1_details["previewTier"], "staticPosterOnly");
+        assert_eq!(level1_details["degradeReason"], "tooManyFrames");
+        assert_eq!(level1_details["frameCount"], 201);
+        assert_eq!(level1_details["isGif"], true);
         // 单帧静态 GIF 与未证实旧元数据在 media.isGif 上必须输出 false，避免 WinUI 亮起动图角标。
         let single_frame_gif = crate::image_preview::HistoryImageMetadata {
             is_animated_gif: Some(false),
+            frame_count: 1,
+            all_frames_verified: true,
+            preview_tier: crate::image_preview::GifPreviewTier::StaticImage,
+            degrade_reason: crate::image_preview::GifDegradeReason::None,
             preview_limited: false,
             animation_limited: false,
             ..metadata
         };
         let single_details = media_details(&single_frame_gif, "chart.gif");
         assert_eq!(single_details["isGif"], false);
+        assert_eq!(single_details["previewTier"], "staticImage");
         assert_eq!(single_details["format"], "GIF");
         let unverified_legacy_gif = crate::image_preview::HistoryImageMetadata {
             is_animated_gif: None,
@@ -348,6 +389,10 @@ mod tests {
         let ordinary = crate::image_preview::HistoryImageMetadata {
             is_gif: false,
             is_animated_gif: Some(false),
+            frame_count: 1,
+            all_frames_verified: false,
+            preview_tier: crate::image_preview::GifPreviewTier::StaticImage,
+            degrade_reason: crate::image_preview::GifDegradeReason::None,
             preview_limited: false,
             animation_limited: false,
             ..metadata

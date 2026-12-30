@@ -12309,6 +12309,25 @@ fn finish_macos_write(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn finder_gif_file(intent: ImageWriteIntent, bundle: Option<&str>, animated: bool) -> bool {
+    animated
+        && matches!(intent, ImageWriteIntent::AutoPaste {})
+        && bundle == Some("com.apple.finder")
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_finder_auto_paste_should_materialize_an_animated_gif() {
+    let finder = Some("com.apple.finder");
+    let paste = ImageWriteIntent::AutoPaste {};
+    assert!(finder_gif_file(paste, finder, true));
+    assert!(!finder_gif_file(paste, finder, false));
+    assert!(!finder_gif_file(ImageWriteIntent::CopyOnly, finder, true));
+    assert!(!finder_gif_file(paste, Some("com.microsoft.Excel"), true));
+    assert!(!finder_gif_file(paste, None, true));
+}
+
 fn copy_with_rich_meta(
     app: tauri::AppHandle,
     item: String,
@@ -12358,6 +12377,31 @@ fn copy_with_rich_meta(
     };
 
     if item_type == "Image" {
+        #[cfg(target_os = "macos")]
+        if let (ImageWriteIntent::AutoPaste {}, Some(pid)) = (intent, target_pid) {
+            use cocoa::appkit::NSRunningApplication;
+            use cocoa::base::{id, nil};
+            use objc::{msg_send, sel, sel_impl};
+            let bundle = objc::rc::autoreleasepool(|| unsafe {
+                let target = id::runningApplicationWithProcessIdentifier(nil, pid);
+                if target == nil {
+                    return None;
+                }
+                nsstring_to_string(msg_send![target, bundleIdentifier])
+            });
+            // Finder picks TIFF over GIF when offered both image representations.
+            if finder_gif_file(
+                intent,
+                bundle.as_deref(),
+                image_preview::metadata_for_path(&item)?.is_gif,
+            ) {
+                let file = materialize_native_drag_image(&item)?;
+                require_macos_paste_target(pid, true)?;
+                mark_internal();
+                copy_files_to_macos_pasteboard(&[file])?;
+                return finish_macos_write(write, target_pid);
+            }
+        }
         let _decode_guard = image_preview::decode_lock()?;
         info!("Copying image from path: {}", item);
         #[cfg(target_os = "windows")]
@@ -12723,7 +12767,7 @@ async fn copy_history_item(
 fn simulate_paste_shortcut(
     target_pid: Option<i32>,
     change_count: isize,
-    session: Option<u64>,
+    session: Option<(u64, [usize; 2])>,
 ) -> Result<(), String> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -12758,8 +12802,11 @@ fn simulate_paste_shortcut(
                 return Err("Accessibility permission is required to paste".into());
             }
             require_macos_paste_target(pid, false)?;
-            if let Some(session) = session {
+            if let Some((session, focus)) = session {
                 native_panel::require_closed_session(session)?;
+                if !native_panel::focus_matches(focus, native_panel::paste_focus(pid)) {
+                    return Err(macos_paste_target_lost());
+                }
             }
             require_macos_write(change_count, *internal, pasteboard_change_count())
         },
@@ -14703,7 +14750,7 @@ fn paste_to_target(
     restore_alt: Option<bool>,
     trigger_key: Option<String>,
     #[cfg(any(target_os = "macos", target_os = "windows"))] receipt: CopyReceipt,
-    #[cfg(target_os = "macos")] session: Option<u64>,
+    #[cfg(target_os = "macos")] session: Option<(u64, [usize; 2])>,
 ) -> Result<(), String> {
     let _cleanup = auto_cleanup::pause();
     let run = || -> Result<(), String> {
@@ -14723,7 +14770,7 @@ fn paste_to_target(
 
         // Wait for window to hide and focus to restore
         #[cfg(target_os = "macos")]
-        let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session);
+        let pre_restore_delay_ms = macos_paste_pre_restore_delay_ms(session.map(|(id, _)| id));
         #[cfg(not(target_os = "macos"))]
         let pre_restore_delay_ms = 120;
         if pre_restore_delay_ms > 0 {
@@ -14751,7 +14798,7 @@ fn paste_to_target(
         #[cfg(target_os = "macos")]
         {
             let pid = receipt.target_pid.ok_or_else(macos_paste_target_lost)?;
-            if let Some(session) = session {
+            if let Some((session, _)) = session {
                 native_panel::require_closed_session(session)?;
             }
             if macos_recorded_paste_target() != Some(pid) {

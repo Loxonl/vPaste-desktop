@@ -1270,6 +1270,30 @@ pub(crate) fn history_preview_payload(
     Ok((item, render, has_rich_format))
 }
 
+#[cfg(target_os = "macos")]
+fn excel_range_card(
+    stored: &StoredItem,
+    render: &crate::rich_card_assets::RichRenderPayload,
+) -> Option<crate::rich_card_assets::RichRenderPayload> {
+    if !stored
+        .source_metadata
+        .bundle_id
+        .eq_ignore_ascii_case("com.microsoft.Excel")
+        || !render.resources.is_empty()
+        || !render.html.contains("src=\"\"")
+    {
+        return None;
+    }
+    let meta = rich_meta_from_source(&stored.source)?;
+    if meta.png_path.is_empty() || !is_path_inside_history_storage(Path::new(&meta.png_path)) {
+        return None;
+    }
+    let url = reqwest::Url::from_file_path(&meta.png_path).ok()?;
+    let mut images = crate::rich_card_assets::Images::new(&meta.html_path);
+    let token = images.resolve(url.as_str())?;
+    images.finish(format!(r#"<img src="{token}">"#))
+}
+
 pub(crate) fn history_card_payload(
     hash: &str,
     include_drag: bool,
@@ -1285,6 +1309,12 @@ pub(crate) fn history_card_payload(
     } else {
         String::new()
     };
+    // Keep the original table for dragging and pasting, even when its card needs a fallback.
+    #[cfg(target_os = "macos")]
+    let render = render
+        .as_ref()
+        .and_then(|r| excel_range_card(&stored, r))
+        .or(render);
     let tags = tags_for_clipboard_id(stored.id as i64).unwrap_or_default();
     let item = materialize_item_with_rich(stored, tags, drag_html);
     let mime_bytes = item.content.len() + item.text_content.len() + item.rich_html.len();
@@ -4017,7 +4047,19 @@ fn equivalent_rich_capture(
         ) else {
             continue;
         };
-        if old_fp != incoming_fp {
+        if old_fp != incoming_fp
+            && !(bundle_id.eq_ignore_ascii_case("com.microsoft.Word")
+                && row
+                    .source_metadata
+                    .bundle_id
+                    .eq_ignore_ascii_case(bundle_id)
+                && rich_equivalence::word_added_copy_bookmark(
+                    html,
+                    rtf,
+                    old_html.as_deref(),
+                    old_rtf.as_deref(),
+                ) == Some(true))
+        {
             continue;
         }
 
@@ -6827,6 +6869,44 @@ mod tests {
         crate::config::save(crate::config::Config::default());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn excel_card_uses_range_png_when_office_image_is_unavailable() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().to_string());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        db::init();
+
+        let html = br#"<table><tr><td>Above</td><td><img src="file:///missing/msohtmlclip/test.png"></td></tr></table>"#;
+        let png = include_bytes!("../../icons/source/app-sources/excel.png");
+        let hash = capture_rich_text_from_app(
+            "Above".into(),
+            Some(html.to_vec()),
+            None,
+            Some(png.to_vec()),
+            "Microsoft Excel",
+            "",
+            CaptureContext::from(false).with_source(SourceMetadata {
+                bundle_id: "com.microsoft.Excel".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let payload = history_card_payload(&hash, true).unwrap();
+        assert!(payload.item.rich_html.contains("<table"));
+        assert!(payload.item.rich_html.contains("Above"));
+        let render = payload.rich_render.unwrap();
+        assert_eq!(render.resources.len(), 1);
+        assert!(render.html.contains(&render.resources[0].token));
+        assert_eq!(fs::read(&render.resources[0].asset_path).unwrap(), png);
+        reset_test_storage_config();
+    }
+
     #[test]
     fn explicit_reader_keeps_markup_above_the_card_budget() {
         let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
@@ -7875,6 +7955,76 @@ mod tests {
         out.extend_from_slice(body.as_bytes());
         out.extend_from_slice(trailing);
         out
+    }
+
+    #[test]
+    fn word_mac_recapture_with_matching_ole_bookmark_preserves_first_copy() {
+        let _guard = crate::TEST_APP_DATA_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        db::init();
+        let copy = |html: &str, rtf: &str, bundle: &str| {
+            capture_rich_text_from_app(
+                "Sample text".into(),
+                Some(html.as_bytes().to_vec()),
+                Some(rtf.as_bytes().to_vec()),
+                None,
+                "Microsoft Word",
+                "",
+                CaptureContext::from(false).with_source(SourceMetadata {
+                    bundle_id: bundle.into(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        };
+        let word = "com.microsoft.Word";
+        let html = "<html xmlns:w=\"urn:schemas-microsoft-com:office:word\"><!--StartFragment--><p class=MsoNormal><span style='color:red'>Sample text</span></p><!--EndFragment--></html>";
+        let marked = html
+            .replace("<span", "<a name=\"OLE_LINK1\"><span")
+            .replace("</p>", "</a></p>")
+            .replace("Sample text", "Sample\r\ntext");
+        let rtf = r"{\rtf1\ansi\insrsid1 Sample text\par}";
+        let linked =
+            r"{\rtf1\ansi\insrsid2 {\*\bkmkstart OLE_LINK1}Sample text{\*\bkmkend OLE_LINK1}\par}";
+        let first = copy(html, rtf, word);
+        assert_eq!(first, copy(&marked, linked, word));
+        assert_eq!(
+            fs::read(
+                restore_meta(&stored_history_item(&first).unwrap().source, false)
+                    .unwrap()
+                    .unwrap()
+                    .rtf_path
+            )
+            .unwrap(),
+            rtf.as_bytes()
+        );
+        assert_ne!(first, copy(&marked.replace("red", "blue"), linked, word));
+        assert_ne!(
+            first,
+            copy(
+                &marked.replace("Sample\r\ntext", "Sample  text"),
+                linked,
+                word
+            )
+        );
+        assert_ne!(
+            first,
+            copy(&marked, &linked.replace("Sample", r"\b Sample"), word)
+        );
+        assert_ne!(
+            first,
+            copy(&marked, &linked.replace("OLE_LINK1", "OLE_LINK2"), word)
+        );
+        assert_ne!(first, copy(&marked, linked, "other.app"));
+        reset_test_storage_config();
     }
 
     #[test]

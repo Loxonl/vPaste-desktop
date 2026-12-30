@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::slice;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -274,7 +274,25 @@ fn application_name(url: id) -> Option<String> {
     }
 }
 
+// A panel opened immediately after Cmd+C must not read history before the next poll.
+static POLL_NOW: OnceLock<mpsc::Sender<mpsc::Sender<()>>> = OnceLock::new();
+
+pub(crate) fn poll_before_panel_resume() -> Result<(), String> {
+    let Some(listener) = POLL_NOW.get() else {
+        return Ok(()); // Capture is disabled in local acceptance mode.
+    };
+    let (done, response) = mpsc::channel();
+    listener
+        .send(done)
+        .map_err(|_| "Clipboard listener unavailable")?;
+    response
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "Clipboard capture timed out".into())
+}
+
 pub fn start(app: AppHandle) {
+    let (wake, requests) = mpsc::channel();
+    let _ = POLL_NOW.set(wake);
     thread::spawn(move || {
         let mut system_clipboard = match autoreleasepool(Clipboard::new) {
             Ok(c) => c,
@@ -284,6 +302,7 @@ pub fn start(app: AppHandle) {
             }
         };
 
+        let mut completion: Option<mpsc::Sender<()>> = None;
         let mut last_queue_state_emit: Option<Instant> = None;
 
         loop {
@@ -310,7 +329,14 @@ pub fn start(app: AppHandle) {
             } else {
                 CLIPBOARD_POLL_INTERVAL_MS
             };
-            thread::sleep(Duration::from_millis(poll_interval_ms));
+            if let Some(done) = completion.take() {
+                let _ = done.send(());
+            }
+            completion = match requests.recv_timeout(Duration::from_millis(poll_interval_ms)) {
+                Ok(done) => Some(done),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
         }
     });
 }
@@ -427,13 +453,20 @@ fn parse(
     let html = read_pasteboard_data(HTML_PASTEBOARD_TYPES, remaining)?;
     remaining -= html.as_ref().map_or(0, Vec::len);
     let rtf = read_pasteboard_data(RTF_PASTEBOARD_TYPES, remaining)?;
+    remaining -= rtf.as_ref().map_or(0, Vec::len);
+    let png = excel_range_png(&app_source.metadata.bundle_id, html.as_deref(), remaining);
 
     if !same_snapshot(snapshot, pasteboard_change_count()) {
         return Ok(None);
     }
-    if let Some(hash) =
-        insert_rich_text_if_present(text_content.as_deref(), html, rtf, &app_source, queue_only)?
-    {
+    if let Some(hash) = insert_rich_text_if_present(
+        text_content.as_deref(),
+        html,
+        rtf,
+        png,
+        &app_source,
+        queue_only,
+    )? {
         return Ok(Some(hash));
     }
 
@@ -687,10 +720,35 @@ fn read_text_content() -> Result<Option<String>, String> {
     Ok((!text.is_empty()).then_some(text))
 }
 
+// Office can deny access to its temporary image files. Excel also publishes
+// a self-contained rendering of the entire selected range.
+fn excel_range_png(bundle: &str, html: Option<&[u8]>, remaining: usize) -> Option<Vec<u8>> {
+    if !bundle.eq_ignore_ascii_case("com.microsoft.Excel") || remaining == 0 {
+        return None;
+    }
+    let html = std::str::from_utf8(html?).ok()?;
+    if !html.contains("<table") || !html.contains("<img") || !html.contains("msohtmlclip") {
+        return None;
+    }
+    let png = read_pasteboard_data(
+        &["public.png"],
+        remaining.min(crate::rich_card_assets::IMAGE_BYTES),
+    )
+    .ok()??;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let _guard = crate::image_preview::decode_lock().ok()?;
+    crate::clipboard_budget::decode_image(&png, crate::clipboard_budget::ImageOperation::Automatic)
+        .ok()?;
+    Some(png)
+}
+
 fn insert_rich_text_if_present(
     text_content: Option<&str>,
     html: Option<Vec<u8>>,
     rtf: Option<Vec<u8>>,
+    png: Option<Vec<u8>>,
     app_source: &AppSource,
     queue_only: bool,
 ) -> Result<Option<String>, String> {
@@ -744,7 +802,7 @@ fn insert_rich_text_if_present(
             plain_text,
             html,
             rtf,
-            None,
+            png,
             &app_source.name,
             &app_source.icon_path,
             app_source.capture_request(queue_only),

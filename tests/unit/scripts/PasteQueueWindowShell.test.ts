@@ -78,6 +78,7 @@ describe("paste queue native window", () => {
         const send = mainSource.split("fn simulate_paste_shortcut(")[1].split("fn paste_shortcut_inputs")[0];
         expect(worker).toMatch(/request\s*\.target_pid[\s\S]*restore_paste_queue_item[\s\S]*simulate_paste_shortcut\([\s\S]*Some\(target_pid\)/);
         expect(send).toMatch(/dispatch_macos_paste_events\([\s\S]*require_macos_paste_target\(pid, false\)[\s\S]*key_down\.post\(CGEventTapLocation::HID\)[\s\S]*std::thread::sleep[\s\S]*key_up\.post\(CGEventTapLocation::HID\)/);
+        expect(send).toMatch(/require_closed_session\(session\)[\s\S]*!native_panel::focus_matches\(focus, native_panel::paste_focus\(pid\)\)[\s\S]*return Err\(macos_paste_target_lost\(\)\);[\s\S]*key_down\.post/);
         expect(send).not.toContain("post_to_pid");
     });
 
@@ -103,7 +104,7 @@ describe("paste queue native window", () => {
         const nativeSource = readFileSync(join(process.cwd(), "src-tauri", "src", "native_panel", "mod.rs"), "utf8");
         const action = nativeSource.split('"copy" | "paste" =>')[1].split('"favorite" =>')[0];
         const paste = mainSource.split("fn paste_to_target(")[1]?.split("fn record_text_history")[0] ?? "";
-        expect(action).toMatch(/macos_recorded_paste_target\(\)[\s\S]*copy_history_record[\s\S]*close_for_action\(app, session\)[\s\S]*require_closed_session\(session\)[\s\S]*receipt.target_pid = paste_target;[\s\S]*paste_to_target\(&hash, None, None, receipt, Some\(session\)\)/);
+        expect(action).toMatch(/macos_recorded_paste_target\(\)[\s\S]*let focus = paste_target\.map\(paste_focus\)[\s\S]*copy_history_record[\s\S]*close_for_action\(app, session\)[\s\S]*require_closed_session\(session\)[\s\S]*receipt\.target_pid = paste_target;[\s\S]*paste_to_target\(&hash, None, None, receipt, Some\(\(session, focus\)\)\)/);
         expect(paste).toMatch(/restore_macos_paste_target\(pid\)\?;[\s\S]*simulate_paste_shortcut\([\s\S]*receipt.target_pid,[\s\S]*receipt.change_count,/);
     });
 

@@ -48,11 +48,13 @@ type ClipboardCardProps = {
     filterMotionRequestSeq?: number;
     filterMotionIndex: number;
     mediaPlaybackReady: boolean;
+    gifPlaybackActive?: boolean;
     linkAutoPreview?: boolean;
     t: TFunction;
     onContextMenu: (item: Item, x: number, y: number) => void;
     onActivate?: (hash: string, plainText: boolean) => void;
     onDragUnavailable?: () => void;
+    onDragStateChange?: (dragging: boolean) => void;
     animateEntry?: boolean;
     virtualLeft?: number;
     onRetainForInteraction?: () => () => void;
@@ -146,11 +148,13 @@ const ClipboardCardComponent = forwardRef<HTMLDivElement, ClipboardCardProps>(fu
     filterMotionRequestSeq,
     filterMotionIndex,
     mediaPlaybackReady,
+    gifPlaybackActive,
     linkAutoPreview = true,
     t,
     onContextMenu,
     onActivate,
     onDragUnavailable,
+    onDragStateChange,
     animateEntry = true,
     virtualLeft,
     onRetainForInteraction,
@@ -218,6 +222,16 @@ const ClipboardCardComponent = forwardRef<HTMLDivElement, ClipboardCardProps>(fu
             : t("clipboard.remoteSource")
         : t("clipboard.source", { source: item.getAppSource() || t("clipboard.unknownApp") });
     const previewActive = selected || simulatedHover;
+    // 队列多选模式与模拟 hover 均不自动触发 GIF 播放；若父级传入全局单活跃令牌则严格以其为唯一真相。
+    const effectiveGifPlaybackActive = gifPlaybackActive ?? (!selectionMode && selected && mediaPlaybackReady);
+    const dragStateChangeRef = useRef(onDragStateChange);
+    dragStateChangeRef.current = onDragStateChange;
+    useEffect(() => {
+        dragStateChangeRef.current?.(dragging);
+    }, [dragging]);
+    useEffect(() => () => {
+        dragStateChangeRef.current?.(false);
+    }, []);
     const updateGifFormat = useCallback((gif: boolean) => {
         setIsGifFormat(gif);
     }, []);
@@ -625,6 +639,7 @@ const ClipboardCardComponent = forwardRef<HTMLDivElement, ClipboardCardProps>(fu
                 <ClipboardCardPreview
                     item={item}
                     active={previewActive}
+                    gifPlaybackActive={effectiveGifPlaybackActive}
                     refreshKey={refreshKey}
                     searchQuery={searchQuery}
                     mediaPlaybackReady={mediaPlaybackReady}
@@ -664,6 +679,7 @@ const ClipboardCard = React.memo(ClipboardCardComponent, (prev, next) => (
     && prev.filterMotionRequestSeq === next.filterMotionRequestSeq
     && prev.filterMotionIndex === next.filterMotionIndex
     && prev.mediaPlaybackReady === next.mediaPlaybackReady
+    && prev.gifPlaybackActive === next.gifPlaybackActive
     && prev.linkAutoPreview === next.linkAutoPreview
     && prev.animateEntry === next.animateEntry
     && prev.virtualLeft === next.virtualLeft

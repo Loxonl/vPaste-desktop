@@ -32,6 +32,7 @@ type ClipboardListInteractionOptions = {
     onPointerStart: () => void;
     onWheelStart: () => void;
     onHoverCard: (hash: string, target: Element) => void;
+    onPointerLeaveCards?: () => void;
 };
 
 type DragScrollState = {
@@ -75,6 +76,7 @@ export function useClipboardListInteractions(options: ClipboardListInteractionOp
     const handlePointerLeave = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
         pointerPositionRef.current = { x: event.clientX, y: event.clientY };
         suspendPointerSelection();
+        optionsRef.current.onPointerLeaveCards?.();
     }, [suspendPointerSelection]);
 
     const selectPointedCard = useCallback((target: Element | null) => {

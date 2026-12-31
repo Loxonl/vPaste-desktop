@@ -61,7 +61,7 @@
       <AdditionalDependencies>windowsapp.lib;runtimeobject.lib;ole32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Lib>
     <Link>
-      <AdditionalDependencies>dwmapi.lib;shlwapi.lib;shell32.lib;uuid.lib;psapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>dwmapi.lib;shlwapi.lib;shell32.lib;uuid.lib;psapi.lib;bcrypt.lib;dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">

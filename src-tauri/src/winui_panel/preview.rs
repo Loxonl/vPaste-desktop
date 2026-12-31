@@ -443,6 +443,17 @@ pub(crate) fn pinned() {
     REQUESTS.begin();
 }
 
+/// 同步共享 WebView 预览窗（含 PDF / 不抢焦悬停预览）的可见态到 WinUI 主面板，实现全生命周期 GIF 阻断。
+pub(crate) fn notify_shared_preview_visibility(visible: bool) {
+    if window().is_some() {
+        super::send_response(
+            0,
+            "sharedPreviewVisibility",
+            Ok(serde_json::json!({ "visible": visible })),
+        );
+    }
+}
+
 pub(super) fn open() -> bool {
     REQUESTS.active()
         || crate::PREVIEW_REQUESTS.active()

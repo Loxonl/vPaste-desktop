@@ -261,7 +261,19 @@ final class PanelCardView: NSView, NSDraggingSource {
     formatter.unitsStyle = .abbreviated
     return formatter
   }()
-  private let gif = PanelGIF()
+  // 废除每张卡片自持 PanelGIF，改为缓存静态首帧 posterImage 并由全局 PanelGifCoordinator 单活跃托管。
+  // 当动画首帧先于静态 PNG 到达时，暂存首个 GIF 帧作为 fallbackGifPoster，防止未等静帧回包就失焦产生白卡。
+  private var posterImage: NSImage?
+  private var fallbackGifPoster: NSImage?
+  private(set) var isPlayingGif = false
+  private var staticPosterLoadFailed = false
+  var cardDisplayedImage: NSImage? { image.image }
+  var cardPosterImage: NSImage? { posterImage }
+  var cardFallbackPosterImage: NSImage? { fallbackGifPoster }
+  var canDisplayGifPlayback: Bool {
+    guard let card else { return false }
+    return !showsMediaPlaceholder && !card.assetPath.isEmpty && card.allowsGifAutoPlay
+  }
   private var down: (event: NSEvent, grab: NSPoint)?
   private var dragging = false
   private var tint = NSColor.systemGreen
@@ -272,6 +284,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   private(set) var card: PanelCard?
   var select: (() -> Void)?
   var hoverEntered: (() -> Void)?
+  var pointerMoved: ((NSPoint) -> Void)?
   var hoverLeft: (() -> Void)?
   var activate: (() -> Void)?
   // Point in this view's (flipped) coordinates where the menu should open.
@@ -335,6 +348,9 @@ final class PanelCardView: NSView, NSDraggingSource {
   }
   private func applyMediaPlaceholder(for card: PanelCard) {
     // 统一渲染空路径/受限/解码失败的原生 AppKit 占位视图，并同步安全无障碍标签（零路径泄漏）。
+    isPlayingGif = false
+    posterImage = nil
+    fallbackGifPoster = nil
     image.image = nil
     image.isHidden = true
     textScroll.isHidden = true
@@ -433,7 +449,6 @@ final class PanelCardView: NSView, NSDraggingSource {
       if oldValue != selected {
         needsDisplay = true
         updateQueueCheck()
-        updateAnimation()
       }
     }
   }
@@ -840,6 +855,7 @@ final class PanelCardView: NSView, NSDraggingSource {
     let previous = self.card?.hash
     if previous != card?.hash { releaseContent() }
     self.mediaLoadFailed = false
+    self.staticPosterLoadFailed = false
     self.card = card
     if previous != card?.hash { window?.invalidateCursorRects(for: self) }
     if self.scale != scale {
@@ -1028,7 +1044,12 @@ final class PanelCardView: NSView, NSDraggingSource {
       }
     }
     image.isHidden = !hasVisibleAsset
-    if !hasVisibleAsset { image.image = nil }
+    if !hasVisibleAsset {
+      isPlayingGif = false
+      posterImage = nil
+      fallbackGifPoster = nil
+      image.image = nil
+    }
     // 图片、文件、颜色、链接卡片均严禁回退到 textScroll，杜绝空图/受限时把内部文件路径当作文本展示。
     textScroll.isHidden =
       hasVisibleAsset || ["Color", "File", "Link", "Image"].contains(card.itemType)
@@ -1058,14 +1079,28 @@ final class PanelCardView: NSView, NSDraggingSource {
         else { return }
         if let value {
           self.mediaLoadFailed = false
-          self.image.image = value
+          self.staticPosterLoadFailed = false
+          self.posterImage = value
+          self.fallbackGifPoster = nil
+          // 静态海报迟到回包仅更新 posterImage；若当前卡片正由全局协调器播放动图，绝不覆盖正在播放的帧。
+          if !self.isPlayingGif {
+            self.image.image = value
+          }
           self.image.isHidden = false
           self.needsLayout = true
         } else if card.itemType == "Image" || card.itemType == "File" {
-          // 异步解码失败返回 nil 时立即切换原生失败占位视图并同步更新安全无障碍标签。
-          self.mediaLoadFailed = true
-          self.applyMediaPlaceholder(for: card)
+          // 静态海报异步解码失败：若有效动图正在播放，严禁清空/覆盖当前播放帧，仅记录静帧缺失待停播时切换占位。
+          self.staticPosterLoadFailed = true
+          self.posterImage = nil
+          if !self.isPlayingGif {
+            self.fallbackGifPoster = nil
+            self.mediaLoadFailed = true
+            self.applyMediaPlaceholder(for: card)
+          }
         } else {
+          self.isPlayingGif = false
+          self.posterImage = nil
+          self.fallbackGifPoster = nil
           self.image.image = nil
           self.image.isHidden = true
           self.needsLayout = true
@@ -1078,7 +1113,6 @@ final class PanelCardView: NSView, NSDraggingSource {
     }
     needsLayout = true
     needsDisplay = true
-    updateAnimation()
   }
   private func attributed(_ card: PanelCard, media: PanelMedia) -> NSAttributedString {
     let result = NSMutableAttributedString(string: "")
@@ -1173,14 +1207,28 @@ final class PanelCardView: NSView, NSDraggingSource {
     }
     return result
   }
-  private func updateAnimation() {
-    gif.stop()
-    // 严格只降不升：仅当后端判定 Level 0（autoPlayOnFocus）并下发受控副本路径时才播放。
-    guard selected, let card, card.allowsGifAutoPlay else { return }
-    let hash = card.hash
-    gif.start(path: card.animationPath, pixels: 480) { [weak self] value in
-      guard self?.card?.hash == hash else { return }
-      self?.image.image = value
+  // 由全局单活跃 PanelGifCoordinator 调用：仅在首帧真正送达时置入 isPlayingGif = true，停播 0ms 还原静态首帧或后备首帧。
+  func applyGifFrame(_ frame: NSImage, forHash hash: String) {
+    guard card?.hash == hash, canDisplayGifPlayback else { return }
+    if posterImage == nil && fallbackGifPoster == nil {
+      fallbackGifPoster = frame
+    }
+    isPlayingGif = true
+    image.image = frame
+    image.isHidden = false
+  }
+
+  func endGifPlayback() {
+    isPlayingGif = false
+    if staticPosterLoadFailed, let card, card.itemType == "Image" || card.itemType == "File" {
+      // 若静帧此前已加载失败，动图停播/失败后立即回落到原生失败占位。
+      fallbackGifPoster = nil
+      mediaLoadFailed = true
+      applyMediaPlaceholder(for: card)
+    } else if let restored = posterImage ?? fallbackGifPoster, !showsMediaPlaceholder {
+      // 停播时 0ms 同步还原静态首帧；若静帧尚在排队，使用暂存的首个 GIF 帧兜底绝不白卡。
+      image.image = restored
+      image.isHidden = false
     }
   }
   // WebView filter results fade in over 180 ms while sliding 16pt with Motion's
@@ -1221,6 +1269,7 @@ final class PanelCardView: NSView, NSDraggingSource {
   func releaseContent() {
     resetFilterEntryAnimation()
     mediaLoadFailed = false
+    staticPosterLoadFailed = false
     queueHovered = false
     pinHovered = false
     togglePin = nil
@@ -1233,8 +1282,11 @@ final class PanelCardView: NSView, NSDraggingSource {
     textScroll.layer?.mask = nil
     hoverLeft?()
     hoverEntered = nil
+    pointerMoved = nil
     hoverLeft = nil
-    gif.stop()
+    isPlayingGif = false
+    posterImage = nil
+    fallbackGifPoster = nil
     stopHoverScroll()
     card = nil
     setAccessibilityCustomActions([])
@@ -1271,8 +1323,8 @@ final class PanelCardView: NSView, NSDraggingSource {
       return
     }
     pinHovered = true
-    select?()
-    hoverEntered?()
+    // 真实位移滤抖由 NativePanelController 统一仲裁：只有超过 2pt 位移才改权并解除键盘静止抑制。
+    pointerMoved?(event.locationInWindow)
   }
   override func mouseEntered(with event: NSEvent) {
     if queueSelectionMode {
@@ -1280,6 +1332,7 @@ final class PanelCardView: NSView, NSDraggingSource {
       updateSelectionOutline()
     } else {
       pinHovered = true
+      // mouseEntered（含列表重挂或静止鼠标）仅记录基线，绝不解除键盘抑制或抢夺焦点。
       hoverEntered?()
     }
     stopHoverScroll()

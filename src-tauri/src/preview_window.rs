@@ -600,6 +600,7 @@ pub(super) fn commit_preview_window(
             let _ = window.set_always_on_top(true);
         }
     }
+    notify_preview_visibility(&app, true);
     MACOS_IMAGE_TEXT_DRAFT_PROTECTED
         .store(prepared.payload.protect_image_text_draft, Ordering::SeqCst);
     // Keep the native content visible until the ready shared window is mapped.
@@ -1035,6 +1036,22 @@ pub(super) fn preview_pointer_changed(app: tauri::AppHandle, inside: bool) -> Re
 #[tauri::command]
 pub(super) fn is_preview_window_visible(app: tauri::AppHandle) -> bool {
     preview_window_visible(&app) || PREVIEW_REQUESTS.active()
+}
+
+/// 统一向三端主面板广播独立/悬停预览窗的真实显隐状态，覆盖不抢焦窗口的全生命周期 GIF 阻断（红线 05）。
+pub(crate) fn notify_preview_visibility(app: &tauri::AppHandle, visible: bool) {
+    #[cfg(all(target_os = "windows", feature = "winui"))]
+    if main_panel_mode::winui() {
+        winui_panel::preview::notify_shared_preview_visibility(visible);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = native_panel::preview::route(serde_json::json!({
+            "event": "preview-visibility",
+            "visible": visible,
+        }));
+    }
+    let _ = app.emit_to("clipboard", "preview-window-visibility", visible);
 }
 
 pub(super) fn preview_protected_from_replacement() -> bool {

@@ -126,6 +126,14 @@ import {
 import { createClipboardItemActions } from "./clipboardItemActions";
 import { createClipboardPasteRuntime } from "./clipboardPasteRuntime";
 import { createClipboardShowGate } from "./clipboardShowGate";
+import {
+    applyKeyboardSelection,
+    applyPointerLeaveCards,
+    createGifFocusArbiterState,
+    dispatchPointerHoverWithArbiter,
+    resolveActiveGifHash,
+    type GifFocusArbiterState,
+} from "./gifFocusArbiter";
 import { createClipboardPreviewRuntime } from "./clipboardPreviewRuntime";
 import { createClipboardHoverPreview } from "./clipboardHoverPreview";
 import { parsePasteQueueState } from "./pasteQueueState";
@@ -254,6 +262,58 @@ export default function Clipboard() {
     }, []);
 
     const [animationState, setAnimationState] = useState<'hidden' | 'parked' | 'entering' | 'entered' | 'exiting'>('entered');
+    const [windowFocused, setWindowFocused] = useState(() => (typeof document === "undefined" ? true : document.hasFocus()));
+    const [cardsScrolling, setCardsScrolling] = useState(false);
+    const [cardDragging, setCardDragging] = useState(false);
+    const scrollIdleTimerRef = useRef<number | null>(null);
+    const motionReduced = Boolean(useReducedMotionConfig());
+    const [mediaReducedMotion, setMediaReducedMotion] = useState(() =>
+        typeof window !== "undefined" && typeof window.matchMedia === "function"
+            ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+            : false,
+    );
+    const reducedMotion = motionReduced || mediaReducedMotion;
+    // 独立保存预览窗全周期阻断态与鼠键隔离的 GIF 焦点状态（悬停 B 不覆盖键选 A，移出 B 回落键选 A）。
+    const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
+    const [gifFocusState, setGifFocusState] = useState<GifFocusArbiterState>(createGifFocusArbiterState);
+    const gifFocusStateRef = useRef<GifFocusArbiterState>(gifFocusState);
+    const latestMousePointRef = useRef<{ x: number; y: number } | undefined>(undefined);
+    const commitGifFocusState = useCallback((next: GifFocusArbiterState) => {
+        gifFocusStateRef.current = next;
+        setGifFocusState(next);
+    }, []);
+    const updateGifKeyboardHash = useCallback((hash: string, suppressPointer: boolean) => {
+        commitGifFocusState(applyKeyboardSelection(gifFocusStateRef.current, hash, suppressPointer));
+    }, [commitGifFocusState]);
+    useEffect(() => {
+        if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+        const mediaQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+        const sync = () => setMediaReducedMotion(mediaQuery.matches);
+        sync();
+        if (typeof mediaQuery.addEventListener === "function") {
+            mediaQuery.addEventListener("change", sync);
+            return () => mediaQuery.removeEventListener("change", sync);
+        }
+        if (typeof mediaQuery.addListener === "function") {
+            mediaQuery.addListener(sync);
+            return () => mediaQuery.removeListener(sync);
+        }
+        return undefined;
+    }, []);
+    const clearScrollIdleTimer = useCallback(() => {
+        if (scrollIdleTimerRef.current !== null) {
+            window.clearTimeout(scrollIdleTimerRef.current);
+            scrollIdleTimerRef.current = null;
+        }
+    }, []);
+    const markCardsScrolling = useCallback(() => {
+        setCardsScrolling(true);
+        clearScrollIdleTimer();
+        scrollIdleTimerRef.current = window.setTimeout(() => {
+            scrollIdleTimerRef.current = null;
+            setCardsScrolling(false);
+        }, 140);
+    }, [clearScrollIdleTimer]);
     const [linkAutoPreview, setLinkAutoPreview] = useState(true);
     const containerRef = useRef<HTMLDivElement>(null);
     useLayoutEffect(() => {
@@ -314,7 +374,7 @@ export default function Clipboard() {
     const cycleTabRef = useRef<(direction: -1 | 1) => void>(() => { });
     const activateClipboardCardRef = useRef<(hash: string, plainText: boolean) => void>(() => { });
     const mouseCardClickRef = useRef<(hash: string, plainText: boolean, doubleClick?: boolean) => void>(() => { });
-    const hoverCardRef = useRef<(hash: string, target: Element) => void>(() => { });
+    const hoverCardRef = useRef<(hash: string, target: Element, point?: { x: number; y: number }) => void>(() => { });
     const pasteQueueRevisionRef = useRef(0);
     const {
         clearTimer: clearAltHintTimer,
@@ -380,7 +440,17 @@ export default function Clipboard() {
         cardSelector: `[data-results-active="true"] .${styles["clipboard-card"]}`,
         contextMenuSelector: `.${styles["context-menu"]}`,
         onActivateCard: activateClipboardCard,
-        onHoverCard: (hash, target) => hoverCardRef.current(hash, target),
+        onHoverCard: (hash, target) => hoverCardRef.current(hash, target, latestMousePointRef.current),
+        onPointerLeaveCards: () => {
+            commitGifFocusState(applyPointerLeaveCards(gifFocusStateRef.current));
+            // 鼠标离开所有卡片后，立即将选中态与 GIF 焦点回落至独立保存的键盘选中卡。
+            const keyboardHash = gifFocusStateRef.current.keyboardHash;
+            if (keyboardHash && selectedRef.current !== keyboardHash
+                && pageListRef.current.some(item => item.getHash() === keyboardHash)) {
+                selectedRef.current = keyboardHash;
+                setSelected(keyboardHash);
+            }
+        },
         onLoadMore: force => maybeLoadMoreHistoryRef.current(force),
         onPointerStart: () => setContextMenu(null),
         onWheelStart: () => {
@@ -954,6 +1024,7 @@ export default function Clipboard() {
         selectedLogicalIndexRef.current = target;
         selectedRef.current = ref.hash;
         setSelected(ref.hash);
+        updateGifKeyboardHash(ref.hash, true);
         setPendingSelectionScroll({ generation, hash: ref.hash, index: target, behavior });
         return item;
     };
@@ -1030,6 +1101,7 @@ export default function Clipboard() {
                 selectedLogicalIndexRef.current = first ? historyStore.indexOf(firstHash) : 0;
                 selectedRef.current = firstHash;
                 setSelected(firstHash);
+                updateGifKeyboardHash(firstHash, false);
                 if (!sameQuery || options.selectFirst) scrollCardIntoView(0);
             } else if (selectedIndex >= 0) selectedLogicalIndexRef.current = selectedIndex;
             return true;
@@ -1212,13 +1284,26 @@ export default function Clipboard() {
                 window.setTimeout(syncAltHintsFromNative, 70);
                 window.setTimeout(syncAltHintsFromNative, 160);
                 scheduleFileRefresh(CLIPBOARD_SHOW_REFRESH_DELAY_MS);
+                setWindowFocused(true);
+                setCardsScrolling(false);
+                clearScrollIdleTimer();
+                void invoke<boolean>("is_preview_window_visible")
+                    .then(visible => setPreviewWindowOpen(Boolean(visible)))
+                    .catch(() => setPreviewWindowOpen(false));
                 setAnimationState("entering");
             },
             onWindowShowComplete: () => {
+                setWindowFocused(true);
                 setAnimationState("entered");
             },
             onWindowHide: () => {
                 mainWindowActiveRef.current = false;
+                setWindowFocused(false);
+                setPreviewWindowOpen(false);
+                commitGifFocusState(applyPointerLeaveCards(gifFocusStateRef.current, true));
+                setCardsScrolling(false);
+                setCardDragging(false);
+                clearScrollIdleTimer();
                 resourceEpochRef.current = null;
                 pendingResourceEpochRef.current = null;
                 hoverPreviewRef.current?.cancel();
@@ -1239,6 +1324,12 @@ export default function Clipboard() {
             },
             onWindowParked: () => {
                 mainWindowActiveRef.current = false;
+                setWindowFocused(false);
+                setPreviewWindowOpen(false);
+                commitGifFocusState(applyPointerLeaveCards(gifFocusStateRef.current, true));
+                setCardsScrolling(false);
+                setCardDragging(false);
+                clearScrollIdleTimer();
                 showGateRef.current!.cancel(true);
                 searchRequestSeqRef.current += 1;
                 retainedScrollLeftRef.current = cardsContainerRef.current?.scrollLeft ?? retainedScrollLeftRef.current;
@@ -1258,6 +1349,12 @@ export default function Clipboard() {
             onWindowHidden: () => {
                 // Native generation checks also cover immediate hides from settings.
                 mainWindowActiveRef.current = false;
+                setWindowFocused(false);
+                setPreviewWindowOpen(false);
+                commitGifFocusState(applyPointerLeaveCards(gifFocusStateRef.current, true));
+                setCardsScrolling(false);
+                setCardDragging(false);
+                clearScrollIdleTimer();
                 showGateRef.current!.cancel(true);
                 searchRequestSeqRef.current += 1;
                 loadMoreOwnerRef.current += 1;
@@ -1331,6 +1428,7 @@ export default function Clipboard() {
         browser: {
             onMouseMove: () => setSimulatedHoverHash(""),
             onFocus: () => {
+                setWindowFocused(true);
                 consumePendingItemTagsChanged();
                 if (isMacPlatform()) {
                     void refreshTutorialPermissionStatus();
@@ -1347,6 +1445,7 @@ export default function Clipboard() {
                 }
             },
             onBlur: () => {
+                setWindowFocused(false);
                 showGateRef.current!.discardIntents();
                 setContextMenu(null);
                 setTabContextMenu(null);
@@ -1387,6 +1486,7 @@ export default function Clipboard() {
             if (scrollRefreshTimerRef.current !== null) {
                 window.clearTimeout(scrollRefreshTimerRef.current);
             }
+            clearScrollIdleTimer();
             if (loadMoreCheckFrameRef.current !== null) {
                 window.cancelAnimationFrame(loadMoreCheckFrameRef.current);
                 loadMoreCheckFrameRef.current = null;
@@ -1771,23 +1871,29 @@ export default function Clipboard() {
         && !updateConfirmOpen && !document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]');
     hoverAllowedRef.current = () => Boolean(clipboardBehaviorConfigRef.current?.hover_preview_enabled)
         && pointerSelectionAllowed();
-    hoverCardRef.current = (hash, target) => {
+    hoverCardRef.current = (hash, target, point) => {
         if (!pointerSelectionAllowed()) return;
         const item = pageListRef.current.find(candidate => candidate.getHash() === hash);
         if (!item) return;
-        // A real pointer choice owns selection just like explicit card navigation.
-        showGateRef.current!.cancel();
-        if (selectedRef.current !== hash) {
-            hoverPreviewRef.current?.cancel();
-            selectedRef.current = hash;
-            setSelected(hash);
-            refreshPreviewIfVisible(item);
-        }
-        if (target.closest("button, a, input, textarea, [contenteditable=true]")) {
-            hoverPreviewRef.current?.leave();
-        } else {
-            hoverPreviewRef.current?.enter(item);
-        }
+        // 统一经仲裁调度器先验真实位移（>= 2px）滤除微抖与静止重挂：
+        // 未通过时绝不改写 selectedRef/selected 或触发 B 的悬停预览，确保按 Enter 仍严格粘贴键盘选中卡 A。
+        dispatchPointerHoverWithArbiter(gifFocusStateRef.current, hash, point, {
+            onStateChange: commitGifFocusState,
+            onAcceptedHover: () => {
+                showGateRef.current!.cancel();
+                if (selectedRef.current !== hash) {
+                    hoverPreviewRef.current?.cancel();
+                    selectedRef.current = hash;
+                    setSelected(hash);
+                    refreshPreviewIfVisible(item);
+                }
+                if (target.closest("button, a, input, textarea, [contenteditable=true]")) {
+                    hoverPreviewRef.current?.leave();
+                } else {
+                    hoverPreviewRef.current?.enter(item);
+                }
+            },
+        });
     };
     if (!hoverPreviewRef.current) {
         hoverPreviewRef.current = createClipboardHoverPreview({
@@ -1801,6 +1907,10 @@ export default function Clipboard() {
     useEffect(() => {
         const cancel = () => hoverPreviewRef.current?.cancel();
         const unlisten = listen<boolean>("preview-hover", event => hoverPreviewRef.current?.previewHover(event.payload));
+        // 监听全生命周期独立预览窗可见性事件（含不抢焦悬浮/Space/PDF 预览），开窗至关闭全周期阻断主卡动图。
+        const unlistenVisibility = listen<boolean>("preview-window-visibility", event => {
+            setPreviewWindowOpen(Boolean(event.payload));
+        });
         window.addEventListener("pointerdown", cancel, true);
         window.addEventListener("wheel", cancel, { capture: true, passive: true });
         return () => {
@@ -1808,6 +1918,7 @@ export default function Clipboard() {
             window.removeEventListener("pointerdown", cancel, true);
             window.removeEventListener("wheel", cancel, true);
             void unlisten.then(dispose => dispose()).catch(e => error(`Failed to unlisten hover preview: ${e}`));
+            void unlistenVisibility.then(dispose => dispose()).catch(e => error(`Failed to unlisten preview visibility: ${e}`));
         };
     }, []);
     useEffect(() => {
@@ -2269,6 +2380,7 @@ export default function Clipboard() {
                 data-history-memory={import.meta.env.DEV ? JSON.stringify(historyStore.diagnostics()) : undefined}
                 aria-busy={filteringResults}
                 onScroll={() => {
+                    markCardsScrolling();
                     hoverPreviewRef.current?.cancel();
                     handleCardsScroll();
                     if (!tutorialActive) maybeLoadMoreHistory();
@@ -2278,11 +2390,26 @@ export default function Clipboard() {
                     const card = (event.target as Element).closest<HTMLElement>(`.${styles["clipboard-card"]}`);
                     if (card && event.relatedTarget instanceof Node && card.contains(event.relatedTarget)) return;
                     hoverPreviewRef.current?.leave();
+                    const nextCard = event.relatedTarget instanceof Element
+                        ? event.relatedTarget.closest<HTMLElement>(`.${styles["clipboard-card"]}`)
+                        : null;
+                    if (!nextCard) {
+                        commitGifFocusState(applyPointerLeaveCards(gifFocusStateRef.current));
+                        const keyboardHash = gifFocusStateRef.current.keyboardHash;
+                        if (keyboardHash && selectedRef.current !== keyboardHash
+                            && pageListRef.current.some(item => item.getHash() === keyboardHash)) {
+                            selectedRef.current = keyboardHash;
+                            setSelected(keyboardHash);
+                        }
+                    }
                 }}
                 onPointerDown={(event) => {
                     if (!tutorialActive) handleCardsPointerDown(event);
                 }}
                 onPointerMove={(event) => {
+                    if (event.pointerType === "mouse") {
+                        latestMousePointRef.current = { x: event.clientX, y: event.clientY };
+                    }
                     if (!tutorialActive) handleCardsPointerMove(event);
                 }}
                 onPointerUp={(event) => {
@@ -2376,10 +2503,33 @@ export default function Clipboard() {
                                                         : undefined}
                                                     filterMotionIndex={index}
                                                     mediaPlaybackReady={animationState === 'entered'}
+                                                    gifPlaybackActive={
+                                                        resolveActiveGifHash(gifFocusState, selected as string, {
+                                                            queueSelectionMode,
+                                                            tutorialActive,
+                                                            previewWindowOpen,
+                                                            panelEntered: animationState === "entered",
+                                                            windowFocused,
+                                                            cardsScrolling,
+                                                            cardDragging,
+                                                            draggingTab: Boolean(draggingTabId),
+                                                            overlayOpen: Boolean(
+                                                                contextMenu
+                                                                || tabContextMenu
+                                                                || tagCreateChoice
+                                                                || deleteConfirmTab
+                                                                || deleteConfirmRecordTag
+                                                                || updateConfirmOpen,
+                                                            ),
+                                                            searchingOrComposing: isSearchComposing || isSearching || filteringResults,
+                                                            reducedMotion,
+                                                        }) === item.getHash()
+                                                    }
                                                     linkAutoPreview={linkAutoPreview}
                                                     t={t}
                                                     onContextMenu={openClipboardContextMenu}
                                                     onActivate={activateClipboardCard}
+                                                    onDragStateChange={setCardDragging}
                                                     onDragUnavailable={() => showToast(t("clipboard.dragTextPreparing"), "warning")}
                                                 />
                                             )}

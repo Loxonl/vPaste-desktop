@@ -13,7 +13,12 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 vi.mock("../../../src/clipboard/ClipboardCardPreview", () => ({
-    default: () => <div data-testid="card-preview" />,
+    default: (props: { gifPlaybackActive?: boolean }) => (
+        <div
+            data-testid="card-preview"
+            data-gif-playback-active={props.gifPlaybackActive ? "true" : "false"}
+        />
+    ),
 }));
 
 afterEach(() => {
@@ -829,6 +834,80 @@ describe("clipboard card header", () => {
         );
         expect(document.querySelector('[data-motion-state="pin"]')).not.toBeInTheDocument();
         expect(document.querySelector('[data-motion-state="favorite"]')).not.toBeInTheDocument();
+    });
+
+    it("PR-3: blocks gifPlaybackActive in queue selection mode and simulatedHover, enforcing single active owner across cards", () => {
+        const gifA = new Item(401, "gif-card-a", ItemType.Image, "C:/history/a.gif", Date.now());
+        const gifB = new Item(402, "gif-card-b", ItemType.Image, "C:/history/b.gif", Date.now() + 1);
+
+        // 队列多选模式与模拟 hover 一律禁用 gifPlaybackActive。
+        const { rerender } = render(
+            <>
+                <ClipboardCard
+                    item={gifA}
+                    selected={true}
+                    selectionMode={true}
+                    simulatedHover={false}
+                    refreshKey={0}
+                    searchQuery=""
+                    filterMotionIndex={0}
+                    mediaPlaybackReady={true}
+                    t={key => key}
+                    onContextMenu={vi.fn()}
+                />
+                <ClipboardCard
+                    item={gifB}
+                    selected={false}
+                    selectionMode={false}
+                    simulatedHover={true}
+                    refreshKey={0}
+                    searchQuery=""
+                    filterMotionIndex={1}
+                    mediaPlaybackReady={true}
+                    t={key => key}
+                    onContextMenu={vi.fn()}
+                />
+            </>,
+        );
+        const previewsBlocked = screen.getAllByTestId("card-preview");
+        expect(previewsBlocked[0]).toHaveAttribute("data-gif-playback-active", "false");
+        expect(previewsBlocked[1]).toHaveAttribute("data-gif-playback-active", "false");
+
+        // 全局单活跃令牌仅授予 1 张卡片。
+        rerender(
+            <>
+                <ClipboardCard
+                    item={gifA}
+                    selected={true}
+                    selectionMode={false}
+                    simulatedHover={false}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    searchQuery=""
+                    filterMotionIndex={0}
+                    mediaPlaybackReady={true}
+                    t={key => key}
+                    onContextMenu={vi.fn()}
+                />
+                <ClipboardCard
+                    item={gifB}
+                    selected={false}
+                    selectionMode={false}
+                    simulatedHover={true}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    searchQuery=""
+                    filterMotionIndex={1}
+                    mediaPlaybackReady={true}
+                    t={key => key}
+                    onContextMenu={vi.fn()}
+                />
+            </>,
+        );
+        const previewsSingle = screen.getAllByTestId("card-preview");
+        expect(previewsSingle.filter(el => el.getAttribute("data-gif-playback-active") === "true")).toHaveLength(1);
+        expect(previewsSingle[0]).toHaveAttribute("data-gif-playback-active", "true");
+        expect(previewsSingle[1]).toHaveAttribute("data-gif-playback-active", "false");
     });
 
 });

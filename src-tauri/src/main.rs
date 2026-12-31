@@ -4065,6 +4065,7 @@ fn close_preview_window(app: &tauri::AppHandle) -> Result<(), String> {
     } else {
         cancel_preview_content();
     }
+    preview_window::notify_preview_visibility(app, false);
     Ok(())
 }
 
@@ -11435,6 +11436,15 @@ async fn resolve_history_media(
     refresh: Option<bool>,
     card_pixel_width: Option<u32>,
 ) -> Result<media_resources::MediaResource, String> {
+    if intent == media_resources::MediaIntent::Animated {
+        // WebView 焦点动图复核统一走同快照协调：同步淘汰旧热 Card 缓存并返回最新 card_asset_path。
+        return media_resources::resolve_animated_for_card_width(
+            path,
+            refresh.unwrap_or(false),
+            card_pixel_width.unwrap_or(720),
+        )
+        .await;
+    }
     match card_pixel_width {
         Some(width) => {
             media_resources::resolve_for_card_width(path, intent, refresh.unwrap_or(false), width)

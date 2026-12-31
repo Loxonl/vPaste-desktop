@@ -7208,6 +7208,9 @@ winrt::Windows::Foundation::IAsyncAction CheckBatch1Polish(
     std::fprintf(stderr, "WinUI Batch 1 polish probe passed (stage=%u)\n", stage);
 }
 
+// 记录 RunNativeShellRegression 拦截到的每条请求的真实单调发出时刻，用于精确校验 140ms 防抖实发耗时。
+std::vector<std::chrono::steady_clock::time_point> g_testRequestTimes;
+
 winrt::Windows::Foundation::IAsyncAction TestGifCardPreviewPr1Regressions(
     std::vector<std::string> &requests, std::uint32_t &stage);
 
@@ -7226,7 +7229,9 @@ winrt::fire_and_forget RunNativeShellRegression(
         } restoreRequest;
         static std::vector<std::string> requests;
         requests.clear();
+        g_testRequestTimes.clear();
         g_request = +[](const std::uint8_t *data, std::size_t length) {
+            g_testRequestTimes.push_back(std::chrono::steady_clock::now());
             requests.emplace_back(reinterpret_cast<const char *>(data), length);
         };
     if (GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH1_POLISH_CHECK", nullptr, 0)) {
@@ -9730,7 +9735,667 @@ winrt::Windows::Foundation::IAsyncAction TestGifCardPreviewPr1Regressions(
                 rowIdentityChildren(1).GetAt(1).try_as<Image>() != nullptr ? S_OK : E_FAIL);
         }
     }
-    std::fprintf(stderr, "WinUI PR-1/PR-2 gif card preview regressions passed: stage=%u\n", stage);
+
+    // 3408: Phase 3 / PR-3 全面真实事件驱动自测（红线 02/04/05/06/08）：
+    // 覆盖精确 139/140ms 防抖、真实面板显隐/滚动/菜单/队列多选/阅读器/共享预览窗/WM_SETTINGCHANGE 减弱动画、
+    // 鼠键彻底隔离（键选 A -> 抖动不抢焦 -> 悬停 B -> 移出回落 A）、全程 2500ms 超时（丢包 & 读盘超时 + 同目标可重试）、
+    // 同路径换源刷新海报像素（红 A -> 201 帧 L1 绿 B）与篡改副本 CNG SHA-256 校验失败拒播。
+    stage = 3408;
+    {
+        const winrt::apartment_context ui;
+        struct ScopedGifTestFlags {
+            bool prevAllowInactive;
+            bool prevForceReduced;
+            bool prevWindowActive;
+            std::int64_t prevTimeoutMs;
+            std::int64_t prevReadDelayMs;
+            ScopedGifTestFlags() noexcept
+                : prevAllowInactive(g_allowInactiveForegroundForGifTest),
+                  prevForceReduced(g_forceReducedMotionForGifTest),
+                  prevWindowActive(g_activeGif.windowActive),
+                  prevTimeoutMs(g_gifLoadTimeoutMs),
+                  prevReadDelayMs(g_testGifBackgroundReadDelayMs) {
+                g_allowInactiveForegroundForGifTest = true;
+                g_forceReducedMotionForGifTest = false;
+                g_activeGif.windowActive = true;
+                g_testGifBackgroundReadDelayMs = 0;
+            }
+            ~ScopedGifTestFlags() noexcept {
+                StopActiveGif(true);
+                g_activeGif.historyScrolling = false;
+                g_activeGif.menuOpenDepth = 0;
+                g_activeGif.readerOpen = false;
+                g_activeGif.sharedPreviewOpen = false;
+                g_activeGif.pointerHash.clear();
+                g_activeGif.keyboardSelectedHash.clear();
+                g_activeGif.lastPointerPoint.reset();
+                g_activeGif.keyboardSuppressesPointer = false;
+                g_allowInactiveForegroundForGifTest = prevAllowInactive;
+                g_forceReducedMotionForGifTest = prevForceReduced;
+                g_activeGif.windowActive = prevWindowActive;
+                g_gifLoadTimeoutMs = prevTimeoutMs;
+                g_testGifBackgroundReadDelayMs = prevReadDelayMs;
+            }
+        } gifTestGuard;
+
+        // 在隔离临时目录写入精确 1x1 双帧 GIF89a 及纯红/纯绿两张 16x16 PNG 夹具，计算真实 CNG SHA-256 摘要。
+        wchar_t tempDirBuf[MAX_PATH]{};
+        winrt::check_bool(GetTempPathW(MAX_PATH, tempDirBuf) > 0);
+        const std::wstring animGifPath = std::wstring(tempDirBuf) + L"vpaste-pr3-self-test-anim.gif";
+        const std::wstring redPosterPath = std::wstring(tempDirBuf) + L"vpaste-pr3-self-test-red.png";
+        const std::wstring greenPosterPath = std::wstring(tempDirBuf) + L"vpaste-pr3-self-test-green.png";
+        std::wstring animGifSha256;
+        {
+            static constexpr std::uint8_t kMinimalTwoFrameGif[] = {
+                'G','I','F','8','9','a',
+                0x01,0x00, 0x01,0x00, 0x80,0x00,0x00,
+                0xFF,0x00,0x00, 0x00,0x00,0xFF,
+                // NETSCAPE2.0 loop=0
+                0x21,0xFF,0x0B,'N','E','T','S','C','A','P','E','2','.','0',0x03,0x01,0x00,0x00,0x00,
+                // Frame 0 (120ms, index=0 red: Clear=4, 0, EOI=5 => 0x44, 0x01)
+                0x21,0xF9,0x04,0x08,0x0C,0x00,0x00,0x00,
+                0x2C,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,
+                0x02,0x02,0x44,0x01,0x00,
+                // Frame 1 (120ms, index=1 blue: Clear=4, 1, EOI=5 => 0x4C, 0x01)
+                0x21,0xF9,0x04,0x08,0x0C,0x00,0x00,0x00,
+                0x2C,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,
+                0x02,0x02,0x4C,0x01,0x00,
+                0x3B
+            };
+            std::vector<std::uint8_t> gifVec(std::begin(kMinimalTwoFrameGif), std::end(kMinimalTwoFrameGif));
+            animGifSha256 = ComputeSha256Hex(gifVec);
+            winrt::check_hresult(animGifSha256.size() == 64 ? S_OK : E_FAIL);
+            HANDLE f = CreateFileW(animGifPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            winrt::check_bool(f != INVALID_HANDLE_VALUE);
+            DWORD written = 0;
+            const BOOL ok = WriteFile(f, kMinimalTwoFrameGif, sizeof(kMinimalTwoFrameGif), &written, nullptr);
+            CloseHandle(f);
+            winrt::check_bool(ok && written == sizeof(kMinimalTwoFrameGif));
+        }
+        // 用 WIC/Windows.Graphics.Imaging 生成纯红与纯绿 16x16 PNG，用于真像素级验证同路径换源刷新。
+        const auto writeSolidPng = [&](std::wstring const &path, std::uint8_t r, std::uint8_t g, std::uint8_t b)
+            -> winrt::Windows::Foundation::IAsyncAction {
+            using namespace winrt::Windows::Graphics::Imaging;
+            using namespace winrt::Windows::Storage::Streams;
+            InMemoryRandomAccessStream memStream;
+            auto encoder = co_await BitmapEncoder::CreateAsync(BitmapEncoder::PngEncoderId(), memStream);
+            std::vector<std::uint8_t> rgba(16u * 16u * 4u);
+            for (std::size_t i = 0; i < 16u * 16u; ++i) {
+                rgba[i * 4 + 0] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = 255;
+            }
+            encoder.SetPixelData(BitmapPixelFormat::Rgba8, BitmapAlphaMode::Straight, 16, 16, 96.0, 96.0, rgba);
+            co_await encoder.FlushAsync();
+            const auto size = static_cast<std::uint32_t>(memStream.Size());
+            std::vector<std::uint8_t> pngBytes(size);
+            DataReader reader{memStream.GetInputStreamAt(0)};
+            co_await reader.LoadAsync(size);
+            reader.ReadBytes(pngBytes);
+            reader.Close();
+            memStream.Close();
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            winrt::check_bool(f != INVALID_HANDLE_VALUE);
+            DWORD written = 0;
+            const BOOL ok = WriteFile(f, pngBytes.data(), static_cast<DWORD>(pngBytes.size()), &written, nullptr);
+            CloseHandle(f);
+            winrt::check_bool(ok && written == pngBytes.size());
+        };
+        co_await writeSolidPng(redPosterPath, 255, 0, 0);
+        co_await writeSolidPng(greenPosterPath, 0, 220, 0);
+
+        struct DeleteTempGifGuard {
+            std::vector<std::wstring> paths;
+            ~DeleteTempGifGuard() noexcept {
+                for (auto const &p : paths) DeleteFileW(p.c_str());
+            }
+        } tempGifCleanup{{animGifPath, redPosterPath, greenPosterPath}};
+
+        // 确保面板可见且装入 3 张 Level 0 GIF 卡 + 1 张 Level 1 静态预览 GIF 卡 + 多张填充卡支持真实滚动滚出视口。
+        SetVisible(true, true, false);
+        co_await AwaitDockRevealForTest();
+        co_await NextNativeFrame();
+
+        auto pr3Query = JsonObject::Parse(
+            LR"({"op":"query","data":{"items":[
+                {"hash":"pr3-gif-a","itemType":"Image","previewText":"GIF A","tags":[]},
+                {"hash":"pr3-gif-b","itemType":"Image","previewText":"GIF B","tags":[]},
+                {"hash":"pr3-gif-c","itemType":"Image","previewText":"GIF C","tags":[]},
+                {"hash":"pr3-gif-l1","itemType":"Image","previewText":"GIF L1","tags":[]},
+                {"hash":"pr3-pad-1","itemType":"Text","previewText":"Pad 1","tags":[]},
+                {"hash":"pr3-pad-2","itemType":"Text","previewText":"Pad 2","tags":[]},
+                {"hash":"pr3-pad-3","itemType":"Text","previewText":"Pad 3","tags":[]},
+                {"hash":"pr3-pad-4","itemType":"Text","previewText":"Pad 4","tags":[]},
+                {"hash":"pr3-pad-5","itemType":"Text","previewText":"Pad 5","tags":[]},
+                {"hash":"pr3-pad-6","itemType":"Text","previewText":"Pad 6","tags":[]}
+            ],"hasMore":false}})");
+        sendQuery(pr3Query);
+        co_await NextNativeFrame();
+
+        const auto loadStaticGifCard = [&](std::wstring const &hash, wchar_t const *tier, std::wstring const &asset)
+            -> winrt::Windows::Foundation::IAsyncAction {
+            RequestCardDetails(hash, true);
+            const auto reqId = FindCard(hash)->cardRequestId;
+            auto cardData = JsonObject::Parse(
+                LR"({"dimensions":"16 × 16","cardPixelWidth":240,"isGif":true,"media":{"schemaVersion":2,"width":16,"height":16,"isGif":true,"isAnimatedGif":true,"frameCount":2,"allFramesVerified":true,"format":"GIF","sourceBytes":120,"previewLimited":false,"animationLimited":false}})");
+            cardData.GetNamedObject(L"media").Insert(L"previewTier", JsonValue::CreateStringValue(tier));
+            cardData.Insert(L"assetPath", JsonValue::CreateStringValue(asset));
+            sendCard(hash.c_str(), reqId, cardData);
+            co_await AwaitCardDetailState(hash, reqId, CardDetailState::Ready);
+        };
+        co_await loadStaticGifCard(L"pr3-gif-a", L"autoPlayOnFocus", redPosterPath);
+        co_await loadStaticGifCard(L"pr3-gif-b", L"autoPlayOnFocus", pngPath);
+        co_await loadStaticGifCard(L"pr3-gif-c", L"autoPlayOnFocus", pngPath);
+        co_await loadStaticGifCard(L"pr3-gif-l1", L"staticPosterOnly", pngPath);
+        co_await NextNativeFrame();
+
+        const auto findLastAnimatedReq = [&](std::size_t fromIdx, std::wstring const &hash) -> std::uint64_t {
+            for (std::size_t i = requests.size(); i > fromIdx; --i) {
+                const auto parsed = JsonObject::Parse(winrt::to_hstring(requests[i - 1]));
+                if (parsed.GetNamedString(L"op", L"") == L"cardAnimated" &&
+                    parsed.GetNamedString(L"hash", L"") == hash) {
+                    return static_cast<std::uint64_t>(parsed.GetNamedNumber(L"id", 0));
+                }
+            }
+            return 0;
+        };
+
+        const auto sendCardAnimated = [&](std::wstring const &hash, std::uint64_t reqId,
+                                          std::wstring const &path, std::wstring const &sha256,
+                                          std::wstring const &assetPath = {},
+                                          wchar_t const *previewTier = L"autoPlayOnFocus",
+                                          wchar_t const *degradeReason = L"none",
+                                          bool animationLimited = false,
+                                          bool previewLimited = false) {
+            JsonObject envelope;
+            envelope.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(reqId)));
+            envelope.Insert(L"op", JsonValue::CreateStringValue(L"cardAnimated"));
+            auto data = JsonObject::Parse(
+                LR"({"dimensions":"16 × 16","cardPixelWidth":240,"isGif":true,"media":{"schemaVersion":2,"width":16,"height":16,"isGif":true,"isAnimatedGif":true,"frameCount":2,"allFramesVerified":true,"format":"GIF","sourceBytes":120}})");
+            auto mediaObj = data.GetNamedObject(L"media");
+            mediaObj.Insert(L"previewTier", JsonValue::CreateStringValue(previewTier));
+            mediaObj.Insert(L"degradeReason", JsonValue::CreateStringValue(degradeReason));
+            mediaObj.Insert(L"animationLimited", JsonValue::CreateBooleanValue(animationLimited));
+            mediaObj.Insert(L"previewLimited", JsonValue::CreateBooleanValue(previewLimited));
+            data.Insert(L"hash", JsonValue::CreateStringValue(hash));
+            data.Insert(L"animationPath", JsonValue::CreateStringValue(path));
+            data.Insert(L"animationSha256", JsonValue::CreateStringValue(sha256));
+            data.Insert(L"assetPath", JsonValue::CreateStringValue(assetPath));
+            envelope.Insert(L"data", data);
+            ApplyResponse(winrt::to_string(envelope.Stringify()));
+        };
+
+        const auto awaitPlaying = [&](std::wstring const &hash) -> winrt::Windows::Foundation::IAsyncAction {
+            const winrt::apartment_context ui;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (g_activeGif.phase == ActiveGifPhase::Playing && g_activeGif.targetHash == hash) {
+                    co_return;
+                }
+                co_await winrt::resume_after(std::chrono::milliseconds(16));
+                co_await ui;
+            }
+            winrt::check_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+        };
+
+        const auto countVisibleAnimatedRows = [&]() -> int {
+            int count = 0;
+            for (auto const &r : g_panel.rows) {
+                if (r.animatedImage && (r.animatedImage.Visibility() == Visibility::Visible || r.animatedImage.Source() != nullptr)) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+
+        const auto assertStoppedCleanly = [&](std::wstring const &hash) {
+            auto *r = FindCard(hash);
+            winrt::check_hresult(g_activeGif.phase == ActiveGifPhase::Idle &&
+                countVisibleAnimatedRows() == 0 &&
+                r && r->animatedImage.Visibility() == Visibility::Collapsed &&
+                r->animatedImage.Source() == nullptr &&
+                r->image.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+        };
+
+        const auto driveToPlaying = [&](std::wstring const &hash) -> winrt::Windows::Foundation::IAsyncAction {
+            const winrt::apartment_context ui;
+            const auto mark = requests.size();
+            SyncActiveGifPlayback();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+            std::uint64_t reqId = 0;
+            while (std::chrono::steady_clock::now() < deadline) {
+                reqId = findLastAnimatedReq(mark, hash);
+                if (reqId != 0) break;
+                co_await winrt::resume_after(std::chrono::milliseconds(16));
+                co_await ui;
+            }
+            winrt::check_hresult(reqId != 0 ? S_OK : E_FAIL);
+            const auto *row = FindCard(hash);
+            sendCardAnimated(hash, reqId, animGifPath, animGifSha256, row ? row->committedAssetPath : L"");
+            co_await awaitPlaying(hash);
+        };
+
+        const auto sampleRedGreenPixels = [&](winrt::Microsoft::UI::Xaml::FrameworkElement element,
+                                              std::shared_ptr<std::pair<std::uint32_t, std::uint32_t>> outCounts)
+            -> winrt::Windows::Foundation::IAsyncAction {
+            using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
+            using namespace winrt::Windows::Storage::Streams;
+            element.UpdateLayout();
+            RenderTargetBitmap rtb;
+            co_await rtb.RenderAsync(element);
+            const auto buffer = co_await rtb.GetPixelsAsync();
+            std::vector<std::uint8_t> bytes(buffer.Length());
+            DataReader::FromBuffer(buffer).ReadBytes(bytes);
+            std::uint32_t redCount = 0, greenCount = 0;
+            for (std::size_t i = 0; i + 3 < bytes.size(); i += 4) {
+                const std::uint8_t b = bytes[i + 0];
+                const std::uint8_t g = bytes[i + 1];
+                const std::uint8_t r = bytes[i + 2];
+                if (r >= 200 && g <= 60 && b <= 60) ++redCount;
+                if (g >= 180 && r <= 60 && b <= 60) ++greenCount;
+            }
+            *outCounts = {redCount, greenCount};
+        };
+
+        // 1. 精确 139ms / 140ms 防抖纯边界校验 + 非焦点卡片仅显静态海报。
+        winrt::check_hresult(!ShouldTriggerGifDebounce(139, 140) &&
+            ShouldTriggerGifDebounce(140, 140) ? S_OK : E_FAIL);
+
+        StopActiveGif(false);
+        g_selectedHash.clear();
+        g_activeGif.keyboardSelectedHash.clear();
+        SyncActiveGifPlayback();
+        for (auto const &h : {L"pr3-gif-a", L"pr3-gif-b", L"pr3-gif-c", L"pr3-gif-l1"}) {
+            auto *r = FindCard(h);
+            winrt::check_hresult(r->image.Visibility() == Visibility::Visible &&
+                r->animatedImage.Visibility() == Visibility::Collapsed &&
+                r->animatedImage.Source() == nullptr ? S_OK : E_FAIL);
+        }
+
+        // 2. 切焦点到 pr3-gif-a：无静默跳过，拦截回调记录真实发出时刻并必断言 < 135ms 严格未发、实发耗时 >= 140ms。
+        const auto reqMark1 = requests.size();
+        const auto focusStart = std::chrono::steady_clock::now();
+        g_panel.history.SelectedIndex(0);
+        UpdateSingleHistorySelection(0);
+        NotifyGifKeyboardNavigation();
+        co_await winrt::resume_after(std::chrono::milliseconds(70));
+        co_await ui;
+        const auto elapsedBeforeBoundary = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - focusStart).count();
+        winrt::check_hresult(elapsedBeforeBoundary < 135 &&
+            findLastAnimatedReq(reqMark1, L"pr3-gif-a") == 0 ? S_OK : E_FAIL);
+        std::uint64_t animReqA = 0;
+        long long actualSendMs = 0;
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            co_await winrt::resume_after(std::chrono::milliseconds(15));
+            co_await ui;
+            for (std::size_t i = requests.size(); i > reqMark1; --i) {
+                const auto parsed = JsonObject::Parse(winrt::to_hstring(requests[i - 1]));
+                if (parsed.GetNamedString(L"op", L"") == L"cardAnimated" &&
+                    parsed.GetNamedString(L"hash", L"") == L"pr3-gif-a") {
+                    animReqA = static_cast<std::uint64_t>(parsed.GetNamedNumber(L"id", 0));
+                    actualSendMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        g_testRequestTimes[i - 1] - focusStart).count();
+                    break;
+                }
+            }
+            if (animReqA != 0) break;
+        }
+        winrt::check_hresult(animReqA != 0 && actualSendMs >= 140 ? S_OK : E_FAIL);
+        sendCardAnimated(L"pr3-gif-a", animReqA, animGifPath, animGifSha256, redPosterPath);
+        co_await awaitPlaying(L"pr3-gif-a");
+        {
+            auto *rowA = FindCard(L"pr3-gif-a");
+            winrt::check_hresult(countVisibleAnimatedRows() == 1 &&
+                rowA->animatedImage.Visibility() == Visibility::Visible &&
+                rowA->animatedImage.Source() != nullptr &&
+                rowA->image.Visibility() == Visibility::Collapsed &&
+                g_activeGif.activeBitmap && g_activeGif.activeBitmap.IsAnimatedBitmap() &&
+                g_activeGif.activeBitmap.IsPlaying() ? S_OK : E_FAIL);
+        }
+
+        // 3. 鼠键彻底隔离（红线 05）：当前键选 A 且处于指针静止抑制态；
+        //    静止重挂首次点 & < 2 DIP 微抖绝不抢焦或覆盖键选；真实移动 >= 2 DIP 悬停 B 切权但保留键选 A；
+        //    移出 B 后准确回落到键选 A。
+        stage = 34083;
+        HoverHistoryCard(L"pr3-gif-b", L"Image", {100.0f, 50.0f}, false, false);
+        HoverHistoryCard(L"pr3-gif-b", L"Image", {101.0f, 50.0f}, false, false);
+        winrt::check_hresult(g_selectedHash == L"pr3-gif-a" &&
+            g_activeGif.keyboardSelectedHash == L"pr3-gif-a" &&
+            g_activeGif.phase == ActiveGifPhase::Playing &&
+            g_activeGif.targetHash == L"pr3-gif-a" ? S_OK : E_FAIL);
+
+        const auto reqMarkHoverB = requests.size();
+        HoverHistoryCard(L"pr3-gif-b", L"Image", {112.0f, 50.0f}, false, false);
+        winrt::check_hresult(g_activeGif.pointerHash == L"pr3-gif-b" &&
+            g_activeGif.keyboardSelectedHash == L"pr3-gif-a" &&
+            FindCard(L"pr3-gif-a")->animatedImage.Visibility() == Visibility::Collapsed &&
+            FindCard(L"pr3-gif-a")->image.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+        co_await winrt::resume_after(std::chrono::milliseconds(190));
+        co_await ui;
+        const auto animReqB = findLastAnimatedReq(reqMarkHoverB, L"pr3-gif-b");
+        winrt::check_hresult(animReqB != 0 ? S_OK : E_FAIL);
+        sendCardAnimated(L"pr3-gif-b", animReqB, animGifPath, animGifSha256, pngPath);
+        co_await awaitPlaying(L"pr3-gif-b");
+
+        // 指针离开卡片 B：必须 0ms 停播 B，且控件 SelectedIndex、逻辑选择与独立键选三者全部同步回落到 A。
+        NotifyGifPointerExited(L"pr3-gif-b");
+        winrt::check_hresult(g_panel.history.SelectedIndex() == 0 &&
+            g_selectedHash == L"pr3-gif-a" &&
+            g_activeGif.keyboardSelectedHash == L"pr3-gif-a" &&
+            g_activeGif.pointerHash.empty() &&
+            g_activeGif.targetHash == L"pr3-gif-a" &&
+            FindCard(L"pr3-gif-b")->animatedImage.Visibility() == Visibility::Collapsed &&
+            FindCard(L"pr3-gif-b")->image.Visibility() == Visibility::Visible ? S_OK : E_FAIL);
+
+        // 真实按右箭头推进（严禁手调同步绕过）：必须从 A 准确推进到相邻 B，控件索引/逻辑选择/播放目标全程一致。
+        const auto reqMarkRapid = requests.size();
+        winrt::check_bool(HandlePreviewKey(winrt::Windows::System::VirtualKey::Right, false, false, false, false));
+        co_await NextNativeFrame();
+        winrt::check_hresult(g_panel.history.SelectedIndex() == 1 &&
+            g_selectedHash == L"pr3-gif-b" &&
+            g_activeGif.keyboardSelectedHash == L"pr3-gif-b" &&
+            g_activeGif.targetHash == L"pr3-gif-b" ? S_OK : E_FAIL);
+
+        // 4. 快速连切 3 张 GIF（A -> 右箭头 B -> 20ms 后右箭头 C）：最终仅最后 1 张 C 播放（单活跃 = 1）。
+        stage = 34084;
+        co_await winrt::resume_after(std::chrono::milliseconds(20));
+        co_await ui;
+        winrt::check_bool(HandlePreviewKey(winrt::Windows::System::VirtualKey::Right, false, false, false, false));
+        co_await NextNativeFrame();
+        winrt::check_hresult(g_panel.history.SelectedIndex() == 2 &&
+            g_selectedHash == L"pr3-gif-c" &&
+            g_activeGif.keyboardSelectedHash == L"pr3-gif-c" &&
+            g_activeGif.targetHash == L"pr3-gif-c" ? S_OK : E_FAIL);
+        co_await winrt::resume_after(std::chrono::milliseconds(190));
+        co_await ui;
+        winrt::check_hresult(findLastAnimatedReq(reqMarkRapid, L"pr3-gif-b") == 0 ? S_OK : E_FAIL);
+        const auto animReqC = findLastAnimatedReq(reqMarkRapid, L"pr3-gif-c");
+        winrt::check_hresult(animReqC != 0 ? S_OK : E_FAIL);
+        sendCardAnimated(L"pr3-gif-c", animReqC, animGifPath, animGifSha256, pngPath);
+        co_await awaitPlaying(L"pr3-gif-c");
+        winrt::check_hresult(countVisibleAnimatedRows() == 1 &&
+            FindCard(L"pr3-gif-c")->animatedImage.Visibility() == Visibility::Visible &&
+            FindCard(L"pr3-gif-c")->image.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+        // 5. 全阻断矩阵（全部从真实 Playing 状态出发，由真实事件入口驱动，零静默跳过）。
+        // 5a. 真实滚动滚出可视区（ScrollViewer::ChangeView）必跑必断言：触发 0ms 停播且滚出视口后不复活，滚回后恢复。
+        stage = 34085;
+        if (!g_panel.historyScroll) BindHistoryScroll();
+        winrt::check_hresult(g_panel.historyScroll &&
+            g_panel.historyScroll.ScrollableWidth() > 300.0 ? S_OK : E_FAIL);
+        g_panel.historyScroll.ChangeView(g_panel.historyScroll.ScrollableWidth(), nullptr, nullptr, true);
+        co_await NextNativeFrame();
+        co_await NextNativeFrame();
+        assertStoppedCleanly(L"pr3-gif-c");
+        g_panel.historyScroll.ChangeView(0.0, nullptr, nullptr, true);
+        co_await NextNativeFrame();
+        co_await winrt::resume_after(std::chrono::milliseconds(180));
+        co_await ui;
+        co_await NextNativeFrame();
+        co_await driveToPlaying(L"pr3-gif-c");
+
+        // 5b. 真实粘贴队列多选切换（ToggleQueueSelectionMode）。
+        stage = 34086;
+        ToggleQueueSelectionMode();
+        assertStoppedCleanly(L"pr3-gif-c");
+        ToggleQueueSelectionMode();
+        co_await driveToPlaying(L"pr3-gif-c");
+
+        // 5c. 真实标签菜单（addTag.Flyout）全周期阻断 + 期间其他卡海报到达绝不复活。
+        stage = 34087;
+        {
+            const auto addFlyout = g_panel.addTag.Flyout();
+            winrt::check_bool(static_cast<bool>(addFlyout));
+            addFlyout.ShowAt(g_panel.addTag);
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_activeGif.menuOpenDepth > 0 ? S_OK : E_FAIL);
+            assertStoppedCleanly(L"pr3-gif-c");
+            // 菜单打开期间模拟另一张卡片海报加载完成（CompleteCardBitmap -> SyncActiveGifPlayback），绝不可复活播放。
+            const auto reqMarkDuringMenu = requests.size();
+            co_await loadStaticGifCard(L"pr3-gif-b", L"autoPlayOnFocus", pngPath);
+            co_await winrt::resume_after(std::chrono::milliseconds(180));
+            co_await ui;
+            winrt::check_hresult(findLastAnimatedReq(reqMarkDuringMenu, L"pr3-gif-c") == 0 &&
+                g_activeGif.phase == ActiveGifPhase::Idle ? S_OK : E_FAIL);
+            addFlyout.Hide();
+            co_await NextNativeFrame();
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_activeGif.menuOpenDepth == 0 ? S_OK : E_FAIL);
+        }
+        co_await driveToPlaying(L"pr3-gif-c");
+
+        // 5d. 真实卡片右键菜单（OpenSelectedCardMenu）开启与关闭。
+        stage = 34088;
+        {
+            winrt::check_bool(OpenSelectedCardMenu());
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_activeGif.menuOpenDepth > 0 ? S_OK : E_FAIL);
+            assertStoppedCleanly(L"pr3-gif-c");
+            if (auto *rowC = FindCard(L"pr3-gif-c"); rowC && rowC->contextMenu) {
+                rowC->contextMenu.Hide();
+            }
+            co_await NextNativeFrame();
+            co_await NextNativeFrame();
+            winrt::check_hresult(g_activeGif.menuOpenDepth == 0 ? S_OK : E_FAIL);
+        }
+        co_await driveToPlaying(L"pr3-gif-c");
+
+        // 5e. 原生 Space 阅读器与共享不抢焦预览窗（sharedPreviewVisibility）全周期阻断。
+        stage = 34089;
+        {
+            auto readerBegin = JsonObject::Parse(LR"({"id":9991,"op":"nativeReaderBegin","data":{"generation":99}})");
+            ApplyResponse(winrt::to_string(readerBegin.Stringify()));
+            assertStoppedCleanly(L"pr3-gif-c");
+            auto readerHide = JsonObject::Parse(LR"({"id":9992,"op":"nativeReaderHide","data":{"generation":99}})");
+            ApplyResponse(winrt::to_string(readerHide.Stringify()));
+        }
+        co_await driveToPlaying(L"pr3-gif-c");
+        {
+            auto sharedShow = JsonObject::Parse(LR"({"id":0,"op":"sharedPreviewVisibility","data":{"visible":true}})");
+            ApplyResponse(winrt::to_string(sharedShow.Stringify()));
+            assertStoppedCleanly(L"pr3-gif-c");
+            const auto reqMarkShared = requests.size();
+            SyncActiveGifPlayback();
+            co_await winrt::resume_after(std::chrono::milliseconds(180));
+            co_await ui;
+            winrt::check_hresult(findLastAnimatedReq(reqMarkShared, L"pr3-gif-c") == 0 ? S_OK : E_FAIL);
+            auto sharedHide = JsonObject::Parse(LR"({"id":0,"op":"sharedPreviewVisibility","data":{"visible":false}})");
+            ApplyResponse(winrt::to_string(sharedHide.Stringify()));
+        }
+        co_await driveToPlaying(L"pr3-gif-c");
+
+        // 5f. 真实窗口失焦（WM_ACTIVATE WA_INACTIVE）-> 0ms 停播。
+        WindowProc(g_panel.window, WM_ACTIVATE, WA_INACTIVE, 0);
+        assertStoppedCleanly(L"pr3-gif-c");
+        WindowProc(g_panel.window, WM_ACTIVATE, WA_ACTIVE, 0);
+        co_await driveToPlaying(L"pr3-gif-c");
+
+        // 5g. 真实运行期减弱动画变更（WM_SETTINGCHANGE SPI_SETCLIENTAREAANIMATION）-> 0ms 停播。
+        g_forceReducedMotionForGifTest = true;
+        WindowProc(g_panel.window, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0);
+        assertStoppedCleanly(L"pr3-gif-c");
+        const auto reqMarkReduced = requests.size();
+        SyncActiveGifPlayback();
+        co_await winrt::resume_after(std::chrono::milliseconds(180));
+        co_await ui;
+        winrt::check_hresult(findLastAnimatedReq(reqMarkReduced, L"pr3-gif-c") == 0 &&
+            g_activeGif.phase == ActiveGifPhase::Idle ? S_OK : E_FAIL);
+        g_forceReducedMotionForGifTest = false;
+        WindowProc(g_panel.window, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0);
+
+        // 5h. 先进入真实 Playing 状态，再真实调用面板隐藏（SetVisible(false)）-> 0ms 停播、底图恢复且隐藏期间不复活；
+        //     随后验证 Requesting 态隐藏 + 迟到旧 cardAnimated 回包绝不复活。
+        co_await driveToPlaying(L"pr3-gif-c");
+        {
+            auto *rowC = FindCard(L"pr3-gif-c");
+            winrt::check_hresult(g_activeGif.phase == ActiveGifPhase::Playing &&
+                rowC->animatedImage.Visibility() == Visibility::Visible &&
+                rowC->image.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+        }
+        SetVisible(false, false, false);
+        // 同步 0ms 停播断言必须在 NextNativeFrame 之前成立，随后再经下一帧复验绝不复活。
+        assertStoppedCleanly(L"pr3-gif-c");
+        co_await NextNativeFrame();
+        assertStoppedCleanly(L"pr3-gif-c");
+        {
+            const auto reqMarkHidden = requests.size();
+            SyncActiveGifPlayback();
+            co_await winrt::resume_after(std::chrono::milliseconds(180));
+            co_await ui;
+            winrt::check_hresult(findLastAnimatedReq(reqMarkHidden, L"pr3-gif-c") == 0 &&
+                g_activeGif.phase == ActiveGifPhase::Idle ? S_OK : E_FAIL);
+        }
+        SetVisible(true, true, false);
+        co_await AwaitDockRevealForTest();
+        co_await NextNativeFrame();
+        const auto reqMarkLate = requests.size();
+        SyncActiveGifPlayback();
+        co_await winrt::resume_after(std::chrono::milliseconds(180));
+        co_await ui;
+        const auto staleReqId = findLastAnimatedReq(reqMarkLate, L"pr3-gif-c");
+        winrt::check_hresult(staleReqId != 0 ? S_OK : E_FAIL);
+        SetVisible(false, false, false);
+        // 同步 0ms 停播断言必须在 NextNativeFrame 之前成立，随后再经下一帧复验绝不复活。
+        assertStoppedCleanly(L"pr3-gif-c");
+        co_await NextNativeFrame();
+        assertStoppedCleanly(L"pr3-gif-c");
+        sendCardAnimated(L"pr3-gif-c", staleReqId, animGifPath, animGifSha256, pngPath);
+        co_await NextNativeFrame();
+        assertStoppedCleanly(L"pr3-gif-c");
+        SetVisible(true, true, false);
+        co_await AwaitDockRevealForTest();
+        co_await NextNativeFrame();
+
+        // 6. 全程 2500ms 超时覆盖（红线 08）：
+        stage = 34090;
+        // 6a. 模拟 cardAnimated RPC 丢包无回包超时 -> 复位 Idle、旧回包绝不复活、同目标可立即重试并成功播放。
+        g_gifLoadTimeoutMs = 150;
+        {
+            const auto reqMarkDrop = requests.size();
+            SyncActiveGifPlayback();
+            co_await winrt::resume_after(std::chrono::milliseconds(180));
+            co_await ui;
+            const auto droppedReqId = findLastAnimatedReq(reqMarkDrop, L"pr3-gif-c");
+            winrt::check_hresult(droppedReqId != 0 && g_activeGif.phase == ActiveGifPhase::Requesting ? S_OK : E_FAIL);
+            co_await winrt::resume_after(std::chrono::milliseconds(220));
+            co_await ui;
+            assertStoppedCleanly(L"pr3-gif-c");
+            winrt::check_hresult(g_activeGif.targetHash.empty() ? S_OK : E_FAIL);
+            // 迟到丢包回包绝不可复活。
+            sendCardAnimated(L"pr3-gif-c", droppedReqId, animGifPath, animGifSha256, pngPath);
+            co_await NextNativeFrame();
+            assertStoppedCleanly(L"pr3-gif-c");
+            // 同一目标可立即重新触发并播放（绝不锁死）。
+            g_gifLoadTimeoutMs = kDefaultGifLoadTimeoutMs;
+            co_await driveToPlaying(L"pr3-gif-c");
+        }
+
+        // 6b. 模拟后台读盘超时 -> 读盘期间即触发超时复位 Idle，迟到读盘绝不复活，恢复后同目标可再播。
+        {
+            StopActiveGif(false);
+            g_gifLoadTimeoutMs = 150;
+            g_testGifBackgroundReadDelayMs = 280;
+            const auto reqMarkReadTimeout = requests.size();
+            SyncActiveGifPlayback();
+            co_await winrt::resume_after(std::chrono::milliseconds(180));
+            co_await ui;
+            const auto slowReqId = findLastAnimatedReq(reqMarkReadTimeout, L"pr3-gif-c");
+            winrt::check_hresult(slowReqId != 0 ? S_OK : E_FAIL);
+            sendCardAnimated(L"pr3-gif-c", slowReqId, animGifPath, animGifSha256, pngPath);
+            co_await winrt::resume_after(std::chrono::milliseconds(220));
+            co_await ui;
+            assertStoppedCleanly(L"pr3-gif-c");
+            // 等后台慢读彻底返回 STA 确认不会复活。
+            co_await winrt::resume_after(std::chrono::milliseconds(160));
+            co_await ui;
+            assertStoppedCleanly(L"pr3-gif-c");
+            g_testGifBackgroundReadDelayMs = 0;
+            g_gifLoadTimeoutMs = kDefaultGifLoadTimeoutMs;
+            co_await driveToPlaying(L"pr3-gif-c");
+        }
+
+        // 7. 篡改副本 CNG SHA-256 校验失败拒播（红线 04）。
+        stage = 34091;
+        {
+            StopActiveGif(false);
+            std::wstring tamperedSha = animGifSha256;
+            tamperedSha.back() = (tamperedSha.back() == L'0') ? L'1' : L'0';
+            const auto reqMarkTamper = requests.size();
+            SyncActiveGifPlayback();
+            co_await winrt::resume_after(std::chrono::milliseconds(180));
+            co_await ui;
+            const auto tamperReqId = findLastAnimatedReq(reqMarkTamper, L"pr3-gif-c");
+            winrt::check_hresult(tamperReqId != 0 ? S_OK : E_FAIL);
+            sendCardAnimated(L"pr3-gif-c", tamperReqId, animGifPath, tamperedSha, pngPath);
+            co_await winrt::resume_after(std::chrono::milliseconds(160));
+            co_await ui;
+            assertStoppedCleanly(L"pr3-gif-c");
+        }
+
+        // 8. 同路径原位换源（红 A -> 201 帧 L1 绿 B）：强制刷新 row.image 像素为绿 B，绝不残留旧红 A（红线 02）。
+        stage = 34092;
+        {
+            StopActiveGif(false);
+            co_await NextNativeFrame();
+            // 先采红 A 静态底图基线（避免 RenderTargetBitmap 耗时跨越 140ms 防抖导致错过 reqMarkSwap）。
+            auto beforeSwap = std::make_shared<std::pair<std::uint32_t, std::uint32_t>>(0, 0);
+            co_await sampleRedGreenPixels(FindCard(L"pr3-gif-a")->image, beforeSwap);
+            std::fprintf(stderr, "WinUI PR-3 swap before: red=%u green=%u\n", beforeSwap->first, beforeSwap->second);
+            winrt::check_hresult(beforeSwap->first > 0 && beforeSwap->second == 0 ? S_OK : E_FAIL);
+
+            const auto reqMarkSwap = requests.size();
+            g_panel.history.SelectedIndex(0);
+            UpdateSingleHistorySelection(0);
+            NotifyGifKeyboardNavigation();
+            co_await winrt::resume_after(std::chrono::milliseconds(220));
+            co_await ui;
+            const auto swapReqId = findLastAnimatedReq(reqMarkSwap, L"pr3-gif-a");
+            std::fprintf(stderr, "WinUI PR-3 swap req: swapReqId=%llu phase=%d\n",
+                static_cast<unsigned long long>(swapReqId), static_cast<int>(g_activeGif.phase));
+            winrt::check_hresult(swapReqId != 0 ? S_OK : E_FAIL);
+            // 模拟同路径原位替换为 201 帧 L1 绿 B：animationPath/Sha256 为空，assetPath 指向新绿图。
+            sendCardAnimated(L"pr3-gif-a", swapReqId, L"", L"", greenPosterPath,
+                             L"staticPosterOnly", L"tooManyFrames", true, false);
+            const auto refreshReqId = FindCard(L"pr3-gif-a")->cardRequestId;
+            co_await AwaitCardDetailState(L"pr3-gif-a", refreshReqId, CardDetailState::Ready);
+            co_await NextNativeFrame();
+            co_await NextNativeFrame();
+            auto afterSwap = std::make_shared<std::pair<std::uint32_t, std::uint32_t>>(0, 0);
+            co_await sampleRedGreenPixels(FindCard(L"pr3-gif-a")->image, afterSwap);
+            std::fprintf(stderr, "WinUI PR-3 swap after: red=%u green=%u pathMatch=%d\n",
+                afterSwap->first, afterSwap->second,
+                FindCard(L"pr3-gif-a")->committedAssetPath == greenPosterPath ? 1 : 0);
+            winrt::check_hresult(FindCard(L"pr3-gif-a")->committedAssetPath == greenPosterPath &&
+                FindCard(L"pr3-gif-a")->animatedImage.Visibility() == Visibility::Collapsed &&
+                afterSwap->first == 0 && afterSwap->second > 0 ? S_OK : E_FAIL);
+        }
+
+        // 9. Level 1 (staticPosterOnly) 聚焦等待 180ms 绝不发 cardAnimated。
+        stage = 34093;
+        const auto reqMarkL1 = requests.size();
+        g_panel.history.SelectedIndex(3);
+        UpdateSingleHistorySelection(3);
+        NotifyGifKeyboardNavigation();
+        co_await winrt::resume_after(std::chrono::milliseconds(180));
+        co_await ui;
+        winrt::check_hresult(findLastAnimatedReq(reqMarkL1, L"pr3-gif-l1") == 0 &&
+            g_activeGif.phase == ActiveGifPhase::Idle &&
+            FindCard(L"pr3-gif-l1")->animatedImage.Visibility() == Visibility::Collapsed ? S_OK : E_FAIL);
+
+        // 10. 删除正在播放的卡片：0ms 停播且无悬空状态。
+        stage = 34094;
+        g_panel.history.SelectedIndex(1);
+        UpdateSingleHistorySelection(1);
+        NotifyGifKeyboardNavigation();
+        co_await driveToPlaying(L"pr3-gif-b");
+        RemoveHistoryRow(1);
+        winrt::check_hresult(g_activeGif.targetHash != L"pr3-gif-b" &&
+            countVisibleAnimatedRows() == 0 ? S_OK : E_FAIL);
+        stage = 3408;
+    }
+    std::fprintf(stderr, "WinUI PR-1/PR-2/PR-3 gif card preview regressions passed: stage=%u\n", stage);
 }
 
 extern "C" __declspec(dllexport) int32_t vpaste_winui_test_shell_parity(std::uint32_t *stage) noexcept {
@@ -9741,12 +10406,11 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_test_shell_parity(std::uin
     auto completion = std::make_shared<std::promise<std::pair<HRESULT, std::uint32_t>>>();
     auto result = completion->get_future();
     if (!g_dispatcher.DispatcherQueue().TryEnqueue([completion] { RunNativeShellRegression(completion); })) return E_FAIL;
-    // Artifact captures deliberately settle 400 ms each before saving. Keep
-    // the ordinary regression deadline; allow its optional screenshot batch.
+    // 综合壳层回归已包含 PR-1/PR-2/PR-3 全真实事件驱动、超时与像素验证场景，放宽常规超时至 60 秒。
     const auto timeout = (GetEnvironmentVariableW(L"VPASTE_WINUI_ARTIFACT_DIR", nullptr, 0) ||
         GetEnvironmentVariableW(L"VPASTE_WINUI_AUXILIARY_ARTIFACT_DIR", nullptr, 0) ||
         GetEnvironmentVariableW(L"VPASTE_WINUI_BATCH1_ARTIFACT_DIR", nullptr, 0))
-        ? std::chrono::seconds(90) : std::chrono::seconds(15);
+        ? std::chrono::seconds(90) : std::chrono::seconds(60);
     if (result.wait_for(timeout) != std::future_status::ready) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     const auto [status, completedStage] = result.get(); *stage = completedStage;
     return status;
@@ -11384,6 +12048,962 @@ extern "C" __declspec(dllexport) int32_t vpaste_winui_test_focus_activation(
         RunFocusActivationProbe(completion);
     })) return E_FAIL;
     if (result.wait_for(std::chrono::seconds(45)) != std::future_status::ready) {
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+    const auto [status, completedStage] = result.get();
+    *stage = completedStage;
+    return status;
+}
+
+// ============================================================================
+// Phase 3 前置门禁：WinUI 3 最小流式动图真机探针（Go/No-Go 4 项硬指标）
+// ============================================================================
+namespace {
+
+constexpr std::uint64_t kGifProbeMaxSourceBytes = 10ull * 1024ull * 1024ull;
+
+struct GifProbeBackgroundRead {
+    std::vector<std::uint8_t> bytes;
+    HRESULT hr = S_OK;
+    DWORD lastError = 0;
+    bool handleClosed = false;
+};
+
+// 在后台线程以共享删除权限打开文件、校验大小 <= 10 MiB、全量读入内存并立即关闭句柄。
+GifProbeBackgroundRead ReadFileForGifProbeOnBackground(std::wstring const &path) {
+    GifProbeBackgroundRead out{};
+    HANDLE file = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        out.lastError = GetLastError();
+        out.hr = HRESULT_FROM_WIN32(out.lastError);
+        return out;
+    }
+
+    auto closeNow = [&]() noexcept {
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+            out.handleClosed = true;
+        }
+    };
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(file, &fileSize)) {
+        out.lastError = GetLastError();
+        out.hr = HRESULT_FROM_WIN32(out.lastError);
+        closeNow();
+        return out;
+    }
+    if (fileSize.QuadPart <= 0 ||
+        static_cast<std::uint64_t>(fileSize.QuadPart) > kGifProbeMaxSourceBytes) {
+        out.hr = HRESULT_FROM_WIN32(ERROR_FILE_TOO_LARGE);
+        closeNow();
+        return out;
+    }
+
+    const auto totalBytes = static_cast<std::size_t>(fileSize.QuadPart);
+    out.bytes.resize(totalBytes);
+    std::size_t offset = 0;
+    while (offset < totalBytes) {
+        const auto chunk = static_cast<DWORD>(
+            std::min<std::size_t>(totalBytes - offset, 1024u * 1024u));
+        DWORD readNow = 0;
+        if (!ReadFile(file, out.bytes.data() + offset, chunk, &readNow, nullptr)) {
+            out.lastError = GetLastError();
+            out.hr = HRESULT_FROM_WIN32(out.lastError);
+            out.bytes.clear();
+            closeNow();
+            return out;
+        }
+        if (readNow == 0) {
+            out.hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+            out.bytes.clear();
+            closeNow();
+            return out;
+        }
+        offset += readNow;
+    }
+
+    // 读完立即关闭内核句柄，确保后续磁盘删除绝无共享冲突。
+    closeNow();
+    return out;
+}
+
+struct GifProbePixelStats {
+    std::int32_t width = 0;
+    std::int32_t height = 0;
+    std::uint32_t leftRed = 0;
+    std::uint32_t leftBlue = 0;
+    std::uint32_t rightRed = 0;
+    std::uint32_t rightBlue = 0;
+};
+
+struct GifProbeProcessSnapshot {
+    std::uint64_t privateUsageBytes = 0;
+    std::uint64_t workingSetBytes = 0;
+    DWORD handles = 0;
+    DWORD userObjects = 0;
+    DWORD gdiObjects = 0;
+    // 累计进程 CPU 时间（100ns 单位，kernel + user）与 DXGI 本地 GPU 内存使用（红线 12）。
+    std::uint64_t cpuTime100ns = 0;
+    std::uint64_t gpuLocalUsageBytes = 0;
+    bool gpuQueryOk = false;
+};
+
+std::pair<std::uint64_t, bool> QueryGifProbeGpuLocalMemoryBytes() noexcept {
+    winrt::com_ptr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.put()))) || !factory) {
+        return {0, false};
+    }
+    winrt::com_ptr<IDXGIAdapter1> fallbackAdapter;
+    for (UINT idx = 0;; ++idx) {
+        winrt::com_ptr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(idx, adapter.put()) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc))) continue;
+        if (!fallbackAdapter) fallbackAdapter = adapter;
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+        winrt::com_ptr<IDXGIAdapter3> adapter3;
+        if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(adapter3.put()))) && adapter3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                return {info.CurrentUsage, true};
+            }
+        }
+    }
+    if (fallbackAdapter) {
+        winrt::com_ptr<IDXGIAdapter3> adapter3;
+        if (SUCCEEDED(fallbackAdapter->QueryInterface(IID_PPV_ARGS(adapter3.put()))) && adapter3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+            if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                return {info.CurrentUsage, true};
+            }
+        }
+    }
+    return {0, false};
+}
+
+GifProbeProcessSnapshot CaptureGifProbeProcessSnapshot() {
+    GifProbeProcessSnapshot snap{};
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof(memory);
+    winrt::check_bool(GetProcessMemoryInfo(
+        GetCurrentProcess(),
+        reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&memory),
+        sizeof(memory)));
+    snap.privateUsageBytes = static_cast<std::uint64_t>(memory.PrivateUsage);
+    snap.workingSetBytes = static_cast<std::uint64_t>(memory.WorkingSetSize);
+    winrt::check_bool(GetProcessHandleCount(GetCurrentProcess(), &snap.handles));
+    snap.userObjects = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    snap.gdiObjects = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        ULARGE_INTEGER k{}, u{};
+        k.LowPart = kernel.dwLowDateTime;
+        k.HighPart = kernel.dwHighDateTime;
+        u.LowPart = user.dwLowDateTime;
+        u.HighPart = user.dwHighDateTime;
+        snap.cpuTime100ns = k.QuadPart + u.QuadPart;
+    }
+    const auto [gpuBytes, gpuOk] = QueryGifProbeGpuLocalMemoryBytes();
+    snap.gpuLocalUsageBytes = gpuBytes;
+    snap.gpuQueryOk = gpuOk;
+    return snap;
+}
+
+void PrintGifProbeProcessSnapshot(char const *label, GifProbeProcessSnapshot const &snap) {
+    const double privateMiB = static_cast<double>(snap.privateUsageBytes) / (1024.0 * 1024.0);
+    const double workingSetMiB = static_cast<double>(snap.workingSetBytes) / (1024.0 * 1024.0);
+    const double cpuMs = static_cast<double>(snap.cpuTime100ns) / 10000.0;
+    const double gpuLocalMiB = static_cast<double>(snap.gpuLocalUsageBytes) / (1024.0 * 1024.0);
+    std::fprintf(
+        stderr,
+        "[GIF_PROBE][MEM] label=%s privateBytes=%llu (%.2f MiB) workingSetBytes=%llu (%.2f MiB) handles=%lu userObj=%lu gdiObj=%lu cpuMs=%.2f gpuLocalMiB=%.2f(ok=%d)\n",
+        label,
+        static_cast<unsigned long long>(snap.privateUsageBytes),
+        privateMiB,
+        static_cast<unsigned long long>(snap.workingSetBytes),
+        workingSetMiB,
+        static_cast<unsigned long>(snap.handles),
+        static_cast<unsigned long>(snap.userObjects),
+        static_cast<unsigned long>(snap.gdiObjects),
+        cpuMs,
+        gpuLocalMiB,
+        snap.gpuQueryOk ? 1 : 0);
+}
+
+struct GifProbeLoadedBitmap {
+    winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap{nullptr};
+    winrt::Windows::Storage::Streams::InMemoryRandomAccessStream stream{nullptr};
+    winrt::event_token openedToken{};
+    winrt::event_token failedToken{};
+    bool openedFired = false;
+    bool failedFired = false;
+    bool setSourceCompleted = false;
+    bool timedOut = false;
+    std::int64_t loadMs = 0;
+    std::shared_ptr<LONG> revokedFlag;
+    std::shared_ptr<LONG> danglingCount;
+
+    // 严格按裁决 ③.4 执行停播、撤销事件订阅与释放源，并返回是否出现悬空回调。
+    void StopAndDetach(winrt::Microsoft::UI::Xaml::Controls::Image const &animatedImage,
+                       winrt::Microsoft::UI::Xaml::Controls::Image const &staticPosterImage,
+                       bool restoreStaticPoster) {
+        if (bitmap) {
+            try { bitmap.Stop(); } catch (...) {}
+            if (revokedFlag) {
+                InterlockedExchange(revokedFlag.get(), 1);
+            }
+            if (openedToken.value != 0) {
+                bitmap.ImageOpened(openedToken);
+                openedToken = {};
+            }
+            if (failedToken.value != 0) {
+                bitmap.ImageFailed(failedToken);
+                failedToken = {};
+            }
+        }
+        if (animatedImage) {
+            animatedImage.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Collapsed);
+            animatedImage.Source(nullptr);
+        }
+        if (restoreStaticPoster && staticPosterImage) {
+            staticPosterImage.Visibility(winrt::Microsoft::UI::Xaml::Visibility::Visible);
+        }
+        bitmap = nullptr;
+        if (stream) {
+            try { stream.Close(); } catch (...) {}
+            stream = nullptr;
+        }
+    }
+};
+
+// 通过 RenderTargetBitmap 抓取目标视觉元素的实际像素并统计左右半区红/蓝像素数。
+winrt::Windows::Foundation::IAsyncAction SampleGifProbePixels(
+    winrt::Microsoft::UI::Xaml::FrameworkElement element,
+    std::shared_ptr<GifProbePixelStats> outStats) {
+    using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
+    using namespace winrt::Windows::Storage::Streams;
+    element.UpdateLayout();
+    RenderTargetBitmap rtb;
+    co_await rtb.RenderAsync(element);
+    const auto buffer = co_await rtb.GetPixelsAsync();
+    std::vector<std::uint8_t> bytes(buffer.Length());
+    DataReader::FromBuffer(buffer).ReadBytes(bytes);
+
+    GifProbePixelStats stats{};
+    stats.width = rtb.PixelWidth();
+    stats.height = rtb.PixelHeight();
+    if (stats.width <= 4 || stats.height <= 4) {
+        *outStats = stats;
+        co_return;
+    }
+
+    const std::int32_t midX = stats.width / 2;
+    const std::int32_t margin = 2;
+    for (std::int32_t y = margin; y < stats.height - margin; ++y) {
+        for (std::int32_t x = margin; x < stats.width - margin; ++x) {
+            // 避开中缝左右 2px 缩放过渡带，避免双线性采样干扰左右判定。
+            if (x >= midX - margin && x < midX + margin) continue;
+            const std::size_t idx = (static_cast<std::size_t>(y) * static_cast<std::size_t>(stats.width) +
+                                     static_cast<std::size_t>(x)) * 4u;
+            if (idx + 3 >= bytes.size()) continue;
+            const std::uint8_t b = bytes[idx + 0];
+            const std::uint8_t g = bytes[idx + 1];
+            const std::uint8_t r = bytes[idx + 2];
+            const bool isRed = (r >= 200 && g <= 50 && b <= 50);
+            const bool isBlue = (b >= 200 && r <= 50 && g <= 50);
+            if (x < midX) {
+                if (isRed) ++stats.leftRed;
+                if (isBlue) ++stats.leftBlue;
+            } else {
+                if (isRed) ++stats.rightRed;
+                if (isBlue) ++stats.rightBlue;
+            }
+        }
+    }
+    *outStats = stats;
+}
+
+// 按裁决 ③.2~③.3：后台线程读盘并立即关柄 -> STA 写 InMemoryRandomAccessStream -> 配置 BitmapImage -> 先订阅再挂 Source 后 SetSourceAsync。
+winrt::Windows::Foundation::IAsyncAction LoadStreamingBitmapForProbe(
+    std::wstring filePath,
+    winrt::Microsoft::UI::Xaml::Controls::Image targetImage,
+    bool autoPlayFalse,
+    std::shared_ptr<LONG> danglingCounter,
+    std::shared_ptr<GifProbeLoadedBitmap> outLoaded) {
+    using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
+    using namespace winrt::Windows::Storage::Streams;
+
+    const winrt::apartment_context ui;
+    const auto startTime = std::chrono::steady_clock::now();
+
+    // 1. 后台线程打开文件并读入内存后立刻 CloseHandle。
+    co_await winrt::resume_background();
+    auto readResult = ReadFileForGifProbeOnBackground(filePath);
+    co_await ui;
+
+    GifProbeLoadedBitmap loaded{};
+    loaded.revokedFlag = std::make_shared<LONG>(0);
+    loaded.danglingCount = danglingCounter;
+    winrt::check_hresult(readResult.hr);
+    winrt::check_hresult(readResult.handleClosed ? S_OK : E_FAIL);
+
+    // 2. STA 线程写入 InMemoryRandomAccessStream（DataWriter -> StoreAsync -> DetachStream -> Seek(0)）。
+    InMemoryRandomAccessStream stream;
+    {
+        DataWriter writer{stream};
+        writer.WriteBytes(readResult.bytes);
+        co_await writer.StoreAsync();
+        writer.DetachStream();
+        writer.Close();
+    }
+    stream.Seek(0);
+
+    // 3. 配置 BitmapImage：AutoPlay(false)、IgnoreImageCache、绝不设 DecodePixelWidth/Height。
+    BitmapImage bitmap;
+    if (autoPlayFalse) {
+        bitmap.AutoPlay(false);
+    }
+    bitmap.CreateOptions(BitmapCreateOptions::IgnoreImageCache);
+
+    struct CallbackState {
+        std::mutex mu;
+        bool opened = false;
+        bool failed = false;
+        winrt::handle doneEvent{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    };
+    auto cbState = std::make_shared<CallbackState>();
+    winrt::check_bool(static_cast<bool>(cbState->doneEvent));
+
+    auto revoked = loaded.revokedFlag;
+    auto dangling = danglingCounter;
+    loaded.openedToken = bitmap.ImageOpened(
+        [cbState, revoked, dangling](auto const &, auto const &) {
+            if (InterlockedCompareExchange(revoked.get(), 0, 0) != 0) {
+                if (dangling) InterlockedIncrement(dangling.get());
+                return;
+            }
+            {
+                std::lock_guard lock(cbState->mu);
+                cbState->opened = true;
+            }
+            SetEvent(cbState->doneEvent.get());
+        });
+    loaded.failedToken = bitmap.ImageFailed(
+        [cbState, revoked, dangling](auto const &, auto const &) {
+            if (InterlockedCompareExchange(revoked.get(), 0, 0) != 0) {
+                if (dangling) InterlockedIncrement(dangling.get());
+                return;
+            }
+            {
+                std::lock_guard lock(cbState->mu);
+                cbState->failed = true;
+            }
+            SetEvent(cbState->doneEvent.get());
+        });
+
+    // 4. 先挂 Source，再执行 SetSourceAsync(stream)。
+    targetImage.Source(bitmap);
+    co_await bitmap.SetSourceAsync(stream);
+    loaded.setSourceCompleted = true;
+
+    // 等待 ImageOpened / ImageFailed（兼容 SetSourceAsync 返回前或后触发两种次序，超时 2500ms）。
+    const bool signaled = co_await winrt::resume_on_signal(
+        cbState->doneEvent.get(), std::chrono::milliseconds(2500));
+    co_await ui;
+    {
+        std::lock_guard lock(cbState->mu);
+        loaded.openedFired = cbState->opened;
+        loaded.failedFired = cbState->failed;
+    }
+    loaded.timedOut = !signaled && !loaded.openedFired && !loaded.failedFired;
+    loaded.loadMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - startTime).count();
+    loaded.bitmap = std::move(bitmap);
+    loaded.stream = std::move(stream);
+    *outLoaded = std::move(loaded);
+}
+
+winrt::fire_and_forget RunGifStreamingProbe(
+    std::wstring fixtureDir,
+    std::shared_ptr<std::promise<std::pair<HRESULT, std::uint32_t>>> completion) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Controls;
+    using namespace winrt::Microsoft::UI::Xaml::Media;
+    using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
+
+    std::uint32_t stage = 7000;
+    Border probeOverlay{nullptr};
+    bool overlayAttached = false;
+
+    auto cleanupOverlay = [&]() noexcept {
+        try {
+            if (overlayAttached && g_panel.dockHost && probeOverlay) {
+                std::uint32_t idx = 0;
+                if (g_panel.dockHost.Children().IndexOf(probeOverlay, idx)) {
+                    g_panel.dockHost.Children().RemoveAt(idx);
+                }
+            }
+            overlayAttached = false;
+            probeOverlay = nullptr;
+            SetVisible(false, false, false);
+        } catch (...) {}
+    };
+
+    try {
+        const winrt::apartment_context ui;
+        const std::wstring sep = (!fixtureDir.empty() &&
+                                  (fixtureDir.back() == L'\\' || fixtureDir.back() == L'/'))
+                                     ? L""
+                                     : L"\\";
+        const std::wstring deleteTargetGif = fixtureDir + sep + L"delete_lock_target.gif";
+        const std::wstring transparentTwoFrameGif = fixtureDir + sep + L"transparent_two_frame.gif";
+        const std::wstring transparentPosterPng = fixtureDir + sep + L"transparent_poster_frame0.png";
+        const std::wstring mediumGif = fixtureDir + sep + L"medium_320x240_20f.gif";
+        const std::wstring smallGif = fixtureDir + sep + L"small_64x64_4f.gif";
+
+        // 7001: 展示真实 WinUI 3 STA 窗口并挂载隔离双层探针 Grid { staticPosterImage, animatedImage }。
+        stage = 7001;
+        SetVisible(true, true, false);
+        co_await AwaitDockRevealForTest();
+        co_await NextNativeFrame();
+
+        // 探针覆盖层：纯深灰中性底色 RGB(32,32,32)，确保透明区域与红/蓝像素完全可区分。
+        probeOverlay = Border();
+        probeOverlay.Width(160);
+        probeOverlay.Height(160);
+        probeOverlay.HorizontalAlignment(HorizontalAlignment::Center);
+        probeOverlay.VerticalAlignment(VerticalAlignment::Center);
+        probeOverlay.Background(SolidColorBrush{winrt::Windows::UI::Color{255, 32, 32, 32}});
+
+        Grid dualLayerGrid;
+        dualLayerGrid.Width(128);
+        dualLayerGrid.Height(128);
+        dualLayerGrid.HorizontalAlignment(HorizontalAlignment::Center);
+        dualLayerGrid.VerticalAlignment(VerticalAlignment::Center);
+
+        Image staticPosterImage;
+        staticPosterImage.Stretch(Stretch::Uniform);
+        staticPosterImage.Visibility(Visibility::Collapsed);
+
+        Image animatedImage;
+        animatedImage.Stretch(Stretch::Uniform);
+        animatedImage.Visibility(Visibility::Collapsed);
+
+        dualLayerGrid.Children().Append(staticPosterImage);
+        dualLayerGrid.Children().Append(animatedImage);
+        probeOverlay.Child(dualLayerGrid);
+        g_panel.dockHost.Children().Append(probeOverlay);
+        overlayAttached = true;
+
+        probeOverlay.UpdateLayout();
+        co_await NextNativeFrame();
+        co_await NextNativeFrame();
+
+        auto totalDangling = std::make_shared<LONG>(0);
+
+        bool metric1Pass = false;
+        bool metric2Pass = false;
+        bool metric3Pass = false;
+        bool metric4Pass = false;
+
+        // ====================================================================
+        // 指标 1：零磁盘文件锁（播放期间 DeleteFileW 实测）
+        // ====================================================================
+        stage = 7100;
+        {
+            std::fprintf(stderr, "\n[GIF_PROBE] === Metric 1: Zero File Lock (DeleteFileW during playback) ===\n");
+            staticPosterImage.Visibility(Visibility::Collapsed);
+            animatedImage.Visibility(Visibility::Visible);
+            auto loadedPtr = std::make_shared<GifProbeLoadedBitmap>();
+            co_await LoadStreamingBitmapForProbe(
+                deleteTargetGif, animatedImage, true, totalDangling, loadedPtr);
+            auto &loaded = *loadedPtr;
+
+            const bool isAnimated = loaded.bitmap && loaded.bitmap.IsAnimatedBitmap();
+            if (loaded.bitmap && loaded.openedFired && isAnimated) {
+                loaded.bitmap.Play();
+            }
+            co_await NextNativeFrame();
+            co_await winrt::resume_after(std::chrono::milliseconds(50));
+            co_await ui;
+            co_await NextNativeFrame();
+
+            const bool isPlayingBeforeDelete = loaded.bitmap && loaded.bitmap.IsPlaying();
+
+            // 播放期间直接删除源文件，实测是否存在共享冲突。
+            SetLastError(0);
+            const BOOL deleteOk = DeleteFileW(deleteTargetGif.c_str());
+            const DWORD deleteErr = deleteOk ? 0 : GetLastError();
+            SetLastError(0);
+            const DWORD attrAfterDelete = GetFileAttributesW(deleteTargetGif.c_str());
+            const DWORD attrErr = GetLastError();
+
+            // 删除后继续推进播放 240ms，验证内存流动画继续运行不崩溃。
+            co_await winrt::resume_after(std::chrono::milliseconds(240));
+            co_await ui;
+            co_await NextNativeFrame();
+            const bool isPlayingAfterDelete = loaded.bitmap && loaded.bitmap.IsPlaying();
+            auto afterDeleteStatsPtr = std::make_shared<GifProbePixelStats>();
+            co_await SampleGifProbePixels(dualLayerGrid, afterDeleteStatsPtr);
+            const auto &afterDeleteStats = *afterDeleteStatsPtr;
+
+            metric1Pass = loaded.openedFired && !loaded.failedFired && !loaded.timedOut &&
+                          isAnimated && isPlayingBeforeDelete &&
+                          (deleteOk != 0) && (deleteErr == 0) &&
+                          (attrAfterDelete == INVALID_FILE_ATTRIBUTES) &&
+                          isPlayingAfterDelete &&
+                          (afterDeleteStats.leftRed > 0 || afterDeleteStats.rightBlue > 0);
+
+            std::fprintf(
+                stderr,
+                "[GIF_PROBE][M1] pass=%d opened=%d failed=%d timedOut=%d loadMs=%lld isAnimated=%d isPlayingBefore=%d deleteOk=%d deleteErr=%lu attrAfter=0x%08lX attrErr=%lu isPlayingAfter=%d pixels=%dx%d(LRed=%u,RBlue=%u)\n",
+                metric1Pass ? 1 : 0,
+                loaded.openedFired ? 1 : 0,
+                loaded.failedFired ? 1 : 0,
+                loaded.timedOut ? 1 : 0,
+                static_cast<long long>(loaded.loadMs),
+                isAnimated ? 1 : 0,
+                isPlayingBeforeDelete ? 1 : 0,
+                deleteOk ? 1 : 0,
+                static_cast<unsigned long>(deleteErr),
+                static_cast<unsigned long>(attrAfterDelete),
+                static_cast<unsigned long>(attrErr),
+                isPlayingAfterDelete ? 1 : 0,
+                afterDeleteStats.width,
+                afterDeleteStats.height,
+                afterDeleteStats.leftRed,
+                afterDeleteStats.rightBlue);
+
+            loaded.StopAndDetach(animatedImage, staticPosterImage, false);
+            co_await NextNativeFrame();
+        }
+
+        // ====================================================================
+        // 指标 2：AutoPlay=false 绝不偷跑
+        // ====================================================================
+        stage = 7200;
+        {
+            std::fprintf(stderr, "\n[GIF_PROBE] === Metric 2: AutoPlay=false Must Never Auto-Start ===\n");
+            staticPosterImage.Visibility(Visibility::Collapsed);
+            animatedImage.Visibility(Visibility::Visible);
+            auto loadedPtr = std::make_shared<GifProbeLoadedBitmap>();
+            co_await LoadStreamingBitmapForProbe(
+                transparentTwoFrameGif, animatedImage, true, totalDangling, loadedPtr);
+            auto &loaded = *loadedPtr;
+
+            co_await NextNativeFrame();
+            const bool isAnimatedT0 = loaded.bitmap && loaded.bitmap.IsAnimatedBitmap();
+            const bool isPlayingT0 = loaded.bitmap && loaded.bitmap.IsPlaying();
+            auto statsT0Ptr = std::make_shared<GifProbePixelStats>();
+            co_await SampleGifProbePixels(dualLayerGrid, statsT0Ptr);
+            const auto &statsT0 = *statsT0Ptr;
+
+            // 不调用 Play()，推进 240ms + 多个 UI 帧（远超单帧 120ms 延迟），验证绝不偷跑。
+            for (int step = 0; step < 6; ++step) {
+                co_await winrt::resume_after(std::chrono::milliseconds(40));
+                co_await ui;
+                co_await NextNativeFrame();
+            }
+
+            const bool isAnimatedT1 = loaded.bitmap && loaded.bitmap.IsAnimatedBitmap();
+            const bool isPlayingT1 = loaded.bitmap && loaded.bitmap.IsPlaying();
+            auto statsT1Ptr = std::make_shared<GifProbePixelStats>();
+            co_await SampleGifProbePixels(dualLayerGrid, statsT1Ptr);
+            const auto &statsT1 = *statsT1Ptr;
+
+            metric2Pass = loaded.openedFired && !loaded.failedFired && !loaded.timedOut &&
+                          isAnimatedT0 && !isPlayingT0 &&
+                          isAnimatedT1 && !isPlayingT1 &&
+                          statsT0.leftRed > 0 && statsT0.rightBlue == 0 &&
+                          statsT1.leftRed > 0 && statsT1.rightBlue == 0;
+
+            std::fprintf(
+                stderr,
+                "[GIF_PROBE][M2] pass=%d opened=%d failed=%d timedOut=%d loadMs=%lld T0(anim=%d,play=%d,LRed=%u,RBlue=%u) T1_240ms(anim=%d,play=%d,LRed=%u,RBlue=%u)\n",
+                metric2Pass ? 1 : 0,
+                loaded.openedFired ? 1 : 0,
+                loaded.failedFired ? 1 : 0,
+                loaded.timedOut ? 1 : 0,
+                static_cast<long long>(loaded.loadMs),
+                isAnimatedT0 ? 1 : 0,
+                isPlayingT0 ? 1 : 0,
+                statsT0.leftRed,
+                statsT0.rightBlue,
+                isAnimatedT1 ? 1 : 0,
+                isPlayingT1 ? 1 : 0,
+                statsT1.leftRed,
+                statsT1.rightBlue);
+
+            loaded.StopAndDetach(animatedImage, staticPosterImage, false);
+            co_await NextNativeFrame();
+        }
+
+        // ====================================================================
+        // 指标 3：透明多帧跨帧像素变化、无第 0 帧透印及停播还原
+        // ====================================================================
+        stage = 7300;
+        {
+            std::fprintf(stderr, "\n[GIF_PROBE] === Metric 3: Transparent Multi-Frame, Zero Frame0 Bleed-Through & Stop Restore ===\n");
+            // 3.1 底层 staticPosterImage 挂第 0 帧静态 PNG 海报。
+            staticPosterImage.Visibility(Visibility::Visible);
+            animatedImage.Visibility(Visibility::Collapsed);
+            auto posterLoadedPtr = std::make_shared<GifProbeLoadedBitmap>();
+            co_await LoadStreamingBitmapForProbe(
+                transparentPosterPng, staticPosterImage, false, totalDangling, posterLoadedPtr);
+            auto &posterLoaded = *posterLoadedPtr;
+            co_await NextNativeFrame();
+            auto posterStatsPtr = std::make_shared<GifProbePixelStats>();
+            co_await SampleGifProbePixels(dualLayerGrid, posterStatsPtr);
+            const auto &posterStats = *posterStatsPtr;
+            std::fprintf(
+                stderr,
+                "[GIF_PROBE][M3] poster opened=%d failed=%d timedOut=%d pixels=%dx%d(LRed=%u,LBlue=%u,RRed=%u,RBlue=%u)\n",
+                posterLoaded.openedFired ? 1 : 0,
+                posterLoaded.failedFired ? 1 : 0,
+                posterLoaded.timedOut ? 1 : 0,
+                posterStats.width,
+                posterStats.height,
+                posterStats.leftRed,
+                posterStats.leftBlue,
+                posterStats.rightRed,
+                posterStats.rightBlue);
+
+            // 3.2 上层 animatedImage 在 Collapsed 态先走流式加载（真实还原裁决 ③.3 场景），观测 ImageOpened 是否按期触发。
+            auto animLoadedPtr = std::make_shared<GifProbeLoadedBitmap>();
+            co_await LoadStreamingBitmapForProbe(
+                transparentTwoFrameGif, animatedImage, true, totalDangling, animLoadedPtr);
+            auto &animLoaded = *animLoadedPtr;
+            const bool openedWhileCollapsed = animLoaded.openedFired;
+            std::fprintf(
+                stderr,
+                "[GIF_PROBE][M3] anim load while animatedImage=Collapsed: setSource=%d opened=%d failed=%d timedOut=%d loadMs=%lld isAnim=%d\n",
+                animLoaded.setSourceCompleted ? 1 : 0,
+                animLoaded.openedFired ? 1 : 0,
+                animLoaded.failedFired ? 1 : 0,
+                animLoaded.timedOut ? 1 : 0,
+                static_cast<long long>(animLoaded.loadMs),
+                (animLoaded.bitmap && animLoaded.bitmap.IsAnimatedBitmap()) ? 1 : 0);
+
+            // 3.3 若 Collapsed 下未触发 ImageOpened，记录真实行为并验证 Visible 后是否打开（绝不隐瞒，用于客观决策）。
+            bool openedOnlyAfterVisible = false;
+            if (!animLoaded.openedFired && !animLoaded.failedFired && animLoaded.bitmap) {
+                animatedImage.Visibility(Visibility::Visible);
+                co_await NextNativeFrame();
+                co_await winrt::resume_after(std::chrono::milliseconds(150));
+                co_await ui;
+                co_await NextNativeFrame();
+                openedOnlyAfterVisible = animLoaded.bitmap.PixelWidth() > 0 && animLoaded.bitmap.IsAnimatedBitmap();
+                std::fprintf(
+                    stderr,
+                    "[GIF_PROBE][M3] fallback after making Visible: pixelW=%d isAnim=%d\n",
+                    animLoaded.bitmap.PixelWidth(),
+                    animLoaded.bitmap.IsAnimatedBitmap() ? 1 : 0);
+            }
+
+            // 3.4 严格按裁决 ③.4 执行：animatedImage.Visibility(Visible) -> bitmap.Play() -> 隐藏底层 staticPosterImage(Collapsed)。
+            const bool isAnimated = animLoaded.bitmap && animLoaded.bitmap.IsAnimatedBitmap();
+            animatedImage.Visibility(Visibility::Visible);
+            if (animLoaded.bitmap) {
+                animLoaded.bitmap.Play();
+            }
+            staticPosterImage.Visibility(Visibility::Collapsed);
+            co_await NextNativeFrame();
+
+            bool sawFrame0 = false;
+            bool sawFrame1Clean = false;
+            bool sawFrame1BleedThrough = false;
+            GifProbePixelStats frame0Sample{};
+            GifProbePixelStats frame1Sample{};
+            std::int64_t frame0AtMs = -1;
+            std::int64_t frame1AtMs = -1;
+
+            const auto playStart = std::chrono::steady_clock::now();
+            for (int poll = 0; poll < 40; ++poll) {
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - playStart).count();
+                auto samplePtr = std::make_shared<GifProbePixelStats>();
+                co_await SampleGifProbePixels(dualLayerGrid, samplePtr);
+                const auto &sample = *samplePtr;
+                if (poll < 12 || (!sawFrame0 && sample.leftRed > 0 && sample.rightBlue == 0) ||
+                    (!sawFrame1Clean && sample.rightBlue > 0)) {
+                    std::fprintf(
+                        stderr,
+                        "[GIF_PROBE][M3] poll=%02d t=%lldms isPlaying=%d LRed=%u LBlue=%u RRed=%u RBlue=%u\n",
+                        poll,
+                        static_cast<long long>(elapsedMs),
+                        (animLoaded.bitmap && animLoaded.bitmap.IsPlaying()) ? 1 : 0,
+                        sample.leftRed,
+                        sample.leftBlue,
+                        sample.rightRed,
+                        sample.rightBlue);
+                }
+                if (!sawFrame0 && sample.leftRed > 0 && sample.rightBlue == 0) {
+                    sawFrame0 = true;
+                    frame0Sample = sample;
+                    frame0AtMs = elapsedMs;
+                }
+                if (sample.rightBlue > 0) {
+                    if (sample.leftRed > 0) {
+                        sawFrame1BleedThrough = true;
+                    } else if (!sawFrame1Clean) {
+                        sawFrame1Clean = true;
+                        frame1Sample = sample;
+                        frame1AtMs = elapsedMs;
+                    }
+                }
+                if (sawFrame0 && sawFrame1Clean && poll >= 8) {
+                    break;
+                }
+                co_await winrt::resume_after(std::chrono::milliseconds(30));
+                co_await ui;
+                co_await NextNativeFrame();
+            }
+
+            // 3.5 执行停播流程：Stop() -> 撤订阅 -> animatedImage(Collapsed) -> Source(nullptr) -> 恢复 staticPosterImage(Visible)。
+            const auto bitmapBeforeDetach = animLoaded.bitmap;
+            animLoaded.StopAndDetach(animatedImage, staticPosterImage, true);
+            co_await NextNativeFrame();
+            co_await NextNativeFrame();
+            const bool isPlayingAfterStop = bitmapBeforeDetach && bitmapBeforeDetach.IsPlaying();
+            auto restoredStatsPtr = std::make_shared<GifProbePixelStats>();
+            co_await SampleGifProbePixels(dualLayerGrid, restoredStatsPtr);
+            const auto &restoredStats = *restoredStatsPtr;
+
+            metric3Pass = posterLoaded.openedFired &&
+                          posterStats.leftRed > 0 && posterStats.rightBlue == 0 &&
+                          openedWhileCollapsed && isAnimated &&
+                          sawFrame0 && sawFrame1Clean && !sawFrame1BleedThrough &&
+                          !isPlayingAfterStop &&
+                          restoredStats.leftRed > 0 && restoredStats.rightBlue == 0;
+
+            std::fprintf(
+                stderr,
+                "[GIF_PROBE][M3] pass=%d openedWhileCollapsed=%d openedOnlyAfterVisible=%d sawFrame0=%d(t=%lldms,LRed=%u,RBlue=%u) sawFrame1Clean=%d(t=%lldms,LRed=%u,RBlue=%u) bleedThrough=%d isPlayingAfterStop=%d restored(LRed=%u,RBlue=%u)\n",
+                metric3Pass ? 1 : 0,
+                openedWhileCollapsed ? 1 : 0,
+                openedOnlyAfterVisible ? 1 : 0,
+                sawFrame0 ? 1 : 0,
+                static_cast<long long>(frame0AtMs),
+                frame0Sample.leftRed,
+                frame0Sample.rightBlue,
+                sawFrame1Clean ? 1 : 0,
+                static_cast<long long>(frame1AtMs),
+                frame1Sample.leftRed,
+                frame1Sample.rightBlue,
+                sawFrame1BleedThrough ? 1 : 0,
+                isPlayingAfterStop ? 1 : 0,
+                restoredStats.leftRed,
+                restoredStats.rightBlue);
+
+            // 清理静态海报，准备进入指标 4。
+            posterLoaded.StopAndDetach(staticPosterImage, nullptr, false);
+            co_await NextNativeFrame();
+        }
+
+        // ====================================================================
+        // 指标 4：100 次切卡/播停释放循环无单调内存/句柄泄漏
+        // ====================================================================
+        stage = 7400;
+        {
+            std::fprintf(stderr, "\n[GIF_PROBE] === Metric 4: 100-Cycle Switch/Play/Stop Release Stability ===\n");
+            // 挂载静态底图模拟真实双层切换循环。
+            staticPosterImage.Visibility(Visibility::Visible);
+            auto posterLoadedPtr = std::make_shared<GifProbeLoadedBitmap>();
+            co_await LoadStreamingBitmapForProbe(
+                transparentPosterPng, staticPosterImage, false, totalDangling, posterLoadedPtr);
+            auto &posterLoaded = *posterLoadedPtr;
+            co_await NextNativeFrame();
+
+            const auto snap0 = CaptureGifProbeProcessSnapshot();
+            PrintGifProbeProcessSnapshot("iter_000_before_warmup", snap0);
+
+            GifProbeProcessSnapshot snap10{};
+            GifProbeProcessSnapshot snap50{};
+            GifProbeProcessSnapshot snap100{};
+
+            std::uint32_t cycleFailures = 0;
+            const auto loopStart = std::chrono::steady_clock::now();
+
+            for (int iter = 1; iter <= 100; ++iter) {
+                const std::wstring &targetPath = (iter % 2 == 0) ? mediumGif : smallGif;
+                auto loadedPtr = std::make_shared<GifProbeLoadedBitmap>();
+                co_await LoadStreamingBitmapForProbe(
+                    targetPath, animatedImage, true, totalDangling, loadedPtr);
+                auto &loaded = *loadedPtr;
+
+                const bool ok = loaded.openedFired && !loaded.failedFired && !loaded.timedOut &&
+                                loaded.bitmap && loaded.bitmap.IsAnimatedBitmap();
+                if (!ok) {
+                    ++cycleFailures;
+                    std::fprintf(
+                        stderr,
+                        "[GIF_PROBE][M4] iter=%d FAILED opened=%d failed=%d timedOut=%d\n",
+                        iter,
+                        loaded.openedFired ? 1 : 0,
+                        loaded.failedFired ? 1 : 0,
+                        loaded.timedOut ? 1 : 0);
+                } else {
+                    animatedImage.Visibility(Visibility::Visible);
+                    loaded.bitmap.Play();
+                    staticPosterImage.Visibility(Visibility::Collapsed);
+                    co_await NextNativeFrame();
+                    co_await winrt::resume_after(std::chrono::milliseconds(16));
+                    co_await ui;
+                    co_await NextNativeFrame();
+                }
+
+                loaded.StopAndDetach(animatedImage, staticPosterImage, true);
+                co_await NextNativeFrame();
+
+                // 每 10 轮纳入真实面板显隐（Hide/Show）循环，贴合红线 12 真机切换路径。
+                if (iter % 10 == 0) {
+                    SetVisible(false, false, false);
+                    co_await NextNativeFrame();
+                    SetVisible(true, true, false);
+                    co_await AwaitDockRevealForTest();
+                    co_await NextNativeFrame();
+                }
+
+                if (iter == 10) {
+                    snap10 = CaptureGifProbeProcessSnapshot();
+                    PrintGifProbeProcessSnapshot("iter_010_baseline", snap10);
+                } else if (iter == 50) {
+                    snap50 = CaptureGifProbeProcessSnapshot();
+                    PrintGifProbeProcessSnapshot("iter_050_mid", snap50);
+                } else if (iter == 100) {
+                    snap100 = CaptureGifProbeProcessSnapshot();
+                    PrintGifProbeProcessSnapshot("iter_100_end", snap100);
+                }
+            }
+
+            // 静置 300ms 观测延迟回收稳定态，随后再静置 1000ms 实测停播静置期 CPU 与 GPU 显存趋势。
+            co_await winrt::resume_after(std::chrono::milliseconds(300));
+            co_await ui;
+            co_await NextNativeFrame();
+            const auto snapSettled = CaptureGifProbeProcessSnapshot();
+            PrintGifProbeProcessSnapshot("iter_100_settled_300ms", snapSettled);
+
+            co_await winrt::resume_after(std::chrono::milliseconds(1000));
+            co_await ui;
+            const auto snapIdleAfter1s = CaptureGifProbeProcessSnapshot();
+            PrintGifProbeProcessSnapshot("iter_100_idle_1300ms", snapIdleAfter1s);
+
+            const auto totalLoopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - loopStart).count();
+            const std::int64_t handleDelta10To50 =
+                static_cast<std::int64_t>(snap50.handles) - static_cast<std::int64_t>(snap10.handles);
+            const std::int64_t handleDelta10To100 =
+                static_cast<std::int64_t>(snap100.handles) - static_cast<std::int64_t>(snap10.handles);
+            const std::int64_t handleDelta10ToSettled =
+                static_cast<std::int64_t>(snapSettled.handles) - static_cast<std::int64_t>(snap10.handles);
+            const double memDelta10To50MiB =
+                (static_cast<double>(snap50.privateUsageBytes) - static_cast<double>(snap10.privateUsageBytes)) /
+                (1024.0 * 1024.0);
+            const double memDelta10To100MiB =
+                (static_cast<double>(snap100.privateUsageBytes) - static_cast<double>(snap10.privateUsageBytes)) /
+                (1024.0 * 1024.0);
+            const double memDelta10ToSettledMiB =
+                (static_cast<double>(snapSettled.privateUsageBytes) - static_cast<double>(snap10.privateUsageBytes)) /
+                (1024.0 * 1024.0);
+            const double wsDelta10ToSettledMiB =
+                (static_cast<double>(snapSettled.workingSetBytes) - static_cast<double>(snap10.workingSetBytes)) /
+                (1024.0 * 1024.0);
+            const double gpuDelta10To50MiB =
+                (static_cast<double>(snap50.gpuLocalUsageBytes) - static_cast<double>(snap10.gpuLocalUsageBytes)) /
+                (1024.0 * 1024.0);
+            const double gpuDelta10To100MiB =
+                (static_cast<double>(snap100.gpuLocalUsageBytes) - static_cast<double>(snap10.gpuLocalUsageBytes)) /
+                (1024.0 * 1024.0);
+            const double gpuDelta10ToSettledMiB =
+                (static_cast<double>(snapSettled.gpuLocalUsageBytes) - static_cast<double>(snap10.gpuLocalUsageBytes)) /
+                (1024.0 * 1024.0);
+            const double idleCpuDeltaMs =
+                static_cast<double>(snapIdleAfter1s.cpuTime100ns >= snapSettled.cpuTime100ns
+                    ? (snapIdleAfter1s.cpuTime100ns - snapSettled.cpuTime100ns) : 0) / 10000.0;
+            const LONG danglingNow = InterlockedCompareExchange(totalDangling.get(), 0, 0);
+
+            // 判定标准：0 失败、0 悬空回调、句柄净增 <= 20，私有内存净增 < 32 MiB，
+            // GPU 显存无单调暴涨（< 64 MiB）且停播静置 1s 内 CPU 增量近零（<= 100ms）。
+            metric4Pass = (cycleFailures == 0) && (danglingNow == 0) &&
+                          (handleDelta10To100 <= 20) && (handleDelta10ToSettled <= 20) &&
+                          (memDelta10To100MiB < 32.0) && (memDelta10ToSettledMiB < 32.0) &&
+                          (!snapSettled.gpuQueryOk || gpuDelta10ToSettledMiB < 64.0) &&
+                          (idleCpuDeltaMs <= 100.0);
+
+            std::fprintf(
+                stderr,
+                "[GIF_PROBE][M4] pass=%d totalLoopMs=%lld panelShowHideCycles=10 failures=%u danglingCallbacks=%ld handleDelta(10->50=%lld, 10->100=%lld, 10->settled=%lld) privateMemDeltaMiB(10->50=%.2f, 10->100=%.2f, 10->settled=%.2f) workingSetDeltaMiB(10->settled=%.2f) gpuLocalDeltaMiB(10->50=%.2f, 10->100=%.2f, 10->settled=%.2f, ok=%d) idleCpu1sMs=%.2f\n",
+                metric4Pass ? 1 : 0,
+                static_cast<long long>(totalLoopMs),
+                cycleFailures,
+                danglingNow,
+                static_cast<long long>(handleDelta10To50),
+                static_cast<long long>(handleDelta10To100),
+                static_cast<long long>(handleDelta10ToSettled),
+                memDelta10To50MiB,
+                memDelta10To100MiB,
+                memDelta10ToSettledMiB,
+                wsDelta10ToSettledMiB,
+                gpuDelta10To50MiB,
+                gpuDelta10To100MiB,
+                gpuDelta10ToSettledMiB,
+                snapSettled.gpuQueryOk ? 1 : 0,
+                idleCpuDeltaMs);
+
+            posterLoaded.StopAndDetach(staticPosterImage, nullptr, false);
+            co_await NextNativeFrame();
+        }
+
+        stage = 7500;
+        const bool allPassed = metric1Pass && metric2Pass && metric3Pass && metric4Pass;
+        std::fprintf(
+            stderr,
+            "\n[GIF_PROBE][SUMMARY] verdict=%s M1=%d M2=%d M3=%d M4=%d danglingTotal=%ld\n",
+            allPassed ? "GO" : "NO_GO",
+            metric1Pass ? 1 : 0,
+            metric2Pass ? 1 : 0,
+            metric3Pass ? 1 : 0,
+            metric4Pass ? 1 : 0,
+            InterlockedCompareExchange(totalDangling.get(), 0, 0));
+
+        cleanupOverlay();
+        completion->set_value({allPassed ? S_OK : E_FAIL, stage});
+    } catch (winrt::hresult_error const &err) {
+        std::fprintf(stderr, "WinUI GIF streaming probe failed at stage %u: 0x%08X %s\n",
+            stage, static_cast<unsigned>(err.code()), winrt::to_string(err.message()).c_str());
+        cleanupOverlay();
+        completion->set_value({err.code(), stage});
+    } catch (...) {
+        std::fprintf(stderr, "WinUI GIF streaming probe failed with unknown exception at stage %u\n", stage);
+        cleanupOverlay();
+        completion->set_value({E_FAIL, stage});
+    }
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) int32_t vpaste_winui_test_gif_streaming_probe(
+    const wchar_t *fixtureDir,
+    std::uint32_t *stage) noexcept {
+    if (!fixtureDir || !*fixtureDir || !stage || !g_dispatcher) return E_INVALIDARG;
+    _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+    _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+    auto completion = std::make_shared<std::promise<std::pair<HRESULT, std::uint32_t>>>();
+    auto result = completion->get_future();
+    std::wstring dir{fixtureDir};
+    if (!g_dispatcher.DispatcherQueue().TryEnqueue([dir = std::move(dir), completion]() mutable {
+        RunGifStreamingProbe(std::move(dir), completion);
+    })) return E_FAIL;
+    if (result.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
         return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
     const auto [status, completedStage] = result.get();

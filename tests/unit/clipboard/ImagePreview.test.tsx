@@ -1,9 +1,18 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Item, ItemType } from "../../../src/clipboard/Item";
 import ClipboardCardPreview, { ImagePreview, releaseHistoryMediaResources } from "../../../src/clipboard/ClipboardCardPreview";
+import {
+    applyKeyboardSelection,
+    applyPointerHover,
+    applyPointerLeaveCards,
+    createGifFocusArbiterState,
+    dispatchPointerHoverWithArbiter,
+    resolveActiveGifHash,
+} from "../../../src/clipboard/gifFocusArbiter";
+import { clipboardKeyDownAction } from "../../../src/clipboard/clipboardKeyboard";
 
 const clipboardStyles = readFileSync(
     join(process.cwd(), "src", "clipboard", "Clipboard.module.css"),
@@ -1589,5 +1598,1354 @@ describe("ImagePreview", () => {
         });
         expect(fileContainer.querySelector("img")).toBeNull();
         expect(fileContainer.querySelector("button")).toBeNull();
+    });
+
+    it("PR-3: loads static poster at 0ms for cold-focused GIF, waits 140ms for animated, and restores poster at 0ms on blur", async () => {
+        vi.useFakeTimers();
+        try {
+            invokeMock.mockImplementation(async (command: string, args?: { intent?: string }) => {
+                if (command === "resolve_history_media") {
+                    const isAnim = args?.intent === "animated";
+                    return {
+                        assetPath: isAnim ? "C:\\cache\\cold-focus-anim.gif" : "C:\\cache\\cold-focus-poster.png",
+                        metadata: {
+                            schemaVersion: 2,
+                            width: 120,
+                            height: 120,
+                            isGif: true,
+                            isAnimatedGif: true,
+                            frameCount: 4,
+                            allFramesVerified: true,
+                            previewTier: "autoPlayOnFocus",
+                            degradeReason: "none",
+                            sourceBytes: 2048,
+                            previewLimited: false,
+                            animationLimited: false,
+                        },
+                    };
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const item = new Item(301, "pr3-cold-focus", ItemType.Image, "C:\\history\\cold-focus.gif", Date.now());
+            const { container, rerender } = render(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+
+            // 0ms 微任务冲洗：冷焦点立即发起 card 静图加载展示静态首帧，绝不等待 140ms。
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\cold-focus-poster.png");
+            expect(invokeMock).toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "card" }),
+            );
+            expect(invokeMock).not.toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "animated" }),
+            );
+
+            // 100ms 仍未满 140ms 防抖门槛，不发起 animated。
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(100);
+            });
+            expect(invokeMock).not.toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "animated" }),
+            );
+
+            // 满 140ms 后发起 animated 并切换为动图。
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(50);
+            });
+            expect(invokeMock).toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "animated" }),
+            );
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\cold-focus-anim.gif");
+
+            // 失焦后 0ms 立即同步还原静态首帧海报，绝不残留动图。
+            rerender(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\cold-focus-poster.png");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3: FilePreview aligns with single-active 140ms focus autoplay and 0ms poster restore without refresh=true", async () => {
+        vi.useFakeTimers();
+        try {
+            invokeMock.mockImplementation(async (command: string, args?: { intent?: string }) => {
+                if (command === "file_preview_info") {
+                    return {
+                        kind: "single-preview",
+                        paths: ["C:\\Downloads\\focus-file.gif"],
+                        exists: true,
+                        missing_paths: [],
+                        display_path: "C:\\Downloads\\focus-file.gif",
+                        secondary_text: "",
+                        extension: "GIF",
+                        preview_path: "C:\\Downloads\\focus-file.gif",
+                        image_width: 80,
+                        image_height: 80,
+                    };
+                }
+                if (command === "resolve_history_media") {
+                    const isAnim = args?.intent === "animated";
+                    return {
+                        assetPath: isAnim ? "C:\\cache\\file-anim.gif" : "C:\\cache\\file-poster.png",
+                        metadata: {
+                            schemaVersion: 2,
+                            width: 80,
+                            height: 80,
+                            isGif: true,
+                            isAnimatedGif: true,
+                            frameCount: 6,
+                            allFramesVerified: true,
+                            previewTier: "autoPlayOnFocus",
+                            degradeReason: "none",
+                            sourceBytes: 4096,
+                            previewLimited: false,
+                            animationLimited: false,
+                        },
+                    };
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const fileItem = new Item(
+                302,
+                "pr3-file-gif",
+                ItemType.File,
+                JSON.stringify(["C:\\Downloads\\focus-file.gif"]),
+                Date.now(),
+            );
+            const { container, rerender } = render(
+                <ClipboardCardPreview
+                    item={fileItem}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(200);
+            });
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\file-poster.png");
+            expect(invokeMock).toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "card", refresh: false }),
+            );
+            expect(invokeMock).not.toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "animated" }),
+            );
+
+            // 获得全局单活跃焦点：100ms 未满不播，140ms 后切 animated（且 refresh=false）。
+            rerender(
+                <ClipboardCardPreview
+                    item={fileItem}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(100);
+            });
+            expect(invokeMock).not.toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "animated" }),
+            );
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(50);
+            });
+            expect(invokeMock).toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "animated", refresh: false }),
+            );
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\file-anim.gif");
+
+            // 失去单活跃焦点：0ms 立即还原静态首帧。
+            rerender(
+                <ClipboardCardPreview
+                    item={fileItem}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\file-poster.png");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3: prefetch-only card outside actual viewport never starts animated playback and stale animated replies never revive", async () => {
+        vi.useFakeTimers();
+        try {
+            // 模拟双 IntersectionObserver：420px 预取区相交（isVisible=true），0px 真实视口不相交（isInViewport=false）。
+            class SplitViewportObserver {
+                private readonly callback: IntersectionObserverCallback;
+                private readonly isPrefetch: boolean;
+                constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+                    this.callback = callback;
+                    this.isPrefetch = (options?.rootMargin || "").includes("420");
+                }
+                observe(target: Element) {
+                    this.callback([{ isIntersecting: this.isPrefetch, target } as IntersectionObserverEntry], this as never);
+                }
+                disconnect() {}
+                unobserve() {}
+                takeRecords() { return []; }
+                root = null;
+                rootMargin = "";
+                thresholds = [];
+            }
+            vi.stubGlobal("IntersectionObserver", SplitViewportObserver);
+
+            invokeMock.mockImplementation(async (command: string, args?: { intent?: string }) => {
+                if (command === "resolve_history_media") {
+                    return {
+                        assetPath: args?.intent === "animated" ? "C:\\cache\\offscreen-anim.gif" : "C:\\cache\\offscreen-poster.png",
+                        metadata: {
+                            schemaVersion: 2,
+                            width: 100,
+                            height: 100,
+                            isGif: true,
+                            isAnimatedGif: true,
+                            frameCount: 3,
+                            allFramesVerified: true,
+                            previewTier: "autoPlayOnFocus",
+                            degradeReason: "none",
+                            sourceBytes: 1024,
+                            previewLimited: false,
+                            animationLimited: false,
+                        },
+                    };
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const offscreenItem = new Item(303, "pr3-offscreen", ItemType.Image, "C:\\history\\offscreen.gif", Date.now());
+            const { container } = render(
+                <ImagePreview
+                    item={offscreenItem}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(250);
+            });
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\offscreen-poster.png");
+            expect(invokeMock).not.toHaveBeenCalledWith(
+                "resolve_history_media",
+                expect.objectContaining({ intent: "animated" }),
+            );
+
+            // 切回正常可见视口，验证迟到过期 animated 回调在失焦后绝不复活。
+            vi.stubGlobal("IntersectionObserver", ImmediateIntersectionObserver);
+            let resolveLateAnimated!: (value: unknown) => void;
+            invokeMock.mockImplementation((command: string, args?: { intent?: string }) => {
+                if (command === "resolve_history_media") {
+                    if (args?.intent === "animated") {
+                        return new Promise(resolve => { resolveLateAnimated = resolve; });
+                    }
+                    return Promise.resolve({
+                        assetPath: "C:\\cache\\late-poster.png",
+                        metadata: {
+                            schemaVersion: 2,
+                            width: 100,
+                            height: 100,
+                            isGif: true,
+                            isAnimatedGif: true,
+                            frameCount: 3,
+                            allFramesVerified: true,
+                            previewTier: "autoPlayOnFocus",
+                            degradeReason: "none",
+                            sourceBytes: 1024,
+                            previewLimited: false,
+                            animationLimited: false,
+                        },
+                    });
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const lateItem = new Item(304, "pr3-late-reply", ItemType.Image, "C:\\history\\late-reply.gif", Date.now());
+            const { container: lateContainer, rerender } = render(
+                <ImagePreview
+                    item={lateItem}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            // 先冲洗 0ms 静图微任务拿到 metadataAllowsAutoplay=true，再推进 150ms 触发 140ms 防抖发起 animated。
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            await act(async () => {
+                await vi.advanceTimersByTimeAsync(150);
+            });
+            expect(resolveLateAnimated).toBeTypeOf("function");
+
+            // 动画回包尚未到达前失焦。
+            rerender(
+                <ImagePreview
+                    item={lateItem}
+                    active={false}
+                    gifPlaybackActive={false}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => {
+                resolveLateAnimated({
+                    assetPath: "C:\\cache\\stale-anim-should-not-revive.gif",
+                    metadata: {
+                        schemaVersion: 2,
+                        width: 100,
+                        height: 100,
+                        isGif: true,
+                        isAnimatedGif: true,
+                        frameCount: 3,
+                        allFramesVerified: true,
+                        previewTier: "autoPlayOnFocus",
+                        degradeReason: "none",
+                        sourceBytes: 1024,
+                        previewLimited: false,
+                        animationLimited: false,
+                    },
+                });
+                await vi.advanceTimersByTimeAsync(10);
+            });
+            expect(lateContainer.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\late-poster.png");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3 R2: animated intent never uses stale frontend cache when same path is replaced by B (playable or L1 201-frame), and late A never pollutes cache", async () => {
+        vi.useFakeTimers();
+        try {
+            const sharedPath = "C:\\history\\same-path-inplace.gif";
+            let phase: "A" | "B_playable" | "B_l1_201" = "A";
+            let animatedCalls = 0;
+
+            invokeMock.mockImplementation(async (command: string, args?: { path?: string; intent?: string }) => {
+                if (command === "resolve_history_media" && args?.path === sharedPath) {
+                    if (args.intent === "animated") {
+                        animatedCalls += 1;
+                        if (phase === "A") {
+                            return {
+                                assetPath: "C:\\cache\\anim-sha-A.gif",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                                },
+                            };
+                        }
+                        if (phase === "B_playable") {
+                            return {
+                                assetPath: "C:\\cache\\anim-sha-B.gif",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 6, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                                },
+                            };
+                        }
+                        return {
+                            assetPath: "",
+                            metadata: {
+                                schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                frameCount: 201, allFramesVerified: false, previewTier: "staticPosterOnly",
+                                degradeReason: "tooManyFrames", sourceBytes: 1024, previewLimited: false, animationLimited: true,
+                            },
+                        };
+                    }
+                    if (phase === "B_l1_201") {
+                        return {
+                            assetPath: "C:\\cache\\poster-B-201.png",
+                            metadata: {
+                                schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                frameCount: 201, allFramesVerified: false, previewTier: "staticPosterOnly",
+                                degradeReason: "tooManyFrames", sourceBytes: 1024, previewLimited: false, animationLimited: true,
+                            },
+                        };
+                    }
+                    return {
+                        assetPath: phase === "A" ? "C:\\cache\\poster-A.png" : "C:\\cache\\poster-B.png",
+                        metadata: {
+                            schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                            frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                            degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                        },
+                    };
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const item = new Item(401, "same-path-hash", ItemType.Image, sharedPath, Date.now());
+            const { container, rerender } = render(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\anim-sha-A.gif");
+            expect(animatedCalls).toBe(1);
+
+            // 失焦后同路径原位替换为同长同 mtime 的可播 B，再次聚焦必须直连 Rust 拿到 B（绝不命中旧 A 缓存）。
+            rerender(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            phase = "B_playable";
+            rerender(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(animatedCalls).toBe(2);
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\anim-sha-B.gif");
+
+            // 再次失焦并原位替换为 201 帧 L1 B：直连 Rust 收到 staticPosterOnly 后立即停播并刷新 B 静态海报，不残留 A。
+            rerender(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            phase = "B_l1_201";
+            rerender(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(animatedCalls).toBe(3);
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\poster-B-201.png");
+
+            // 验证旧 A 迟到回包在 refreshKey 强刷后既不覆写画面，也不污染共享静态缓存。
+            releaseHistoryMediaResources();
+            let resolveStaleA!: (value: unknown) => void;
+            let cardCallIndex = 0;
+            invokeMock.mockImplementation((command: string) => {
+                if (command === "resolve_history_media") {
+                    cardCallIndex += 1;
+                    if (cardCallIndex === 1) {
+                        return new Promise(resolve => { resolveStaleA = resolve; });
+                    }
+                    return Promise.resolve({
+                        assetPath: "C:\\cache\\fresh-B-after-refresh.png",
+                        metadata: {
+                            schemaVersion: 2, width: 64, height: 64, isGif: false, isAnimatedGif: false,
+                            previewTier: "staticImage", degradeReason: "none", sourceBytes: 512,
+                            previewLimited: false, animationLimited: false,
+                        },
+                    });
+                }
+                return Promise.reject(new Error(`Unexpected command: ${command}`));
+            });
+
+            const freshItem = new Item(402, "refresh-pollution-hash", ItemType.Image, "C:\\history\\pollute.gif", Date.now());
+            const view1 = render(
+                <ImagePreview
+                    item={freshItem}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(resolveStaleA).toBeTypeOf("function");
+
+            // refreshKey 递增作废旧路径版本并拉取新 B。
+            view1.rerender(
+                <ImagePreview
+                    item={freshItem}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={1}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(view1.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\fresh-B-after-refresh.png");
+
+            // 旧 A 迟到回包：绝不覆写画面，也绝不污染共享静态缓存。
+            await act(async () => {
+                resolveStaleA({
+                    assetPath: "C:\\cache\\stale-A-should-never-cache.png",
+                    metadata: {
+                        schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                        previewTier: "autoPlayOnFocus", degradeReason: "none", sourceBytes: 512,
+                        previewLimited: false, animationLimited: false,
+                    },
+                });
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(view1.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\fresh-B-after-refresh.png");
+
+            // 新挂同路径组件读取共享缓存时仍只能拿到新 B，绝不会拿到旧 A。
+            const view2 = render(
+                <ImagePreview
+                    item={freshItem}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            expect(view2.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\fresh-B-after-refresh.png");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3 R2: enabling prefers-reduced-motion mid-playback stops GIF immediately in 0ms", async () => {
+        vi.useFakeTimers();
+        try {
+            let reducedMatches = false;
+            const listeners = new Set<() => void>();
+            vi.stubGlobal("matchMedia", vi.fn(() => ({
+                get matches() { return reducedMatches; },
+                media: "(prefers-reduced-motion: reduce)",
+                addEventListener: (_event: string, listener: () => void) => listeners.add(listener),
+                removeEventListener: (_event: string, listener: () => void) => listeners.delete(listener),
+            })));
+
+            invokeMock.mockImplementation(async (command: string, args?: { intent?: string }) => {
+                if (command === "resolve_history_media") {
+                    return {
+                        assetPath: args?.intent === "animated" ? "C:\\cache\\live-rm-anim.gif" : "C:\\cache\\live-rm-poster.png",
+                        metadata: {
+                            schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                            frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                            degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                        },
+                    };
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const item = new Item(403, "live-rm-hash", ItemType.Image, "C:\\history\\live-rm.gif", Date.now());
+            const { container } = render(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\live-rm-anim.gif");
+
+            // 播放中动态切换系统“减弱动画”：0ms 立即回落静态海报。
+            act(() => {
+                reducedMatches = true;
+                listeners.forEach(listener => listener());
+            });
+            expect(container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\live-rm-poster.png");
+        } finally {
+            vi.unstubAllGlobals();
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3 R2: focus arbiter isolates keyboard A from hover B, filters jitter, falls back to A on leave, and blocks during unfocusable preview window", () => {
+        const baseGate = {
+            queueSelectionMode: false,
+            tutorialActive: false,
+            previewWindowOpen: false,
+            panelEntered: true,
+            windowFocused: true,
+            cardsScrolling: false,
+            cardDragging: false,
+            draggingTab: false,
+            overlayOpen: false,
+            searchingOrComposing: false,
+            reducedMotion: false,
+        };
+
+        // 1. 键选 A 并开启指针静止抑制态。
+        let state = applyKeyboardSelection(createGifFocusArbiterState(), "card-A", true);
+        expect(resolveActiveGifHash(state, "card-A", baseGate)).toBe("card-A");
+
+        // 2. 静止鼠标首次重挂事件与 < 2px 微抖动：绝不抢夺焦点。
+        const baseline = applyPointerHover(state, "card-B", { x: 100, y: 50 });
+        expect(baseline.accepted).toBe(false);
+        state = baseline.next;
+        const jitter = applyPointerHover(state, "card-B", { x: 101, y: 50 });
+        expect(jitter.accepted).toBe(false);
+        state = jitter.next;
+        expect(resolveActiveGifHash(state, "card-A", baseGate)).toBe("card-A");
+
+        // 3. 真实移动 >= 2px 悬停 B：切权到 B，但独立保留 keyboardHash = A。
+        const moved = applyPointerHover(state, "card-B", { x: 104, y: 50 });
+        expect(moved.accepted).toBe(true);
+        state = moved.next;
+        expect(state.keyboardHash).toBe("card-A");
+        expect(resolveActiveGifHash(state, "card-B", baseGate)).toBe("card-B");
+
+        // 4. 非抢焦预览窗打开期间全周期阻断播放，即使主窗仍 windowFocused=true 也返回 null。
+        expect(resolveActiveGifHash(state, "card-B", { ...baseGate, previewWindowOpen: true })).toBeNull();
+
+        // 5. 指针移出全部卡片：立即回落到独立键选卡 A。
+        state = applyPointerLeaveCards(state);
+        expect(resolveActiveGifHash(state, "card-B", baseGate)).toBe("card-A");
+    });
+
+    it("PR-3 R3: same-path hot-cache swap updates poster to green B on blur and stops L1 re-query without 140ms loop", async () => {
+        vi.useFakeTimers();
+        try {
+            let phase: "red-A" | "green-L0-B" | "green-L1-B" = "red-A";
+            let cardCalls = 0;
+            let animatedCalls = 0;
+            invokeMock.mockImplementation(async (command: string, args?: { intent?: string }) => {
+                if (command === "resolve_history_media") {
+                    if (args?.intent === "card") {
+                        cardCalls += 1;
+                        return {
+                            assetPath: "C:\\cache\\red-A-hot-poster.png",
+                            metadata: {
+                                schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                            },
+                        };
+                    }
+                    if (args?.intent === "animated") {
+                        animatedCalls += 1;
+                        if (phase === "green-L0-B") {
+                            return {
+                                assetPath: "C:\\cache\\green-B-anim.gif",
+                                cardAssetPath: "C:\\cache\\green-B-poster.png",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                                },
+                            };
+                        }
+                        if (phase === "green-L1-B") {
+                            return {
+                                assetPath: "",
+                                cardAssetPath: "C:\\cache\\green-L1-B-poster.png",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 201, allFramesVerified: true, previewTier: "staticPosterOnly",
+                                    degradeReason: "tooManyFrames", sourceBytes: 1024, previewLimited: false, animationLimited: true,
+                                },
+                            };
+                        }
+                    }
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const item = new Item(410, "hot-swap-r3-hash", ItemType.Image, "C:\\history\\hot-swap-r3.gif", Date.now());
+            const view = render(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\red-A-hot-poster.png");
+            expect(cardCalls).toBe(1);
+
+            // 1. 同路径原位换源为绿可播 L0 B，焦点满 140ms 后播放绿 B，失焦 0ms 还原绿 B 静态首帧（不再回退红 A）。
+            phase = "green-L0-B";
+            view.rerender(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\green-B-anim.gif");
+            expect(animatedCalls).toBe(1);
+
+            view.rerender(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\green-B-poster.png");
+
+            // 2. 同路径原位换源为绿 201 帧 L1 B：140ms 后停播并直接刷新绿 L1 海报，不再发旧 card 请求，继续推进 600ms 无循环。
+            phase = "green-L1-B";
+            view.rerender(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\green-L1-B-poster.png");
+            expect(cardCalls).toBe(1);
+            expect(animatedCalls).toBe(2);
+
+            await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+            expect(cardCalls).toBe(1);
+            expect(animatedCalls).toBe(2);
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\green-L1-B-poster.png");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3 R3: late static card response cannot overwrite authoritative L2 placeholder or L1 green B state and cache", async () => {
+        vi.useFakeTimers();
+        try {
+            let resolveStaleStaticCard: ((value: unknown) => void) | null = null;
+            let cardCallIndex = 0;
+            let animatedResultKind: "L2" | "L1" = "L2";
+            invokeMock.mockImplementation((command: string, args?: { intent?: string }) => {
+                if (command === "resolve_history_media") {
+                    if (args?.intent === "card") {
+                        cardCallIndex += 1;
+                        if (cardCallIndex === 1) {
+                            return Promise.resolve({
+                                assetPath: "C:\\cache\\init-red-A.png",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                                },
+                            });
+                        }
+                        // 第 2 次 card 请求（模拟 refreshKey 重拉旧静帧）挂起，晚于权威 animated 回包才到达。
+                        return new Promise(resolve => {
+                            resolveStaleStaticCard = resolve;
+                        });
+                    }
+                    if (args?.intent === "animated") {
+                        if (animatedResultKind === "L2") {
+                            return Promise.resolve({
+                                assetPath: "",
+                                cardAssetPath: "",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 0, allFramesVerified: false, previewTier: "metadataPlaceholderOnly",
+                                    degradeReason: "fileTooLarge", sourceBytes: 40_000_000,
+                                    previewLimited: true, animationLimited: true,
+                                },
+                            });
+                        }
+                        return Promise.resolve({
+                            assetPath: "",
+                            cardAssetPath: "C:\\cache\\fresh-L1-green-B.png",
+                            metadata: {
+                                schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                frameCount: 201, allFramesVerified: true, previewTier: "staticPosterOnly",
+                                degradeReason: "tooManyFrames", sourceBytes: 1024,
+                                previewLimited: false, animationLimited: true,
+                            },
+                        });
+                    }
+                }
+                return Promise.reject(new Error(`Unexpected command: ${command}`));
+            });
+
+            // 子用例 A：迟到旧静帧晚于权威 L2 占位回包到达 -> 绝不反盖 L2 占位也不污染共享缓存。
+            const itemL2 = new Item(411, "out-of-order-l2-hash", ItemType.Image, "C:\\history\\ooo-l2.gif", Date.now());
+            const viewL2 = render(
+                <ImagePreview
+                    item={itemL2}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(viewL2.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\init-red-A.png");
+
+            // 触发 refreshKey=1 挂起旧 card，同时激活焦点让 animated 在 140ms 后先行返回 L2 占位。
+            viewL2.rerender(
+                <ImagePreview
+                    item={itemL2}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={1}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(viewL2.container.querySelector("[data-image-preview-limited='true']")).not.toBeNull();
+            expect(viewL2.container.querySelector("img")).toBeNull();
+            expect(resolveStaleStaticCard).toBeTypeOf("function");
+
+            // 放行更早发出的旧静态红 A 回包：必须被递增后的静态代际彻底丢弃。
+            await act(async () => {
+                resolveStaleStaticCard!({
+                    assetPath: "C:\\cache\\stale-red-A-must-drop.png",
+                    metadata: {
+                        schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                        frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                        degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                    },
+                });
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(viewL2.container.querySelector("[data-image-preview-limited='true']")).not.toBeNull();
+            expect(viewL2.container.querySelector("img")).toBeNull();
+
+            // 子用例 B：迟到旧静帧晚于权威 L1 绿 B 回包到达 -> 保持绿 B 且共享缓存绝不被红 A 污染。
+            releaseHistoryMediaResources();
+            cardCallIndex = 0;
+            resolveStaleStaticCard = null;
+            animatedResultKind = "L1";
+            const itemL1 = new Item(412, "out-of-order-l1-hash", ItemType.Image, "C:\\history\\ooo-l1.gif", Date.now());
+            const viewL1 = render(
+                <ImagePreview
+                    item={itemL1}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            viewL1.rerender(
+                <ImagePreview
+                    item={itemL1}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={1}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(viewL1.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\fresh-L1-green-B.png");
+
+            await act(async () => {
+                resolveStaleStaticCard!({
+                    assetPath: "C:\\cache\\stale-red-A-must-not-pollute.png",
+                    metadata: {
+                        schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                        frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                        degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                    },
+                });
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(viewL1.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\fresh-L1-green-B.png");
+
+            // 新挂载同路径组件读取共享缓存仍命中绿 L1 B，绝不命中迟到红 A。
+            const viewL1Fresh = render(
+                <ImagePreview
+                    item={itemL1}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            expect(viewL1Fresh.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\fresh-L1-green-B.png");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3 R3: 1px pointer jitter over card B after keyboard-selecting A keeps selection on A, skips B hover preview, and Enter pastes A", () => {
+        let focusState = applyKeyboardSelection(createGifFocusArbiterState(), "card-A", true);
+        let selectedHash = "card-A";
+        const hoverPreviewEnters: string[] = [];
+        const pastedHashes: string[] = [];
+
+        const simulateHover = (hash: string, point: { x: number; y: number }) =>
+            dispatchPointerHoverWithArbiter(focusState, hash, point, {
+                onStateChange: next => {
+                    focusState = next;
+                },
+                onAcceptedHover: () => {
+                    selectedHash = hash;
+                    hoverPreviewEnters.push(hash);
+                },
+            });
+
+        // 1. 键选 A 后指针落在 B 上先建立基线，再微移 1px：两次均必须被仲裁器拒绝。
+        expect(simulateHover("card-B", { x: 200, y: 80 })).toBe(false);
+        expect(simulateHover("card-B", { x: 201, y: 80 })).toBe(false);
+        expect(selectedHash).toBe("card-A");
+        expect(hoverPreviewEnters).toEqual([]);
+
+        // 2. 此时按 Enter：通过真实 clipboardKeyDownAction 判定 paste-selected，严格粘贴 A。
+        const action = clipboardKeyDownAction(new KeyboardEvent("keydown", { key: "Enter" }), {
+            contextMenuOpen: false,
+            isMac: false,
+            pasteAsTextShortcut: "Shift+Enter",
+            quickInputEnabled: true,
+            searchHasText: false,
+            searchComposing: false,
+            searchInput: null,
+            searchOpen: false,
+            tabQuickSelectEnabled: true,
+        });
+        expect(action).toEqual({ type: "paste-selected", plainText: false });
+        if (action?.type === "paste-selected") {
+            pastedHashes.push(selectedHash);
+        }
+        expect(pastedHashes).toEqual(["card-A"]);
+    });
+
+    it("PR-3 R4: ImagePreview transient empty cardAssetPath on L1 swap drops red A, skips empty cache, shows retryable failure (not still preview), recovers green B, and stays distinct from L2", async () => {
+        vi.useFakeTimers();
+        try {
+            let phase: "red-A" | "transient-fail-L1-B" | "recovered-L1-B" = "red-A";
+            let cardCalls = 0;
+            let animatedCalls = 0;
+            const l1GreenMeta = {
+                schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                frameCount: 201, allFramesVerified: true, previewTier: "staticPosterOnly",
+                degradeReason: "tooManyFrames", sourceBytes: 1024, previewLimited: false, animationLimited: true,
+            };
+            invokeMock.mockImplementation(async (command: string, args?: { path?: string; intent?: string }) => {
+                if (command === "resolve_history_media") {
+                    if (args?.path === "C:\\history\\transient-img-l2.gif") {
+                        if (args?.intent === "card") {
+                            return {
+                                assetPath: "C:\\cache\\red-A-for-l2.png",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                                },
+                            };
+                        }
+                        return {
+                            assetPath: "",
+                            cardAssetPath: "",
+                            metadata: {
+                                schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                frameCount: 0, allFramesVerified: false, previewTier: "metadataPlaceholderOnly",
+                                degradeReason: "fileTooLarge", sourceBytes: 40_000_000,
+                                previewLimited: true, animationLimited: true,
+                            },
+                        };
+                    }
+                    if (args?.intent === "card") {
+                        cardCalls += 1;
+                        if (phase === "red-A") {
+                            return {
+                                assetPath: "C:\\cache\\red-A-transient.png",
+                                metadata: {
+                                    schemaVersion: 2, width: 64, height: 64, isGif: true, isAnimatedGif: true,
+                                    frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 1024, previewLimited: false, animationLimited: false,
+                                },
+                            };
+                        }
+                        if (phase === "transient-fail-L1-B") {
+                            return { assetPath: "", metadata: l1GreenMeta };
+                        }
+                        return { assetPath: "C:\\cache\\green-B-recovered.png", metadata: l1GreenMeta };
+                    }
+                    if (args?.intent === "animated") {
+                        animatedCalls += 1;
+                        return { assetPath: "", cardAssetPath: "", metadata: l1GreenMeta };
+                    }
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const item = new Item(420, "transient-img-hash", ItemType.Image, "C:\\history\\transient-img.gif", Date.now());
+            const view = render(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\red-A-transient.png");
+            expect(cardCalls).toBe(1);
+
+            // 1. 同路径原位替换为同长同 mtime 201 帧 L1 绿 B 且新 PNG 落盘瞬态失败（显式 cardAssetPath === ""）。
+            phase = "transient-fail-L1-B";
+            view.rerender(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(animatedCalls).toBe(1);
+            // 立即撤下旧红 A，绝不显示 L2 占位或正常 Still preview 提示，而是显示可重试失败 UI。
+            expect(view.container.querySelector("img")).toBeNull();
+            expect(view.container.querySelector("[data-image-preview-failed='true']")).not.toBeNull();
+            expect(view.container.querySelector("[data-image-preview-limited='true']")).toBeNull();
+            expect(view.container.textContent).not.toContain("clipboard.stillPreview");
+
+            // 校验空串绝未写入共享静态缓存：新挂载同路径组件必须发起真实 card 请求而非命中空串缓存。
+            const callsBeforeProbeMount = cardCalls;
+            const probeMount = render(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(cardCalls).toBe(callsBeforeProbeMount + 1);
+            expect(probeMount.container.querySelector("[data-image-preview-failed='true']")).not.toBeNull();
+            probeMount.unmount();
+
+            // 2. 解除写入故障并触发用户重试：恢复展示绿 B 与 Still preview，无失败 UI。
+            phase = "recovered-L1-B";
+            const retryButton = view.container.querySelector("[data-image-preview-failed='true'] button") as HTMLButtonElement;
+            expect(retryButton).not.toBeNull();
+            await act(async () => {
+                fireEvent.click(retryButton);
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(view.container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\green-B-recovered.png");
+            expect(view.container.textContent).toContain("clipboard.stillPreview");
+
+            // 3. 失焦及重挂后始终稳态展示绿 B（绝不回退红 A），推进 600ms 无重复请求循环。
+            const cardCallsAfterRecover = cardCalls;
+            const animCallsAfterRecover = animatedCalls;
+            view.rerender(
+                <ImagePreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\green-B-recovered.png");
+            const remounted = render(
+                <ImagePreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+            expect(remounted.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\green-B-recovered.png");
+            expect(cardCalls).toBe(cardCallsAfterRecover);
+            expect(animatedCalls).toBe(animCallsAfterRecover);
+
+            // 4. 明确 L2 占位（metadataPlaceholderOnly）与非 L2 瞬态失败清晰区分：显示 L2 占位且无重试按钮。
+            const itemL2 = new Item(421, "transient-img-l2-hash", ItemType.Image, "C:\\history\\transient-img-l2.gif", Date.now());
+            const viewL2 = render(
+                <ImagePreview
+                    item={itemL2}
+                    active={true}
+                    gifPlaybackActive={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(viewL2.container.querySelector("[data-image-preview-limited='true']")).not.toBeNull();
+            expect(viewL2.container.querySelector("[data-image-preview-failed='true']")).toBeNull();
+            expect(viewL2.container.querySelector("img")).toBeNull();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("PR-3 R4: FilePreview transient empty cardAssetPath on L1 swap drops red A, skips empty cache, shows retryable failure (not still preview), recovers green B, and stays distinct from L2", async () => {
+        vi.useFakeTimers();
+        try {
+            let phase: "red-A" | "transient-fail-L1-B" | "recovered-L1-B" = "red-A";
+            let cardCalls = 0;
+            let animatedCalls = 0;
+            const l1GreenMeta = {
+                schemaVersion: 2, width: 80, height: 80, isGif: true, isAnimatedGif: true,
+                frameCount: 201, allFramesVerified: true, previewTier: "staticPosterOnly",
+                degradeReason: "tooManyFrames", sourceBytes: 2048, previewLimited: false, animationLimited: true,
+            };
+            invokeMock.mockImplementation(async (command: string, args?: { content?: string; path?: string; intent?: string }) => {
+                if (command === "file_preview_info") {
+                    const targetPath = args?.content || "C:\\history\\file-transient.gif";
+                    return {
+                        kind: "single-preview",
+                        paths: [targetPath],
+                        exists: true,
+                        missing_paths: [],
+                        display_path: targetPath,
+                        secondary_text: "2.0 KB",
+                        extension: "gif",
+                        preview_path: targetPath,
+                        contains_directories: false,
+                        image_width: 80,
+                        image_height: 80,
+                    };
+                }
+                if (command === "resolve_history_media") {
+                    if (args?.path === "C:\\history\\file-transient-l2.gif") {
+                        if (args?.intent === "card") {
+                            return {
+                                assetPath: "C:\\cache\\file-red-A-for-l2.png",
+                                metadata: {
+                                    schemaVersion: 2, width: 80, height: 80, isGif: true, isAnimatedGif: true,
+                                    frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 2048, previewLimited: false, animationLimited: false,
+                                },
+                            };
+                        }
+                        return {
+                            assetPath: "",
+                            cardAssetPath: "",
+                            metadata: {
+                                schemaVersion: 2, width: 80, height: 80, isGif: true, isAnimatedGif: true,
+                                frameCount: 0, allFramesVerified: false, previewTier: "metadataPlaceholderOnly",
+                                degradeReason: "fileTooLarge", sourceBytes: 40_000_000,
+                                previewLimited: true, animationLimited: true,
+                            },
+                        };
+                    }
+                    if (args?.intent === "card") {
+                        cardCalls += 1;
+                        if (phase === "red-A") {
+                            return {
+                                assetPath: "C:\\cache\\file-red-A-transient.png",
+                                metadata: {
+                                    schemaVersion: 2, width: 80, height: 80, isGif: true, isAnimatedGif: true,
+                                    frameCount: 4, allFramesVerified: true, previewTier: "autoPlayOnFocus",
+                                    degradeReason: "none", sourceBytes: 2048, previewLimited: false, animationLimited: false,
+                                },
+                            };
+                        }
+                        if (phase === "transient-fail-L1-B") {
+                            return { assetPath: "", metadata: l1GreenMeta };
+                        }
+                        return { assetPath: "C:\\cache\\file-green-B-recovered.png", metadata: l1GreenMeta };
+                    }
+                    if (args?.intent === "animated") {
+                        animatedCalls += 1;
+                        return { assetPath: "", cardAssetPath: "", metadata: l1GreenMeta };
+                    }
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            });
+
+            const item = new Item(422, "transient-file-hash", ItemType.File, "C:\\history\\file-transient.gif", Date.now());
+            const view = render(
+                <ClipboardCardPreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\file-red-A-transient.png");
+            expect(cardCalls).toBe(1);
+
+            // 1. 同路径原位替换为同长同 mtime 201 帧 L1 绿 B 且新 PNG 落盘瞬态失败（显式 cardAssetPath === ""）。
+            phase = "transient-fail-L1-B";
+            view.rerender(
+                <ClipboardCardPreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(animatedCalls).toBe(1);
+            expect(view.container.querySelector("img")).toBeNull();
+            expect(view.container.querySelector("[data-file-preview-failed='true']")).not.toBeNull();
+            expect(view.container.querySelector("[data-image-preview-limited='true']")).toBeNull();
+            expect(view.container.textContent).not.toContain("clipboard.stillPreview");
+
+            // 验证空串绝未写入共享静态缓存：重挂同路径文件卡会发起新 card 请求而非命中空串。
+            const callsBeforeProbe = cardCalls;
+            const probeView = render(
+                <ClipboardCardPreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            expect(cardCalls).toBe(callsBeforeProbe + 1);
+            expect(probeView.container.querySelector("[data-file-preview-failed='true']")).not.toBeNull();
+            probeView.unmount();
+
+            // 2. 解除写入故障并点击重试按钮：恢复展示绿 B 与 Still preview。
+            phase = "recovered-L1-B";
+            const retryButton = view.container.querySelector("[data-file-preview-failed='true'] button") as HTMLButtonElement;
+            expect(retryButton).not.toBeNull();
+            await act(async () => {
+                fireEvent.click(retryButton);
+                await vi.advanceTimersByTimeAsync(0);
+            });
+            expect(view.container.querySelector("[data-file-preview-failed='true']")).toBeNull();
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\file-green-B-recovered.png");
+            expect(view.container.textContent).toContain("clipboard.stillPreview");
+
+            // 3. 失焦及重挂后始终稳态展示绿 B（绝不回退红 A），推进 600ms 无重复请求循环。
+            const cardCallsAfterRecover = cardCalls;
+            const animCallsAfterRecover = animatedCalls;
+            view.rerender(
+                <ClipboardCardPreview
+                    item={item}
+                    active={false}
+                    gifPlaybackActive={false}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            expect(view.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\file-green-B-recovered.png");
+            const remounted = render(
+                <ClipboardCardPreview
+                    item={item}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+            expect(remounted.container.querySelector("img")).toHaveAttribute("src", "asset://C:\\cache\\file-green-B-recovered.png");
+            expect(cardCalls).toBe(cardCallsAfterRecover);
+            expect(animatedCalls).toBe(animCallsAfterRecover);
+
+            // 4. 明确 L2 占位（metadataPlaceholderOnly）与非 L2 瞬态失败清晰区分。
+            const itemL2 = new Item(423, "transient-file-l2-hash", ItemType.File, "C:\\history\\file-transient-l2.gif", Date.now());
+            const viewL2 = render(
+                <ClipboardCardPreview
+                    item={itemL2}
+                    active={true}
+                    gifPlaybackActive={true}
+                    refreshKey={0}
+                    searchQuery=""
+                    mediaPlaybackReady={true}
+                    t={((key: string) => key) as never}
+                    onGifFormatChange={vi.fn()}
+                />,
+            );
+            await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+            await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+            expect(viewL2.container.querySelector("[data-image-preview-limited='true']")).not.toBeNull();
+            expect(viewL2.container.querySelector("[data-file-preview-failed='true']")).toBeNull();
+            expect(viewL2.container.querySelector("img")).toBeNull();
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });

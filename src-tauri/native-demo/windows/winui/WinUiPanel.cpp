@@ -13,6 +13,10 @@
 #include <crtdbg.h>
 #endif
 #include <objbase.h>
+#include <bcrypt.h>
+#ifdef _DEBUG
+#include <dxgi1_4.h>
+#endif
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -45,6 +49,7 @@
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
@@ -66,7 +71,6 @@ winrt::Windows::Foundation::IAsyncAction NextNativeFrame() {
 
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Storage.h>
-#include <winrt/Windows.Storage.Streams.h>
 #endif
 
 #include "WinUiLanguage.h"
@@ -284,13 +288,74 @@ struct HistoryRowVisual {
     winrt::event_token pendingBitmapFailedToken{};
     winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer bitmapLoadTimer{nullptr};
     winrt::hstring mediaNote;
+    // 上层按需流式动图承载控件（默认 Collapsed + Source(nullptr)，与底层静态 row.image 双层叠放）。
+    winrt::Microsoft::UI::Xaml::Controls::Image animatedImage{nullptr};
+    // 严格只降不升消费后端 previewTier 契约（仅 "autoPlayOnFocus" 允许焦点播放）。
+    winrt::hstring previewTier;
+    bool isAnimatedGif = false;
+    // 记录当前静态底图对应的资产路径，用于 cardAnimated 复核发现同路径换源时强制刷新底图避免残留旧 A。
+    std::wstring committedAssetPath;
 };
 
 constexpr std::int64_t kDefaultCardBitmapLoadTimeoutMs = 2500;
+constexpr std::int64_t kDefaultGifFocusDebounceMs = 140;
+constexpr std::int64_t kDefaultGifLoadTimeoutMs = 2500;
+constexpr std::uint64_t kMaxAnimatedGifSourceBytes = 10ull * 1024ull * 1024ull;
 #ifdef _DEBUG
 std::int64_t g_cardBitmapLoadTimeoutMs = kDefaultCardBitmapLoadTimeoutMs;
 std::uint32_t g_cardBitmapTimeoutCount = 0;
+std::int64_t g_gifFocusDebounceMs = kDefaultGifFocusDebounceMs;
+std::int64_t g_gifLoadTimeoutMs = kDefaultGifLoadTimeoutMs;
+std::int64_t g_testGifBackgroundReadDelayMs = 0;
+bool g_forceReducedMotionForGifTest = false;
+bool g_allowInactiveForegroundForGifTest = false;
 #endif
+
+// 精确 140ms 焦点防抖纯判定边界：elapsedMs < thresholdMs（如 139ms）绝不触发，>= 140ms 才允许触发。
+inline bool ShouldTriggerGifDebounce(std::int64_t elapsedMs, std::int64_t thresholdMs = kDefaultGifFocusDebounceMs) noexcept {
+    return elapsedMs >= thresholdMs;
+}
+
+// 全主面板唯一的单活跃 GIF 焦点播放控制器（任意时刻至多 1 张卡片处于防抖/请求/解码/播放态）。
+enum class ActiveGifPhase {
+    Idle,
+    PendingDebounce,
+    Requesting,
+    Decoding,
+    Playing,
+};
+
+struct ActiveGifController {
+    std::uint64_t sessionId = 0;
+    std::uint64_t viewEpoch = 1;
+    std::uint64_t loadSeq = 0;
+    std::wstring targetHash;
+    std::uint64_t requestId = 0;
+    ActiveGifPhase phase = ActiveGifPhase::Idle;
+    std::chrono::steady_clock::time_point debounceStartedAt{};
+    // 输入仲裁状态：独立保存键盘选中与真实鼠标悬停目标，改权前先滤抖，移出卡片后回落键选卡。
+    std::wstring keyboardSelectedHash;
+    std::wstring pointerHash;
+    std::optional<winrt::Windows::Foundation::Point> lastPointerPoint;
+    bool keyboardSuppressesPointer = false;
+    // 阻断标志位（含菜单打开深度计数与全部共享/原生预览窗全生命周期阻断）。
+    bool windowActive = true;
+    bool historyScrolling = false;
+    int menuOpenDepth = 0;
+    bool readerOpen = false;
+    bool sharedPreviewOpen = false;
+    // 定时器与在途流式动图资源（严格可撤销订阅 + 显式关流）。
+    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer debounceTimer{nullptr};
+    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer loadTimeoutTimer{nullptr};
+    winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage activeBitmap{nullptr};
+    winrt::Windows::Storage::Streams::InMemoryRandomAccessStream activeStream{nullptr};
+    winrt::event_token openedToken{};
+    winrt::event_token failedToken{};
+    bool openedReceived = false;
+    bool committedPlay = false;
+};
+
+ActiveGifController g_activeGif;
 
 struct Panel {
     HWND window = nullptr;
@@ -565,6 +630,7 @@ std::optional<int> g_previewTransparencyPct;
 bool g_transparencyPreviewActive = false;
 winrt::Windows::UI::ViewManagement::UISettings g_panelUiSettings{nullptr};
 winrt::Windows::UI::ViewManagement::UISettings::AdvancedEffectsEnabledChanged_revoker g_advancedEffectsChanged;
+winrt::Windows::UI::ViewManagement::UISettings::AnimationsEnabledChanged_revoker g_animationsEnabledChanged;
 bool g_historyRefreshAfterDrag = false;
 bool g_hiddenForCardDrag = false;
 bool g_suppressDragTap = false;
@@ -842,7 +908,16 @@ void SetQueueViewActive(bool active);
 void ApplyActiveLayout();
 void ResizeIsland() noexcept;
 void UpdateHistoryState();
+void UpdateSingleHistorySelection(int index);
+void BindHistoryScroll();
 void SetVisible(bool visible, bool freshShow, bool animate = true) noexcept;
+void StopActiveGif(bool bumpEpoch = false) noexcept;
+void SyncActiveGifPlayback() noexcept;
+void BeginGifMenuBlock() noexcept;
+void EndGifMenuBlock() noexcept;
+void NotifyGifKeyboardNavigation() noexcept;
+bool AcceptGifPointerHover(std::wstring const &hash, winrt::Windows::Foundation::Point point) noexcept;
+void NotifyGifPointerExited(std::wstring const &hash = {}) noexcept;
 void SetTutorialInteraction(bool active);
 void RemoveTutorial();
 std::optional<winrt::Windows::Foundation::Point> g_hoverPosition;
@@ -1909,11 +1984,17 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     const auto id = ++g_requestId;
     request.Insert(L"id", JsonValue::CreateNumberValue(static_cast<double>(id)));
     request.Insert(L"op", JsonValue::CreateStringValue(operation));
-    if (wcscmp(operation, L"hoverPreview") == 0) g_latestHoverRequestId = id;
+    if (wcscmp(operation, L"hoverPreview") == 0) {
+        g_latestHoverRequestId = id;
+        StopActiveGif(false);
+    }
     if (wcscmp(operation, L"hoverDismiss") == 0 || wcscmp(operation, L"previewToggle") == 0 ||
         wcscmp(operation, L"imageText") == 0 || wcscmp(operation, L"nativeReaderImageText") == 0 ||
         wcscmp(operation, L"previewClose") == 0 || wcscmp(operation, L"previewDismiss") == 0 ||
         wcscmp(operation, L"dismiss") == 0) g_latestHoverRequestId = 0;
+    if (wcscmp(operation, L"previewToggle") == 0) {
+        StopActiveGif(false);
+    }
     if (wcscmp(operation, L"previewToggle") == 0 || wcscmp(operation, L"previewSelect") == 0) {
         request.Insert(L"navigationDirection", JsonValue::CreateNumberValue(navigationDirection));
         g_latestPreviewRequestId = id;
@@ -1948,7 +2029,8 @@ std::uint64_t SendRequest(const wchar_t *operation, const std::wstring &hash = {
     } else if (wcscmp(operation, L"pin") == 0) {
         request.Insert(L"pinned", JsonValue::CreateBooleanValue(favorite));
     }
-    if (wcscmp(operation, L"card") == 0 || wcscmp(operation, L"syncLinkPreviews") == 0) {
+    if (wcscmp(operation, L"card") == 0 || wcscmp(operation, L"cardAnimated") == 0 ||
+        wcscmp(operation, L"syncLinkPreviews") == 0) {
         request.Insert(L"cardScale", JsonValue::CreateNumberValue(g_dockedLayout.screenScale * g_dockedLayout.panelScale));
     }
     if (wcscmp(operation, L"assignTag") == 0 || wcscmp(operation, L"removeTag") == 0) {
@@ -2069,11 +2151,20 @@ void CancelCardBitmapLoad(HistoryRowVisual &row, bool invalidateRequest) noexcep
 void ClearCardImageVisual(HistoryRowVisual &row, bool restoreIcon) noexcept {
     using namespace winrt::Microsoft::UI::Xaml;
     try {
+        // 清空静态底图前，若该行存在上层动图，立即停播并卸除动图源，杜绝悬空动画继续运行。
+        if (row.animatedImage) {
+            if (g_activeGif.activeBitmap && row.animatedImage.Source() == g_activeGif.activeBitmap) {
+                StopActiveGif(false);
+            }
+            row.animatedImage.Visibility(Visibility::Collapsed);
+            row.animatedImage.Source(nullptr);
+        }
         if (row.image) {
             row.image.Source(nullptr);
             row.image.Opacity(1.0);
             row.image.Visibility(Visibility::Collapsed);
         }
+        row.committedAssetPath.clear();
         if (row.imageMatte) {
             row.imageMatte.Visibility(Visibility::Collapsed);
         }
@@ -2094,10 +2185,14 @@ bool IsRetainedCardDetailComplete(HistoryRowVisual const &row) {
     if (row.cardRequestId == 0 || row.pendingBitmap || row.bitmapLoadTimer) return false;
     if (row.detailState == CardDetailState::Limited) return true;
     if (row.detailState != CardDetailState::Ready) return false;
-    // 图片卡片处于 Ready 但无已显示位图属于异常空图态，绝不可继承 cardRequested=true。
+    // 图片卡片处于 Ready 且正在播放上层动图（底层静态图按防透印铁律临时 Collapsed）同样属于完整就绪态。
     if (row.itemType == L"Image") {
-        return row.image && row.image.Source() &&
+        const bool staticVisible = row.image && row.image.Source() &&
             row.image.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible;
+        const bool animatedVisible = row.animatedImage && row.animatedImage.Source() &&
+            row.animatedImage.Visibility() == winrt::Microsoft::UI::Xaml::Visibility::Visible &&
+            row.image && row.image.Source();
+        return staticVisible || animatedVisible;
     }
     return true;
 }
@@ -2184,12 +2279,20 @@ void ApplyNaturalImageBounds(HistoryRowVisual &row) {
         const auto scale = std::min({1.0, row.mediaFrame.ActualWidth() / row.imageWidth,
             row.mediaFrame.ActualHeight() / row.imageHeight});
         row.image.MaxWidth(row.imageWidth * scale); row.image.MaxHeight(row.imageHeight * scale);
+        if (row.animatedImage) {
+            row.animatedImage.MaxWidth(row.imageWidth * scale);
+            row.animatedImage.MaxHeight(row.imageHeight * scale);
+        }
         row.imageMatte.Width(row.imageWidth * scale); row.imageMatte.Height(row.imageHeight * scale);
         return;
     }
     const auto bounds = vpaste::winui::NaturalImageBounds(row.imageWidth, row.imageHeight,
         row.mediaFrame.ActualWidth() - 8, row.mediaFrame.ActualHeight() - 8);
     row.image.MaxWidth(bounds.Width); row.image.MaxHeight(bounds.Height);
+    if (row.animatedImage) {
+        row.animatedImage.MaxWidth(bounds.Width);
+        row.animatedImage.MaxHeight(bounds.Height);
+    }
 }
 
 void RequestCardDetails(const std::wstring &hash, bool refresh, bool force) {
@@ -2347,6 +2450,8 @@ void CompleteCardBitmap(const std::wstring &hash, std::uint64_t request,
         if (row->filePresentation) row->filePresentation.Visibility(Visibility::Collapsed);
         ApplyNaturalImageBounds(*row);
         SetCardDetailState(*row, CardDetailState::Ready);
+        // 静态首帧就绪后立即重新评估当前单活跃焦点是否应启动 140ms 动图防抖。
+        SyncActiveGifPlayback();
     } else {
         ClearCardImageVisual(*row, true);
         SetCardDetailState(*row, CardDetailState::Failed, error);
@@ -2377,6 +2482,7 @@ void AttachCardBitmap(HistoryRowVisual &row, const std::wstring &hash, std::uint
         winrt::Microsoft::UI::Xaml::Media::Imaging::BitmapImage bitmap;
         bitmap.DecodePixelWidth(decodePixelWidth);
         row.cardRequestId = requestId;
+        row.committedAssetPath = std::wstring{assetPath};
         row.pendingBitmap = bitmap;
         SetCardDetailState(row, CardDetailState::Loading);
         row.pendingBitmapOpenedToken = bitmap.ImageOpened([hash, requestId](auto const &sender, auto const &) {
@@ -2427,6 +2533,637 @@ void AttachCardBitmap(HistoryRowVisual &row, const std::wstring &hash, std::uint
         try {
             SetCardDetailState(row, CardDetailState::Failed, L"");
         } catch (...) {}
+    }
+}
+
+// ============================================================================
+// Phase 3：WinUI 3 全局单活跃 GIF 焦点流式播放控制器（裁决 ③ & ⑥ & 红线 05~08）
+// ============================================================================
+
+bool IsAnyReaderWindowVisible() noexcept {
+    if (g_activeGif.readerOpen || g_activeGif.sharedPreviewOpen) return true;
+    const auto readerHwnd = reinterpret_cast<HWND>(vpaste::winui::ReaderWindowHandle());
+    return readerHwnd != nullptr && IsWindow(readerHwnd) && IsWindowVisible(readerHwnd);
+}
+
+void BeginGifMenuBlock() noexcept {
+    ++g_activeGif.menuOpenDepth;
+    StopActiveGif(false);
+}
+
+void EndGifMenuBlock() noexcept {
+    if (g_activeGif.menuOpenDepth > 0) --g_activeGif.menuOpenDepth;
+    SyncActiveGifPlayback();
+}
+
+bool GifAnimationsEnabled() noexcept {
+#ifdef _DEBUG
+    if (g_forceReducedMotionForGifTest) return false;
+#endif
+    return vpaste::winui::NativeAnimationsEnabled();
+}
+
+bool GifWindowForegroundEligible() noexcept {
+    if (!g_activeGif.windowActive) return false;
+#ifdef _DEBUG
+    if (g_allowInactiveForegroundForGifTest) return true;
+#endif
+    if (!g_panel.window || !IsWindow(g_panel.window)) return false;
+    const HWND foreground = GetForegroundWindow();
+    return foreground == g_panel.window || IsChild(g_panel.window, foreground);
+}
+
+// 全阻断条件检查：任一不满足时必须 0ms 停播且绝不发起请求/解码。
+bool CanPlayGifNow() noexcept {
+    if (!g_panel.root || !g_panel.root.IsLoaded() || !g_panel.history || !g_panel.history.IsLoaded()) return false;
+    if (!PanelVisible() || g_hiddenForCardDrag || (g_panel.window && IsIconic(g_panel.window))) return false;
+    if (!GifWindowForegroundEligible()) return false;
+    if (!GifAnimationsEnabled()) return false;
+    if (g_queueSelectionMode || g_queueViewActive) return false;
+    if (g_panel.tagManagerViewActive || g_panel.onboarding || g_deleteConfirmationOpen ||
+        NativeEditorOpen() || g_sizePreviewActive) return false;
+    if ((g_panel.cardDrag && g_panel.cardDrag->Active()) ||
+        (g_panel.imageExport && g_panel.imageExport->Active())) return false;
+    if (g_activeGif.historyScrolling || g_activeGif.menuOpenDepth > 0 || IsAnyReaderWindowVisible()) return false;
+    if (g_historyLoading || !HistoryRowsCurrent() || (g_searchTimer && g_searchTimer.IsRunning())) return false;
+    return true;
+}
+
+// 真实可视区校验：仅允许卡片真实边界与 ScrollViewer 当前视口相交，排除虚拟化预取缓冲区外卡片。
+bool IsCardInActualViewport(HistoryRowVisual const &row) noexcept {
+    try {
+        if (!row.frame || !row.frame.IsLoaded()) return false;
+        const auto width = row.frame.ActualWidth();
+        const auto height = row.frame.ActualHeight();
+        if (width <= 0.0 || height <= 0.0) return false;
+        if (!g_panel.historyScroll) BindHistoryScroll();
+        if (!g_panel.historyScroll) return false;
+        const auto viewportWidth = g_panel.historyScroll.ViewportWidth();
+        if (viewportWidth <= 0.0) return false;
+        const auto origin = row.frame.TransformToVisual(g_panel.historyScroll).TransformPoint({0, 0});
+        const double left = origin.X;
+        const double right = origin.X + width;
+        return right > 0.5 && left < viewportWidth - 0.5;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool RowEligibleForGifAutoplay(HistoryRowVisual const &row) noexcept {
+    if (row.detailState != CardDetailState::Ready) return false;
+    if (row.previewTier != L"autoPlayOnFocus" || !row.isAnimatedGif) return false;
+    if (!row.image || !row.image.Source() || !row.animatedImage) return false;
+    return IsCardInActualViewport(row);
+}
+
+std::wstring ResolveActiveGifCandidateHash() noexcept {
+    if (!CanPlayGifNow()) return {};
+    std::wstring candidate;
+    if (!g_activeGif.keyboardSuppressesPointer && !g_activeGif.pointerHash.empty()) {
+        candidate = g_activeGif.pointerHash;
+    } else if (!g_activeGif.keyboardSelectedHash.empty() && FindCard(g_activeGif.keyboardSelectedHash)) {
+        candidate = g_activeGif.keyboardSelectedHash;
+    } else if (!g_selectedHash.empty()) {
+        candidate = g_selectedHash;
+    }
+    if (candidate.empty()) return {};
+    const auto *row = FindCard(candidate);
+    if (!row || !RowEligibleForGifAutoplay(*row)) return {};
+    return candidate;
+}
+
+// 0ms 同步停播并恢复底层静态首帧海报，递增 loadSeq（可选 viewEpoch）彻底作废所有在途回调。
+void StopActiveGif(bool bumpEpoch) noexcept {
+    using namespace winrt::Microsoft::UI::Xaml;
+    ++g_activeGif.loadSeq;
+    if (bumpEpoch) {
+        ++g_activeGif.viewEpoch;
+        ++g_activeGif.sessionId;
+    }
+    try {
+        if (g_activeGif.debounceTimer) {
+            g_activeGif.debounceTimer.Stop();
+            g_activeGif.debounceTimer = nullptr;
+        }
+    } catch (...) {
+        g_activeGif.debounceTimer = nullptr;
+    }
+    try {
+        if (g_activeGif.loadTimeoutTimer) {
+            g_activeGif.loadTimeoutTimer.Stop();
+            g_activeGif.loadTimeoutTimer = nullptr;
+        }
+    } catch (...) {
+        g_activeGif.loadTimeoutTimer = nullptr;
+    }
+
+    const auto oldHash = std::move(g_activeGif.targetHash);
+    g_activeGif.targetHash.clear();
+    g_activeGif.requestId = 0;
+    g_activeGif.phase = ActiveGifPhase::Idle;
+    g_activeGif.openedReceived = false;
+    g_activeGif.committedPlay = false;
+
+    try {
+        if (g_activeGif.activeBitmap) {
+            try { g_activeGif.activeBitmap.Stop(); } catch (...) {}
+            if (g_activeGif.openedToken.value != 0) {
+                g_activeGif.activeBitmap.ImageOpened(g_activeGif.openedToken);
+            }
+            if (g_activeGif.failedToken.value != 0) {
+                g_activeGif.activeBitmap.ImageFailed(g_activeGif.failedToken);
+            }
+        }
+    } catch (...) {}
+    g_activeGif.openedToken = {};
+    g_activeGif.failedToken = {};
+    g_activeGif.activeBitmap = nullptr;
+
+    try {
+        if (g_activeGif.activeStream) {
+            g_activeGif.activeStream.Close();
+        }
+    } catch (...) {}
+    g_activeGif.activeStream = nullptr;
+
+    // 同步卸除全部上层动图源，并为已就绪卡片立即恢复底层静态首帧 Visibility::Visible。
+    auto restoreRow = [](HistoryRowVisual &row) noexcept {
+        try {
+            if (row.animatedImage) {
+                const bool hadAnimated = row.animatedImage.Source() != nullptr ||
+                    row.animatedImage.Visibility() == Visibility::Visible;
+                row.animatedImage.Visibility(Visibility::Collapsed);
+                row.animatedImage.Source(nullptr);
+                if (hadAnimated && row.detailState == CardDetailState::Ready && row.image && row.image.Source()) {
+                    row.image.Opacity(1.0);
+                    row.image.Visibility(Visibility::Visible);
+                }
+            }
+        } catch (...) {}
+    };
+    if (!oldHash.empty()) {
+        if (auto *oldRow = FindCard(oldHash)) {
+            restoreRow(*oldRow);
+        }
+    }
+    for (auto &row : g_panel.rows) {
+        if (row.animatedImage &&
+            (row.animatedImage.Source() != nullptr ||
+             row.animatedImage.Visibility() == Visibility::Visible)) {
+            restoreRow(row);
+        }
+    }
+}
+
+// 使用 Windows CNG（BCrypt SHA-256）对后台读入内存的受控副本字节做逐字节摘要校验（红线 04）。
+std::wstring ComputeSha256Hex(std::vector<std::uint8_t> const &bytes) noexcept {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    std::wstring hexOut;
+    auto cleanup = [&]() noexcept {
+        if (hash) { BCryptDestroyHash(hash); hash = nullptr; }
+        if (alg) { BCryptCloseAlgorithmProvider(alg, 0); alg = nullptr; }
+    };
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) {
+        cleanup();
+        return {};
+    }
+    DWORD objLen = 0, dataLen = 0, hashLen = 0;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objLen), sizeof(objLen), &dataLen, 0) < 0 ||
+        BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, reinterpret_cast<PUCHAR>(&hashLen), sizeof(hashLen), &dataLen, 0) < 0 ||
+        hashLen != 32) {
+        cleanup();
+        return {};
+    }
+    std::vector<UCHAR> hashObj;
+    std::array<UCHAR, 32> digest{};
+    try {
+        hashObj.resize(objLen);
+    } catch (...) {
+        cleanup();
+        return {};
+    }
+    if (BCryptCreateHash(alg, &hash, hashObj.data(), objLen, nullptr, 0, 0) < 0) {
+        cleanup();
+        return {};
+    }
+    if (!bytes.empty()) {
+        if (BCryptHashData(hash, const_cast<PUCHAR>(bytes.data()), static_cast<ULONG>(bytes.size()), 0) < 0) {
+            cleanup();
+            return {};
+        }
+    }
+    if (BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) < 0) {
+        cleanup();
+        return {};
+    }
+    cleanup();
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    try {
+        hexOut.reserve(64);
+        for (const UCHAR b : digest) {
+            hexOut.push_back(kHex[(b >> 4) & 0x0F]);
+            hexOut.push_back(kHex[b & 0x0F]);
+        }
+    } catch (...) {
+        return {};
+    }
+    return hexOut;
+}
+
+struct BackgroundAnimatedGifRead {
+    std::vector<std::uint8_t> bytes;
+    bool ok = false;
+    bool digestMismatch = false;
+};
+
+// 后台线程以 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE 读入 <= 10 MiB 动图并立刻 CloseHandle（零文件锁），
+// 随后强制以 Windows CNG SHA-256 校验字节内容严格等于 Rust 下发的 expectedSha256。
+BackgroundAnimatedGifRead ReadAnimatedGifBytesOnBackground(
+    std::wstring const &path,
+    std::wstring const &expectedSha256) noexcept {
+    BackgroundAnimatedGifRead out{};
+    if (expectedSha256.size() != 64) {
+        out.digestMismatch = true;
+        return out;
+    }
+#ifdef _DEBUG
+    if (g_testGifBackgroundReadDelayMs > 0) {
+        Sleep(static_cast<DWORD>(g_testGifBackgroundReadDelayMs));
+    }
+#endif
+    HANDLE file = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return out;
+    }
+    auto closeHandleNow = [&]() noexcept {
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        }
+    };
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart <= 0 ||
+        static_cast<std::uint64_t>(fileSize.QuadPart) > kMaxAnimatedGifSourceBytes) {
+        closeHandleNow();
+        return out;
+    }
+    const auto totalBytes = static_cast<std::size_t>(fileSize.QuadPart);
+    try {
+        out.bytes.resize(totalBytes);
+    } catch (...) {
+        closeHandleNow();
+        return out;
+    }
+    std::size_t offset = 0;
+    while (offset < totalBytes) {
+        const auto chunk = static_cast<DWORD>(std::min<std::size_t>(totalBytes - offset, 1024u * 1024u));
+        DWORD readNow = 0;
+        if (!ReadFile(file, out.bytes.data() + offset, chunk, &readNow, nullptr) || readNow == 0) {
+            out.bytes.clear();
+            closeHandleNow();
+            return out;
+        }
+        offset += readNow;
+    }
+    // 读入内存后立刻关闭内核文件句柄，播放期间删除源文件或清理历史库绝不触发共享冲突。
+    closeHandleNow();
+    const auto actualSha256 = ComputeSha256Hex(out.bytes);
+    if (actualSha256.size() != 64 || actualSha256 != expectedSha256) {
+        // 受控副本被篡改或替换：立刻丢弃内存缓冲并拒播。
+        out.bytes.clear();
+        out.digestMismatch = true;
+        return out;
+    }
+    out.ok = true;
+    return out;
+}
+
+// 统一在进入 Requesting 瞬间武装 2500ms 全程超时守卫（红线 08）：
+// 全程覆盖 cardAnimated RPC 往返 + 后台读盘/SHA-256 + StoreAsync + SetSourceAsync + ImageOpened。
+void ArmActiveGifLoadTimeout(std::uint64_t epoch, std::uint64_t seq) noexcept {
+    try {
+        if (g_activeGif.loadTimeoutTimer) {
+            g_activeGif.loadTimeoutTimer.Stop();
+            g_activeGif.loadTimeoutTimer = nullptr;
+        }
+        if (!g_panel.root) return;
+        auto timer = g_panel.root.DispatcherQueue().CreateTimer();
+#ifdef _DEBUG
+        const auto timeoutMs = g_gifLoadTimeoutMs;
+#else
+        constexpr auto timeoutMs = kDefaultGifLoadTimeoutMs;
+#endif
+        timer.Interval(std::chrono::milliseconds(timeoutMs));
+        timer.IsRepeating(false);
+        timer.Tick([epoch, seq](auto const &, auto const &) {
+            RunSafeXamlCallback("active_gif_timeout", [epoch, seq] {
+                if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq) return;
+                if (!g_activeGif.committedPlay) {
+                    // 超时 0ms 递增 loadSeq 并复位至 Idle（清空 targetHash 解除同目标锁死），还原静帧。
+                    StopActiveGif(false);
+                }
+            });
+        });
+        g_activeGif.loadTimeoutTimer = timer;
+        timer.Start();
+    } catch (...) {
+        StopActiveGif(false);
+    }
+}
+
+// 按 (viewEpoch, loadSeq) 幂等的单次播放提交守卫，彻底免疫 SetSourceAsync 与 ImageOpened 任意先后次序。
+void TryCommitActiveGifPlayback(std::uint64_t epoch, std::uint64_t seq) noexcept {
+    using namespace winrt::Microsoft::UI::Xaml;
+    if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq) return;
+    if (g_activeGif.phase != ActiveGifPhase::Decoding || g_activeGif.committedPlay) return;
+    if (!g_activeGif.openedReceived) return;
+    if (!CanPlayGifNow()) {
+        StopActiveGif(false);
+        return;
+    }
+    auto *row = FindCard(g_activeGif.targetHash);
+    if (!row || !RowEligibleForGifAutoplay(*row) || !g_activeGif.activeBitmap) {
+        StopActiveGif(false);
+        return;
+    }
+    try {
+        if (!g_activeGif.activeBitmap.IsAnimatedBitmap()) {
+            StopActiveGif(false);
+            return;
+        }
+        if (g_activeGif.loadTimeoutTimer) {
+            g_activeGif.loadTimeoutTimer.Stop();
+            g_activeGif.loadTimeoutTimer = nullptr;
+        }
+        g_activeGif.committedPlay = true;
+        g_activeGif.phase = ActiveGifPhase::Playing;
+        // 严格防透明动图透印铁律（裁决 ③.4）：先显上层动图并 Play()，再立即隐藏底层静态首帧。
+        row->animatedImage.Visibility(Visibility::Visible);
+        g_activeGif.activeBitmap.Play();
+        row->image.Visibility(Visibility::Collapsed);
+    } catch (...) {
+        StopActiveGif(false);
+    }
+}
+
+winrt::fire_and_forget StartStreamingGifLoad(
+    std::wstring hash,
+    std::wstring animationPath,
+    std::wstring expectedSha256,
+    std::uint64_t epoch,
+    std::uint64_t seq) {
+    using namespace winrt::Microsoft::UI::Xaml;
+    using namespace winrt::Microsoft::UI::Xaml::Media::Imaging;
+    using namespace winrt::Windows::Storage::Streams;
+
+    const winrt::apartment_context ui;
+    try {
+        // 1. 后台线程限时读盘、立刻 CloseHandle 并执行 CNG SHA-256 校验。
+        co_await winrt::resume_background();
+        auto readResult = ReadAnimatedGifBytesOnBackground(animationPath, expectedSha256);
+        co_await ui;
+
+        if (!readResult.ok || g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq ||
+            g_activeGif.targetHash != hash || g_activeGif.phase != ActiveGifPhase::Decoding ||
+            !CanPlayGifNow()) {
+            if (g_activeGif.viewEpoch == epoch && g_activeGif.loadSeq == seq) StopActiveGif(false);
+            co_return;
+        }
+
+        // 2. STA 线程写入 InMemoryRandomAccessStream（DataWriter -> StoreAsync -> DetachStream -> Close -> Seek(0)）。
+        InMemoryRandomAccessStream stream;
+        {
+            DataWriter writer{stream};
+            writer.WriteBytes(readResult.bytes);
+            co_await writer.StoreAsync();
+            writer.DetachStream();
+            writer.Close();
+        }
+        stream.Seek(0);
+
+        if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq ||
+            g_activeGif.targetHash != hash || g_activeGif.phase != ActiveGifPhase::Decoding ||
+            !CanPlayGifNow()) {
+            try { stream.Close(); } catch (...) {}
+            if (g_activeGif.viewEpoch == epoch && g_activeGif.loadSeq == seq) StopActiveGif(false);
+            co_return;
+        }
+
+        auto *row = FindCard(hash);
+        if (!row || !RowEligibleForGifAutoplay(*row)) {
+            try { stream.Close(); } catch (...) {}
+            StopActiveGif(false);
+            co_return;
+        }
+
+        // 3. 配置 BitmapImage：AutoPlay(false)、IgnoreImageCache、绝不设 DecodePixelWidth/DecodePixelHeight。
+        BitmapImage bitmap;
+        bitmap.AutoPlay(false);
+        bitmap.CreateOptions(BitmapCreateOptions::IgnoreImageCache);
+
+        g_activeGif.activeStream = stream;
+        g_activeGif.activeBitmap = bitmap;
+        g_activeGif.openedReceived = false;
+        g_activeGif.committedPlay = false;
+
+        // 4. 先保存可撤销事件订阅，再挂上层 animatedImage.Source(bitmap)（保持 Collapsed 零闪烁）。
+        g_activeGif.openedToken = bitmap.ImageOpened([epoch, seq](auto const &, auto const &) {
+            RunSafeXamlCallback("active_gif_opened", [epoch, seq] {
+                if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq) return;
+                g_activeGif.openedReceived = true;
+                TryCommitActiveGifPlayback(epoch, seq);
+            });
+        });
+        g_activeGif.failedToken = bitmap.ImageFailed([epoch, seq](auto const &, auto const &) {
+            RunSafeXamlCallback("active_gif_failed", [epoch, seq] {
+                if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq) return;
+                StopActiveGif(false);
+            });
+        });
+
+        // 5. 若全程超时守卫尚未武装（防御性兜底）则立即补武装；正常路径已在 Requesting 瞬间武装。
+        if (!g_activeGif.loadTimeoutTimer) {
+            ArmActiveGifLoadTimeout(epoch, seq);
+        }
+
+        row->animatedImage.Visibility(Visibility::Collapsed);
+        row->animatedImage.Source(bitmap);
+
+        // 6. 执行异步内存流解码，完成后复核令牌并通过幂等守卫提交播放。
+        co_await bitmap.SetSourceAsync(stream);
+        if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq) {
+            co_return;
+        }
+        TryCommitActiveGifPlayback(epoch, seq);
+    } catch (...) {
+        if (g_activeGif.viewEpoch == epoch && g_activeGif.loadSeq == seq) {
+            StopActiveGif(false);
+        }
+    }
+}
+
+// 统一同步当前单活跃焦点 GIF 状态：不合条件 0ms 停播；新焦点启动 140ms 防抖后再按需发 cardAnimated。
+void SyncActiveGifPlayback() noexcept {
+    try {
+        const auto nextHash = ResolveActiveGifCandidateHash();
+        if (nextHash.empty()) {
+            if (g_activeGif.phase != ActiveGifPhase::Idle || !g_activeGif.targetHash.empty()) {
+                StopActiveGif(false);
+            }
+            return;
+        }
+        // 目标卡片不变且已处于防抖/请求/解码/播放状态时直接保活，不重复发请求。
+        if (g_activeGif.targetHash == nextHash && g_activeGif.phase != ActiveGifPhase::Idle) {
+            return;
+        }
+        // 切换到新焦点：先 0ms 停播旧卡并释放资源。
+        StopActiveGif(false);
+        if (!g_panel.root) return;
+
+        const auto epoch = g_activeGif.viewEpoch;
+        const auto seq = g_activeGif.loadSeq;
+        g_activeGif.targetHash = nextHash;
+        g_activeGif.phase = ActiveGifPhase::PendingDebounce;
+        g_activeGif.debounceStartedAt = std::chrono::steady_clock::now();
+
+        auto timer = g_panel.root.DispatcherQueue().CreateTimer();
+#ifdef _DEBUG
+        const auto debounceMs = g_gifFocusDebounceMs;
+#else
+        constexpr auto debounceMs = kDefaultGifFocusDebounceMs;
+#endif
+        timer.Interval(std::chrono::milliseconds(std::max<std::int64_t>(1, debounceMs)));
+        timer.IsRepeating(false);
+        timer.Tick([epoch, seq, nextHash](auto const &, auto const &) {
+            RunSafeXamlCallback("active_gif_debounce_tick", [epoch, seq, nextHash] {
+                if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq ||
+                    g_activeGif.targetHash != nextHash || g_activeGif.phase != ActiveGifPhase::PendingDebounce) {
+                    return;
+                }
+                g_activeGif.debounceTimer = nullptr;
+                if (!CanPlayGifNow()) {
+                    StopActiveGif(false);
+                    return;
+                }
+#ifdef _DEBUG
+                const auto thresholdMs = g_gifFocusDebounceMs;
+#else
+                constexpr auto thresholdMs = kDefaultGifFocusDebounceMs;
+#endif
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - g_activeGif.debounceStartedAt).count();
+                if (!ShouldTriggerGifDebounce(elapsedMs, thresholdMs)) {
+                    // 系统时钟抖动导致提前唤醒时补齐剩余毫秒，严格保证 < 140ms 绝不发请求。
+                    const auto remainMs = std::max<std::int64_t>(1, thresholdMs - elapsedMs);
+                    auto retryTimer = g_panel.root.DispatcherQueue().CreateTimer();
+                    retryTimer.Interval(std::chrono::milliseconds(remainMs));
+                    retryTimer.IsRepeating(false);
+                    retryTimer.Tick([epoch, seq, nextHash](auto const &, auto const &) {
+                        RunSafeXamlCallback("active_gif_debounce_retry", [epoch, seq, nextHash] {
+                            if (g_activeGif.viewEpoch != epoch || g_activeGif.loadSeq != seq ||
+                                g_activeGif.targetHash != nextHash || g_activeGif.phase != ActiveGifPhase::PendingDebounce) {
+                                return;
+                            }
+                            g_activeGif.debounceTimer = nullptr;
+                            if (!CanPlayGifNow()) { StopActiveGif(false); return; }
+                            const auto *row = FindCard(nextHash);
+                            if (!row || !RowEligibleForGifAutoplay(*row)) { StopActiveGif(false); return; }
+                            const auto reqId = SendRequest(L"cardAnimated", nextHash);
+                            if (!reqId) { StopActiveGif(false); return; }
+                            g_activeGif.requestId = reqId;
+                            g_activeGif.phase = ActiveGifPhase::Requesting;
+                            ArmActiveGifLoadTimeout(epoch, seq);
+                        });
+                    });
+                    g_activeGif.debounceTimer = retryTimer;
+                    retryTimer.Start();
+                    return;
+                }
+                const auto *row = FindCard(nextHash);
+                if (!row || !RowEligibleForGifAutoplay(*row)) {
+                    StopActiveGif(false);
+                    return;
+                }
+                const auto reqId = SendRequest(L"cardAnimated", nextHash);
+                if (!reqId) {
+                    StopActiveGif(false);
+                    return;
+                }
+                g_activeGif.requestId = reqId;
+                g_activeGif.phase = ActiveGifPhase::Requesting;
+                // 进入 Requesting 态瞬间即武装 2500ms 全程超时守卫（覆盖 RPC + 读盘/SHA-256 + 解码 + ImageOpened）。
+                ArmActiveGifLoadTimeout(epoch, seq);
+            });
+        });
+        g_activeGif.debounceTimer = timer;
+        timer.Start();
+    } catch (...) {
+        StopActiveGif(false);
+    }
+}
+
+void NotifyGifKeyboardNavigation() noexcept {
+    // 键盘方向键导航独立记录 keyboardSelectedHash 并开启指针静止抑制态，静止光标或布局重挂绝不抢焦。
+    g_activeGif.keyboardSelectedHash = g_selectedHash;
+    g_activeGif.keyboardSuppressesPointer = true;
+    g_activeGif.pointerHash.clear();
+    SyncActiveGifPlayback();
+}
+
+// 改权前严格先滤抖：仅当发生 >= 2 DIP 真实位移时解除键盘抑制并更新 pointerHash（绝不覆盖 keyboardSelectedHash）。
+bool AcceptGifPointerHover(std::wstring const &hash, winrt::Windows::Foundation::Point point) noexcept {
+    if (hash.empty()) return false;
+    if (g_activeGif.lastPointerPoint) {
+        const double dx = static_cast<double>(point.X) - static_cast<double>(g_activeGif.lastPointerPoint->X);
+        const double dy = static_cast<double>(point.Y) - static_cast<double>(g_activeGif.lastPointerPoint->Y);
+        const bool movedEnough = (dx * dx + dy * dy) >= 4.0;
+        if (!movedEnough) {
+            return false;
+        }
+        g_activeGif.keyboardSuppressesPointer = false;
+    } else if (g_activeGif.keyboardSuppressesPointer) {
+        // 键盘抑制态下首次事件仅记录坐标基线，绝不抢回焦点或覆盖键盘选中。
+        g_activeGif.lastPointerPoint = point;
+        return false;
+    }
+    g_activeGif.lastPointerPoint = point;
+    g_activeGif.pointerHash = hash;
+    return true;
+}
+
+void NotifyGifPointerExited(std::wstring const &hash) noexcept {
+    if (hash.empty() || g_activeGif.pointerHash == hash) {
+        const bool hadPointer = !g_activeGif.pointerHash.empty();
+        g_activeGif.pointerHash.clear();
+        // 指针离开全部卡片后，将 ListView 控件 SelectedIndex、逻辑选中与 GIF 播放目标准确回落到独立保存的 keyboardSelectedHash。
+        if (hadPointer && !g_activeGif.keyboardSelectedHash.empty() &&
+            g_selectedHash != g_activeGif.keyboardSelectedHash &&
+            FindCard(g_activeGif.keyboardSelectedHash)) {
+            const auto found = std::find(g_hashes.begin(), g_hashes.end(), g_activeGif.keyboardSelectedHash);
+            if (found != g_hashes.end()) {
+                const auto index = static_cast<int>(std::distance(g_hashes.begin(), found));
+                if (g_panel.history && g_panel.history.SelectedIndex() != index) {
+                    if (g_panel.historyScroll) g_panel.historyScroll.BringIntoViewOnFocusChange(false);
+                    const bool prevUpdating = std::exchange(g_updatingHistorySelection, true);
+                    g_panel.history.SelectedIndex(index);
+                    g_updatingHistorySelection = prevUpdating;
+                }
+                UpdateSingleHistorySelection(index);
+                for (std::size_t row = 0; row < g_panel.rows.size(); ++row) UpdateCardOutline(row);
+                UpdateCardPreviewMotion();
+                SyncActiveGifPlayback();
+                return;
+            }
+        }
+        SyncActiveGifPlayback();
     }
 }
 
@@ -2936,7 +3673,9 @@ void RebuildDynamicTabs() {
         // 消除 WinUI 3 #12516/#8829 静止光标持续转圈并对齐 React WebView 展开方向。
         menu.ShouldConstrainToRootBounds(true);
         menu.Placement(Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
+        menu.Opening([](auto const &, auto const &) { BeginGifMenuBlock(); });
         menu.Opened([](auto const &, auto const &) { g_searchSubmitRequestId = 0; CancelHoverPreview(); });
+        menu.Closed([](auto const &, auto const &) { EndGifMenuBlock(); });
         MenuFlyoutItem edit, remove;
         vpaste::winui::SetCardMenuItemIcon(edit, vpaste::winui::CardArtwork::Edit);
         vpaste::winui::SetCardMenuItemIcon(remove, vpaste::winui::CardArtwork::Delete);
@@ -3115,6 +3854,7 @@ void FailHistoryQuery(winrt::hstring const &message) {
 }
 
 void RequestHistory(bool preserveSearchSubmit, bool removalRefresh) {
+    StopActiveGif(true);
     if (!preserveSearchSubmit) g_searchSubmitRequestId = 0;
     if (g_searchComposing) return;
     if (g_panel.cardDrag && g_panel.cardDrag->Active()) {
@@ -3327,6 +4067,8 @@ void BindHistoryScroll() {
     if (g_historyView.restore) scroll.BringIntoViewOnFocusChange(false);
     g_panel.historyManipulation = scroll.DirectManipulationStarted(winrt::auto_revoke, [](auto const &, auto const &) {
         RunSafeXamlCallback("history_scroll_manipulation_started", [] {
+            g_activeGif.historyScrolling = true;
+            StopActiveGif(false);
             CancelHoverPreview();
             HistoryViewportInput();
         });
@@ -3336,11 +4078,20 @@ void BindHistoryScroll() {
             if (g_updatingHistorySelection || !g_panel.history.IsLoaded() || !PanelVisible() ||
                 g_panel.tagManagerViewActive) return;
             const auto scroller = sender.as<winrt::Microsoft::UI::Xaml::Controls::ScrollViewer>();
+            const bool scrolling = args.IsIntermediate();
+            g_activeGif.historyScrolling = scrolling;
+            if (scrolling) {
+                StopActiveGif(false);
+            }
             CancelHoverPreview();
-            UpdateCardPreviewMotion(!args.IsIntermediate());
+            UpdateCardPreviewMotion(!scrolling);
+            if (!scrolling) {
+                // 滚动停稳后重新评估当前活跃卡是否仍在真实可视区内。
+                SyncActiveGifPlayback();
+            }
             if (g_historyView.restore) return;
             g_historyView.parkedOffset = scroller.HorizontalOffset();
-            if (!args.IsIntermediate()) MaybeLoadMoreHistory();
+            if (!scrolling) MaybeLoadMoreHistory();
         });
     });
 }
@@ -3529,6 +4280,7 @@ void UpdateSingleHistorySelection(int index) {
         ? g_hashes[static_cast<std::size_t>(index)] : std::wstring{};
     const auto direction = previous < 0 ? 0 : (index > previous ? 1 : -1);
     RequestSelectedPreview(L"previewSelect", direction);
+    SyncActiveGifPlayback();
 }
 
 void NavigatePreview(int direction, bool category = false) {
@@ -3555,8 +4307,16 @@ void NavigatePreview(int direction, bool category = false) {
     const auto current = active >= 0 ? active : g_panel.history.SelectedIndex();
     const auto next = std::clamp(current < 0 ? 0 : current + direction, 0,
                                   static_cast<int>(g_hashes.size()) - 1);
+    const bool indexChanged = g_panel.history.SelectedIndex() != next;
     g_panel.history.SelectedIndex(next);
     g_panel.history.ScrollIntoView(g_panel.history.Items().GetAt(static_cast<std::uint32_t>(next)));
+    if (!indexChanged || SelectedHistoryIndex() != next) {
+        // 即使控件 SelectedIndex 碰巧等于 next 未触发 SelectionChanged，也强制同步逻辑选择与轮廓，防止锁死旧卡。
+        UpdateSingleHistorySelection(next);
+        for (std::size_t row = 0; row < g_panel.rows.size(); ++row) UpdateCardOutline(row);
+        UpdateCardPreviewMotion();
+    }
+    NotifyGifKeyboardNavigation();
 }
 
 bool HandlePreviewKey(winrt::Windows::System::VirtualKey key, bool repeated,
@@ -3749,10 +4509,17 @@ bool PointerHistoryAllowed() {
         !PanelVisible() || IsIconic(g_panel.window) || g_historyLoading || !HistoryRowsCurrent() ||
         (g_searchTimer && g_searchTimer.IsRunning()) || g_queueSelectionMode ||
         g_panel.tagManagerViewActive || g_deleteConfirmationOpen || NativeEditorOpen() ||
+        g_activeGif.menuOpenDepth > 0 ||
         (g_panel.cardDrag && g_panel.cardDrag->Active()) ||
         (g_panel.imageExport && g_panel.imageExport->Active())) return false;
+#ifdef _DEBUG
+    const bool foregroundAllowed = g_allowInactiveForegroundForGifTest ||
+        GetForegroundWindow() == g_panel.window || IsChild(g_panel.window, GetForegroundWindow());
+#else
     const auto foreground = GetForegroundWindow();
-    return (foreground == g_panel.window || IsChild(g_panel.window, foreground)) &&
+    const bool foregroundAllowed = foreground == g_panel.window || IsChild(g_panel.window, foreground);
+#endif
+    return foregroundAllowed &&
         !NativeControlOwnsKeys(winrt::Microsoft::UI::Xaml::Input::FocusManager::GetFocusedElement(g_panel.root.XamlRoot()));
 }
 
@@ -3784,12 +4551,17 @@ void SelectHoveredHistoryCard(std::wstring const &hash, winrt::hstring const &ty
 void HoverHistoryCard(std::wstring const &hash, winrt::hstring const &type,
     winrt::Windows::Foundation::Point point, bool interactive, bool contact) {
     if (contact || !PointerHistoryAllowed()) {
-        g_hoverPosition.reset(); g_hoverHash.clear(); CancelHoverPreview(); return;
+        g_hoverPosition.reset(); g_hoverHash.clear(); CancelHoverPreview();
+        NotifyGifPointerExited();
+        return;
     }
     if (g_hoverPosition && g_hoverHash == hash && g_hoverPosition->X == point.X && g_hoverPosition->Y == point.Y) return;
+    // 必须先验真实位移超抖动阈值（>= 2 DIP），滤抖未通过绝不提前调用 SelectHoveredHistoryCard 覆盖键盘选中。
+    if (!AcceptGifPointerHover(hash, point)) return;
     g_hoverPosition = point;
     g_hoverHash = hash;
     SelectHoveredHistoryCard(hash, type, interactive);
+    SyncActiveGifPlayback();
 }
 
 bool IsEditableTextItem(const winrt::hstring &type) {
@@ -3848,6 +4620,8 @@ void UpdateQueueSelectionControls() {
 
 void ToggleQueueSelectionMode(bool updateStatus = true) {
     if (!g_panel.history) return;
+    // 进入或切换粘贴队列多选模式时一律 0ms 立即停播全部主卡动图。
+    StopActiveGif(true);
     g_searchSubmitRequestId = 0;
     g_textEditorReturnAfterQuery.reset();
     if (!g_queueSelectionMode) {
@@ -3895,6 +4669,7 @@ void ToggleQueueSelectionMode(bool updateStatus = true) {
     }
     UpdateQueueSelectionControls();
     ApplyRowTheme();
+    SyncActiveGifPlayback();
 }
 
 void AddSelectedItemsToQueue() {
@@ -4016,8 +4791,15 @@ bool CanDeleteHistoryCards() {
 
 void RemoveHistoryRow(std::uint32_t index) {
     using namespace winrt::Microsoft::UI::Xaml;
-    // 删卡前必须先停止该行挂图计时器、撤销 ImageOpened/ImageFailed 订阅并清零请求状态，
-    // 避免从数组与 ListView 移除后回收回调找不到原 frame 导致野定时器或迟到回调复活。
+    // 删卡前必须先停止单活跃 GIF（若指向被删行）与该行挂图计时器、撤销订阅并清零请求状态。
+    if (index < g_hashes.size()) {
+        const auto &removedHash = g_hashes[index];
+        if (g_activeGif.targetHash == removedHash) {
+            StopActiveGif(true);
+        }
+        if (g_activeGif.pointerHash == removedHash) g_activeGif.pointerHash.clear();
+        if (g_activeGif.keyboardSelectedHash == removedHash) g_activeGif.keyboardSelectedHash.clear();
+    }
     if (index < g_panel.rows.size()) {
         CancelCardBitmapLoad(g_panel.rows[index], true);
     }
@@ -4261,6 +5043,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
                     pinLabel, pinArtwork, pinIntent, pin = winrt::make_weak(pinItem),
                     favoriteLabel, favoriteArtwork, favoriteIntent, favorite = winrt::make_weak(favoriteItem),
                     preview = winrt::make_weak(previewItem)](auto const &sender, auto const &) {
+        BeginGifMenuBlock();
         *keyboardMenu = g_panel.menuInput->keyboardGesture;
         if (auto *card = FindCard(target)) {
             const auto menu = sender.as<MenuFlyout>();
@@ -4308,6 +5091,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
         });
     });
     flyout.Closed([target, createTagRequested, keyboardMenu, hidden](auto const &, auto const &) {
+        EndGifMenuBlock();
         for (const auto &command : *hidden) command.Visibility(Visibility::Visible);
         hidden->clear();
         const bool create = std::exchange(*createTagRequested, false);
@@ -4566,6 +5350,16 @@ void ApplyResponse(const std::string &bytes) {
             RefreshFilters();
             return;
         }
+        if (operation == L"sharedPreviewVisibility") {
+            const auto visible = response.GetNamedObject(L"data").GetNamedBoolean(L"visible", false);
+            g_activeGif.sharedPreviewOpen = visible;
+            if (visible) {
+                StopActiveGif(true);
+            } else {
+                SyncActiveGifPlayback();
+            }
+            return;
+        }
         if (operation == L"nativeReaderBegin" || operation == L"nativeReader" ||
             operation == L"nativeReaderHide" || operation == L"nativeReaderFocus" ||
             operation == L"nativeOcrState" || operation == L"nativeOcrImage" || operation == L"nativeOcrCopy" ||
@@ -4582,6 +5376,13 @@ void ApplyResponse(const std::string &bytes) {
                 else if (operation == L"nativeReaderHide" && g_queuePreviewFocus->generation &&
                          generation > g_queuePreviewFocus->generation)
                     g_queuePreviewFocus->closed = true;
+            }
+            if (operation == L"nativeReaderBegin") {
+                g_activeGif.readerOpen = true;
+                StopActiveGif(true);
+            } else if (operation == L"nativeReaderHide") {
+                g_activeGif.readerOpen = false;
+                SyncActiveGifPlayback();
             }
             if (g_panel.reader) g_panel.reader->Receive(response);
             return;
@@ -4876,6 +5677,12 @@ void ApplyResponse(const std::string &bytes) {
                 }
                 return;
             }
+            if (operation == L"cardAnimated") {
+                if (id && id == g_activeGif.requestId && g_activeGif.phase == ActiveGifPhase::Requesting) {
+                    StopActiveGif(false);
+                }
+                return;
+            }
             if (operation == L"card") {
                 for (auto &row : g_panel.rows) if (row.cardRequestId == id) {
                     CancelCardBitmapLoad(row);
@@ -4933,6 +5740,65 @@ void ApplyResponse(const std::string &bytes) {
             g_recordTagsFailed = false;
             const bool selectionChanged = RebuildTagFilter();
             if (!selectionChanged && g_latestQueryId == 0) RequestHistory();
+            return;
+        }
+        if (operation == L"cardAnimated") {
+            const auto hash = std::wstring(data.GetNamedString(L"hash", L""));
+            if (!id || id != g_activeGif.requestId || hash != g_activeGif.targetHash ||
+                g_activeGif.phase != ActiveGifPhase::Requesting) {
+                return;
+            }
+            auto *row = FindCard(hash);
+            if (!row) {
+                StopActiveGif(false);
+                return;
+            }
+            const auto mediaValue = data.GetNamedValue(L"media", nullptr);
+            const auto media = mediaValue && mediaValue.ValueType() == JsonValueType::Object ? mediaValue.GetObject() : JsonObject{};
+            if (mediaValue && mediaValue.ValueType() == JsonValueType::Object) {
+                row->previewTier = media.GetNamedString(L"previewTier", L"");
+                row->isAnimatedGif = media.GetNamedBoolean(L"isAnimatedGif", false);
+                SetFormatBadge(row->gifBadgeFrame, row->isAnimatedGif);
+            }
+            const auto latestAssetPath = data.GetNamedString(L"assetPath", L"");
+            const auto decodeWidth = static_cast<int>(data.GetNamedNumber(L"cardPixelWidth", 480));
+            const auto animPath = std::wstring(data.GetNamedString(L"animationPath", L""));
+            const auto animSha256 = std::wstring(data.GetNamedString(L"animationSha256", L""));
+            if (animPath.empty() || animSha256.size() != 64 ||
+                row->previewTier != L"autoPlayOnFocus" || !row->isAnimatedGif || !CanPlayGifNow()) {
+                // 若后端二次复核发现源文件已降级为 Level 2，停播清空静态底图并切换轻量占位。
+                if (row->previewTier == L"metadataPlaceholderOnly" || media.GetNamedBoolean(L"previewLimited", false)) {
+                    StopActiveGif(false);
+                    ClearCardImageVisual(*row, true);
+                    const auto limitedCaption = winrt::hstring{vpaste::winui::MediaCaption(
+                        media, data.GetNamedString(L"dimensions", L""), true)};
+                    SetCardDetailState(*row, CardDetailState::Limited, limitedCaption);
+                    return;
+                }
+                const bool downgradedL1 = row->previewTier == L"staticPosterOnly" || media.GetNamedBoolean(L"animationLimited", false);
+                if (downgradedL1) {
+                    auto stillNote = vpaste::winui::MediaCaption(media, L"", false);
+                    if (stillNote.empty()) stillNote = std::wstring{Text(L"Still preview")};
+                    row->mediaNote = winrt::hstring{stillNote};
+                }
+                StopActiveGif(false);
+                // 若同路径原位换源导致最新静态海报路径与当前已显示底图不同（例如 A -> 201 帧 L1 B），
+                // 必须强制重新加载最新 assetPath 刷新 row.image，绝不残留旧 A 海报。
+                if (!latestAssetPath.empty() && std::wstring{latestAssetPath} != row->committedAssetPath) {
+                    AttachCardBitmap(*row, hash, ++row->cardRequestId, latestAssetPath, decodeWidth > 0 ? decodeWidth : 480);
+                } else if (downgradedL1) {
+                    SetCardDetailState(*row, CardDetailState::Ready);
+                }
+                return;
+            }
+            if (!latestAssetPath.empty() && std::wstring{latestAssetPath} != row->committedAssetPath) {
+                // 若同路径原位换源为可播新 B，同步刷新底层静态海报以保持停播还原帧与新源一致。
+                AttachCardBitmap(*row, hash, ++row->cardRequestId, latestAssetPath, decodeWidth > 0 ? decodeWidth : 480);
+                StopActiveGif(false);
+                return;
+            }
+            g_activeGif.phase = ActiveGifPhase::Decoding;
+            StartStreamingGifLoad(hash, animPath, animSha256, g_activeGif.viewEpoch, g_activeGif.loadSeq);
             return;
         }
         if (operation == L"card") {
@@ -5077,6 +5943,11 @@ void ApplyResponse(const std::string &bytes) {
                 const auto assetPath = data.GetNamedString(L"assetPath", L"");
                 const auto mediaError = data.GetNamedString(L"mediaError", L"");
                 const auto previewTier = media.GetNamedString(L"previewTier", L"");
+                row.previewTier = previewTier;
+                row.isAnimatedGif = media.GetNamedBoolean(L"isAnimatedGif", false);
+                if (g_activeGif.targetHash == hash) {
+                    StopActiveGif(false);
+                }
                 // 严格只降不升消费后端 previewTier 契约：Level 2 强制元数据占位，Level 1 恒定静态并展示轻量提示。
                 const bool previewLimited = allowMedia &&
                     (previewTier == L"metadataPlaceholderOnly" || media.GetNamedBoolean(L"previewLimited", false));
@@ -5567,6 +6438,16 @@ void ApplyResponse(const std::string &bytes) {
                 mediaImage.VerticalAlignment(VerticalAlignment::Center);
             }
             mediaArea.Children().Append(mediaImage);
+            // 同尺寸上层按需动图承载控件：默认 Collapsed + Source(nullptr)，就绪后与底层静态图互斥显隐防透印。
+            Image animatedImage;
+            animatedImage.Stretch(winrt::Microsoft::UI::Xaml::Media::Stretch::Uniform);
+            animatedImage.Visibility(Visibility::Collapsed);
+            animatedImage.IsHitTestVisible(false);
+            if (type == L"Image") {
+                animatedImage.HorizontalAlignment(HorizontalAlignment::Center);
+                animatedImage.VerticalAlignment(VerticalAlignment::Center);
+            }
+            mediaArea.Children().Append(animatedImage);
             TextBlock fileFormat = MakeText(L"", 11);
             fileFormat.HorizontalAlignment(HorizontalAlignment::Right);
             fileFormat.VerticalAlignment(VerticalAlignment::Bottom);
@@ -5740,9 +6621,10 @@ void ApplyResponse(const std::string &bytes) {
                 const auto point = args.GetCurrentPoint(g_panel.root);
                 HoverHistoryCard(rowHash, type, point.Position(), IsCardAction(args.OriginalSource()), point.IsInContact());
             });
-            surface.PointerExited([](auto const &, auto const &) {
+            surface.PointerExited([rowHash](auto const &, auto const &) {
                 g_hoverPosition.reset(); g_hoverHash.clear();
                 if (g_panel.hoverPreview) g_panel.hoverPreview->Leave();
+                NotifyGifPointerExited(rowHash);
             });
             retryDetails.Click([rowHash, mediaImage](auto const &, auto const &) {
                 if (const auto current = FindCard(rowHash); current && current->image == mediaImage) RequestCardDetails(rowHash, true);
@@ -5765,6 +6647,7 @@ void ApplyResponse(const std::string &bytes) {
                     }
                 }
                 g_suppressDragTap = true;
+                StopActiveGif(true);
                 (void)SendRequest(L"previewDismiss");
                 const auto current = FindCard(rowHash);
                 if (!current) { args.Cancel(true); return; }
@@ -5848,6 +6731,7 @@ void ApplyResponse(const std::string &bytes) {
             visual.pinned = pinned;
             visual.favorite = favorite;
             visual.imageMatte = imageMatte;
+            visual.animatedImage = animatedImage;
             visual.filePresentation = filePresentation;
             visual.dimensionsFrame = dimensionsFrame;
             visual.fileInvalidBadge = fileInvalidBadge;
@@ -5871,6 +6755,8 @@ void ApplyResponse(const std::string &bytes) {
             ScopedReconciling reconcileGuard{g_historyView.reconciling};
             g_historyView.projectionDirty = true;
             if (operation == L"query") {
+                // 列表重置前立即 0ms 停播旧单活跃动图并递增 viewEpoch，避免被淘汰行残留回调复活。
+                StopActiveGif(true);
                 // 替换旧行集合前，显式停止所有未被复用旧行的挂图超时计时器并撤销事件订阅。
                 std::vector<bool> oldReused(g_panel.rows.size(), false);
                 for (int oldIdx : reusablePlan) {
@@ -6392,6 +7278,12 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
         }
         if (!visible) {
             StopInactiveOutsideClickMonitor();
+            StopActiveGif(true);
+            g_activeGif.pointerHash.clear();
+            g_activeGif.lastPointerPoint.reset();
+            g_activeGif.historyScrolling = false;
+            g_activeGif.menuOpenDepth = 0;
+            g_activeGif.sharedPreviewOpen = false;
             UpdateCardPreviewMotion(false);
             CancelPendingCardBitmapLoadsOnHide();
         }
@@ -6468,6 +7360,7 @@ void SetVisible(bool visible, bool freshShow = true, bool animate) noexcept {
     if (const auto visibilityCb = SnapshotVisibilityCallback()) visibilityCb(visible);
     if (visible) SyncRealizedCardDetails();
     if (visible) ScheduleVisibleLinkPreviewSync();
+    if (visible) SyncActiveGifPlayback();
 }
 
 bool CanHidePanelForCardDrag() noexcept {
@@ -6481,6 +7374,7 @@ void HidePanelForCardDrag() noexcept {
     if (g_panel.cardDrag) g_panel.cardDrag->StopBoundaryPolling();
     try {
         StopInactiveOutsideClickMonitor();
+        StopActiveGif(true);
         if (g_panel.dockRevealTimer) CancelDockReveal();
         UpdateCardPreviewMotion(false);
         CancelPendingCardBitmapLoadsOnHide();
@@ -6607,6 +7501,7 @@ void ShowQueueWithoutActivation() noexcept {
 
 void SetTagManagerActive(bool active) {
     if (active && g_hiddenForCardDrag) return;
+    if (active) StopActiveGif(true);
     if (active && !g_panel.tagManagerViewActive) QueueHistoryOffset(HistoryOffset(), g_latestHistoryRequestId);
     if (active) ShowAltHints(false);
     if (active) g_searchSubmitRequestId = 0;
@@ -6635,6 +7530,7 @@ void SetTagManagerActive(bool active) {
 }
 
 void SetQueueViewActive(bool active) {
+    if (active) StopActiveGif(true);
     if (!active && g_panel.queueView) g_panel.queueView->Deactivate();
     if (!g_panel.window || !g_panel.queueView) return;
     if (active) {
@@ -6908,6 +7804,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         g_transparencyPreviewActive = false;
         g_previewTransparencyPct.reset();
         g_advancedEffectsChanged.revoke();
+        g_animationsEnabledChanged.revoke();
         g_panelUiSettings = nullptr;
         if (g_panel.cardDrag) g_panel.cardDrag->Cancel();
         StopInactiveOutsideClickMonitor();
@@ -7095,8 +7992,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_ACTIVATE:
         if (g_panel.acrylicBackdrop) g_panel.acrylicBackdrop->OnWindowActivation(wparam);
         if (LOWORD(wparam) != WA_INACTIVE) {
+            g_activeGif.windowActive = true;
             StopInactiveOutsideClickMonitor();
+            SyncActiveGifPlayback();
         } else {
+            g_activeGif.windowActive = false;
+            StopActiveGif(true);
 #ifdef _DEBUG
             const HWND tunerHwnd = g_panel.acrylicTuner ? g_panel.acrylicTuner->Handle() : nullptr;
             const bool focusToTuner = tunerHwnd != nullptr &&
@@ -7261,6 +8162,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             ApplyRowTheme();
             (void)SendRequest(L"transparencyCapabilitiesChanged");
         }
+        // 运行期系统“减弱动画”变更（SPI_SETCLIENTAREAANIMATION / VisualEffects）：0ms 立即停播并重评。
+        if (g_panel.root &&
+            (wparam == SPI_SETCLIENTAREAANIMATION ||
+             (lparam != 0 && _wcsicmp(reinterpret_cast<const wchar_t *>(lparam), L"VisualEffects") == 0))) {
+            if (!GifAnimationsEnabled()) {
+                StopActiveGif(true);
+            }
+            SyncActiveGifPlayback();
+        }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_THEMECHANGED:
         if (g_panel.root) {
@@ -7277,6 +8187,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         return 0;
     case WM_DESTROY:
         StopInactiveOutsideClickMonitor();
+        StopActiveGif(true);
         CancelDockReveal();
         CancelAllCardBitmapLoads();
         {
@@ -7772,7 +8683,9 @@ HRESULT CreatePanel() noexcept {
         // 与卡片右键、标签右键菜单统一 MenuFlyoutPresenter 样式与双层 Fluent 24 Regular 图标规范。
         addMenu.MenuFlyoutPresenterStyle(Application::Current().Resources().Lookup(
             winrt::box_value(L"VPaste.CompactMenuPresenter")).as<Style>());
+        addMenu.Opening([](auto const &, auto const &) { BeginGifMenuBlock(); });
         addMenu.Opened([](auto const &, auto const &) { g_searchSubmitRequestId = 0; CancelHoverPreview(); });
+        addMenu.Closed([](auto const &, auto const &) { EndGifMenuBlock(); });
         addMenu.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
         addMenu.ShouldConstrainToRootBounds(false);
         MenuFlyoutItem addFilter;
@@ -7974,7 +8887,11 @@ HRESULT CreatePanel() noexcept {
                     const auto recycledIndex = args.ItemIndex();
                     if (recycledIndex >= 0 && static_cast<std::size_t>(recycledIndex) < g_panel.rows.size() &&
                         g_panel.rows[static_cast<std::size_t>(recycledIndex)].frame == args.Item()) {
-                        ResetIncompleteBitmapLoadAt(static_cast<std::size_t>(recycledIndex));
+                        const auto idx = static_cast<std::size_t>(recycledIndex);
+                        if (idx < g_hashes.size() && g_activeGif.targetHash == g_hashes[idx]) {
+                            StopActiveGif(false);
+                        }
+                        ResetIncompleteBitmapLoadAt(idx);
                     }
                     return;
                 }
@@ -8467,6 +9384,18 @@ HRESULT CreatePanel() noexcept {
                         });
                     }
                 });
+            g_animationsEnabledChanged = g_panelUiSettings.AnimationsEnabledChanged(
+                winrt::auto_revoke,
+                [](auto const &, auto const &) {
+                    if (g_dispatcher) {
+                        g_dispatcher.DispatcherQueue().TryEnqueue([] {
+                            if (!GifAnimationsEnabled()) {
+                                StopActiveGif(true);
+                            }
+                            SyncActiveGifPlayback();
+                        });
+                    }
+                });
         } catch (...) {}
         UpdateHistoryState();
         ResizeIsland();
@@ -8712,6 +9641,7 @@ void RunUiThread(bool english) noexcept {
     g_panel.acrylicBackdrop = nullptr;
     SafeCleanup("cleanup_advanced_effects_event", [] {
         g_advancedEffectsChanged.revoke();
+        g_animationsEnabledChanged.revoke();
         g_panelUiSettings = nullptr;
     });
     g_transparencyPreviewActive = false;
@@ -8730,6 +9660,7 @@ void RunUiThread(bool english) noexcept {
     g_queueSelectionAdding = false;
     g_queueSubmittedHashes.clear();
     SafeCleanup("cleanup_history_rows", [] {
+        StopActiveGif(true);
         CancelAllCardBitmapLoads();
         g_panel.rows.clear();
     });

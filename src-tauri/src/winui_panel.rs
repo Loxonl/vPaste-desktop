@@ -1660,6 +1660,7 @@ unsafe extern "C" fn panel_request(input: *const u8, length: usize) {
                 )
                 .await
             }
+            "cardAnimated" => query_card_animated(request.hash, request.card_scale).await,
             "syncLinkPreviews" => match link_scope {
                 Some(scope) => {
                     sync_link_previews(app.clone(), request.hashes, request.card_scale, scope).await
@@ -2356,6 +2357,163 @@ async fn query_card(
         apply_resolved_media_metadata(&mut card, resource, true);
     }
     Ok(card)
+}
+
+/// 按需为 WinUI 单活跃焦点卡片解析受控 GIF 动图副本路径（仅 Level 0 AutoPlayOnFocus 返回非空 animationPath）。
+async fn resolve_card_animated_for_item(
+    item: crate::clipboard::item::Item,
+    width: u32,
+) -> Result<serde_json::Value, String> {
+    let hash = item.hash.clone();
+    let item_type = item.item_type.to_string();
+    let source_path = match item.item_type {
+        crate::clipboard::item::ItemType::Image => {
+            if !item.content.is_empty() {
+                Some(item.content.clone())
+            } else if !item.preview_content.is_empty() {
+                Some(item.preview_content.clone())
+            } else {
+                None
+            }
+        }
+        crate::clipboard::item::ItemType::File => {
+            let content = item.content.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let info = crate::build_file_preview_info(content).ok()?;
+                if info.kind == "single-preview" && !info.preview_path.is_empty() {
+                    Some(info.preview_path)
+                } else if !info.exists
+                    && info.paths.len() == 1
+                    && crate::is_image_preview_extension(&info.extension)
+                    && !info.display_path.is_empty()
+                {
+                    Some(info.display_path)
+                } else {
+                    None
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        _ => None,
+    };
+
+    let mut reply = json!({
+        "hash": hash,
+        "itemType": item_type,
+        "assetPath": "",
+        "cardPixelWidth": width,
+        "animationPath": "",
+        "animationSha256": "",
+        "dimensions": "",
+        "isGif": false,
+        "media": serde_json::Value::Null,
+    });
+    let Some(path) = source_path else {
+        return Ok(reply);
+    };
+
+    // 先解析当前卡片快照，再调用同快照协调入口 reconcile_display_card_with_animation：
+    // 保证同路径原位换源（含同长同 mtime 替换为 201 帧 L1 或损坏 L2）时，静态海报 assetPath、
+    // 受控动画副本 animationPath、内容摘要 animationSha256 与 media 元数据严格同源一致。
+    let initial_card = crate::media_resources::resolve_for_card_width(
+        path.clone(),
+        crate::media_resources::MediaIntent::Card,
+        false,
+        width,
+    )
+    .await?;
+    let (final_card, animation_path) = if initial_card.metadata.allows_gif_autoplay() {
+        crate::media_resources::reconcile_display_card_with_animation(
+            path.clone(),
+            initial_card,
+            width,
+        )
+        .await
+    } else {
+        (initial_card, String::new())
+    };
+
+    if final_card.metadata.width > 0 && final_card.metadata.height > 0 {
+        reply["dimensions"] = json!(format!(
+            "{} × {}",
+            final_card.metadata.width, final_card.metadata.height
+        ));
+    }
+    reply["isGif"] = json!(final_card.metadata.has_gif_animation());
+    reply["media"] = presentation::media_details(&final_card.metadata, &path);
+    if !final_card.metadata.preview_limited && !final_card.asset_path.is_empty() {
+        reply["assetPath"] = json!(final_card.asset_path);
+    }
+
+    // 绝对守卫：仅当源字节真值确认 Level 0（AutoPlayOnFocus）且返回独立受控预览副本路径（绝非原盘路径）时下发，
+    // 并同步附带受控副本内容的 64 位小写 hex SHA-256 供 WinUI 后台读盘后逐字节校验。
+    if final_card.metadata.allows_gif_autoplay()
+        && !animation_path.is_empty()
+        && animation_path != path
+    {
+        let digest = match final_card.content_digest.filter(|value| value.len() == 64) {
+            Some(value) => Some(value),
+            None => {
+                let copy_path = animation_path.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    use sha2::{Digest, Sha256};
+                    let bytes = std::fs::read(&copy_path).ok()?;
+                    Some(hex::encode(Sha256::digest(&bytes)))
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        };
+        if let Some(sha256) = digest {
+            reply["animationPath"] = json!(animation_path);
+            reply["animationSha256"] = json!(sha256);
+        }
+    }
+    Ok(reply)
+}
+
+async fn query_card_animated(hash: String, scale: f64) -> Result<serde_json::Value, String> {
+    if hash.is_empty() {
+        return Ok(json!({
+            "hash": hash,
+            "assetPath": "",
+            "cardPixelWidth": 480,
+            "animationPath": "",
+            "animationSha256": "",
+            "dimensions": "",
+            "isGif": false,
+            "media": serde_json::Value::Null,
+        }));
+    }
+    let lookup_hash = hash.clone();
+    let item = tauri::async_runtime::spawn_blocking(move || {
+        crate::clipboard::try_get_by_hash(&lookup_hash)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let Some(item) = item else {
+        // 卡片可能刚被删除或已被刷新淘汰：按安全空路径返回，令 WinUI 静默停播不弹误导报错。
+        return Ok(json!({
+            "hash": hash,
+            "assetPath": "",
+            "cardPixelWidth": 480,
+            "animationPath": "",
+            "animationSha256": "",
+            "dimensions": "",
+            "isGif": false,
+            "media": serde_json::Value::Null,
+        }));
+    };
+
+    let width =
+        crate::media_resources::card_width_for_scale_factor(if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        });
+    resolve_card_animated_for_item(item, width).await
 }
 
 fn native_color(input: &str) -> Option<serde_json::Value> {
@@ -3514,6 +3672,218 @@ mod tests {
         assert!(!fallback_err.is_empty());
     }
 
+    #[test]
+    fn winui_card_animated_returns_controlled_copy_only_for_level0_and_empty_for_degraded() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let _cleanup = crate::auto_cleanup::pause();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        crate::config::save(crate::config::Config {
+            storage_dir: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+
+        let make_item = |id: usize,
+                         hash: &str,
+                         item_type: crate::clipboard::item::ItemType,
+                         content: String| crate::clipboard::item::Item {
+            id,
+            hash: hash.to_string(),
+            content,
+            item_type,
+            preview_content: String::new(),
+            text_content: String::new(),
+            rich_html: String::new(),
+            app_source: "Test".to_string(),
+            source_metadata: Default::default(),
+            app_icon_path: String::new(),
+            title_color: String::new(),
+            time: 1000 + id as u64,
+            search_index: 1,
+            label: 0,
+            pinned: false,
+            pinned_at: 0,
+            tags: Vec::new(),
+        };
+
+        // 构造极简合法多帧 GIF（每帧 1x1 像素），用于验证 L0 / 单帧 / L1(201帧) / L2(4096x4096)。
+        let make_gif = |width: u16, height: u16, frames: usize| -> Vec<u8> {
+            let mut gif = b"GIF89a".to_vec();
+            gif.extend(width.to_le_bytes());
+            gif.extend(height.to_le_bytes());
+            gif.extend([0x80, 0, 0, 255, 0, 0, 0, 0, 255]);
+            for _ in 0..frames {
+                gif.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0]);
+            }
+            gif.push(0x3b);
+            gif
+        };
+
+        // 1. Level 0（Image 与 File 单文件）：返回非空受控 SHA-256 预览副本（绝不等于原盘路径）。
+        let l0_path = root.path().join("level0.gif");
+        std::fs::write(&l0_path, make_gif(32, 32, 2)).unwrap();
+        let l0_str = l0_path.to_string_lossy().into_owned();
+        let l0_image = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                1,
+                "l0-img",
+                crate::clipboard::item::ItemType::Image,
+                l0_str.clone(),
+            ),
+            480,
+        ))
+        .unwrap();
+        let l0_anim_path = l0_image["animationPath"].as_str().unwrap();
+        assert!(!l0_anim_path.is_empty());
+        assert_ne!(l0_anim_path, l0_str, "严禁直接下发原盘路径");
+        assert!(std::path::Path::new(l0_anim_path).is_file());
+        assert_eq!(l0_image["media"]["previewTier"], "autoPlayOnFocus");
+        assert_eq!(l0_image["isGif"], true);
+
+        let l0_file = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                2,
+                "l0-file",
+                crate::clipboard::item::ItemType::File,
+                serde_json::to_string(&vec![l0_str.clone()]).unwrap(),
+            ),
+            480,
+        ))
+        .unwrap();
+        let l0_file_anim = l0_file["animationPath"].as_str().unwrap();
+        assert!(!l0_file_anim.is_empty());
+        assert_ne!(l0_file_anim, l0_str);
+        assert_eq!(l0_file["media"]["previewTier"], "autoPlayOnFocus");
+
+        // 2. 单帧静态 GIF（StaticImage）：animationPath 强制为空，isGif=false。
+        let single_path = root.path().join("single.gif");
+        std::fs::write(&single_path, make_gif(32, 32, 1)).unwrap();
+        let single_reply = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                3,
+                "single-gif",
+                crate::clipboard::item::ItemType::Image,
+                single_path.to_string_lossy().into_owned(),
+            ),
+            480,
+        ))
+        .unwrap();
+        assert_eq!(single_reply["animationPath"], "");
+        assert_eq!(single_reply["media"]["previewTier"], "staticImage");
+        assert_eq!(single_reply["isGif"], false);
+
+        // 3. Level 1（201 帧超预算）：animationPath 强制为空，previewTier=staticPosterOnly，isGif=true。
+        let l1_path = root.path().join("level1-201f.gif");
+        std::fs::write(&l1_path, make_gif(16, 16, 201)).unwrap();
+        let l1_reply = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                4,
+                "l1-gif",
+                crate::clipboard::item::ItemType::Image,
+                l1_path.to_string_lossy().into_owned(),
+            ),
+            480,
+        ))
+        .unwrap();
+        assert_eq!(l1_reply["animationPath"], "");
+        assert_eq!(l1_reply["media"]["previewTier"], "staticPosterOnly");
+        assert_eq!(l1_reply["media"]["degradeReason"], "tooManyFrames");
+        assert_eq!(l1_reply["isGif"], true);
+
+        // 4. Level 2（4096x4096 超单帧像素预算与缺失文件）：animationPath 强制为空，previewTier=metadataPlaceholderOnly。
+        let l2_path = root.path().join("level2-4096.gif");
+        std::fs::write(&l2_path, make_gif(4096, 4096, 2)).unwrap();
+        let l2_reply = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                5,
+                "l2-gif",
+                crate::clipboard::item::ItemType::Image,
+                l2_path.to_string_lossy().into_owned(),
+            ),
+            480,
+        ))
+        .unwrap();
+        assert_eq!(l2_reply["animationPath"], "");
+        assert_eq!(l2_reply["media"]["previewTier"], "metadataPlaceholderOnly");
+        assert_eq!(l2_reply["media"]["degradeReason"], "resolutionTooLarge");
+
+        let missing_path = root.path().join("missing-anim.gif");
+        let missing_reply = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                6,
+                "missing-gif",
+                crate::clipboard::item::ItemType::Image,
+                missing_path.to_string_lossy().into_owned(),
+            ),
+            480,
+        ))
+        .unwrap();
+        assert_eq!(missing_reply["animationPath"], "");
+        assert_eq!(missing_reply["animationSha256"], "");
+        assert_eq!(missing_reply["assetPath"], "");
+        assert_eq!(
+            missing_reply["media"]["previewTier"],
+            "metadataPlaceholderOnly"
+        );
+        assert_eq!(missing_reply["media"]["degradeReason"], "sourceMissing");
+
+        // 5. 同路径原位换源回归（红线 02/04）：A（L0 可播）被同路径 201 帧 L1 B 替换后，
+        //    resolve_card_animated_for_item 必须返回空 animationPath/animationSha256、L1 元数据，
+        //    并将同快照 assetPath 刷新为 B 的新静态海报（绝不残留 A 海报），且 L0 摘要严格等于受控副本 SHA-256。
+        let inplace_path = root.path().join("inplace-swap.gif");
+        let bytes_a = make_gif(16, 16, 3);
+        std::fs::write(&inplace_path, &bytes_a).unwrap();
+        let reply_a = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                7,
+                "inplace-swap",
+                crate::clipboard::item::ItemType::Image,
+                inplace_path.to_string_lossy().into_owned(),
+            ),
+            480,
+        ))
+        .unwrap();
+        let anim_path_a = reply_a["animationPath"].as_str().unwrap().to_string();
+        let anim_sha_a = reply_a["animationSha256"].as_str().unwrap().to_string();
+        let poster_path_a = reply_a["assetPath"].as_str().unwrap().to_string();
+        assert!(!anim_path_a.is_empty());
+        assert_ne!(anim_path_a, inplace_path.to_string_lossy());
+        assert_eq!(anim_sha_a.len(), 64);
+        assert!(!poster_path_a.is_empty());
+        {
+            use sha2::{Digest, Sha256};
+            let copy_bytes = std::fs::read(&anim_path_a).unwrap();
+            assert_eq!(hex::encode(Sha256::digest(&copy_bytes)), anim_sha_a);
+        }
+
+        // 原位覆写为 201 帧 L1 B（不同尺寸/像素，强制刷新静态海报）。
+        let bytes_b_l1 = make_gif(20, 20, 201);
+        std::fs::write(&inplace_path, &bytes_b_l1).unwrap();
+        let reply_b = tauri::async_runtime::block_on(super::resolve_card_animated_for_item(
+            make_item(
+                7,
+                "inplace-swap",
+                crate::clipboard::item::ItemType::Image,
+                inplace_path.to_string_lossy().into_owned(),
+            ),
+            480,
+        ))
+        .unwrap();
+        assert_eq!(reply_b["animationPath"], "");
+        assert_eq!(reply_b["animationSha256"], "");
+        assert_eq!(reply_b["media"]["previewTier"], "staticPosterOnly");
+        assert_eq!(reply_b["media"]["degradeReason"], "tooManyFrames");
+        let poster_path_b = reply_b["assetPath"].as_str().unwrap().to_string();
+        assert!(!poster_path_b.is_empty());
+        assert_ne!(
+            poster_path_b, poster_path_a,
+            "原位换源为 201 帧 L1 B 后必须返回新静态海报路径，绝不可残留旧 A 海报"
+        );
+
+        crate::config::save(crate::config::Config::default());
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[ignore = "requires the Windows App SDK runtime and an interactive desktop"]
@@ -3543,6 +3913,307 @@ mod tests {
         assert!(
             result.is_ok(),
             "native focus activation probe failed: {result:?}"
+        );
+    }
+
+    // 极简无损 GIF LZW 编码器（固定 4 色全局调色板，min_code_size=2），保证每帧字节与 GCE Disposal=2 100% 精确可控。
+    #[cfg(debug_assertions)]
+    fn encode_gif_lzw_min2(indices: &[u8]) -> Vec<u8> {
+        const MIN_CODE_SIZE: u8 = 2;
+        const CLEAR_CODE: u16 = 4;
+        const EOI_CODE: u16 = 5;
+        const MAX_TABLE_SIZE: usize = 4096;
+
+        let mut bit_buf: u32 = 0;
+        let mut bit_count: u8 = 0;
+        let mut stream: Vec<u8> = Vec::with_capacity(indices.len() / 2 + 16);
+
+        let emit = |code: u16,
+                    code_size: u8,
+                    bit_buf: &mut u32,
+                    bit_count: &mut u8,
+                    stream: &mut Vec<u8>| {
+            *bit_buf |= (code as u32) << *bit_count;
+            *bit_count += code_size;
+            while *bit_count >= 8 {
+                stream.push((*bit_buf & 0xFF) as u8);
+                *bit_buf >>= 8;
+                *bit_count -= 8;
+            }
+        };
+
+        let mut table: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::new();
+        let mut next_code: u16 = 6;
+        let mut code_size: u8 = MIN_CODE_SIZE + 1;
+
+        emit(
+            CLEAR_CODE,
+            code_size,
+            &mut bit_buf,
+            &mut bit_count,
+            &mut stream,
+        );
+        if let Some((&first, rest)) = indices.split_first() {
+            let mut prefix: u16 = first as u16;
+            for &sym in rest {
+                if let Some(&existing) = table.get(&(prefix, sym)) {
+                    prefix = existing;
+                } else {
+                    emit(prefix, code_size, &mut bit_buf, &mut bit_count, &mut stream);
+                    if (next_code as usize) < MAX_TABLE_SIZE {
+                        // 解码器在读取下一个编码前已插入的条目比编码器少 1，因此需在当前编码刚达 2^code_size 时再升码宽。
+                        if next_code == (1u16 << code_size) && code_size < 12 {
+                            code_size += 1;
+                        }
+                        table.insert((prefix, sym), next_code);
+                        next_code += 1;
+                    } else {
+                        emit(
+                            CLEAR_CODE,
+                            code_size,
+                            &mut bit_buf,
+                            &mut bit_count,
+                            &mut stream,
+                        );
+                        table.clear();
+                        next_code = 6;
+                        code_size = MIN_CODE_SIZE + 1;
+                    }
+                    prefix = sym as u16;
+                }
+            }
+            emit(prefix, code_size, &mut bit_buf, &mut bit_count, &mut stream);
+        }
+        emit(
+            EOI_CODE,
+            code_size,
+            &mut bit_buf,
+            &mut bit_count,
+            &mut stream,
+        );
+        if bit_count > 0 {
+            stream.push((bit_buf & 0xFF) as u8);
+        }
+
+        // 组装 GIF LZW 子块（每块至多 255 字节，以 0x00 结尾）。
+        let mut out = Vec::with_capacity(stream.len() + stream.len() / 255 + 4);
+        out.push(MIN_CODE_SIZE);
+        for chunk in stream.chunks(255) {
+            out.push(chunk.len() as u8);
+            out.extend_from_slice(chunk);
+        }
+        out.push(0x00);
+        out
+    }
+
+    // 构造精确 GIF89a 多帧动图（调色板：0=透明、1=纯红、2=纯蓝、3=纯绿；支持 Disposal=2、延迟与 loop=0）。
+    #[cfg(debug_assertions)]
+    fn build_probe_gif89a(width: u16, height: u16, delay_cs: u16, frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&width.to_le_bytes());
+        gif.extend_from_slice(&height.to_le_bytes());
+        // 全局调色板标志=1、色深=8bit、大小=4色 (0x91)，背景索引=0，宽高比=0。
+        gif.extend_from_slice(&[0x91, 0x00, 0x00]);
+        // 4 色全局调色板：0=(0,0,0)透明, 1=(255,0,0)纯红, 2=(0,0,255)纯蓝, 3=(0,255,0)纯绿。
+        gif.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+        ]);
+        // NETSCAPE2.0 无限循环扩展（loop=0）。
+        gif.extend_from_slice(&[
+            0x21, 0xFF, 0x0B, b'N', b'E', b'T', b'S', b'C', b'A', b'P', b'E', b'2', b'.', b'0',
+            0x03, 0x01, 0x00, 0x00, 0x00,
+        ]);
+
+        for frame_indices in frames {
+            assert_eq!(frame_indices.len(), width as usize * height as usize);
+            // Graphic Control Extension：Disposal=2（Restore to Background）+ Transparent Flag=1 => packed=0x09，透明索引=0。
+            gif.extend_from_slice(&[
+                0x21,
+                0xF9,
+                0x04,
+                0x09,
+                (delay_cs & 0xFF) as u8,
+                (delay_cs >> 8) as u8,
+                0x00,
+                0x00,
+            ]);
+            // Image Descriptor：覆盖完整逻辑画布。
+            gif.push(0x2C);
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&0u16.to_le_bytes());
+            gif.extend_from_slice(&width.to_le_bytes());
+            gif.extend_from_slice(&height.to_le_bytes());
+            gif.push(0x00);
+            gif.extend_from_slice(&encode_gif_lzw_min2(frame_indices));
+        }
+        gif.push(0x3B);
+        gif
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[ignore = "requires the Windows App SDK runtime and an interactive desktop"]
+    fn native_gif_streaming_probe() {
+        use image::AnimationDecoder;
+        use std::io::Cursor;
+
+        let temp_dir = tempfile::tempdir().expect("创建隔离探针临时目录失败");
+        let dir_path = temp_dir.path();
+
+        // 1. 构造 64x64 透明双帧 GIF（120ms/帧、loop=0、Disposal=2）：
+        //    第 0 帧左半不透明纯红 / 右半全透明；第 1 帧清背景后右半不透明纯蓝 / 左半全透明。
+        let mut frame0 = vec![0u8; 64 * 64];
+        let mut frame1 = vec![0u8; 64 * 64];
+        for y in 0..64usize {
+            for x in 0..64usize {
+                if x < 32 {
+                    frame0[y * 64 + x] = 1; // 纯红
+                    frame1[y * 64 + x] = 0; // 全透明
+                } else {
+                    frame0[y * 64 + x] = 0; // 全透明
+                    frame1[y * 64 + x] = 2; // 纯蓝
+                }
+            }
+        }
+        let transparent_two_frame_bytes = build_probe_gif89a(64, 64, 12, &[frame0, frame1]);
+
+        // 使用生产级 gif_inspect 与 image::GifDecoder 双重验证样本正确性（含 Disposal=2 清背景）。
+        let inspect_two = crate::gif_inspect::inspect_gif(
+            &transparent_two_frame_bytes,
+            crate::clipboard_budget::ImageOperation::Automatic,
+        )
+        .expect("透明双帧 GIF 探测失败");
+        assert_eq!(inspect_two.kind, crate::gif_inspect::GifKind::ValidAnimated);
+        assert_eq!((inspect_two.width, inspect_two.height), (64, 64));
+        assert_eq!(inspect_two.frame_count, 2);
+        assert!(inspect_two.all_frames_verified);
+
+        let decoded_frames: Vec<_> =
+            image::codecs::gif::GifDecoder::new(Cursor::new(&transparent_two_frame_bytes))
+                .expect("GifDecoder 初始化失败")
+                .into_frames()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("GifDecoder 帧解码失败");
+        assert_eq!(decoded_frames.len(), 2);
+        // 核验第 0 帧：左纯红、右全透明。
+        assert_eq!(
+            decoded_frames[0].buffer().get_pixel(8, 32).0,
+            [255, 0, 0, 255]
+        );
+        assert_eq!(decoded_frames[0].buffer().get_pixel(48, 32).0, [0, 0, 0, 0]);
+        // 核验第 1 帧：Disposal=2 清背景后左全透明、右纯蓝。
+        assert_eq!(decoded_frames[1].buffer().get_pixel(8, 32).0, [0, 0, 0, 0]);
+        assert_eq!(
+            decoded_frames[1].buffer().get_pixel(48, 32).0,
+            [0, 0, 255, 255]
+        );
+
+        // 生成第 0 帧静态 PNG 海报（严格复用生产 decode_gif_first_frame_rgba）。
+        let poster_rgba = crate::gif_inspect::decode_gif_first_frame_rgba(
+            &transparent_two_frame_bytes,
+            crate::clipboard_budget::ImageOperation::Automatic,
+        )
+        .expect("生成第 0 帧静态 PNG 失败");
+        let poster_path = dir_path.join("transparent_poster_frame0.png");
+        poster_rgba
+            .save(&poster_path)
+            .expect("保存第 0 帧静态 PNG 失败");
+
+        let two_frame_path = dir_path.join("transparent_two_frame.gif");
+        let delete_target_path = dir_path.join("delete_lock_target.gif");
+        std::fs::write(&two_frame_path, &transparent_two_frame_bytes).expect("写入双帧 GIF 失败");
+        std::fs::write(&delete_target_path, &transparent_two_frame_bytes)
+            .expect("写入删除测试 GIF 失败");
+
+        // 2. 构造中等代表性多帧 GIF（320x240、20 帧、每帧变化色块）与小 GIF（64x64、4 帧）。
+        let mut medium_frames = Vec::with_capacity(20);
+        for f in 0..20usize {
+            let mut pixels = vec![0u8; 320 * 240];
+            for y in 0..240usize {
+                for x in 0..320usize {
+                    let stripe = ((x / 16) + (y / 16) + f) % 4;
+                    pixels[y * 320 + x] = stripe as u8;
+                }
+            }
+            medium_frames.push(pixels);
+        }
+        let medium_gif_bytes = build_probe_gif89a(320, 240, 8, &medium_frames);
+        let inspect_med = crate::gif_inspect::inspect_gif(
+            &medium_gif_bytes,
+            crate::clipboard_budget::ImageOperation::Automatic,
+        )
+        .expect("中等 20 帧 GIF 探测失败");
+        assert_eq!(inspect_med.kind, crate::gif_inspect::GifKind::ValidAnimated);
+        assert_eq!(inspect_med.frame_count, 20);
+        assert!(inspect_med.all_frames_verified);
+        assert!(medium_gif_bytes.len() <= crate::clipboard_budget::ANIMATION_SOURCE_BYTES as usize);
+        std::fs::write(dir_path.join("medium_320x240_20f.gif"), &medium_gif_bytes)
+            .expect("写入中等 GIF 失败");
+
+        let mut small_frames = Vec::with_capacity(4);
+        for f in 0..4usize {
+            let mut pixels = vec![0u8; 64 * 64];
+            let color = ((f % 3) + 1) as u8;
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    if ((x / 8) + f) % 2 == 0 {
+                        pixels[y * 64 + x] = color;
+                    }
+                }
+            }
+            small_frames.push(pixels);
+        }
+        let small_gif_bytes = build_probe_gif89a(64, 64, 8, &small_frames);
+        let inspect_small = crate::gif_inspect::inspect_gif(
+            &small_gif_bytes,
+            crate::clipboard_budget::ImageOperation::Automatic,
+        )
+        .expect("小 4 帧 GIF 探测失败");
+        assert_eq!(
+            inspect_small.kind,
+            crate::gif_inspect::GifKind::ValidAnimated
+        );
+        assert_eq!(inspect_small.frame_count, 4);
+        assert!(inspect_small.all_frames_verified);
+        std::fs::write(dir_path.join("small_64x64_4f.gif"), &small_gif_bytes)
+            .expect("写入小 GIF 失败");
+
+        eprintln!(
+            "[GIF_PROBE][FIXTURES] twoFrame={}B posterPng={}B medium320x240x20={}B small64x64x4={}B",
+            transparent_two_frame_bytes.len(),
+            std::fs::metadata(&poster_path).map(|m| m.len()).unwrap_or(0),
+            medium_gif_bytes.len(),
+            small_gif_bytes.len(),
+        );
+
+        let result = (|| -> Result<(), String> {
+            super::initialize_native(false, true)?;
+            let panel = super::api()?;
+            let test = unsafe {
+                super::GetProcAddress(
+                    panel._module.as_ptr(),
+                    b"vpaste_winui_test_gif_streaming_probe\0".as_ptr().cast(),
+                )
+            };
+            if test.is_null() {
+                return Err("WinUI GIF streaming probe export is missing".to_string());
+            }
+            let wide_dir = super::wide_null(dir_path.as_os_str());
+            let test: unsafe extern "C" fn(*const u16, *mut u32) -> i32 =
+                unsafe { std::mem::transmute(test) };
+            let mut stage = 0;
+            let status = unsafe { test(wide_dir.as_ptr(), &mut stage) };
+            eprintln!(
+                "WinUI GIF streaming probe: stage={stage}, HRESULT=0x{:08X}",
+                status as u32
+            );
+            super::check_hresult(&format!("GIF streaming probe stage {stage}"), status)
+        })();
+        super::shutdown();
+        assert!(
+            result.is_ok(),
+            "native GIF streaming probe failed: {result:?}"
         );
     }
 }

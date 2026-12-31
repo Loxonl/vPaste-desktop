@@ -53,9 +53,27 @@ impl CardSize {
 pub(crate) struct MediaResource {
     pub(crate) asset_path: String,
     pub(crate) metadata: HistoryImageMetadata,
+    /// 同快照静态卡片海报路径（供 WebView `animated` 复核换源/降级时直接同步更新底图，绝不二次回查旧热缓存）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) card_asset_path: Option<String>,
     /// 当前资源绑定的不可变源内容 SHA-256 摘要（仅进程内校验使用，不对外序列化）。
     #[serde(skip)]
     pub(crate) content_digest: Option<String>,
+}
+
+impl MediaResource {
+    fn new(
+        asset_path: String,
+        metadata: HistoryImageMetadata,
+        content_digest: Option<String>,
+    ) -> Self {
+        Self {
+            asset_path,
+            metadata,
+            card_asset_path: None,
+            content_digest,
+        }
+    }
 }
 
 /// 内部区分卡片缩略图构建错误类型，严格隔离超限/损坏降级与可恢复 I/O 重试。
@@ -413,30 +431,22 @@ fn prepare_captured_card_at_width(
     }
     if metadata.preview_tier == GifPreviewTier::MetadataPlaceholderOnly || metadata.preview_limited
     {
-        return Ok(MediaResource {
-            asset_path: String::new(),
-            metadata,
-            content_digest: Some(digest),
-        });
+        return Ok(MediaResource::new(String::new(), metadata, Some(digest)));
     }
     // 采集预热与前台 Card 加载共享同一份内容 SHA-256 缩略图键，避免重复解码且彻底绑定内容真值。
     let key = digest_card_key(&digest);
     match card_asset_for_key(path, Some(bytes), size, &key) {
-        Ok(asset_path) => Ok(MediaResource {
-            asset_path,
-            metadata,
-            content_digest: Some(digest),
-        }),
-        Err(CardAssetError::Limit) => Ok(MediaResource {
-            asset_path: String::new(),
-            metadata: degrade_card_metadata(metadata, GifDegradeReason::DecodedMemoryTooLarge),
-            content_digest: Some(digest),
-        }),
-        Err(CardAssetError::Decode) => Ok(MediaResource {
-            asset_path: String::new(),
-            metadata: degrade_card_metadata(metadata, GifDegradeReason::DecodeFailed),
-            content_digest: Some(digest),
-        }),
+        Ok(asset_path) => Ok(MediaResource::new(asset_path, metadata, Some(digest))),
+        Err(CardAssetError::Limit) => Ok(MediaResource::new(
+            String::new(),
+            degrade_card_metadata(metadata, GifDegradeReason::DecodedMemoryTooLarge),
+            Some(digest),
+        )),
+        Err(CardAssetError::Decode) => Ok(MediaResource::new(
+            String::new(),
+            degrade_card_metadata(metadata, GifDegradeReason::DecodeFailed),
+            Some(digest),
+        )),
         Err(CardAssetError::Io(err)) => Err(err),
     }
 }
@@ -462,11 +472,11 @@ pub(crate) async fn resolve_for_card_width(
     };
     // 源文件缺失时统一返回 Level 2 SourceMissing 元数据占位，避免上层误判为可重试错误。
     if source_file_len_or_missing(&path)?.is_none() {
-        return Ok(MediaResource {
-            asset_path: String::new(),
-            metadata: HistoryImageMetadata::source_missing(&path),
-            content_digest: None,
-        });
+        return Ok(MediaResource::new(
+            String::new(),
+            HistoryImageMetadata::source_missing(&path),
+            None,
+        ));
     }
     let fingerprint = image_preview::source_cache_key(&path)
         .ok_or_else(|| "image source is missing".to_string())?;
@@ -755,7 +765,45 @@ enum ReconcileStepOutcome {
     Retry,
 }
 
-/// 供 AppKit `display_card` 及跨平台测试使用的动图二次复核与静态海报一致性收敛入口：
+/// 供 WebView `resolve_history_media(intent: "animated")` 使用的同快照动图复核与热缓存收敛入口：
+/// - 始终单次读取源字节快照复核真实摘要与分档；
+/// - 若源已被同长同 mtime 原位替换（如红 L0 A → 绿可播 L0 B 或绿 201 帧 L1 B 或 L2），
+///   CAS 淘汰旧 `Card` 内存热缓存并落盘新静态海报与元数据，回包同步携带 `card_asset_path`，
+///   确保失焦后直接还原新静态海报、L1 降级后停止重查且后续 `Card(refresh=false)` 绝不回流旧红 A。
+pub(crate) async fn resolve_animated_for_card_width(
+    path: String,
+    refresh: bool,
+    width: u32,
+) -> Result<MediaResource, String> {
+    let _ = CardSize::from_width(width)?;
+    if source_file_len_or_missing(&path)?.is_none() {
+        return Ok(MediaResource {
+            asset_path: String::new(),
+            metadata: HistoryImageMetadata::source_missing(&path),
+            card_asset_path: Some(String::new()),
+            content_digest: None,
+        });
+    }
+    let initial_card =
+        resolve_for_card_width(path.clone(), MediaIntent::Card, refresh, width).await?;
+    let (final_card, animation_path) =
+        reconcile_display_card_inner(path, initial_card, width, true).await;
+    let card_asset = if final_card.metadata.preview_tier == GifPreviewTier::MetadataPlaceholderOnly
+        || final_card.metadata.preview_limited
+    {
+        String::new()
+    } else {
+        final_card.asset_path
+    };
+    Ok(MediaResource {
+        asset_path: animation_path,
+        metadata: final_card.metadata,
+        card_asset_path: Some(card_asset),
+        content_digest: final_card.content_digest,
+    })
+}
+
+/// 供 AppKit `display_card`、WinUI `cardAnimated` 及跨平台测试使用的动图二次复核与静态海报一致性收敛入口：
 /// - 读快照前先等完同源 `active_refreshes` 屏障并锁定 `(start_fingerprint, start_generation)`；
 /// - 仅读一次不可变源字节快照，若摘要变更或档位降级，在 `CACHE` 锁内执行 CAS 校验并持 `RefreshBarrierGuard`
 ///   直至新元数据与新静态海报全部落盘；CAS 失败绝不事后自增代次覆盖更新状态，而是按最新磁盘重试一次；
@@ -765,16 +813,21 @@ pub(crate) async fn reconcile_display_card_with_animation(
     card: MediaResource,
     width: u32,
 ) -> (MediaResource, String) {
-    if !card.metadata.allows_gif_autoplay() {
+    reconcile_display_card_inner(path, card, width, false).await
+}
+
+async fn reconcile_display_card_inner(
+    path: String,
+    card: MediaResource,
+    width: u32,
+    force_reconcile: bool,
+) -> (MediaResource, String) {
+    if !force_reconcile && !card.metadata.allows_gif_autoplay() {
         return (card, String::new());
     }
     let Ok(size) = CardSize::from_width(width) else {
         return (
-            MediaResource {
-                asset_path: String::new(),
-                metadata: card.metadata,
-                content_digest: None,
-            },
+            MediaResource::new(String::new(), card.metadata, None),
             String::new(),
         );
     };
@@ -784,11 +837,11 @@ pub(crate) async fn reconcile_display_card_with_animation(
         let (start_fingerprint, start_generation) = loop {
             let Some(fp) = image_preview::source_cache_key(&path) else {
                 return (
-                    MediaResource {
-                        asset_path: String::new(),
-                        metadata: HistoryImageMetadata::source_missing(&path),
-                        content_digest: None,
-                    },
+                    MediaResource::new(
+                        String::new(),
+                        HistoryImageMetadata::source_missing(&path),
+                        None,
+                    ),
                     String::new(),
                 );
             };
@@ -810,11 +863,7 @@ pub(crate) async fn reconcile_display_card_with_animation(
 
         let Ok(_permit) = MEDIA_WORK.acquire().await else {
             return (
-                MediaResource {
-                    asset_path: String::new(),
-                    metadata: card.metadata,
-                    content_digest: None,
-                },
+                MediaResource::new(String::new(), card.metadata, None),
                 String::new(),
             );
         };
@@ -836,11 +885,7 @@ pub(crate) async fn reconcile_display_card_with_animation(
             _ => {
                 // 二次 CAS 仍竞争或工作线程异常：保守返回空资产，绝不返回旧图也不固化假失败。
                 return (
-                    MediaResource {
-                        asset_path: String::new(),
-                        metadata: card.metadata,
-                        content_digest: None,
-                    },
+                    MediaResource::new(String::new(), card.metadata, None),
                     String::new(),
                 );
             }
@@ -848,11 +893,7 @@ pub(crate) async fn reconcile_display_card_with_animation(
     }
 
     (
-        MediaResource {
-            asset_path: String::new(),
-            metadata: card.metadata,
-            content_digest: None,
-        },
+        MediaResource::new(String::new(), card.metadata, None),
         String::new(),
     )
 }
@@ -866,11 +907,7 @@ fn reconcile_display_card_blocking(
 ) -> ReconcileStepOutcome {
     let transient_empty = |metadata: HistoryImageMetadata, digest: Option<String>| {
         ReconcileStepOutcome::Done((
-            MediaResource {
-                asset_path: String::new(),
-                metadata,
-                content_digest: digest,
-            },
+            MediaResource::new(String::new(), metadata, digest),
             String::new(),
         ))
     };
@@ -880,11 +917,11 @@ fn reconcile_display_card_blocking(
         Ok(None) => {
             let _ = invalidate_source_and_bump_generation(start_fingerprint);
             return ReconcileStepOutcome::Done((
-                MediaResource {
-                    asset_path: String::new(),
-                    metadata: HistoryImageMetadata::source_missing(path),
-                    content_digest: None,
-                },
+                MediaResource::new(
+                    String::new(),
+                    HistoryImageMetadata::source_missing(path),
+                    None,
+                ),
                 String::new(),
             ));
         }
@@ -909,11 +946,7 @@ fn reconcile_display_card_blocking(
                     None,
                 );
                 ReconcileStepOutcome::Done((
-                    MediaResource {
-                        asset_path: String::new(),
-                        metadata: oversized,
-                        content_digest: None,
-                    },
+                    MediaResource::new(String::new(), oversized, None),
                     String::new(),
                 ))
             }
@@ -954,26 +987,28 @@ fn reconcile_display_card_blocking(
             Some(digest.clone()),
         );
         return ReconcileStepOutcome::Done((
-            MediaResource {
-                asset_path: String::new(),
-                metadata: degraded,
-                content_digest: Some(digest),
-            },
+            MediaResource::new(String::new(), degraded, Some(digest)),
             String::new(),
         ));
     };
 
     let same_content = card.content_digest.as_deref() == Some(digest.as_str());
     let same_tier = actual.preview_tier == card.metadata.preview_tier;
-    if same_content && same_tier && actual.allows_gif_autoplay() {
+    let is_placeholder =
+        actual.preview_tier == GifPreviewTier::MetadataPlaceholderOnly || actual.preview_limited;
+    let has_valid_poster = is_placeholder || is_valid_cached_card_asset(&card.asset_path);
+    if same_content && same_tier && has_valid_poster {
         // 核验期间未发生换代或指纹切换才放行旧热卡；否则按最新磁盘重试。
         if current_generation_for_fingerprint(start_fingerprint) != start_generation
             || image_preview::source_cache_key(path).as_deref() != Some(start_fingerprint)
         {
             return ReconcileStepOutcome::Retry;
         }
-        let animation_path =
-            crate::image_preview_asset_from_bytes(path, &bytes).unwrap_or_default();
+        let animation_path = if actual.allows_gif_autoplay() {
+            crate::image_preview_asset_from_bytes(path, &bytes).unwrap_or_default()
+        } else {
+            String::new()
+        };
         return ReconcileStepOutcome::Done((card, animation_path));
     }
 
@@ -984,7 +1019,7 @@ fn reconcile_display_card_blocking(
         return ReconcileStepOutcome::Retry;
     };
 
-    if actual.preview_tier == GifPreviewTier::MetadataPlaceholderOnly || actual.preview_limited {
+    if is_placeholder {
         publish_metadata_if_current(
             path,
             start_fingerprint,
@@ -994,11 +1029,7 @@ fn reconcile_display_card_blocking(
             Some(digest.clone()),
         );
         return ReconcileStepOutcome::Done((
-            MediaResource {
-                asset_path: String::new(),
-                metadata: actual,
-                content_digest: Some(digest),
-            },
+            MediaResource::new(String::new(), actual, Some(digest)),
             String::new(),
         ));
     }
@@ -1022,11 +1053,7 @@ fn reconcile_display_card_blocking(
                 String::new()
             };
             ReconcileStepOutcome::Done((
-                MediaResource {
-                    asset_path,
-                    metadata: actual,
-                    content_digest: Some(digest),
-                },
+                MediaResource::new(asset_path, actual, Some(digest)),
                 animation_path,
             ))
         }
@@ -1041,11 +1068,7 @@ fn reconcile_display_card_blocking(
                 Some(digest.clone()),
             );
             ReconcileStepOutcome::Done((
-                MediaResource {
-                    asset_path: String::new(),
-                    metadata: degraded,
-                    content_digest: Some(digest),
-                },
+                MediaResource::new(String::new(), degraded, Some(digest)),
                 String::new(),
             ))
         }
@@ -1060,11 +1083,7 @@ fn reconcile_display_card_blocking(
                 Some(digest.clone()),
             );
             ReconcileStepOutcome::Done((
-                MediaResource {
-                    asset_path: String::new(),
-                    metadata: degraded,
-                    content_digest: Some(digest),
-                },
+                MediaResource::new(String::new(), degraded, Some(digest)),
                 String::new(),
             ))
         }
@@ -1119,11 +1138,11 @@ fn build_with_size_for_generation(
     is_refresh: bool,
 ) -> Result<MediaResource, String> {
     let Some(source_bytes) = source_file_len_or_missing(path)? else {
-        return Ok(MediaResource {
-            asset_path: String::new(),
-            metadata: HistoryImageMetadata::source_missing(path),
-            content_digest: None,
-        });
+        return Ok(MediaResource::new(
+            String::new(),
+            HistoryImageMetadata::source_missing(path),
+            None,
+        ));
     };
     if refresh {
         #[cfg(test)]
@@ -1144,11 +1163,11 @@ fn build_with_size_for_generation(
     if source_bytes > image_preview::CARD_PREVIEW_MAX_SOURCE_BYTES {
         // 超 32 MiB 仅对 GIF 走 13 字节 O(1) 轻读头保留格式与逻辑宽高，零像素解码；
         // 若打开/读头遇 I/O 报错直接向上返回 Err，绝不落盘伪造元数据。
-        return Ok(MediaResource {
-            asset_path: String::new(),
-            metadata: image_preview::oversized_metadata_for_path(path, source_bytes)?,
-            content_digest: None,
-        });
+        return Ok(MediaResource::new(
+            String::new(),
+            image_preview::oversized_metadata_for_path(path, source_bytes)?,
+            None,
+        ));
     }
 
     match intent {
@@ -1188,18 +1207,10 @@ fn build_with_size_for_generation(
                 }
             }
             if !actual.allows_gif_autoplay() {
-                return Ok(MediaResource {
-                    asset_path: String::new(),
-                    metadata: actual,
-                    content_digest: Some(digest),
-                });
+                return Ok(MediaResource::new(String::new(), actual, Some(digest)));
             }
             let asset_path = crate::image_preview_asset_from_bytes(path, &bytes)?;
-            Ok(MediaResource {
-                asset_path,
-                metadata: actual,
-                content_digest: Some(digest),
-            })
+            Ok(MediaResource::new(asset_path, actual, Some(digest)))
         }
         MediaIntent::Card => {
             // 非刷新且命中有效 schema v2 缓存：若已绑定 content_digest 且目标尺寸 PNG 有效则直接热命中；
@@ -1221,21 +1232,21 @@ fn build_with_size_for_generation(
                     if cached_meta.preview_tier == GifPreviewTier::MetadataPlaceholderOnly
                         || cached_meta.preview_limited
                     {
-                        return Ok(MediaResource {
-                            asset_path: String::new(),
-                            metadata: cached_meta,
-                            content_digest: cached_digest,
-                        });
+                        return Ok(MediaResource::new(
+                            String::new(),
+                            cached_meta,
+                            cached_digest,
+                        ));
                     }
                     if let Some(digest) = cached_digest {
                         let key = digest_card_key(&digest);
                         if let Ok(target) = sized_cache_path(&key, size) {
                             if crate::valid_png_cache_file(&target) {
-                                return Ok(MediaResource {
-                                    asset_path: target.to_string_lossy().into_owned(),
-                                    metadata: cached_meta,
-                                    content_digest: Some(digest),
-                                });
+                                return Ok(MediaResource::new(
+                                    target.to_string_lossy().into_owned(),
+                                    cached_meta,
+                                    Some(digest),
+                                ));
                             }
                         }
                         // 目标尺寸 PNG 尚未生成或损坏：单次读取不可变快照并按真实内容摘要落盘。
@@ -1262,11 +1273,11 @@ fn build_with_size_for_generation(
                         if metadata.preview_tier == GifPreviewTier::MetadataPlaceholderOnly
                             || metadata.preview_limited
                         {
-                            return Ok(MediaResource {
-                                asset_path: String::new(),
+                            return Ok(MediaResource::new(
+                                String::new(),
                                 metadata,
-                                content_digest: Some(actual_digest),
-                            });
+                                Some(actual_digest),
+                            ));
                         }
                         return finalize_card_from_snapshot(
                             path,
@@ -1317,11 +1328,7 @@ fn build_with_size_for_generation(
             if metadata.preview_tier == GifPreviewTier::MetadataPlaceholderOnly
                 || metadata.preview_limited
             {
-                return Ok(MediaResource {
-                    asset_path: String::new(),
-                    metadata,
-                    content_digest: Some(digest),
-                });
+                return Ok(MediaResource::new(String::new(), metadata, Some(digest)));
             }
             let key = digest_card_key(&digest);
             finalize_card_from_snapshot(path, &bytes, size, &key, metadata, Some(digest))
@@ -1334,11 +1341,11 @@ fn build_with_size_for_generation(
                     if cached_meta.preview_tier == GifPreviewTier::MetadataPlaceholderOnly
                         || cached_meta.preview_limited
                     {
-                        return Ok(MediaResource {
-                            asset_path: String::new(),
-                            metadata: cached_meta,
-                            content_digest: cached_digest,
-                        });
+                        return Ok(MediaResource::new(
+                            String::new(),
+                            cached_meta,
+                            cached_digest,
+                        ));
                     }
                 }
             }
@@ -1375,11 +1382,7 @@ fn build_with_size_for_generation(
                 image_preview::decode_card_image(&bytes)?;
             }
             let asset_path = crate::image_preview_asset_from_bytes(path, &bytes)?;
-            Ok(MediaResource {
-                asset_path,
-                metadata: actual,
-                content_digest: Some(digest),
-            })
+            Ok(MediaResource::new(asset_path, actual, Some(digest)))
         }
     }
 }
@@ -1393,21 +1396,17 @@ fn finalize_card_from_snapshot(
     content_digest: Option<String>,
 ) -> Result<MediaResource, String> {
     match card_asset_for_key(path, Some(bytes), size, source_key) {
-        Ok(asset_path) => Ok(MediaResource {
-            asset_path,
-            metadata,
+        Ok(asset_path) => Ok(MediaResource::new(asset_path, metadata, content_digest)),
+        Err(CardAssetError::Limit) => Ok(MediaResource::new(
+            String::new(),
+            degrade_card_metadata(metadata, GifDegradeReason::DecodedMemoryTooLarge),
             content_digest,
-        }),
-        Err(CardAssetError::Limit) => Ok(MediaResource {
-            asset_path: String::new(),
-            metadata: degrade_card_metadata(metadata, GifDegradeReason::DecodedMemoryTooLarge),
+        )),
+        Err(CardAssetError::Decode) => Ok(MediaResource::new(
+            String::new(),
+            degrade_card_metadata(metadata, GifDegradeReason::DecodeFailed),
             content_digest,
-        }),
-        Err(CardAssetError::Decode) => Ok(MediaResource {
-            asset_path: String::new(),
-            metadata: degrade_card_metadata(metadata, GifDegradeReason::DecodeFailed),
-            content_digest,
-        }),
+        )),
         // 彻底删除 Card 失败隐式回退 original() 的路径：可恢复 I/O 错误直接向上返回 Err 供 UI 重试。
         Err(CardAssetError::Io(err)) => Err(err),
     }
@@ -3916,5 +3915,207 @@ mod tests {
         assert!(crate::valid_png_cache_file(std::path::Path::new(
             &card.asset_path
         )));
+    }
+
+    #[test]
+    fn webview_animated_reconcile_invalidates_hot_card_cache_on_same_len_mtime_replacement() {
+        let _guard = crate::TEST_APP_DATA_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        *crate::GLOBAL_APP_DATA_DIR.lock().unwrap() =
+            Some(root.path().to_string_lossy().into_owned());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let encode_solid_gif = |rgba: [u8; 4], frames: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
+            for _ in 0..frames {
+                encoder
+                    .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                        4,
+                        4,
+                        image::Rgba(rgba),
+                    )))
+                    .unwrap();
+            }
+            drop(encoder);
+            out
+        };
+        let pad_gif_to_len = |mut bytes: Vec<u8>, target_len: usize| -> Vec<u8> {
+            assert!(bytes.len() <= target_len);
+            if bytes.len() < target_len {
+                // 在 GIF 结尾 0x3b 前插入无害注释扩展填充到完全相同的字节长度。
+                assert_eq!(bytes.pop(), Some(0x3b));
+                // 需要填充的总字节数（不含末尾 0x3b）：0x21 0xfe + sub-blocks + 0x00。
+                let mut payload_budget = target_len - bytes.len() - 4;
+                bytes.push(0x21);
+                bytes.push(0xfe);
+                while payload_budget > 0 {
+                    // 每个 sub-block 占 (sub + 1) 字节；避免留下 1 字节无法再建 sub-block。
+                    let sub = if payload_budget == 257 {
+                        254
+                    } else {
+                        (payload_budget - 1).min(255)
+                    };
+                    assert!(sub >= 1 && payload_budget >= sub + 1);
+                    bytes.push(sub as u8);
+                    bytes.extend(std::iter::repeat_n(b'p', sub));
+                    payload_budget -= sub + 1;
+                }
+                bytes.push(0x00);
+                bytes.push(0x3b);
+            }
+            assert_eq!(bytes.len(), target_len);
+            bytes
+        };
+
+        // 场景 1：预热红 L0 A 热 Card 缓存 -> 同长同 mtime 原位替换为绿可播 L0 B。
+        let red_a_raw = encode_solid_gif([240, 16, 16, 255], 2);
+        let green_b_raw = encode_solid_gif([16, 220, 48, 255], 2);
+        let green_l1_raw = encode_solid_gif([16, 220, 48, 255], 201);
+        let same_len = red_a_raw
+            .len()
+            .max(green_b_raw.len())
+            .max(green_l1_raw.len())
+            + 32;
+        let red_a = pad_gif_to_len(red_a_raw, same_len);
+        let green_l0_b = pad_gif_to_len(green_b_raw, same_len);
+        let green_l1_b = pad_gif_to_len(green_l1_raw, same_len);
+
+        let path = root.path().join("webview-hot-swap.gif");
+        std::fs::write(&path, &red_a).unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+
+        let warm_a = runtime
+            .block_on(resolve_for_card_width(
+                path_str.clone(),
+                MediaIntent::Card,
+                false,
+                240,
+            ))
+            .unwrap();
+        assert_eq!(
+            warm_a.metadata.preview_tier,
+            GifPreviewTier::AutoPlayOnFocus
+        );
+        let warm_a_px = image::open(&warm_a.asset_path)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0;
+        assert!(
+            warm_a_px[0] > 180 && warm_a_px[1] < 60,
+            "初始热缓存必须为红 A"
+        );
+
+        // 原位同长同 mtime 替换为绿可播 L0 B。
+        std::fs::write(&path, &green_l0_b).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+
+        let anim_b = runtime
+            .block_on(resolve_animated_for_card_width(
+                path_str.clone(),
+                false,
+                240,
+            ))
+            .unwrap();
+        assert_eq!(
+            anim_b.metadata.preview_tier,
+            GifPreviewTier::AutoPlayOnFocus
+        );
+        assert!(!anim_b.asset_path.is_empty());
+        assert_ne!(anim_b.asset_path, path_str);
+        let card_b_path = anim_b
+            .card_asset_path
+            .as_deref()
+            .expect("WebView animated 同快照回包必须携带最新 card_asset_path");
+        assert_ne!(card_b_path, warm_a.asset_path);
+        let card_b_px = image::open(card_b_path)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0;
+        assert!(
+            card_b_px[1] > 160 && card_b_px[0] < 80,
+            "同快照新海报必须为绿 B"
+        );
+
+        // 后续即使以 Card(refresh=false) 查询，也绝不可回流旧红 A。
+        let card_after_b = runtime
+            .block_on(resolve_for_card_width(
+                path_str.clone(),
+                MediaIntent::Card,
+                false,
+                240,
+            ))
+            .unwrap();
+        assert_eq!(card_after_b.asset_path, card_b_path);
+        assert_eq!(
+            card_after_b.metadata.preview_tier,
+            GifPreviewTier::AutoPlayOnFocus
+        );
+
+        // 场景 2：再将同路径以同长同 mtime 原位替换为绿 201 帧 L1 B（StaticPosterOnly）。
+        std::fs::write(&path, &green_l1_b).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+
+        let anim_l1 = runtime
+            .block_on(resolve_animated_for_card_width(
+                path_str.clone(),
+                false,
+                240,
+            ))
+            .unwrap();
+        assert_eq!(
+            anim_l1.metadata.preview_tier,
+            GifPreviewTier::StaticPosterOnly
+        );
+        assert_eq!(
+            anim_l1.metadata.degrade_reason,
+            GifDegradeReason::TooManyFrames
+        );
+        assert!(anim_l1.asset_path.is_empty(), "L1 降级必须返回空动图路径");
+        let card_l1_path = anim_l1
+            .card_asset_path
+            .as_deref()
+            .expect("L1 降级必须同快照返回最新静态海报路径");
+        assert!(!card_l1_path.is_empty());
+        let card_l1_px = image::open(card_l1_path)
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(0, 0)
+            .0;
+        assert!(
+            card_l1_px[1] > 160 && card_l1_px[0] < 80,
+            "L1 新海报必须为绿 B"
+        );
+
+        // 后续 Card(refresh=false) 必须保持 L1 与新海报，绝不可把已降级的 L1 改高回 L0！
+        let card_after_l1 = runtime
+            .block_on(resolve_for_card_width(
+                path_str,
+                MediaIntent::Card,
+                false,
+                240,
+            ))
+            .unwrap();
+        assert_eq!(
+            card_after_l1.metadata.preview_tier,
+            GifPreviewTier::StaticPosterOnly
+        );
+        assert_eq!(card_after_l1.asset_path, card_l1_path);
     }
 }

@@ -262,6 +262,16 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private let list = PanelList()
   private let layout = PanelListLayout()
   private let scroll = PanelScroll()
+  // 全主面板唯一的单活跃 GIF 焦点播放协调器及输入/阻断状态。
+  private let gifCoordinator = PanelGifCoordinator()
+  private var gifFocusArbiter = PanelGifFocusArbiter()
+  private var gifScrolling = false
+  private var gifScrollIdleWork: DispatchWorkItem?
+  // 菜单打开深度引用计数：同时覆盖卡片右键菜单、添加标签菜单与标签右键菜单，全周期持续阻断。
+  private var gifMenuDepth = 0
+  // 覆盖全部独立预览窗（含不抢焦悬浮/Space/PDF 预览）从打开到关闭的全生命周期阻断真相源。
+  private var gifPreviewGate = PanelGifPreviewVisibilityGate()
+  private var accessibilityOptionsObserver: NSObjectProtocol?
   private let media = PanelMedia()
   private var filter = ""
   private var filterIndex = 0
@@ -277,6 +287,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   private lazy var previews = PanelPreviewDriver(hoverEnabled: config.hoverPreviewEnabled) {
     [weak self] operation, args in
     guard let self, !self.closed else { return }
+    // 绝不因 selection 猜测打开预览窗，也绝不因 hover-dismiss 误清手动/固定预览窗；以真实 preview-visibility 为唯一真相源。
+    self.gifPreviewGate.notePreviewDriverSend(operation: operation, mode: args["mode"] as? String)
     if operation == "preview-close" { self.clearPreviewFeedback() }
     if operation == "hover-dismiss" || operation == "preview-close" {
       self.bridge.send(operation, args)
@@ -295,6 +307,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         let message = PanelLanguage.text("Could not preview this item. {error}").replacingOccurrences(of: "{error}", with: error.localizedDescription)
         self.previewError = message
         self.showMessage(message)
+        self.syncActiveGifPlayback()
       }
     }
   }
@@ -510,9 +523,17 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     backdrop.onDisplayOptionsChanged = { [weak self] options in
       guard let self, !self.closed else { return }
       self.queueBar.reducedTransparency = options.reducedTransparency
-      let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-      for view in self.renderedViews.allObjects {
-        view.updateDisplayOptions(increasedContrast: options.increasedContrast, reduceMotion: reduceMotion)
+      self.handleAccessibilityDisplayOptionsChanged()
+    }
+    // 监听系统运行期“减弱动态效果”变更，开启瞬间 0ms 立即停播全部动图。
+    accessibilityOptionsObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, !self.closed else { return }
+        self.handleAccessibilityDisplayOptionsChanged()
       }
     }
     search.placeholderString = PanelLanguage.text("Search clipboard history")
@@ -635,7 +656,10 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     boundsObserver = NotificationCenter.default.addObserver(
       forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
     ) { [weak self] _ in
-      MainActor.assumeIsolated { self?.scheduleViewport() }
+      MainActor.assumeIsolated {
+        self?.handleScrollBoundsChanged()
+        self?.scheduleViewport()
+      }
     }
     bridge.changed = { [weak self] in self?.requestHistorySync() }
     bridge.event = { [weak self] name, value in
@@ -677,9 +701,25 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       } else if name == "tab-order-changed" {
         if !self.dragging { self.refreshTabs() }
       } else if name == "preview-focused", let number = value["windowNumber"] as? Int {
+        self.gifPreviewGate.applyPreviewFocused()
+        self.gifCoordinator.stop(bumpEpoch: true)
         self.retainMainAppearanceForPreview(windowNumber: number)
+      } else if name == "preview-visibility", let visible = value["visible"] as? Bool {
+        // 统一追踪所有预览窗（含不抢焦悬浮/Space/PDF 预览）从打开到关闭的全生命周期阻断真相源。
+        self.gifPreviewGate.applyPreviewVisibility(visible)
+        if visible {
+          self.gifCoordinator.stop(bumpEpoch: true)
+        } else {
+          self.syncActiveGifPlayback()
+        }
       } else if name == "preview-pdf" {
         self.pdfWindowNumber = value["windowNumber"] as? Int
+        self.gifPreviewGate.applyPdfWindow(self.pdfWindowNumber != nil)
+        if self.pdfWindowNumber != nil {
+          self.gifCoordinator.stop(bumpEpoch: true)
+        } else {
+          self.syncActiveGifPlayback()
+        }
       } else if name == "preview-hover", let inside = value["inside"] as? Bool {
         self.previews.pointerInPreview(inside)
       } else if name == "preview-navigation" {
@@ -740,7 +780,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     let epoch = pasteQueue.activationEpoch
     guard let status = try? panelDecode(PanelPasteQueueStatus.self, value), pasteQueue.apply(status) else { return false }
     if wasActive != pasteQueue.active || epoch != status.activationEpoch { queueKeyboardTarget = nil }
-    if !wasActive && pasteQueue.active { previews.clear() }
+    if !wasActive && pasteQueue.active {
+      previews.clear()
+      // 进入粘贴队列多选模式时一律 0ms 全停主卡动图。
+      gifCoordinator.stop(bumpEpoch: true)
+    }
     refreshQueueSelectionUI()
     return true
   }
@@ -762,6 +806,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
         ? ref(path.item).map { pasteQueue.selectedHashes.contains($0.hash) } ?? false
         : path.item == selected
     }
+    syncActiveGifPlayback()
   }
   private func toggleQueueSelection(at index: Int) {
     guard !queueRequestPending, !pasteQueue.selectionBusy, let entry = ref(index) else { return }
@@ -949,6 +994,12 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   func dismiss(animated: Bool = true) {
     guard !closed, !hiddenForCardDrag else { return }
+    gifCoordinator.stop(bumpEpoch: true)
+    gifFocusArbiter.resetPointer(clearBaseline: true)
+    gifPreviewGate.reset()
+    gifScrollIdleWork?.cancel()
+    gifScrollIdleWork = nil
+    gifScrolling = false
     pendingResumePaste = nil
     pendingSubmit = nil
     removalPendingUndo = false
@@ -976,6 +1027,9 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   func windowWillClose(_ notification: Notification) {
     guard !closed else { return }
+    gifCoordinator.stop(bumpEpoch: true)
+    gifScrollIdleWork?.cancel()
+    gifScrollIdleWork = nil
     saveCheckpoint(force: true)
     closed = true
     bridge.setKey(false)
@@ -1002,6 +1056,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
     }
     workspaceActivationObserver = nil
+    if let accessibilityOptionsObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(accessibilityOptionsObserver)
+    }
+    accessibilityOptionsObserver = nil
+    gifPreviewGate.reset()
+    gifMenuDepth = 0
+    gifFocusArbiter.resetPointer(clearBaseline: true)
     if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
     globalMouseMonitor = nil
     if let mainRoleObserver { NotificationCenter.default.removeObserver(mainRoleObserver) }
@@ -1047,8 +1108,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   func windowDidBecomeKey(_ notification: Notification) {
     bridge.setKey(window.isKeyWindow)
     if onboarding?.model.state.step == 1 { onboarding?.model.perform("status") }
+    syncActiveGifPlayback()
   }
   func windowDidResignKey(_ notification: Notification) {
+    gifCoordinator.stop(bumpEpoch: true)
+    gifFocusArbiter.resetPointer()
     showQuickHints(false)
     for view in renderedViews.allObjects {
       view.clearQueueHover()
@@ -1141,6 +1205,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     toolbar.endEmptySearch()
   }
   func controlTextDidChange(_ obj: Notification) {
+    gifCoordinator.stop(bumpEpoch: true)
     removalPendingUndo = false
     abandonQuery()
     generation &+= 1
@@ -1228,6 +1293,9 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   private func reload(revalidatePreview: Bool = false) {
     guard !closed, !hiding, onboarding == nil, searchEditor?.hasMarkedText() != true else { return }
+    gifCoordinator.stop(bumpEpoch: true)
+    gifFocusArbiter.resetPointer()
+    gifFocusArbiter.setKeyboardSelection(nil, suppressPointer: false)
     pointerRemovalState = nil
     removalPendingUndo = false
     clearRemovalGhostLayers()
@@ -1751,14 +1819,26 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     }
     let previewItem = entry.map { PanelPreviewItem(hash: $0.hash, itemType: $0.itemType) }
     view.hoverEntered = { [weak self] in
+      guard let self else { return }
+      // 仅记录当前指针基线，严禁在 mouseEntered / 列表重挂 / 静止光标下解除键盘抑制或抢夺焦点。
+      self.gifFocusArbiter.notePointerEntered(at: self.window.mouseLocationOutsideOfEventStream)
+    }
+    view.pointerMoved = { [weak self] location in
       guard let self, let index = liveIndex(), let previewItem, !self.pasteQueue.active,
-        !self.dragging, !self.busyAction,
+        !self.dragging, !self.busyAction, self.gifMenuDepth == 0,
         self.window.attachedSheet == nil else { return }
+      // 必须先通过 >= 2pt 真实位移滤抖才解除键盘抑制并更新悬停播放目标，绝不覆盖独立键盘选中。
+      guard self.gifFocusArbiter.notePointerMoved(to: previewItem.hash, at: location) else { return }
       self.select(index, scroll: false)
       self.previews.enter(previewItem)
+      self.syncActiveGifPlayback()
     }
     view.hoverLeft = { [weak self] in
-      if let previewItem { self?.previews.leave(previewItem) }
+      if let previewItem {
+        self?.previews.leave(previewItem)
+        self?.gifFocusArbiter.notePointerExited(hash: previewItem.hash)
+        self?.syncActiveGifPlayback()
+      }
     }
     view.activate = { [weak self] in
       guard let index = liveIndex() else { return }
@@ -1771,6 +1851,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     view.prepareDrag = { [weak self] completion in
       guard let self, !self.pasteQueue.active, let index = liveIndex(),
         let hash = self.ref(index)?.hash else { return }
+      self.gifCoordinator.stop(bumpEpoch: true)
       self.dragging = true
       self.removalPendingUndo = false
       self.heldHash = hash
@@ -1789,6 +1870,8 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
   }
   private func hideForCardDrag(at screenPoint: NSPoint) {
     guard !closed, !hiding, window.isVisible, !window.frame.contains(screenPoint) else { return }
+    gifCoordinator.stop(bumpEpoch: true)
+    gifFocusArbiter.resetPointer()
     hiddenForCardDrag = true
     hiding = true
     removalPendingUndo = false
@@ -1820,7 +1903,92 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     forRepresentedObjectAt indexPath: IndexPath
   ) {
     let view = (item as? PanelCardItem)?.cardView
+    if let hash = view?.card?.hash {
+      gifCoordinator.stopIfOwning(hash: hash)
+      gifFocusArbiter.notePointerExited(hash: hash)
+    }
     if view?.card?.hash != heldHash { view?.releaseContent() }
+  }
+
+  private func handleAccessibilityDisplayOptionsChanged() {
+    let increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    for view in renderedViews.allObjects {
+      view.updateDisplayOptions(increasedContrast: increasedContrast, reduceMotion: reduceMotion)
+    }
+    if reduceMotion {
+      gifCoordinator.stop(bumpEpoch: true)
+    }
+    syncActiveGifPlayback()
+  }
+
+  private func handleScrollBoundsChanged() {
+    gifScrolling = true
+    gifCoordinator.stop(bumpEpoch: false)
+    gifScrollIdleWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self, !self.closed else { return }
+        self.gifScrolling = false
+        self.syncActiveGifPlayback()
+      }
+    }
+    gifScrollIdleWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+  }
+
+  private var hasVisiblePreviewWindow: Bool {
+    gifPreviewGate.isBlocked || pdfWindowNumber != nil || previewWindows.allObjects.contains { $0.isVisible }
+  }
+
+  private var canPlayGifNow: Bool {
+    guard !closed, !hiding, !hiddenForCardDrag else { return false }
+    guard window.isVisible, window.isKeyWindow else { return false }
+    guard !pasteQueue.active else { return false }
+    guard onboarding == nil, !dragging, !busyAction, window.attachedSheet == nil, tabEditor == nil else {
+      return false
+    }
+    guard !gifScrolling, gifMenuDepth == 0, !hasVisiblePreviewWindow else { return false }
+    guard hasCurrentResults, !applyingHistory, searchEditor == nil else { return false }
+    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return false }
+    return true
+  }
+
+  // 全主面板单活跃 GIF 焦点同步：严格校验真实可视区相交、后端 allowsGifAutoPlay 与全部阻断守卫。
+  private func syncActiveGifPlayback() {
+    guard canPlayGifNow else {
+      gifCoordinator.stop(bumpEpoch: false)
+      return
+    }
+    // 若尚未记录独立键选（如刚打开面板尚未按键）则以当前 selected 补齐基线，不覆盖已有独立键选。
+    if gifFocusArbiter.keyboardSelectedHash == nil {
+      gifFocusArbiter.setKeyboardSelection(ref(selected)?.hash, suppressPointer: false)
+    }
+    let candidateHash = gifFocusArbiter.resolvedHash
+    guard let candidateHash, let card = cards[candidateHash], card.allowsGifAutoPlay else {
+      gifCoordinator.stop(bumpEpoch: false)
+      return
+    }
+    let visibleBounds = scroll.contentView.bounds
+    for path in list.indexPathsForVisibleItems() {
+      guard ref(path.item)?.hash == candidateHash,
+        let item = list.item(at: path) as? PanelCardItem
+      else { continue }
+      let view = item.cardView
+      guard view.card?.hash == candidateHash else { continue }
+      let itemFrame = layout.layoutAttributesForItem(at: path)?.frame ?? view.frame
+      // 必须与真实可视区相交，排除仅处于预取区内的卡片。
+      guard itemFrame.intersects(visibleBounds) else {
+        gifCoordinator.stop(bumpEpoch: false)
+        return
+      }
+      gifCoordinator.update(
+        target: PanelGifCoordinator.Target(hash: candidateHash, path: card.animationPath, pixels: 480),
+        view: view,
+        allowed: true)
+      return
+    }
+    gifCoordinator.stop(bumpEpoch: false)
   }
   private func scheduleViewport() {
     guard !viewportScheduled, !closed else { return }
@@ -1925,6 +2093,7 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
             self.configure(item, index: index.item)
           }
         }
+        self.syncActiveGifPlayback()
         // A vanished record must not cause an endless payload-request loop.
         if response.cards.isEmpty && requested.contains(where: { wanted.contains($0) }) {
           self.showMessage(PanelLanguage.text("History changed. Refresh to reload."))
@@ -1990,10 +2159,16 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     return selected
   }
   private func select(_ index: Int, scroll shouldScroll: Bool) {
-    if shouldScroll { pointerRemovalState = nil }
+    if shouldScroll {
+      pointerRemovalState = nil
+    }
     guard index >= 0, index < count else { return }
     let previous = selected
     selected = index
+    if shouldScroll {
+      // 键盘方向键切换：独立更新键选卡并开启指针静止抑制态，静止光标不抢回播放权。
+      gifFocusArbiter.setKeyboardSelection(ref(index)?.hash, suppressPointer: true)
+    }
     if pasteQueue.active { queueKeyboardTarget = hasCurrentResults ? ref(index)?.hash : nil }
     if index != previous {
       clearPreviewFeedback()
@@ -2274,6 +2449,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
     guard !closed, !hiding, !busyAction, undoRemovalRequestId == nil, hasCurrentResults,
       window.attachedSheet == nil, !dragging
     else { return }
+    gifCoordinator.stopIfOwning(hash: hash)
+    gifFocusArbiter.notePointerExited(hash: hash)
+    if gifFocusArbiter.keyboardSelectedHash == hash {
+      gifFocusArbiter.setKeyboardSelection(nil, suppressPointer: false)
+    }
     let index: Int?
     if let preferredIndex, ref(preferredIndex)?.hash == hash {
       index = preferredIndex
@@ -2560,7 +2740,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       location: window.convertPoint(fromScreen: mouse), modifierFlags: [],
       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
       context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+    gifMenuDepth += 1
+    gifCoordinator.stop(bumpEpoch: false)
     withExtendedLifetime(handler) { NSMenu.popUpContextMenu(menu, with: event, for: toolbar) }
+    gifMenuDepth = max(0, gifMenuDepth - 1)
+    syncActiveGifPlayback()
   }
   private var canOpenTabEditor: Bool {
     !closed && !hiding && !busyAction && !tabEditorLoading && tabEditor == nil
@@ -2648,7 +2832,11 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       location: window.convertPoint(fromScreen: mouse), modifierFlags: [],
       timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
       context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+    gifMenuDepth += 1
+    gifCoordinator.stop(bumpEpoch: false)
     withExtendedLifetime(handler) { NSMenu.popUpContextMenu(menu, with: event, for: toolbar) }
+    gifMenuDepth = max(0, gifMenuDepth - 1)
+    syncActiveGifPlayback()
   }
 
   private func confirmDeleteTab(_ tab: PanelTab) {
@@ -2731,9 +2919,13 @@ final class NativePanelController: NSObject, NSWindowDelegate, NSSearchFieldDele
       plainTextShortcut: config.plainTextShortcut, shortcutsEnabled: !(window.firstResponder is NSTextView))
     let scale = CGFloat(config.scale)
     let location = view.convert(point ?? NSPoint(x: 14 * scale, y: 40 * scale), to: nil)
+    gifMenuDepth += 1
+    gifCoordinator.stop(bumpEpoch: false)
     withExtendedLifetime(handler) {
       PanelContextMenu.popUp(menu, for: view, location: location, fromPointer: point != nil)
     }
+    gifMenuDepth = max(0, gifMenuDepth - 1)
+    syncActiveGifPlayback()
     guard let chosen, request == menuRequest else { return }
     performMenu(chosen, card: card, fromPointer: point != nil)
   }

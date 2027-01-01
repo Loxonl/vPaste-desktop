@@ -60,10 +60,12 @@ describe("WinUI Batch 1 polish contracts", () => {
         const trayRs = readFileSync(resolve("src-tauri/src/winui_panel/tray.rs"), "utf8");
         expect(trayRs).toContain("format_tray_shortcut");
         expect(trayRs).toContain('"mainShortcut"');
-        // 菜单固定顺序：状态开关卡片 -> 定时暂停（就地展开选项）-> 显示主面板 -> 设置 -> 发丝分隔线 -> 更新并重启 -> 退出
-        expect(tray.replace(/\s+/g, " ")).toContain('L"pause", L"timedPause", L"pauseFor", L"pauseFor", L"pauseFor", L"pauseFor", L"pauseUntilResumed", '
-            + 'L"showMain", L"settings", L"update", L"quit"');
-        expect(tray.replace(/\s+/g, " ")).toContain("Status = 0, Timed = 1, FirstOption = 2, UntilResumed = 6, Main = 7, Settings = 8, UpdateRow = 9, Quit = 10");
+        // 菜单固定顺序：状态开关卡片 -> 定时暂停（同行右侧紧凑 ComboBox）-> 显示主面板 -> 设置 -> 发丝分隔线 -> 更新并重启 -> 退出
+        expect(tray.replace(/\s+/g, " ")).toContain('L"pause", L"showMain", L"settings", L"update", L"quit"');
+        expect(tray.replace(/\s+/g, " ")).toContain("Status = 0, Main = 1, Settings = 2, UpdateRow = 3, Quit = 4");
+        expect(tray).toContain("ComboBox timedSelect");
+        expect(tray).toContain("DropDownOpened");
+        expect(tray).toContain("DropDownClosed");
         expect(tray).toContain("PauseMinutes{5, 15, 30, 60}");
         expect(readFileSync(resolve("src-tauri/src/history_pause.rs"), "utf8")).toContain("TIMED_PAUSE_MINUTES: [u64; 4] = [5, 15, 30, 60]");
         expect(readFileSync(resolve("src/tray/TrayMenu.tsx"), "utf8")).toContain("timedPauseMinutes = [5, 15, 30, 60]");

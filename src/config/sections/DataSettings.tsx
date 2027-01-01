@@ -1,11 +1,12 @@
 import * as React from "react";
-import { Alert, Avatar, Box, Button, ButtonGroup, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Divider, IconButton, List, ListItem, ListItemText, Menu, MenuItem, Stack, Switch, Typography } from "@mui/material";
+import { Alert, Avatar, Box, Button, ButtonGroup, CircularProgress, Dialog, DialogActions, DialogContent, DialogTitle, Divider, IconButton, List, ListItem, ListItemText, Menu, MenuItem, Stack, Switch, Tooltip, Typography } from "@mui/material";
 import ArrowDropDownIcon from "@mui/icons-material/ArrowDropDown";
 import AutoDeleteOutlinedIcon from "@mui/icons-material/AutoDeleteOutlined";
 import CloseIcon from "@mui/icons-material/Close";
 import FileDownloadIcon from "@mui/icons-material/FileDownloadOutlined";
 import FileUploadIcon from "@mui/icons-material/FileUploadOutlined";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
+import InfoOutlinedIcon from "@mui/icons-material/InfoOutlined";
 import { error } from "@tauri-apps/plugin-log";
 import { displayAppSource, type AppSourceOption } from "../../clipboard/appSource";
 import { isMacPlatform, isWindowsPlatform } from "../../shortcutDisplay";
@@ -423,9 +424,47 @@ export default function DataSettings({ bridge, config, storagePaths, t, onSave, 
                             <ListItem>
                                 <div className={styles["data-toggle-row"]}>
                                     <ListItemText
-                                        primary={t("settings.hideInScreenCapture")}
-                                        secondary={t(isWindowsPlatform() ? "settings.hideInScreenCapture.descWin" : "settings.hideInScreenCapture.desc")}
-                                        primaryTypographyProps={{ id: "settings-hide-in-screen-capture-label" }}
+                                        primary={(
+                                            <span className={styles["setting-label-with-info"]}>
+                                                <span id="settings-hide-in-screen-capture-label">
+                                                    {t("settings.hideInScreenCapture")}
+                                                </span>
+                                                <Tooltip
+                                                    describeChild
+                                                    title={(
+                                                        <div className={styles["setting-info-tooltip-body"]}>
+                                                            {t(isWindowsPlatform() ? "settings.hideInScreenCapture.infoWin" : "settings.hideInScreenCapture.infoMac")
+                                                                .split("\n")
+                                                                .filter(Boolean)
+                                                                .map(line => (
+                                                                    <div key={line} className={styles["setting-info-tooltip-item"]}>
+                                                                        {line}
+                                                                    </div>
+                                                                ))}
+                                                        </div>
+                                                    )}
+                                                    arrow
+                                                    placement="top"
+                                                    enterDelay={150}
+                                                    slotProps={{
+                                                        tooltip: { className: styles["setting-info-tooltip"] },
+                                                        arrow: { className: styles["setting-info-tooltip-arrow"] },
+                                                    }}
+                                                >
+                                                    <IconButton
+                                                        size="small"
+                                                        className={styles["setting-info-button"]}
+                                                        aria-label={t("settings.hideInScreenCapture.infoAria")}
+                                                        onClick={event => event.stopPropagation()}
+                                                        onMouseDown={event => event.stopPropagation()}
+                                                    >
+                                                        <InfoOutlinedIcon className={styles["setting-info-icon"]} />
+                                                    </IconButton>
+                                                </Tooltip>
+                                            </span>
+                                        )}
+                                        secondary={t("settings.hideInScreenCapture.desc")}
+                                        primaryTypographyProps={{ component: "div" }}
                                         secondaryTypographyProps={{ id: "settings-hide-in-screen-capture-description" }}
                                     />
                                     <Switch

@@ -4,11 +4,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { error } from "@tauri-apps/plugin-log";
 import { notifyAuxiliaryWindowReady } from "../auxiliaryWindowReady";
-import ExpandLessRoundedIcon from "@mui/icons-material/ExpandLessRounded";
-import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import MenuItem from "@mui/material/MenuItem";
 import MenuList from "@mui/material/MenuList";
 import Paper from "@mui/material/Paper";
+import Select, { type SelectChangeEvent } from "@mui/material/Select";
 import { useLanguage } from "../lang";
 import { restartReady, storeUpdateAvailable, useAppUpdateState } from "../update";
 import styles from "./TrayMenu.module.css";
@@ -16,7 +15,7 @@ import styles from "./TrayMenu.module.css";
 type TrayAction = "show_main_panel" | "open_config_window" | "quit_app";
 type PauseState = { paused: boolean; remainingMinutes: number | null };
 
-// 放宽 WebView 回退托盘宽度，避免西语/葡语等长文案在窄宽下截断或换行裁切。
+// 保持原 WebView 托盘宽度（260px 内容 + 8px 双侧边距 = 276px），搭配右侧极简“时长”下拉框不撑宽托盘。
 const TRAY_MENU_CONTENT_WIDTH = 260;
 const WINDOW_SURFACE_GUTTER = 8;
 const MACOS_TRAY_MENU_GUTTER_X = 10;
@@ -28,16 +27,12 @@ const items: Array<{ labelKey: string; action: TrayAction }> = [
     { labelKey: "tray.quit", action: "quit_app" },
 ];
 const timedPauseMinutes = [5, 15, 30, 60];
-// Opening the options moves them under the pointer. The second click of a
-// double-click must not choose one.
-const TIMED_PAUSE_CLICK_GUARD_MS = 500;
 
 export default function TrayMenu() {
     const { t } = useLanguage();
     const { state: updateState, restartToUpdate, openAppStore } = useAppUpdateState();
     const [{ paused, remainingMinutes }, setPause] = React.useState<PauseState>({ paused: false, remainingMinutes: null });
-    const [timedPauseOpen, setTimedPauseOpen] = React.useState(false);
-    const timedPauseOpenedAt = React.useRef(0);
+    const [timedSelectOpen, setTimedSelectOpen] = React.useState(false);
     const [toggleWorking, setToggleWorking] = React.useState(false);
     const menuRef = React.useRef<HTMLDivElement | null>(null);
     const resizeRef = React.useRef<() => void>(() => undefined);
@@ -99,10 +94,9 @@ export default function TrayMenu() {
 
     React.useEffect(() => {
         const handleBlur = () => {
+            // 托盘隐藏前先同步收起下拉选择框并恢复标准高度，避免再次打开残留弹出层。
+            flushSync(() => setTimedSelectOpen(false));
             void invoke("hide_tray_menu").catch(e => error(`Failed to hide tray menu: ${e}`));
-            // The hidden window is shown again later, and gets no frames until
-            // then. Close the options and restore the height right away.
-            flushSync(() => setTimedPauseOpen(false));
             resizeRef.current();
         };
         const preventContextMenu = (event: MouseEvent) => {
@@ -118,12 +112,14 @@ export default function TrayMenu() {
 
     // The new state arrives with the change event. Each command does what the
     // menu showed, also when a timed pause ends just before the click.
-    const changePause = async (command: string, args: Record<string, unknown>) => {
+    const changePause = async (command: string, args: Record<string, unknown>, closeAfter = false) => {
         if (toggleWorking) return;
         setToggleWorking(true);
         try {
             await invoke(command, args);
-            setTimedPauseOpen(false);
+            if (closeAfter) {
+                await invoke("hide_tray_menu");
+            }
         } catch (e) {
             error(`Failed to change clipboard history pause state: ${e}`);
         } finally {
@@ -131,15 +127,18 @@ export default function TrayMenu() {
         }
     };
 
-    const toggleTimedPause = () => {
-        timedPauseOpenedAt.current = performance.now();
-        setTimedPauseOpen(open => !open);
-    };
-
-    const chooseTimedPause = (event: React.MouseEvent, command: string, args: Record<string, unknown>) => {
-        // A click from the keyboard has no click count.
-        if (event.detail > 0 && performance.now() - timedPauseOpenedAt.current < TIMED_PAUSE_CLICK_GUARD_MS) return;
-        void changePause(command, args);
+    const handleTimedPauseSelect = (event: SelectChangeEvent<string>) => {
+        const selected = event.target.value;
+        setTimedSelectOpen(false);
+        if (!selected) return;
+        if (selected === "manual") {
+            void changePause("set_clipboard_history_paused", { paused: true }, true);
+            return;
+        }
+        const minutes = Number(selected);
+        if (timedPauseMinutes.includes(minutes)) {
+            void changePause("pause_clipboard_history_for", { minutes }, true);
+        }
     };
 
     const runAction = async (action: TrayAction) => {
@@ -198,35 +197,52 @@ export default function TrayMenu() {
                         </span>
                     )}
                 </MenuItem>
-                <MenuItem
-                    className={`${styles["tray-menu-item"]} ${styles["tray-timed-pause"]}`}
-                    onClick={toggleTimedPause}
-                    aria-expanded={timedPauseOpen}
-                    title={t("tray.timedPause")}
+                <div
+                    className={styles["tray-timed-row"]}
+                    onClick={event => {
+                        if (toggleWorking || timedSelectOpen) return;
+                        if ((event.target as HTMLElement).closest("[role='combobox']")) return;
+                        setTimedSelectOpen(true);
+                    }}
                 >
-                    <span>{t("tray.timedPause")}</span>
-                    {timedPauseOpen ? <ExpandLessRoundedIcon /> : <ExpandMoreRoundedIcon />}
-                </MenuItem>
-                {timedPauseOpen && timedPauseMinutes.map(minutes => (
-                    <MenuItem
-                        key={minutes}
-                        className={`${styles["tray-menu-item"]} ${styles["tray-timed-option"]}`}
-                        onClick={event => chooseTimedPause(event, "pause_clipboard_history_for", { minutes })}
+                    <span className={styles["tray-timed-label"]} title={t("tray.timedPause")}>
+                        {t("tray.timedPause")}
+                    </span>
+                    <Select
+                        size="small"
+                        displayEmpty
+                        value=""
+                        open={timedSelectOpen}
+                        onOpen={() => setTimedSelectOpen(true)}
+                        onClose={() => setTimedSelectOpen(false)}
+                        onChange={handleTimedPauseSelect}
                         disabled={toggleWorking}
+                        className={styles["tray-timed-select"]}
+                        SelectDisplayProps={{ className: styles["tray-timed-select-display"] }}
+                        inputProps={{ "aria-label": t("tray.timedPause") }}
+                        renderValue={() => (
+                            <span className={styles["tray-timed-placeholder"]}>
+                                {t("tray.timedPausePlaceholder")}
+                            </span>
+                        )}
+                        MenuProps={{
+                            anchorOrigin: { vertical: "bottom", horizontal: "right" },
+                            transformOrigin: { vertical: "top", horizontal: "right" },
+                            marginThreshold: 6,
+                            PaperProps: { className: styles["tray-timed-menu-paper"] },
+                            MenuListProps: { dense: true, className: styles["tray-timed-menu-list"] },
+                        }}
                     >
-                        {minutes === 60 ? t("tray.pauseForHour") : t("tray.pauseForMinutes", { minutes })}
-                    </MenuItem>
-                ))}
-                {timedPauseOpen && (
-                    <MenuItem
-                        className={`${styles["tray-menu-item"]} ${styles["tray-timed-option"]}`}
-                        onClick={event => chooseTimedPause(event, "set_clipboard_history_paused", { paused: true })}
-                        disabled={toggleWorking}
-                        title={t("tray.pauseUntilResumed")}
-                    >
-                        {t("tray.pauseUntilResumed")}
-                    </MenuItem>
-                )}
+                        {timedPauseMinutes.map(minutes => (
+                            <MenuItem key={minutes} value={String(minutes)} className={styles["tray-timed-option"]}>
+                                {minutes === 60 ? t("tray.durationHour") : t("tray.durationMinutes", { minutes })}
+                            </MenuItem>
+                        ))}
+                        <MenuItem value="manual" className={styles["tray-timed-option"]}>
+                            {t("tray.durationUntilResumed")}
+                        </MenuItem>
+                    </Select>
+                </div>
                 {restartReady(updateState) && (
                     <MenuItem
                         className={`${styles["tray-menu-item"]} ${styles["update-ready"]}`}

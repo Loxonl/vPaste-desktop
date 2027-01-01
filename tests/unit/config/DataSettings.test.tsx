@@ -74,33 +74,76 @@ describe("Data settings actions", () => {
         expect(bridge.invoke).not.toHaveBeenCalledWith("cleanup_storage_history", expect.anything());
     });
 
-    it("saves the macOS screen capture setting and states its limit", async () => {
+    it("saves the macOS screen capture setting with concise subtitle and structured light info tooltip", async () => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
         const onSave = vi.fn(async () => null);
+        const user = userEvent.setup();
         render(<MotionTestProvider><AppThemeProvider>
             <DataSettings bridge={createBridge()} config={DEFAULT_CONFIG} storagePaths={null} onSave={onSave}
                 onBlockingOperationChange={vi.fn()} t={key => zhCN.translations[key] ?? key} />
         </AppThemeProvider></MotionTestProvider>);
         const setting = screen.getByRole("checkbox", { name: zhCN.translations["settings.hideInScreenCapture"] });
         expect(setting).not.toBeChecked();
-        expect(setting).toHaveAccessibleDescription(/macOS 15/);
-        await userEvent.setup().click(setting);
+        expect(zhCN.translations["settings.hideInScreenCapture.desc"]).not.toMatch(/[。.]$/)
+        expect(setting).toHaveAccessibleDescription(zhCN.translations["settings.hideInScreenCapture.desc"]);
+        expect(setting).not.toHaveAccessibleDescription(/macOS 15|Windows 10|2004|黑色区域/);
+
+        const infoButton = screen.getByRole("button", { name: zhCN.translations["settings.hideInScreenCapture.infoAria"] });
+        await user.hover(infoButton);
+        const tooltip = await screen.findByRole("tooltip");
+        const macLines = zhCN.translations["settings.hideInScreenCapture.infoMac"].split("\n");
+        expect(macLines).toHaveLength(3);
+        const tooltipItems = tooltip.querySelectorAll("[class*='setting-info-tooltip-item']");
+        expect(tooltipItems).toHaveLength(3);
+        expect(tooltip.querySelector("[class*='setting-info-tooltip']")).not.toBeNull();
+        for (const [idx, line] of macLines.entries()) {
+            expect(line).not.toMatch(/[。.]$/)
+            expect(tooltipItems[idx]).toHaveTextContent(line);
+        }
+        await user.unhover(infoButton);
+
+        // 键盘聚焦同样触发说明提示，且点击图标按钮绝不误触右侧开关。
+        infoButton.focus();
+        expect(await screen.findByRole("tooltip")).toHaveTextContent(macLines[0]);
+        await user.click(infoButton);
+        expect(onSave).not.toHaveBeenCalled();
+        expect(setting).not.toBeChecked();
+
+        await user.click(setting);
         expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, hide_in_screen_capture: true });
     });
 
-    it.each([{ name: "Chinese", pack: zhCN }, { name: "English", pack: enUS }])("saves the Windows screen capture setting and describes Windows ($name)", async ({ pack }) => {
+    it.each([{ name: "Chinese", pack: zhCN }, { name: "English", pack: enUS }])("saves the Windows screen capture setting with concise subtitle and structured Windows info tooltip ($name)", async ({ pack }) => {
         vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
         const onSave = vi.fn(async () => null);
+        const user = userEvent.setup();
         render(<MotionTestProvider><AppThemeProvider>
             <DataSettings bridge={createBridge()} config={DEFAULT_CONFIG} storagePaths={null} onSave={onSave}
                 onBlockingOperationChange={vi.fn()} t={key => pack.translations[key] ?? key} />
         </AppThemeProvider></MotionTestProvider>);
         const setting = screen.getByRole("checkbox", { name: pack.translations["settings.hideInScreenCapture"] });
         expect(setting).not.toBeChecked();
-        expect(setting).toHaveAccessibleDescription(pack.translations["settings.hideInScreenCapture.descWin"]);
-        expect(setting).toHaveAccessibleDescription(/Windows 10.*2004/);
-        expect(setting).not.toHaveAccessibleDescription(/macOS/);
-        await userEvent.setup().click(setting);
+        expect(pack.translations["settings.hideInScreenCapture.desc"]).not.toMatch(/[。.]$/)
+        expect(setting).toHaveAccessibleDescription(pack.translations["settings.hideInScreenCapture.desc"]);
+        expect(setting).not.toHaveAccessibleDescription(/Windows 10|2004|macOS|黑色区域|black area/i);
+
+        const infoButton = screen.getByRole("button", { name: pack.translations["settings.hideInScreenCapture.infoAria"] });
+        await user.hover(infoButton);
+        const tooltip = await screen.findByRole("tooltip");
+        const winLines = pack.translations["settings.hideInScreenCapture.infoWin"].split("\n");
+        expect(winLines).toHaveLength(3);
+        const tooltipItems = tooltip.querySelectorAll("[class*='setting-info-tooltip-item']");
+        expect(tooltipItems).toHaveLength(3);
+        for (const [idx, line] of winLines.entries()) {
+            expect(line).not.toMatch(/[。.]$/)
+            expect(tooltipItems[idx]).toHaveTextContent(line);
+        }
+        expect(tooltip).not.toHaveTextContent(/macOS/);
+        await user.click(infoButton);
+        expect(onSave).not.toHaveBeenCalled();
+        expect(setting).not.toBeChecked();
+
+        await user.click(setting);
         expect(onSave).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_CONFIG, hide_in_screen_capture: true });
     });
 

@@ -350,36 +350,38 @@ describe("auxiliary window controls", () => {
     }
 
     it.each([
-        ["tray.pauseForMinutes", 0, "pause_clipboard_history_for", { minutes: 5 }],
-        ["tray.pauseForMinutes", 1, "pause_clipboard_history_for", { minutes: 15 }],
-        ["tray.pauseForMinutes", 2, "pause_clipboard_history_for", { minutes: 30 }],
-        ["tray.pauseForHour", 0, "pause_clipboard_history_for", { minutes: 60 }],
-        ["tray.pauseUntilResumed", 0, "set_clipboard_history_paused", { paused: true }],
-    ])("starts a timed pause from the tray: %s %i", async (name, index, command, args) => {
+        ["tray.durationMinutes", 0, "pause_clipboard_history_for", { minutes: 5 }],
+        ["tray.durationMinutes", 1, "pause_clipboard_history_for", { minutes: 15 }],
+        ["tray.durationMinutes", 2, "pause_clipboard_history_for", { minutes: 30 }],
+        ["tray.durationHour", 0, "pause_clipboard_history_for", { minutes: 60 }],
+        ["tray.durationUntilResumed", 0, "set_clipboard_history_paused", { paused: true }],
+    ])("starts a timed pause from the compact tray select: %s %i", async (name, index, command, args) => {
+        const user = userEvent.setup();
         await renderTray({ paused: false, remainingMinutes: null });
-        const timed = screen.getByRole("menuitem", { name: "tray.timedPause" });
-        expect(timed).toHaveAttribute("aria-expanded", "false");
-        expect(screen.queryByRole("menuitem", { name: "tray.pauseUntilResumed" })).not.toBeInTheDocument();
-        fireEvent.click(timed);
-        expect(timed).toHaveAttribute("aria-expanded", "true");
-        expect(screen.getAllByRole("menuitem", { name: "tray.pauseForMinutes" })).toHaveLength(3);
-        fireEvent.click(screen.getAllByRole("menuitem", { name })[index]);
-        await waitFor(() => expect(timed).toHaveAttribute("aria-expanded", "false"));
+        const select = screen.getByRole("combobox", { name: "tray.timedPause" });
+        expect(select).toHaveTextContent("tray.timedPausePlaceholder");
+        expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+
+        await user.click(select);
+        const listbox = await screen.findByRole("listbox");
+        expect(listbox.querySelectorAll("[role='option']")).toHaveLength(5);
+        expect(screen.getAllByRole("option", { name: "tray.durationMinutes" })).toHaveLength(3);
+
+        await user.click(screen.getAllByRole("option", { name })[index]);
+        await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
+        expect(select).toHaveTextContent("tray.timedPausePlaceholder");
         expect(tauri.invoke.mock.calls).toContainEqual([command, args]);
-        expect(tauri.invoke).not.toHaveBeenCalledWith("hide_tray_menu");
+        expect(tauri.invoke).toHaveBeenCalledWith("hide_tray_menu");
     });
 
-    it("does not choose an option with the second click of a double-click", async () => {
-        const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+    it("opens the timed pause dropdown when clicking the row label and dismisses after choosing", async () => {
+        const user = userEvent.setup();
         await renderTray({ paused: false, remainingMinutes: null });
-        fireEvent.click(screen.getByRole("menuitem", { name: "tray.timedPause" }), { detail: 1 });
-        const option = screen.getByRole("menuitem", { name: "tray.pauseForHour" });
-        now.mockReturnValue(1_200);
-        fireEvent.click(option, { detail: 2 });
-        expect(tauri.invoke).not.toHaveBeenCalledWith("pause_clipboard_history_for", expect.anything());
-        now.mockReturnValue(1_600);
-        fireEvent.click(option, { detail: 1 });
+        await user.click(screen.getByText("tray.timedPause"));
+        const option = await screen.findByRole("option", { name: "tray.durationHour" });
+        await user.click(option);
         await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("pause_clipboard_history_for", { minutes: 60 }));
+        expect(tauri.invoke).toHaveBeenCalledWith("hide_tray_menu");
     });
 
     it("counts a timed pause down and resumes with one click", async () => {
@@ -399,10 +401,11 @@ describe("auxiliary window controls", () => {
         expect(status).not.toHaveTextContent("tray.historyPausedRemaining");
     });
 
-    it("closes the options and restores the height when the tray menu is dismissed", async () => {
+    it("keeps tray height compact when the select opens and closes the popup on blur", async () => {
+        const user = userEvent.setup();
         const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
-            const height = 220 + 32 * this.querySelectorAll("[class*='tray-timed-option']").length;
-            return { x: 0, y: 0, width: 216, height, top: 0, right: 216, bottom: height, left: 0, toJSON: () => ({}) };
+            const height = 220;
+            return { x: 0, y: 0, width: 276, height, top: 0, right: 276, bottom: height, left: 0, toJSON: () => ({}) };
         });
         let observed!: ResizeObserverCallback;
         vi.stubGlobal("ResizeObserver", class {
@@ -412,14 +415,18 @@ describe("auxiliary window controls", () => {
         });
         try {
             await renderTray({ paused: false, remainingMinutes: null });
-            fireEvent.click(screen.getByRole("menuitem", { name: "tray.timedPause" }));
-            act(() => observed([], {} as ResizeObserver));
-            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 380 }));
+            await waitFor(() => expect(tauri.invoke).toHaveBeenCalledWith("resize_tray_menu", { width: 276, height: 220 }));
             tauri.invoke.mockClear();
+            await user.click(screen.getByRole("combobox", { name: "tray.timedPause" }));
+            expect(await screen.findByRole("listbox")).toBeVisible();
+            act(() => observed([], {} as ResizeObserver));
+            // 下拉弹出层不会撑高主菜单高度，不应发起新的扩容 resize 请求。
+            expect(tauri.invoke).not.toHaveBeenCalledWith("resize_tray_menu", expect.anything());
             // A hidden window gets no animation frames.
             vi.stubGlobal("requestAnimationFrame", vi.fn(() => 0));
             act(() => { window.dispatchEvent(new Event("blur")); });
-            expect(tauri.invoke.mock.calls).toEqual([["hide_tray_menu"], ["resize_tray_menu", { width: 276, height: 220 }]]);
+            expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+            expect(tauri.invoke.mock.calls).toEqual([["hide_tray_menu"]]);
         } finally {
             cleanup();
             bounds.mockRestore();

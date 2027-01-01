@@ -58,6 +58,24 @@ test.describe("window shells", () => {
         });
     }
 
+    test("tray compact timed-pause dropdown keeps all 5 options visible without clipping", async ({ page }) => {
+        await page.setViewportSize({ width: TRAY_VIEWPORT.width, height: TRAY_VIEWPORT.height });
+        await page.goto("/tray-menu");
+        const select = page.getByRole("combobox", { name: /定时暂停|Timed Pause/ });
+        await expect(select).toBeVisible();
+        const triggerBox = (await select.boundingBox())!;
+        expect(triggerBox.width).toBeLessThanOrEqual(80);
+        await select.click();
+        const listbox = page.getByRole("listbox");
+        await expect(listbox).toBeVisible();
+        await expect.poll(async () => (await listbox.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(120);
+        const options = listbox.getByRole("option");
+        await expect(options).toHaveCount(5);
+        for (let index = 0; index < 5; index += 1) {
+            await expect(options.nth(index)).toBeInViewport({ ratio: 1 });
+        }
+    });
+
     test("preview keeps a restrained translucent window surface", async ({ page }) => {
         await page.setViewportSize({ width: 640, height: 480 });
         await page.goto("/clipboard/preview");

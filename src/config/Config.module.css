@@ -198,6 +198,99 @@ body {
     gap: var(--ui-space-3);
 }
 
+.setting-label-with-info {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    vertical-align: middle;
+}
+
+.setting-info-button.setting-info-button {
+    flex: 0 0 auto;
+    width: 22px;
+    height: 22px;
+    padding: 2px;
+    color: var(--ui-text-muted);
+}
+
+.setting-info-button.setting-info-button:hover,
+.setting-info-button.setting-info-button:focus-visible {
+    color: var(--ui-text);
+}
+
+.setting-info-icon.setting-info-icon {
+    font-size: 15px;
+    display: block;
+}
+
+.setting-info-tooltip.setting-info-tooltip {
+    max-width: 320px;
+    padding: 10px 12px;
+    border-radius: var(--ui-radius-popover);
+    background-color: var(--ui-window-surface);
+    color: var(--ui-text);
+    border: 1px solid var(--ui-border-strong);
+    box-shadow: var(--ui-shadow-menu);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.55;
+    white-space: normal;
+}
+
+.setting-info-tooltip-arrow.setting-info-tooltip-arrow {
+    color: var(--ui-window-surface);
+}
+
+.setting-info-tooltip-arrow.setting-info-tooltip-arrow::before {
+    border: 1px solid var(--ui-border-strong);
+    box-sizing: border-box;
+}
+
+.setting-info-tooltip-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.setting-info-tooltip-item {
+    position: relative;
+    padding-left: 10px;
+    font-weight: 400;
+}
+
+.setting-info-tooltip-item::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0.65em;
+    width: 4px;
+    height: 4px;
+    border-radius: var(--ui-radius-pill);
+    background: var(--ui-text-muted);
+}
+
+@media (forced-colors: active) {
+    .setting-info-tooltip.setting-info-tooltip {
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: CanvasText;
+        box-shadow: none;
+    }
+
+    .setting-info-tooltip-arrow.setting-info-tooltip-arrow {
+        color: Canvas;
+    }
+
+    .setting-info-tooltip-arrow.setting-info-tooltip-arrow::before {
+        border-color: CanvasText;
+    }
+
+    .setting-info-tooltip-item::before {
+        background: CanvasText;
+    }
+}
+
 .data-action-button {
     flex: 0 0 auto;
     white-space: nowrap;

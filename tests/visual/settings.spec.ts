@@ -32,7 +32,7 @@ test.describe("settings preview", () => {
                     variant.lang === "zh-CN" ? "敏感内容保护" : "Sensitive content protection",
                     ...(hasCaptureSwitch
                         ? [variant.lang === "zh-CN"
-                            ? "录屏和共享屏幕时隐藏剪贴板窗口"
+                            ? "截屏录屏时隐藏剪贴板窗口"
                             : "Hide clipboard windows from screen capture"]
                         : []),
                 ];
@@ -231,7 +231,8 @@ test.describe("settings preview", () => {
         await page.getByRole("tab").nth(1).click();
         await page.getByRole("button", { name: "管理保护应用" }).click();
         await expect(page.getByRole("dialog", { name: "管理保护应用" })).toBeVisible();
-        await expect(page.locator("#settings-hide-in-screen-capture-description")).toContainText("Windows 10 2004");
+        await expect(page.locator("#settings-hide-in-screen-capture-description"))
+            .toHaveText("在截屏、录屏或共享屏幕时，尽量隐藏剪贴板窗口");
         await expect(page.getByRole("button", { name: "选择其他应用…" })).toHaveCount(1);
         await expect(page.getByText("列表包含正在运行的应用和最近的复制来源。找不到时，可以先打开该应用，或直接选择它的 .exe 文件。")).toBeVisible();
         const backdrop = page.locator(".MuiBackdrop-root");
@@ -244,5 +245,20 @@ test.describe("settings preview", () => {
             expect(await settingsRoot.boundingBox()).toEqual(rootBox);
         }
         await expect(page).toHaveScreenshot("settings-windows-dialog-surface.png");
+
+        // 关闭弹窗后验证 Windows 防截屏圆圈 i 轻盈结构化悬浮提示，且点击图标绝不误触开关。
+        await page.keyboard.press("Escape");
+        await expect(page.getByRole("dialog", { name: "管理保护应用" })).toBeHidden();
+        const captureInfo = page.getByRole("button", { name: "查看防截屏保护范围与限制说明" });
+        await expect(captureInfo).toBeVisible();
+        await captureInfo.hover();
+        const tooltip = page.getByRole("tooltip");
+        await expect(tooltip).toContainText("隐藏范围：主面板、阅读器、OCR、编辑器与粘贴队列");
+        await expect(tooltip.locator("[class*='setting-info-tooltip-item']")).toHaveCount(3);
+        const tooltipSurface = tooltip.locator("[class*='setting-info-tooltip']").first();
+        await expect(tooltipSurface).toHaveCSS("font-weight", "400");
+        await expect(tooltipSurface).toHaveCSS("background-color", "rgb(250, 250, 249)");
+        await captureInfo.click();
+        await expect(page.getByRole("checkbox", { name: "截屏录屏时隐藏剪贴板窗口" })).not.toBeChecked();
     });
 });

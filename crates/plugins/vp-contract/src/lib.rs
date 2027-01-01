@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 pub const SDK_TRACK: &str = "sdk-v1";
 pub const VPS_HEADER: &str = "// @vpaste-plugin 1";
@@ -133,19 +134,33 @@ pub enum Effect {
     Confirmed,
 }
 
-// Only host-defined details can cross the diagnostic boundary.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+/// Stable wire spellings. Extend with reviewed variants, never a free-text fallback.
+#[non_exhaustive]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum Subcode {
+pub enum FaultSubcode {
     JsonDepth,
     ImportCycle,
+    SdkVersionUnsupported,
+    ManifestInvalid,
+    ProviderSpecUnsupported,
+    UiComponentUnsupported,
+    StaleUi,
+    MediaSourceChanged,
+    LeaseRevoked,
+    ExportLimit,
+    ConversionFailed,
+    DeliveryConflict,
+    SkillSignatureInvalid,
 }
+
+pub use FaultSubcode as Subcode;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 pub struct Fault {
     pub code: FaultCode,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub subcode: Option<Subcode>,
+    pub subcode: Option<FaultSubcode>,
     pub phase: Phase,
     pub effect: Effect,
 }
@@ -159,9 +174,98 @@ impl Fault {
     };
 }
 
+/// Only canonical package entry names. Omit arbitrary module names, even relative ones.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagnosticFile {
+    #[serde(rename = "manifest.json")]
+    Manifest,
+    #[serde(rename = "main.js")]
+    Main,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+pub struct SourcePosition {
+    line: NonZeroU32,
+    column: NonZeroU32,
+}
+
+impl SourcePosition {
+    pub fn new(line: u32, column: u32) -> Option<Self> {
+        Some(Self {
+            line: NonZeroU32::new(line)?,
+            column: NonZeroU32::new(column)?,
+        })
+    }
+}
+
+/// Safe RFC 6901 subset. Never echo object keys or untrusted pointer fragments.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "String")]
+pub enum JsonPointer {
+    SdkVersion,
+    UiComponentType(u8),
+}
+
+impl JsonPointer {
+    pub fn parse(pointer: &str) -> Option<Self> {
+        if pointer == "/sdkVersion" {
+            return Some(Self::SdkVersion);
+        }
+        let index = pointer
+            .strip_prefix("/ui/components/")?
+            .strip_suffix("/type")?;
+        let i = index.parse::<u8>().ok()?;
+        (i.to_string() == index).then_some(Self::UiComponentType(i))
+    }
+}
+
+impl From<JsonPointer> for String {
+    fn from(pointer: JsonPointer) -> Self {
+        match pointer {
+            JsonPointer::SdkVersion => "/sdkVersion".into(),
+            JsonPointer::UiComponentType(i) => format!("/ui/components/{i}/type"),
+        }
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepairHint {
+    #[serde(rename = "只使用本机能力头列出的 uiSchema 1.0 组件。")]
+    UseSupportedComponents,
+    #[serde(rename = "按本机能力头核对 sdkVersion。")]
+    CheckSdkVersion,
+}
+
+/// Opt-in AI feedback. Use a host-generated diagnostic ID and omit unknown
+/// locations. Never include source, account data, secrets or permission values.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticV1 {
     pub diagnostic_id: u64,
     pub fault: Fault,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<DiagnosticFile>,
+    #[serde(flatten)]
+    pub position: Option<SourcePosition>,
+    #[serde(rename = "pointer", skip_serializing_if = "Option::is_none")]
+    pub json_pointer: Option<JsonPointer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<RepairHint>,
+    /// Presence records a comparison only. Actual diffs and reauthorization stay local.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permissions_changed: Option<bool>,
+}
+
+impl DiagnosticV1 {
+    pub const fn new(diagnostic_id: u64, fault: Fault) -> Self {
+        Self {
+            diagnostic_id,
+            fault,
+            file: None,
+            position: None,
+            json_pointer: None,
+            fix: None,
+            permissions_changed: None,
+        }
+    }
 }

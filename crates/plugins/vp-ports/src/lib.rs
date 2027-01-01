@@ -17,7 +17,7 @@
 #![allow(async_fn_in_trait)]
 
 use std::time::Instant;
-use vp_contract::Fault;
+use vp_contract::{Effect, Fault};
 
 pub type Result<T> = std::result::Result<T, Fault>;
 
@@ -95,15 +95,147 @@ pub trait InputPort {
     async fn recheck(&self, expected: &RevisionSet, deadline: Instant) -> Result<Facts>;
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ClipboardCapability {
+    WindowsLocked,
+    MacExplicitOnly,
+}
+
+/// Both non-written outcomes release only this attempt. Hold the candidate
+/// for a new user action with a fresh epoch and ticket. Never retry silently.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ClipboardOutcome {
+    Written,
+    ConflictHeld { effect: Effect },
+    ConfirmationRequired,
+}
+
+// Only the trusted native result bar can attest to a fresh, explicit copy click.
+opaque!(NativeCopyConfirmation);
+
+pub enum CopyConfirmation {
+    Unattended,
+    Explicit(NativeCopyConfirmation),
+}
+
+mod sealed {
+    pub trait Authorization {}
+    impl Authorization for super::CopyConfirmation {}
+    impl Authorization for super::NativeCopyConfirmation {}
+}
+
+/// Select the adapter's required proof before issuing a WriteOnce.
+pub trait ClipboardAuthorization: sealed::Authorization + Sized {
+    const CAPABILITY: ClipboardCapability;
+    fn authorize(request: CopyConfirmation) -> std::result::Result<Self, ClipboardOutcome>;
+}
+
+impl ClipboardAuthorization for CopyConfirmation {
+    const CAPABILITY: ClipboardCapability = ClipboardCapability::WindowsLocked;
+
+    fn authorize(request: CopyConfirmation) -> std::result::Result<Self, ClipboardOutcome> {
+        Ok(request)
+    }
+}
+
+impl ClipboardAuthorization for NativeCopyConfirmation {
+    const CAPABILITY: ClipboardCapability = ClipboardCapability::MacExplicitOnly;
+
+    fn authorize(request: CopyConfirmation) -> std::result::Result<Self, ClipboardOutcome> {
+        match request {
+            CopyConfirmation::Explicit(click) => Ok(click),
+            CopyConfirmation::Unattended => Err(ClipboardOutcome::ConfirmationRequired),
+        }
+    }
+}
+
+#[test]
+fn explicit_copy_supplies_the_required_native_proof() {
+    let click = NativeCopyConfirmation { _private: () };
+    assert!(NativeCopyConfirmation::authorize(CopyConfirmation::Explicit(click)).is_ok());
+}
+
+impl CopyConfirmation {
+    /// Windows only. Read GetClipboardSequenceNumber under OpenClipboard,
+    /// then keep that lock through final ticket validation and all format writes.
+    pub fn check_locked_sequence(
+        expected: u32,
+        observed: Option<u32>,
+    ) -> std::result::Result<(), ClipboardOutcome> {
+        if expected != 0 && observed == Some(expected) {
+            Ok(())
+        } else {
+            Err(ClipboardOutcome::ConflictHeld {
+                effect: Effect::None,
+            })
+        }
+    }
+}
+
+impl NativeCopyConfirmation {
+    /// NSPasteboard has no cross-process CAS. On the main thread, recheck
+    /// the click's baseline immediately before clearContents().
+    pub fn before_clear(expected: i64, observed: i64) -> std::result::Result<(), ClipboardOutcome> {
+        if expected >= 0 && observed == expected {
+            Ok(())
+        } else {
+            Err(ClipboardOutcome::ConflictHeld {
+                effect: Effect::None,
+            })
+        }
+    }
+
+    /// Allow only our own single ownership change and a matching changeCount
+    /// readback. A gap can hide a rival write. Success only permits proceeding.
+    pub fn after_clear(
+        before: i64,
+        returned: i64,
+        observed: i64,
+    ) -> std::result::Result<(), ClipboardOutcome> {
+        if before >= 0 && before.checked_add(1) == Some(returned) && observed == returned {
+            Ok(())
+        } else {
+            Err(ClipboardOutcome::ConflictHeld {
+                effect: Effect::Possible,
+            })
+        }
+    }
+}
+
 pub trait OutputPort {
+    /// Windows uses CopyConfirmation. macOS requires NativeCopyConfirmation
+    /// from the lightweight native AppKit result bar even for windowless runs.
+    type Authorization: ClipboardAuthorization;
     fn clipboard_epoch(&self) -> Result<ClipEpoch>;
+    /// Apply the platform checks above. On Mac recheck ownership after writing
+    /// the prepared item too. Report Written only on complete success. Partial or
+    /// uncertain writes return a Fault with the observed effect and retain the candidate.
+    ///
+    /// ```compile_fail,E0308
+    /// use vp_ports::*;
+    /// fn unattended(port: &impl OutputPort<Authorization = NativeCopyConfirmation>,
+    ///     once: WriteOnce, epoch: ClipEpoch, data: PreparedFormats) {
+    ///     drop(port.compare_write(once, CopyConfirmation::Unattended, epoch, data, std::time::Instant::now()));
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0382
+    /// use vp_ports::*;
+    /// fn replay(port: &impl OutputPort<Authorization = CopyConfirmation>, once: WriteOnce,
+    ///     first: ClipEpoch, second: ClipEpoch, a: PreparedFormats, b: PreparedFormats) {
+    ///     let deadline = std::time::Instant::now();
+    ///     drop(port.compare_write(once, CopyConfirmation::Unattended, first, a, deadline));
+    ///     drop(port.compare_write(once, CopyConfirmation::Unattended, second, b, deadline));
+    /// }
+    /// ```
     async fn compare_write(
         &self,
         once: WriteOnce,
+        authorization: Self::Authorization,
         expected: ClipEpoch,
         data: PreparedFormats,
         deadline: Instant,
-    ) -> Result<WriteReport>;
+    ) -> Result<ClipboardOutcome>;
     async fn select_save(&self, kind: Mime, deadline: Instant) -> Result<SaveTarget>;
     async fn save(
         &self,

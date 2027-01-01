@@ -436,6 +436,12 @@ fn kill_between_commit_and_receipt() {
         };
         let stage = std::env::var("VP_LEDGER_STOP").unwrap();
         if stage == "before" {
+            // Inject a sibling at the SQL boundary only. Production cannot issue it.
+            Connection::open(dir.join("plugin-actions.sqlite3")).unwrap().execute_batch(
+                "INSERT INTO action(intent_id,child_no,step,service_ref,grant_rev,payload_tag,state)
+                 SELECT intent_id,7,step,service_ref,grant_rev,payload_tag,state
+                 FROM action WHERE step='https'"
+            ).unwrap();
             wait();
         }
         p.dispatch(|_, _| {
@@ -471,9 +477,11 @@ fn kill_between_commit_and_receipt() {
         let blocked = open(&dir.0).is_err();
         let before: String = dir
             .db()
-            .query_row("SELECT state FROM action WHERE step='https'", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT state FROM action WHERE step='https' AND child_no=0",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         child.kill().unwrap();
         assert!(!child.wait().unwrap().success());
@@ -495,6 +503,14 @@ fn kill_between_commit_and_receipt() {
             let mut ledger = open(&dir.0).unwrap();
             let row = ledger.lookup(PLAN.run_id, Step::Https).unwrap().unwrap();
             assert_eq!(row.state, expected);
+            if stage == "before" {
+                let sibling: [u8; 16] = dir.db().query_row(
+                    "SELECT action_id FROM action WHERE child_no=7 AND state='unknown' AND row_rev=1",
+                    [], |r| r.get(0),
+                ).unwrap();
+                assert_ne!(row.id, sibling);
+                assert!(ledger.reconcile(sibling, 1, Evidence::Accepted).is_err());
+            }
             assert!(ledger.prepare(&PLAN, Step::Https).is_err());
             assert!(ledger
                 .prepare(

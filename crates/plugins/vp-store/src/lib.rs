@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vp_contract::{Effect, Fault, FaultCode, Phase};
 use vp_policy::DurableAccess;
 
+const CONTENT_CHILD: u32 = DurableAccess::CONTENT_CHILD;
+
 pub type Id = [u8; 16];
 type Result<T> = std::result::Result<T, Fault>;
 
@@ -59,6 +61,10 @@ pub enum Step {
 }
 
 impl Step {
+    fn starts_route(self) -> bool {
+        matches!(self, Self::SystemDns | Self::DohA | Self::ServiceResolve)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::SystemDns => "system_dns",
@@ -221,7 +227,13 @@ impl Ledger {
     pub fn prepare(&mut self, intent: &Intent, step: Step) -> Result<DurablePermit<'_>> {
         self.check(intent)?;
         let epoch = self.epoch;
-        let id = self.write(|tx| pending(tx, epoch, intent, step))?;
+        let id = self.write(|tx| {
+            // Production must consume a fresh run, even if only a sibling exists.
+            if step.starts_route() && !reserve_content(tx, epoch, intent)? {
+                return Ok(None);
+            }
+            pending(tx, epoch, intent, CONTENT_CHILD, step)
+        })?;
         Ok(DurablePermit {
             ledger: self,
             id,
@@ -231,11 +243,15 @@ impl Ledger {
     }
 
     pub fn lookup(&self, run: Id, step: Step) -> Result<Option<Status>> {
+        self.lookup_child(run, CONTENT_CHILD, step)
+    }
+
+    fn lookup_child(&self, run: Id, child: u32, step: Step) -> Result<Option<Status>> {
         self.db
             .query_row(
                 "SELECT action_id,row_rev,state,evidence_code FROM action JOIN intent USING(intent_id)
-            WHERE run_id=? AND step=? AND child_no=0",
-                params![run, step.name()],
+            WHERE run_id=? AND step=? AND child_no=?",
+                params![run, step.name(), child],
                 |row| {
                     let state = match row.get::<_, String>(2)?.as_str() {
                         "pending" => State::Pending,
@@ -269,16 +285,23 @@ impl Ledger {
     /// Trusted late evidence updates only the matching unknown revision. Never
     /// schedules a continuation, including when resolution eventually succeeded.
     pub fn reconcile(&mut self, id: Id, rev: i64, evidence: Evidence) -> Result<State> {
-        self.settle(id, rev, "unknown", evidence)
+        self.settle(CONTENT_CHILD, id, rev, "unknown", evidence)
     }
 
-    fn settle(&mut self, id: Id, rev: i64, from: &str, evidence: Evidence) -> Result<State> {
+    fn settle(
+        &mut self,
+        child: u32,
+        id: Id,
+        rev: i64,
+        from: &str,
+        evidence: Evidence,
+    ) -> Result<State> {
         self.write(|tx| {
             let https: Option<bool> = tx
                 .query_row(
                     "SELECT step='https' FROM action
-                WHERE action_id=? AND state=? AND row_rev=?",
-                    params![id, from, rev],
+                WHERE child_no=? AND action_id=? AND state=? AND row_rev=?",
+                    params![child, id, from, rev],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -302,8 +325,8 @@ impl Ledger {
             };
             let changed = tx.execute(
                 "UPDATE action SET state=?, evidence_code=?, row_rev=row_rev+1,
-                updated_at=unixepoch() WHERE action_id=? AND state=? AND row_rev=?",
-                params![name, code, id, from, rev],
+                updated_at=unixepoch() WHERE child_no=? AND action_id=? AND state=? AND row_rev=?",
+                params![name, code, child, id, from, rev],
             )?;
             Ok((changed == 1).then_some(state))
         })
@@ -328,8 +351,40 @@ fn initialize(db: &mut Connection, fresh: bool) -> rusqlite::Result<i64> {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if fresh {
-        tx.execute_batch(include_str!("schema.sql"))?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let schema = include_str!("schema.sql");
+    match (fresh, version) {
+        (true, 0) => tx.execute_batch(schema)?,
+        (false, 0 | 1) => {
+            let (_, action) = schema
+                .split_once("-- Action schema")
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let (table, _) = action
+                .split_once(';')
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let actual: String = tx.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='action'",
+                [],
+                |r| r.get(0),
+            )?;
+            let legacy = table.replace("CHECK(child_no >= 0)", "DEFAULT 0 CHECK(child_no=0)");
+            let expected = if version == 0 { &legacy } else { table };
+            if !actual.split_whitespace().eq(expected.split_whitespace()) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            // Only rebuild the original unversioned table, in the recovery transaction.
+            if version == 0 {
+                tx.execute_batch("ALTER TABLE action RENAME TO action_v0")?;
+                tx.execute_batch(action)?;
+                tx.execute_batch(
+                    "INSERT INTO action SELECT * FROM action_v0; DROP TABLE action_v0",
+                )?;
+            }
+        }
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    }
+    if version == 0 {
+        tx.execute_batch("PRAGMA user_version=1")?;
     }
     tx.execute("UPDATE owner SET owner_epoch=owner_epoch+1", [])?;
     let epoch = owner_epoch(&tx)?;
@@ -342,69 +397,69 @@ fn initialize(db: &mut Connection, fresh: bool) -> rusqlite::Result<i64> {
     Ok(epoch)
 }
 
+fn reserve_content(tx: &Transaction<'_>, epoch: i64, p: &Intent) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        "INSERT OR IGNORE INTO run VALUES(?,?,?,?,?)",
+        params![
+            p.run_id,
+            p.install_id,
+            p.package_digest,
+            p.policy_epoch,
+            epoch
+        ],
+    )? == 1
+        && tx.execute(
+            "INSERT OR IGNORE INTO intent VALUES(?,?,'content',?,?,?)",
+            params![p.intent_id, p.run_id, p.ui_nonce, p.scope_rev, p.expires_at],
+        )? == 1)
+}
+
 fn pending(
     tx: &Transaction<'_>,
     epoch: i64,
     p: &Intent,
+    child: u32,
     step: Step,
 ) -> rusqlite::Result<Option<Id>> {
-    match step {
-        Step::SystemDns | Step::DohA | Step::ServiceResolve => {
-            if tx.execute(
-                "INSERT OR IGNORE INTO run VALUES(?,?,?,?,?)",
-                params![
-                    p.run_id,
-                    p.install_id,
-                    p.package_digest,
-                    p.policy_epoch,
-                    epoch
-                ],
-            )? != 1
-                || tx.execute(
-                    "INSERT OR IGNORE INTO intent VALUES(?,?,'content',?,?,?)",
-                    params![p.intent_id, p.run_id, p.ui_nonce, p.scope_rev, p.expires_at],
-                )? != 1
-            {
-                return Ok(None);
-            }
-        }
-        Step::DohAaaa | Step::Https => {
-            // Only direct, first-revision success in this owner can advance.
-            let valid = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM run JOIN intent USING(run_id)
-                JOIN action USING(intent_id) WHERE run_id=? AND install_id=? AND package_digest=?
-                AND policy_epoch=? AND owner_epoch=? AND intent_id=? AND ui_nonce=? AND scope_rev=?
-                AND expires_at=? AND service_ref=? AND grant_rev=? AND payload_tag=?
-                AND child_no=0 AND state='committed' AND row_rev=1
-                AND CASE WHEN ?='doh_aaaa' THEN step='doh_a'
-                    ELSE step IN ('system_dns','doh_aaaa','service_resolve') END)",
-                params![
-                    p.run_id,
-                    p.install_id,
-                    p.package_digest,
-                    p.policy_epoch,
-                    epoch,
-                    p.intent_id,
-                    p.ui_nonce,
-                    p.scope_rev,
-                    p.expires_at,
-                    p.service_ref,
-                    p.grant_rev,
-                    p.payload_tag,
-                    step.name()
-                ],
-                |r| r.get::<_, bool>(0),
-            )?;
-            if !valid {
-                return Ok(None);
-            }
-        }
+    // Siblings share an exact parent. Only a direct success of this child can advance.
+    let valid = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM run JOIN intent USING(run_id)
+        WHERE run_id=? AND install_id=? AND package_digest=?
+        AND policy_epoch=? AND owner_epoch=? AND intent_id=? AND ui_nonce=? AND scope_rev=?
+        AND expires_at=? AND (? OR EXISTS(SELECT 1 FROM action
+            WHERE action.intent_id=intent.intent_id AND child_no=?
+            AND service_ref=? AND grant_rev=? AND payload_tag=?
+            AND state='committed' AND row_rev=1
+            AND CASE WHEN ?='doh_aaaa' THEN step='doh_a'
+                ELSE step IN ('system_dns','doh_aaaa','service_resolve') END)))",
+        params![
+            p.run_id,
+            p.install_id,
+            p.package_digest,
+            p.policy_epoch,
+            epoch,
+            p.intent_id,
+            p.ui_nonce,
+            p.scope_rev,
+            p.expires_at,
+            step.starts_route(),
+            child,
+            p.service_ref,
+            p.grant_rev,
+            p.payload_tag,
+            step.name()
+        ],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if !valid {
+        return Ok(None);
     }
     tx.query_row(
-        "INSERT OR IGNORE INTO action(intent_id,step,service_ref,grant_rev,payload_tag,state)
-        VALUES(?,?,?,?,?,'pending') RETURNING action_id",
+        "INSERT OR IGNORE INTO action(intent_id,child_no,step,service_ref,grant_rev,payload_tag,state)
+        VALUES(?,?,?,?,?,?,'pending') RETURNING action_id",
         params![
             p.intent_id,
+            child,
             step.name(),
             p.service_ref,
             p.grant_rev,
@@ -423,7 +478,7 @@ impl DurablePermit<'_> {
     /// Explicit cancellation before handoff proves the action was not submitted.
     pub fn cancel(self) -> Result<State> {
         self.ledger
-            .settle(self.id, 0, "pending", Evidence::NotSubmitted)
+            .settle(CONTENT_CHILD, self.id, 0, "pending", Evidence::NotSubmitted)
     }
 
     /// One application-level handoff. No database lock spans the adapter.
@@ -433,8 +488,8 @@ impl DurablePermit<'_> {
             .db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM action,owner
-            WHERE action_id=? AND state='pending' AND row_rev=0 AND owner_epoch=?)",
-                params![self.id, ledger.epoch],
+            WHERE child_no=? AND action_id=? AND state='pending' AND row_rev=0 AND owner_epoch=?)",
+                params![CONTENT_CHILD, self.id, ledger.epoch],
                 |r| r.get::<_, bool>(0),
             )
             .map_err(|_| STORE);
@@ -443,12 +498,12 @@ impl DurablePermit<'_> {
             return Err(STORE);
         }
         if let Err(fault) = ledger.check(&self.intent) {
-            ledger.settle(self.id, 0, "pending", Evidence::NotSubmitted)?;
+            ledger.settle(CONTENT_CHILD, self.id, 0, "pending", Evidence::NotSubmitted)?;
             return Err(fault);
         }
         let evidence = adapter(&self.intent, self.step);
         ledger
-            .settle(self.id, 0, "pending", evidence)
+            .settle(CONTENT_CHILD, self.id, 0, "pending", evidence)
             .map_err(|_| UNKNOWN)
     }
 }

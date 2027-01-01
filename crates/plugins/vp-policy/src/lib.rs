@@ -87,6 +87,9 @@ impl Policy {
 }
 
 impl DurableAccess {
+    /// Only one content destination is authorized. Callers cannot select a child.
+    pub const CONTENT_CHILD: u32 = 0;
+
     /// The final check is the handoff linearization point with Policy::update.
     pub fn check(&self) -> Result<i64, Fault> {
         let snapshot = self

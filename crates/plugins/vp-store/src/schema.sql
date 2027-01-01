@@ -21,10 +21,11 @@ CREATE TABLE intent (
 ) STRICT;
 CREATE UNIQUE INDEX single_content ON intent(run_id) WHERE purpose='content';
 
+-- Action schema
 CREATE TABLE action (
     action_id BLOB PRIMARY KEY DEFAULT (randomblob(16)),
     intent_id BLOB NOT NULL REFERENCES intent,
-    child_no INTEGER NOT NULL DEFAULT 0 CHECK(child_no=0),
+    child_no INTEGER NOT NULL CHECK(child_no >= 0),
     step TEXT NOT NULL CHECK(step IN ('system_dns','doh_a','doh_aaaa','service_resolve','https')),
     service_ref INTEGER NOT NULL,
     grant_rev INTEGER NOT NULL,
@@ -35,3 +36,5 @@ CREATE TABLE action (
     updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
     UNIQUE(intent_id, child_no, step)
 ) STRICT;
+CREATE UNIQUE INDEX single_route ON action(intent_id, child_no)
+    WHERE step IN ('system_dns','doh_a','service_resolve');

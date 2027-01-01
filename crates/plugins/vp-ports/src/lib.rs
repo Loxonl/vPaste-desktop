@@ -1,4 +1,4 @@
-//! Internal host interfaces. No production ticket issuer exists in this scaffold.
+//! Internal host interfaces. Output credentials are scoped to one bound adapter.
 //!
 //! A second submission fails even if the first future was dropped.
 //! ```compile_fail,E0382
@@ -18,6 +18,8 @@
 
 use std::time::Instant;
 use vp_contract::{Effect, Fault};
+mod delivery;
+pub use delivery::*;
 
 pub type Result<T> = std::result::Result<T, Fault>;
 
@@ -28,7 +30,7 @@ macro_rules! opaque {
     };
 }
 
-opaque!(ReadOnce, ResolveOnce, SendOnce, WriteOnce);
+opaque!(ReadOnce, ResolveOnce, SendOnce);
 opaque!(Shortcut, EntryId, Registration, UserGesture, Wake);
 opaque!(
     Protection,
@@ -39,16 +41,6 @@ opaque!(
     FrozenSet,
     RevisionSet,
     Facts
-);
-opaque!(
-    ClipEpoch,
-    PreparedFormats,
-    WriteReport,
-    Mime,
-    SaveTarget,
-    BlobRef,
-    DeliveryId,
-    HistoryReceipt
 );
 opaque!(WorkerKind, Limits, OwnedWorker, KillHandle, ExitProof);
 opaque!(
@@ -110,9 +102,6 @@ pub enum ClipboardOutcome {
     ConfirmationRequired,
 }
 
-// Only the trusted native result bar can attest to a fresh, explicit copy click.
-opaque!(NativeCopyConfirmation);
-
 pub enum CopyConfirmation {
     Unattended,
     Explicit(NativeCopyConfirmation),
@@ -147,12 +136,6 @@ impl ClipboardAuthorization for NativeCopyConfirmation {
             CopyConfirmation::Unattended => Err(ClipboardOutcome::ConfirmationRequired),
         }
     }
-}
-
-#[test]
-fn explicit_copy_supplies_the_required_native_proof() {
-    let click = NativeCopyConfirmation { _private: () };
-    assert!(NativeCopyConfirmation::authorize(CopyConfirmation::Explicit(click)).is_ok());
 }
 
 impl CopyConfirmation {
@@ -206,6 +189,7 @@ pub trait OutputPort {
     /// Windows uses CopyConfirmation. macOS requires NativeCopyConfirmation
     /// from the lightweight native AppKit result bar even for windowless runs.
     type Authorization: ClipboardAuthorization;
+    fn gate(&self) -> &OutputGate;
     fn clipboard_epoch(&self) -> Result<ClipEpoch>;
     /// Apply the platform checks above. On Mac recheck ownership after writing
     /// the prepared item too. Report Written only on complete success. Partial or

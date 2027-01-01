@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use vp_contract::{AccessMode, Effect, Fault, FaultCode, Phase};
 
 #[derive(Clone, Copy)]
@@ -35,6 +35,12 @@ impl SourceFacts {
 struct Snapshot {
     mode: AccessMode,
     epoch: i64,
+    listeners: Vec<Weak<dyn OnRevoke>>,
+}
+
+/// Active result sessions must release content even without another user action.
+pub trait OnRevoke: Send + Sync {
+    fn revoke(&self);
 }
 
 /// One host-owned policy per active source. Updates invalidate even a
@@ -60,6 +66,7 @@ impl Policy {
         Self(Arc::new(Mutex::new(Snapshot {
             mode: facts.mode(),
             epoch,
+            listeners: Vec::new(),
         })))
     }
 
@@ -72,7 +79,33 @@ impl Policy {
             } else {
                 snapshot.mode = AccessMode::Denied;
             }
+            let listeners = std::mem::take(&mut snapshot.listeners);
+            drop(snapshot);
+            for listener in listeners.into_iter().filter_map(|w| w.upgrade()) {
+                listener.revoke();
+            }
         }
+    }
+
+    pub fn observe(&self, epoch: i64, listener: Weak<dyn OnRevoke>) -> Result<(), Fault> {
+        let mut snapshot = self.0.lock().map_err(|_| refused(FaultCode::Denied))?;
+        if snapshot.epoch != epoch {
+            return Err(refused(FaultCode::Revoked));
+        }
+        snapshot.listeners.retain(|w| w.strong_count() != 0);
+        snapshot.listeners.push(listener);
+        Ok(())
+    }
+
+    pub fn current(&self, epoch: i64) -> Result<AccessMode, Fault> {
+        let s = self.0.lock().map_err(|_| refused(FaultCode::Denied))?;
+        if s.epoch != epoch {
+            return Err(refused(FaultCode::Revoked));
+        }
+        if s.mode == AccessMode::Denied {
+            return Err(refused(FaultCode::Denied));
+        }
+        Ok(s.mode)
     }
 
     pub fn durable(&self) -> Result<DurableAccess, Fault> {

@@ -247,7 +247,11 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "vp-contract",
+ "vp-host",
+ "vp-platform-mac",
+ "vp-platform-win",
  "vp-policy",
+ "vp-ports",
  "vp-store",
 ]
 

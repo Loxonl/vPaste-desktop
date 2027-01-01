@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>vPaste 3.0 Restricted Plugin Gate Probe</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #14171c;
+      --surface: #1d222b;
+      --border: #2f3745;
+      --text: #eef2f8;
+      --muted: #98a4b8;
+      --accent: #4c8dff;
+      --danger: #e5534b;
+      --ok: #3fb950;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      margin-bottom: 10px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    section[data-component] {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      padding: 10px;
+    }
+    h2 {
+      margin: 0 0 6px;
+      font-size: 12px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    input, textarea, select, button {
+      font: inherit;
+      color: var(--text);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+    button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .scroll-list {
+      max-height: 150px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px;
+    }
+    .list-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 4px 6px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .compare-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    pre {
+      margin: 0;
+      max-height: 120px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace;
+      background: var(--bg);
+      padding: 6px;
+      border-radius: 6px;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      max-height: 360px;
+      background: #0d1014;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: var(--border);
+    }
+    .conflict {
+      border-color: var(--warn);
+    }
+  </style>
+</head>
+<body>
+  <header role="banner" aria-label="插件探针页头">
+    <div>
+      <strong id="probe-title">vPaste 3.0 Restricted WebView Gate</strong>
+      <span class="badge" id="probe-mode">init</span>
+    </div>
+    <div id="probe-meta" aria-live="polite">loading...</div>
+  </header>
+  <main id="root" role="main" aria-label="声明式插件内容区"></main>
+  <script src="/probe.js"></script>
+</body>
+</html>

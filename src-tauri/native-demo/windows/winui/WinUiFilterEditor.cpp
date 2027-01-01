@@ -3,6 +3,7 @@
 #include "WinUiLanguage.h"
 #include "WinUiFilterEditor.h"
 #include "WinUiAppearance.h"
+#include "WinUiCapturePrivacy.h"
 #include "WinUiIconMotion.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiEditorKeys.h"
@@ -412,7 +413,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         content.ColumnDefinitions().Append(ColumnDefinition{});
         content.Children().Append(label); sourceButton.Content(content);
         Automation::AutomationProperties::SetName(sourceButton, sourceLabel.Text() + L": " + summary);
-        ToolTipService::SetToolTip(sourceButton, winrt::box_value(summary));
+        SetContentToolTip(sourceButton, summary);
         if (sourceRows.Children().Size())
             sourceRows.Children().GetAt(0).as<CheckBox>().IsChecked(selectedSources.empty());
     }
@@ -453,7 +454,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
             Grid::SetColumn(label, 1);
             content.Children().Append(label);
             check.Content(content);
-            ToolTipService::SetToolTip(check, winrt::box_value(app.source));
+            SetContentToolTip(check, winrt::hstring(app.source));
             check.Checked([weak, source = app.source](auto const &, auto const &) {
                 if (auto self = weak.lock()) { self->selectedSources.insert(source); self->SourceSummary(); }
             });
@@ -619,6 +620,7 @@ struct FilterEditor::Impl : std::enable_shared_from_this<FilterEditor::Impl> {
         Flyout sourceFlyout; sourceFlyout.Content(sourcePopup);
         sourceFlyout.ShouldConstrainToRootBounds(false);
         sourceFlyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
+        BindContentFlyoutPrivacy(sourceFlyout);
         sourceButton.Flyout(sourceFlyout); criteria.Children().Append(sourceButton);
         form.Children().Append(AuxiliaryGroup(criteria));
         ScrollViewer scroll; scroll.MaxHeight(448); scroll.HorizontalScrollMode(ScrollMode::Disabled);
@@ -667,6 +669,7 @@ void FilterEditor::Show(FrameworkElement anchor, JsonObject draft, ElementTheme 
     m_impl->flyout.ShouldConstrainToRootBounds(false);
     m_impl->flyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
     m_impl->flyout.Content(m_impl->root);
+    BindContentFlyoutPrivacy(m_impl->flyout);
     m_impl->flyout.Closed([weak = std::weak_ptr<Impl>{m_impl}](auto const &sender, auto const &) {
         if (const auto self = weak.lock(); self && sender == self->flyout) self->Hide();
     });

@@ -3,6 +3,7 @@
 #include "WinUiLanguage.h"
 #include "WinUiQueueView.h"
 #include "WinUiAppearance.h"
+#include "WinUiCapturePrivacy.h"
 #include "WinUiIconMotion.h"
 #include "WinUiMenuFocus.h"
 #include "WinUiRichContent.h"
@@ -1005,6 +1006,7 @@ struct QueueView::Impl : std::enable_shared_from_this<QueueView::Impl> {
             upIcon.Glyph(L"\uE70E");
             upIcon.FontSize(16);
             MenuFlyout rowMenu;
+            BindContentFlyoutPrivacy(rowMenu);
             rowMenu.Opened([weak](auto const &sender, auto const &) {
                 if (auto self = weak.lock()) self->openItemMenu = sender.template as<MenuFlyout>();
             });

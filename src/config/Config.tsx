@@ -179,6 +179,10 @@ export default function Config({ bridge = tauriSettingsBridge }: { bridge?: Sett
                 applyConfig,
                 applyStoragePaths: setStoragePaths,
                 serialize: JSON.stringify,
+                reloadAuthoritativeConfig: async () => {
+                    const raw = await bridge.invoke<string>("get_config", {});
+                    return typeof raw === "string" && raw ? parseSettingsConfig(raw) : null;
+                },
             });
             info("Config saved");
             return saveInfo;

@@ -162,8 +162,45 @@ fn cloaked(window: HWND) -> bool {
 mod tests {
     use super::*;
 
+    /// 测试专用全局应用数据目录隔离守卫：锁定全局锁、指向独立临时目录并在退出时无损恢复。
+    struct IsolatedAppDataGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _temp_dir: tempfile::TempDir,
+        previous_dir: Option<String>,
+    }
+
+    impl IsolatedAppDataGuard {
+        fn new() -> Self {
+            let lock = crate::TEST_APP_DATA_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let temp_dir = tempfile::tempdir().expect("创建临时应用数据目录失败");
+            let previous_dir = {
+                let mut slot = crate::GLOBAL_APP_DATA_DIR
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                slot.replace(temp_dir.path().to_string_lossy().into_owned())
+            };
+            Self {
+                _lock: lock,
+                _temp_dir: temp_dir,
+                previous_dir,
+            }
+        }
+    }
+
+    impl Drop for IsolatedAppDataGuard {
+        fn drop(&mut self) {
+            let mut slot = crate::GLOBAL_APP_DATA_DIR
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot = self.previous_dir.take();
+        }
+    }
+
     #[test]
     fn a_picked_program_gets_the_name_a_copy_would_record() {
+        let _isolated = IsolatedAppDataGuard::new();
         let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("explorer.exe");
         let picked = app_option_for_file(shell.to_str().unwrap()).expect("explorer is an app");
         assert!(picked.source.eq_ignore_ascii_case("explorer"));
@@ -177,16 +214,23 @@ mod tests {
     }
 
     #[test]
+    fn current_process_exe_name_matches_windows_app_source_normalization() {
+        let own_path = std::env::current_exe().unwrap();
+        let expected = windows_app_source::source_name_for_exe(&own_path).unwrap();
+        assert_eq!(
+            listen::process_exe_path(std::process::id())
+                .and_then(|exe| windows_app_source::source_name_for_exe(&exe)),
+            Some(expected)
+        );
+    }
+
+    #[test]
     fn listing_the_running_apps_leaves_this_process_out() {
+        let _isolated = IsolatedAppDataGuard::new();
         let own = std::env::current_exe().unwrap();
         let own = windows_app_source::source_name_for_exe(&own).unwrap();
         assert!(running_app_options()
             .iter()
             .all(|option| !option.source.is_empty() && option.source != own));
-        assert_eq!(
-            listen::process_exe_path(std::process::id())
-                .and_then(|exe| windows_app_source::source_name_for_exe(&exe)),
-            Some(own)
-        );
     }
 }

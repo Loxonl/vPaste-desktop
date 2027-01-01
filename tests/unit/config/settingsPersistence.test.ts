@@ -68,4 +68,23 @@ describe("persistSettings", () => {
         expect(applyConfig).toHaveBeenNthCalledWith(1, { theme: "dark" });
         expect(applyConfig).toHaveBeenNthCalledWith(2, { theme: "light" });
     });
+
+    it("reloads authoritative config when persistence fails", async () => {
+        const failure = new Error("save failed");
+        const bridge = createBridge(vi.fn().mockRejectedValue(failure) as SettingsBridge["invoke"]);
+        const applyConfig = vi.fn();
+
+        await expect(persistSettings({
+            bridge,
+            previousConfig: { theme: "light", hide_in_screen_capture: false },
+            nextConfig: { theme: "light", hide_in_screen_capture: true },
+            applyConfig,
+            applyStoragePaths: vi.fn(),
+            serialize: JSON.stringify,
+            reloadAuthoritativeConfig: async () => ({ theme: "dark", hide_in_screen_capture: false }),
+        })).rejects.toBe(failure);
+
+        expect(applyConfig).toHaveBeenNthCalledWith(1, { theme: "light", hide_in_screen_capture: true });
+        expect(applyConfig).toHaveBeenNthCalledWith(2, { theme: "dark", hide_in_screen_capture: false });
+    });
 });

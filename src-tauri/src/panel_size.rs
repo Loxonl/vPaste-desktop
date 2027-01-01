@@ -222,6 +222,8 @@ fn show_without_activation(
         };
         let panel = window.hwnd().map_err(|err| err.to_string())?;
         let _ = source;
+        // 尺寸预览绕过 show_clipboard_window 直接以 SW_SHOWNOACTIVATE 重显窗口，需先复核防截屏亲和性。
+        crate::capture_privacy::reapply_on_show(window);
         window
             .set_always_on_top(true)
             .map_err(|err| err.to_string())?;

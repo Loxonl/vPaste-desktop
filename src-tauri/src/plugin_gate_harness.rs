@@ -192,6 +192,10 @@ struct ControlCommand {
     #[serde(default)]
     height: Option<u32>,
     #[serde(default)]
+    export_width: Option<u32>,
+    #[serde(default)]
+    export_height: Option<u32>,
+    #[serde(default)]
     preview_max_edge: Option<u32>,
     #[serde(default)]
     canary_http_url: Option<String>,
@@ -785,7 +789,13 @@ async fn execute_command(
         "export_canvas_c3" => {
             let width = cmd.width.unwrap_or(8000);
             let height = cmd.height.unwrap_or(5000);
-            run_c3_fullres_export_simulation(runtime, width, height)
+            run_c3_fullres_export_simulation(
+                runtime,
+                width,
+                height,
+                cmd.export_width,
+                cmd.export_height,
+            )
         }
         "run_security_adversarial" => {
             let slot = cmd.slot.unwrap_or(0).min(2);
@@ -921,39 +931,72 @@ fn run_c1_headless_workload(rounds: u32, payload_bytes: usize) -> Value {
     })
 }
 
+fn compute_c3_export_dimensions(
+    orig_w: u32,
+    orig_h: u32,
+    export_w: Option<u32>,
+    export_h: Option<u32>,
+) -> Result<(u32, u32), String> {
+    let orig_pixels = u64::from(orig_w) * u64::from(orig_h);
+    if orig_w == 0 || orig_h == 0 || orig_w > 16_384 || orig_h > 16_384 || orig_pixels > 40_000_000
+    {
+        return Err(format!(
+            "导出源图尺寸超限 (<=16384px, <=40MP): {orig_w}x{orig_h}"
+        ));
+    }
+    let out_w = export_w.unwrap_or(orig_w);
+    let out_h = export_h.unwrap_or(orig_h);
+    let out_pixels = u64::from(out_w) * u64::from(out_h);
+    if out_w == 0 || out_h == 0 || out_w > orig_w || out_h > orig_h || out_pixels > 40_000_000 {
+        return Err(format!(
+            "导出目标尺寸非法 (orig={orig_w}x{orig_h}, target={out_w}x{out_h})"
+        ));
+    }
+    Ok((out_w, out_h))
+}
+
 fn run_c3_fullres_export_simulation(
     runtime: &HarnessRuntime,
     orig_w: u32,
     orig_h: u32,
+    export_w: Option<u32>,
+    export_h: Option<u32>,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let total_pixels = u64::from(orig_w) * u64::from(orig_h);
-    if orig_w > 16_384 || orig_h > 16_384 || total_pixels > 40_000_000 {
-        return Err(format!("导出尺寸超限: {orig_w}x{orig_h}"));
-    }
-    // 模拟全分辨率合成 + 85% 裁剪 + 编码 + decode-back 回读校验，离开作用域即 100% drop 缓冲
-    let crop_w = ((u64::from(orig_w) * 85) / 100).clamp(64, 4096) as u32;
-    let crop_h = ((u64::from(orig_h) * 85) / 100).clamp(64, 2560) as u32;
-    let (encoded_bytes, decoded_dims) = {
-        let mut rgba = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(crop_w, crop_h);
+    let (out_w, out_h) = compute_c3_export_dimensions(orig_w, orig_h, export_w, export_h)?;
+    let out_pixels = u64::from(out_w) * u64::from(out_h);
+    let raw_rgba_bytes = out_pixels * 4;
+    // 严格遵守 D3 禁止双份全图 RGBA 原则：先编码并立即释放源 RGBA，再执行 decode-back 回读校验
+    let buf = {
+        let mut rgba = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(out_w, out_h);
         for (x, y, px) in rgba.enumerate_pixels_mut() {
             *px = Rgba([(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255]);
         }
-        let mut buf = Vec::new();
+        let mut encoded = Vec::new();
         image::DynamicImage::ImageRgba8(rgba)
-            .write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Png)
+            .write_to(&mut std::io::Cursor::new(&mut encoded), ImageFormat::Png)
             .map_err(|err| format!("导出 PNG 失败: {err}"))?;
+        encoded
+    };
+    let encoded_bytes = buf.len();
+    let decoded_dims = {
         let decoded = image::load_from_memory_with_format(&buf, ImageFormat::Png)
             .map_err(|err| format!("decode-back 回读校验失败: {err}"))?;
-        (buf.len(), (decoded.width(), decoded.height()))
+        (decoded.width(), decoded.height())
     };
+    drop(buf);
+
+    let exported_mp = ((out_pixels as f64) / 1_000_000.0 * 100.0).round() / 100.0;
     let result = json!({
         "origWidth": orig_w,
         "origHeight": orig_h,
         "exportedWidth": decoded_dims.0,
         "exportedHeight": decoded_dims.1,
+        "exportedPixels": out_pixels,
+        "exportedMegapixels": exported_mp,
+        "rawRgbaBytes": raw_rgba_bytes,
         "encodedBytes": encoded_bytes,
-        "decodeBackVerified": true,
+        "decodeBackVerified": decoded_dims == (out_w, out_h),
         "elapsedMs": started.elapsed().as_millis() as u64,
     });
     emit_telemetry(runtime, "c3_export_done", result.clone());
@@ -1957,6 +2000,24 @@ mod tests {
         // 超出 40MP 或 16384px 必须被拒绝
         assert!(generate_c3_preview_png(8001, 5000, 2048).is_err());
         assert!(generate_c3_preview_png(16_385, 1000, 2048).is_err());
+    }
+
+    #[test]
+    fn c3_export_dimension_budget_supports_full_40mp_and_rejects_overflow() {
+        // 默认不截断到 4096x2560，支持真正的 40MP (8000x5000) 全尺寸导出
+        assert_eq!(
+            compute_c3_export_dimensions(8000, 5000, None, None).unwrap(),
+            (8000, 5000)
+        );
+        // 支持显式 10.49MP (4096x2560) 裁剪参照导出
+        assert_eq!(
+            compute_c3_export_dimensions(8000, 5000, Some(4096), Some(2560)).unwrap(),
+            (4096, 2560)
+        );
+        // 超出源图或超出 40MP 必须拒绝
+        assert!(compute_c3_export_dimensions(8001, 5000, None, None).is_err());
+        assert!(compute_c3_export_dimensions(8000, 5000, Some(8001), Some(5000)).is_err());
+        assert!(compute_c3_export_dimensions(8000, 5000, Some(0), Some(5000)).is_err());
     }
 
     #[test]

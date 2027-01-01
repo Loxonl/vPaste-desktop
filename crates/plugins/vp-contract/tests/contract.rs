@@ -98,7 +98,8 @@ fn diagnostics_export_only_typed_fields() {
         to_value(diagnostic).unwrap(),
         json!({
             "diagnosticId": 42,
-            "fault": {"code": "LIMIT", "subcode": "JSON_DEPTH", "phase": "import", "effect": "none"}
+            "fault": {"code": "LIMIT", "subcode": "JSON_DEPTH", "phase": "import", "effect": "none"},
+            "fix": "将 JSON 嵌套深度降至 12 层以内。"
         })
     );
 }
@@ -114,10 +115,9 @@ fn feedback_uses_only_known_locations_and_fixed_repairs() {
             effect: Effect::None,
         },
     );
-    diagnostic.file = Some(DiagnosticFile::Manifest);
+    diagnostic.file = DiagnosticFile::parse("manifest.json");
     diagnostic.position = SourcePosition::new(1, 842);
-    diagnostic.json_pointer = Some(JsonPointer::UiComponentType(4));
-    diagnostic.fix = Some(RepairHint::UseSupportedComponents);
+    diagnostic.json_pointer = JsonPointer::parse("/ui/components/4/type");
     diagnostic.permissions_changed = Some(true);
     assert_eq!(
         to_value(diagnostic).unwrap(),
@@ -166,23 +166,197 @@ fn rejects_untrusted_diagnostic_text() {
 
 #[test]
 fn subcodes_have_stable_spellings_separate_from_primary_codes() {
-    for name in [
-        "JSON_DEPTH",
-        "IMPORT_CYCLE",
-        "SDK_VERSION_UNSUPPORTED",
-        "MANIFEST_INVALID",
-        "PROVIDER_SPEC_UNSUPPORTED",
-        "UI_COMPONENT_UNSUPPORTED",
-        "SKILL_SIGNATURE_INVALID",
-        "STALE_UI",
-        "MEDIA_SOURCE_CHANGED",
-        "LEASE_REVOKED",
-        "EXPORT_LIMIT",
-        "CONVERSION_FAILED",
-        "DELIVERY_CONFLICT",
+    let mut hints = std::collections::BTreeSet::new();
+    use RepairHint::*;
+    for (name, expected) in [
+        ("JSON_DEPTH", ReduceDepth),
+        ("IMPORT_CYCLE", BreakCycle),
+        ("SDK_VERSION_UNSUPPORTED", CheckSdkVersion),
+        ("MANIFEST_INVALID", ValidateManifest),
+        ("PROVIDER_SPEC_UNSUPPORTED", CheckProviderSpec),
+        ("UI_COMPONENT_UNSUPPORTED", UseSupportedComponents),
+        ("SKILL_SIGNATURE_INVALID", RejectUpdate),
+        ("STALE_UI", RefreshUi),
+        ("MEDIA_SOURCE_CHANGED", ReselectMedia),
+        ("LEASE_REVOKED", RenewLease),
+        ("EXPORT_LIMIT", ReduceExport),
+        ("CONVERSION_FAILED", CheckFormats),
+        ("DELIVERY_CONFLICT", ConfirmDelivery),
     ] {
         let subcode: FaultSubcode = from_value(json!(name)).unwrap();
         assert_eq!(to_value(subcode).unwrap(), name);
         assert!(from_value::<FaultCode>(json!(name)).is_err());
+        let diagnostic = DiagnosticV1::new(
+            9,
+            Fault {
+                subcode: Some(subcode),
+                ..Fault::TEMPORARY
+            },
+        );
+        let output = to_value(diagnostic).unwrap();
+        assert_eq!(output["fix"], to_value(expected).unwrap());
+        let hint = output["fix"].as_str().unwrap();
+        assert!(hint.ends_with('。') && !hint.contains(['/', '\\', '\n']));
+        assert!(hints.insert(hint.to_owned()));
     }
+    assert_eq!(hints.len(), 13);
+    assert!(to_value(DiagnosticV1::new(9, Fault::TEMPORARY))
+        .unwrap()
+        .get("fix")
+        .is_none());
+}
+
+#[test]
+fn canonical_files_and_static_imports_have_distinct_inputs() {
+    for path in [
+        "manifest.json",
+        "main.js",
+        "providers/deepl-v1.eu.json",
+        "helpers.js",
+        "modules/text/format_words.js",
+        "ui/forms/editor.json",
+        "ui/images/help.png",
+    ] {
+        let file = DiagnosticFile::parse(path).unwrap();
+        assert_eq!(to_value(&file).unwrap(), path);
+        assert_eq!(from_value::<DiagnosticFile>(json!(path)).unwrap(), file);
+        assert!(DiagnosticFile::from_import(path).is_none());
+        let import = format!("./{path}");
+        assert!(DiagnosticFile::parse(&import).is_none());
+        assert!(from_value::<DiagnosticFile>(json!(import)).is_err());
+        assert_eq!(
+            DiagnosticFile::from_import(&import),
+            path.ends_with(".js").then_some(file)
+        );
+    }
+}
+
+#[test]
+fn path_limits_include_the_leaf_and_exclude_the_import_prefix() {
+    let deep = format!("{}x.js", "a/".repeat(7));
+    let long = format!(
+        "{}{}.js",
+        format!("{}/", "a".repeat(62)).repeat(2),
+        "x".repeat(63)
+    );
+    assert_eq!(long.len(), 192);
+    for path in [&deep, &long] {
+        assert!(DiagnosticFile::from_import(&format!("./{path}")).is_some());
+        assert!(from_value::<DiagnosticFile>(json!(path)).is_ok());
+    }
+    assert!(DiagnosticFile::parse(&format!("providers/{}.json", "a".repeat(63))).is_some());
+    for invalid in [
+        format!("a/{deep}"),
+        format!("b{long}"),
+        format!("providers/{}.json", "a".repeat(64)),
+    ] {
+        assert!(DiagnosticFile::parse(&invalid).is_none());
+        assert!(from_value::<DiagnosticFile>(json!(invalid)).is_err());
+    }
+}
+
+#[test]
+fn file_inputs_fail_closed_even_through_serde() {
+    for path in [
+        "",
+        ".",
+        "./main.js",
+        "a/./b.js",
+        "a/../b.js",
+        "a//b.js",
+        "a.js/",
+        "/go.js",
+        "C:go.js",
+        r"\\host\go.js",
+        r"ui\asset.png",
+        "a\0.js",
+        "x\ny.js",
+        "a:b.js",
+        "%2e%2e/x.js",
+        "ui/.env",
+        "ui/logo.exe",
+        "ui/文件.json",
+        "ui/aux.png",
+        "UI/app.js",
+        "Providers/demo.js",
+        "a.js?key=123",
+        "a.js#x",
+        "providers/bad/id.json",
+        "providers/.json",
+        "providers/e..u.json",
+        "providers/Bad.json",
+        "modules/sk-CANARY.js",
+        "ui/secret.json",
+    ] {
+        assert!(DiagnosticFile::parse(path).is_none(), "{path}");
+        assert!(DiagnosticFile::from_import(&format!("./{path}")).is_none());
+        assert!(from_value::<DiagnosticFile>(json!(path)).is_err());
+    }
+    assert!(serde_json::from_str::<DiagnosticFile>(r#""ui/\u002e\u002e/x.json""#).is_err());
+    for spoof in [json!({"file":"main.js"}), json!(["main.js"]), json!(1)] {
+        assert!(from_value::<DiagnosticFile>(spoof.clone()).is_err());
+        assert!(from_value::<JsonPointer>(spoof).is_err());
+    }
+}
+
+#[test]
+fn pointer_length_applies_independently_at_max_depth() {
+    let full = "/ui/components/0/fields/0/fields/0/fields/0/fields/0/placeholder";
+    let over = full.replacen("/0/", "/10/", 1);
+    assert_eq!((full.len(), over.len()), (64, 65));
+    assert!(JsonPointer::parse(full).is_some());
+    assert!(JsonPointer::parse(&over).is_none());
+    assert!(from_value::<JsonPointer>(json!(over)).is_err());
+}
+
+#[test]
+fn pointers_only_address_schema_fields_and_canonical_indices() {
+    for path in [
+        "/entry",
+        "/permissions/0/op",
+        "/files/255/sha256",
+        "/providers/7/auth/kind",
+        "/spec",
+        "/response/checks/3/at",
+        "/limits/timeoutMs",
+        "/modules/63/imports/0",
+        "/ui/components/4/options/0/label",
+        "/components/0/type",
+        "/actions/31/id",
+        "/ui/components/0/fields/0/fields/0/fields/0/fields/0/type",
+    ] {
+        let pointer = JsonPointer::parse(path).unwrap();
+        assert_eq!(from_value::<JsonPointer>(json!(path)).unwrap(), pointer);
+        assert_eq!(to_value(pointer).unwrap(), path);
+    }
+    for path in [
+        "",
+        "/",
+        "ui/title",
+        "//id",
+        "/id/",
+        "/id/id",
+        "/entry/0",
+        "/components/-1",
+        "/files/+1",
+        "/files/00",
+        "/auth/token",
+        "/query/sk-CANARY",
+        "/body/value/userInput",
+        "/ui/components/0/~0",
+        "/ui/components/0/~1",
+        "/ui/components/0/~2",
+        "/ui/title\n",
+        "/providers/8",
+        "/response/checks/4",
+        "/modules/64",
+        "/actions/32",
+        "/files/256",
+        "/ui/components/0/fields/0/fields/0/fields/0/fields/0/fields/0",
+        &format!("/ui/{}", "title".repeat(50)),
+    ] {
+        assert!(JsonPointer::parse(path).is_none(), "{path}");
+        assert!(from_value::<JsonPointer>(json!(path)).is_err());
+    }
+    assert!(serde_json::from_str::<JsonPointer>(r#""/ui/components/0/\u007e1""#).is_err());
 }

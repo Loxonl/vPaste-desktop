@@ -3676,6 +3676,7 @@ void RebuildDynamicTabs() {
         menu.Opening([](auto const &, auto const &) { BeginGifMenuBlock(); });
         menu.Opened([](auto const &, auto const &) { g_searchSubmitRequestId = 0; CancelHoverPreview(); });
         menu.Closed([](auto const &, auto const &) { EndGifMenuBlock(); });
+        vpaste::winui::BindContentFlyoutPrivacy(menu);
         MenuFlyoutItem edit, remove;
         vpaste::winui::SetCardMenuItemIcon(edit, vpaste::winui::CardArtwork::Edit);
         vpaste::winui::SetCardMenuItemIcon(remove, vpaste::winui::CardArtwork::Delete);
@@ -4953,6 +4954,7 @@ winrt::Microsoft::UI::Xaml::Controls::MenuFlyout EnsureCardContextMenu(
     flyout.AreOpenCloseAnimationsEnabled(false);
     flyout.ShouldConstrainToRootBounds(false);
     flyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
+    vpaste::winui::BindContentFlyoutPrivacy(flyout);
     Grid shortcuts;
     const auto items = flyout.Items();
     const auto pasteItem = MakeCardShortcut(flyout, Text(L"Copy and paste"),
@@ -7765,13 +7767,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         caps->transparencySupported = vpaste::winui::SystemTransparencyEffectsEnabled();
         return S_OK;
     }
-    case kSetCaptureHidden:
+    case kSetCaptureHidden: {
         // The size and transparency previews show real records in this same
         // window, so they stay hidden from capture as well.
-        if (!vpaste::winui::SetCaptureHidden(wparam != 0)) {
+        DWORD firstError = 0;
+        if (!vpaste::winui::SetCaptureHidden(wparam != 0, &firstError)) {
             LogWinUiDiagnostic("capture_privacy", wparam ? "hidden=1 incomplete=1" : "hidden=0 incomplete=1");
+            return HRESULT_FROM_WIN32(firstError ? firstError : ERROR_GEN_FAILURE);
         }
         return S_OK;
+    }
     case WM_SHOWWINDOW:
         vpaste::winui::KeepCapturePrivacyWhenShown(window, wparam != 0);
         return DefWindowProcW(window, message, wparam, lparam);
@@ -8688,6 +8693,7 @@ HRESULT CreatePanel() noexcept {
         addMenu.Closed([](auto const &, auto const &) { EndGifMenuBlock(); });
         addMenu.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
         addMenu.ShouldConstrainToRootBounds(false);
+        vpaste::winui::BindContentFlyoutPrivacy(addMenu);
         MenuFlyoutItem addFilter;
         addFilter.Text(Text(L"Filter Tag"));
         vpaste::winui::SetCardMenuItemIcon(addFilter, vpaste::winui::CardArtwork::Filter);
@@ -9400,6 +9406,10 @@ HRESULT CreatePanel() noexcept {
         UpdateHistoryState();
         ResizeIsland();
         g_panel.xamlSource.SiteBridge().Show();
+        // 在本 STA 线程安装 EVENT_OBJECT_SHOW 钩子，兜底保护二级子菜单与动态控件创建的独立浮层。
+        if (!vpaste::winui::InstallPopupPrivacyEventHook()) {
+            LogWinUiDiagnostic("popup_privacy_hook_install_failed", "SetWinEventHook returned null");
+        }
         (void)SendRequest(L"appState");
         return S_OK;
     } catch (const winrt::hresult_error &error) {
@@ -9494,6 +9504,7 @@ void RunUiThread(bool english) noexcept {
 
     // Release UI objects on their STA even when startup failed, before COM ends.
     // 每步清理独立隔离异常，确保半初始化失败后能完整卸载并让 Rust 主线程安全回退到 WebView。
+    SafeCleanup("cleanup_popup_privacy_hook", [] { vpaste::winui::UninstallPopupPrivacyEventHook(); });
     SafeCleanup("cleanup_dock_motion", [] { g_panel.dockMotion.reset(); });
     SafeCleanup("cleanup_tab_indicator", [] { g_panel.tabIndicator.reset(); });
     g_panel.indicatorSelection = {};

@@ -187,6 +187,7 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     std::array<Button, Commands.size()> buttons{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr};
     std::array<Button::Click_revoker, Commands.size()> buttonClicks{};
+    std::array<UIElement::PreviewKeyDown_revoker, Commands.size()> buttonKeyDowns{};
     UIElement::PreviewKeyDown_revoker rootPreviewKeyDown{};
     FrameworkElement::ActualThemeChanged_revoker rootActualThemeChanged{};
     FrameworkElement::Loaded_revoker rootLoaded{};
@@ -195,10 +196,12 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
     std::array<Grid, Commands.size()> rowIcons{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr};
     std::array<std::uint64_t, Commands.size()> pending{};
+    std::array<bool, Commands.size()> pointerClickPending{};
     Placement placement{};
     double textScale = 1;
     bool paused = false, updateReady = false, mouseWasDown = false, statusInitialized = false;
     bool timedOpen = false;
+    bool timedOpenedByPointer = false;
     std::uint64_t timedOpenedAt = 0;
     winrt::hstring mainShortcut;
     ElementTheme theme = ElementTheme::Default;
@@ -213,6 +216,10 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         try { rootPreviewKeyDown.revoke(); } catch (...) {}
         try { rootActualThemeChanged.revoke(); } catch (...) {}
         try { rootLoaded.revoke(); } catch (...) {}
+        for (auto &revoker : buttonKeyDowns) {
+            try { revoker.revoke(); } catch (...) {}
+        }
+        pointerClickPending.fill(false);
         if (window) {
             KillTimer(window, OutsideClickTimer);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -338,8 +345,19 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
                 AutomationProperties::SetAutomationId(button, L"VPasteTray-" + winrt::hstring{Commands[i]} +
                     (OptionMinutes(i) > 0 ? winrt::to_hstring(OptionMinutes(i)) : winrt::hstring{}));
                 if (IsPauseOption(i)) button.Visibility(Visibility::Collapsed);
+                // 追踪指针按下与键盘激活，仅对指针展开后的指针双击余波启用防误触护栏。
+                button.AddHandler(UIElement::PointerPressedEvent(),
+                    winrt::box_value(Input::PointerEventHandler([weak, i](auto const &, auto const &) {
+                        if (const auto self = weak.lock()) self->pointerClickPending[i] = true;
+                    })), true);
+                buttonKeyDowns[i] = button.PreviewKeyDown(winrt::auto_revoke, [weak, i](auto const &, auto const &) {
+                    if (const auto self = weak.lock()) self->pointerClickPending[i] = false;
+                });
                 buttonClicks[i] = button.Click(winrt::auto_revoke, [weak, i](auto const &, auto const &) {
-                    if (const auto self = weak.lock()) self->Invoke(i);
+                    if (const auto self = weak.lock()) {
+                        const bool fromPointer = std::exchange(self->pointerClickPending[i], false);
+                        self->Invoke(i, fromPointer);
+                    }
                 });
                 list.Children().Append(button);
                 buttons[i] = button;
@@ -547,10 +565,11 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    void SetTimedOpen(bool open) {
+    void SetTimedOpen(bool open, bool fromPointer = false) {
         if (timedOpen == open) return;
         timedOpen = open;
-        timedOpenedAt = open ? GetTickCount64() : 0;
+        timedOpenedByPointer = open && fromPointer;
+        timedOpenedAt = timedOpenedByPointer ? GetTickCount64() : 0;
         for (auto i = FirstOption; i <= UntilResumed; ++i)
             buttons[i].Visibility(open ? Visibility::Visible : Visibility::Collapsed);
         timedChevron.Glyph(open ? L"\uE70E" : L"\uE70D");
@@ -771,16 +790,16 @@ struct TrayWindow::Impl : std::enable_shared_from_this<Impl> {
         if (GetCursorPos(&cursor)) ObservePress(MousePressed(), cursor);
     }
 
-    void Invoke(std::size_t i) {
+    void Invoke(std::size_t i, bool fromPointer = false) {
         if (!Visible() || pending[i] || (i == UpdateRow && !updateReady)) return;
-        if (i == Timed) { SetTimedOpen(!timedOpen); return; }
+        if (i == Timed) { SetTimedOpen(!timedOpen, fromPointer); return; }
         const bool changesPause = i == Status || IsPauseOption(i);
         // One pause change at a time, so the state shown is the state it changes.
         if (changesPause && std::any_of(pending.begin(), pending.begin() + UntilResumed + 1,
             [](auto id) { return id != 0; })) return;
-        // Opening moves an option under the pointer. The second click of a
-        // double-click must not choose it.
-        if (IsPauseOption(i) && (!timedOpen || GetTickCount64() - timedOpenedAt < GetDoubleClickTime())) return;
+        // 仅在指针展开定时暂停后的双击时间窗内拦截指针余波点击，键盘与 UIA 激活始终放行。
+        if (IsPauseOption(i) && (!timedOpen ||
+            (fromPointer && timedOpenedByPointer && GetTickCount64() - timedOpenedAt < GetDoubleClickTime()))) return;
         RECT bounds{}; winrt::check_bool(GetWindowRect(window, &bounds));
         pending[i] = request({Commands[i], {bounds.left + (bounds.right - bounds.left) / 2,
             bounds.top + (bounds.bottom - bounds.top) / 2}, OptionMinutes(i), paused});
@@ -912,10 +931,6 @@ void TrayWindow::Complete(std::uint64_t request, bool succeeded) { impl_->Comple
 #ifdef _DEBUG
 HWND TrayWindow::Handle() const { return impl_->window; }
 FrameworkElement TrayWindow::TestRoot() const { return impl_->root; }
-void TrayWindow::TestOpenTimedPause() {
-    impl_->SetTimedOpen(true);
-    impl_->timedOpenedAt = 0;
-}
 
 winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::uint32_t &stage) {
     auto &popup = *tray.impl_;
@@ -927,7 +942,7 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
     require(popup.Visible() && GetWindowRect(popup.window, &bounds) && !GetWindow(popup.window, GW_OWNER) &&
         bounds.right - bounds.left == static_cast<LONG>(ContentWidth) &&
         bounds.bottom - bounds.top == static_cast<LONG>(ContentHeight(false)) &&
-        bounds.left == 390 - static_cast<LONG>(ContentWidth) / 2 && bounds.bottom == 358);
+        bounds.left == 390 - static_cast<LONG>(ContentWidth) / 2 && bounds.bottom == 478);
     stage = 27803;
     const auto rowFits = [&popup](std::size_t i, double height, double lastEdge) {
         const auto &button = popup.buttons[i];
@@ -983,13 +998,14 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
         sepY < updateY && updateY < quitY &&
         popup.rowLabels[UpdateRow].Text() == L"Update and restart");
     stage = 27806;
-    // A timed pause shows the time left, and its options open in place.
+    // 夹具 1（足高保锚）：展开定时暂停后仍贴紧锚底，不发生偏移。
     popup.Update(JsonObject::Parse(LR"({"paused":true,"remainingMinutes":14,"updateReady":true,"theme":"dark","textScale":1})"));
     require(popup.statusSubtitle.Text() == L"Paused · 14 min left" &&
         AutomationProperties::GetName(popup.buttons[Status]) == L"Clipboard history, Paused · 14 min left");
     popup.Update(JsonObject::Parse(LR"({"paused":true,"remainingMinutes":null,"updateReady":true,"theme":"dark","textScale":1})"));
     require(popup.statusSubtitle.Text() == L"Monitoring paused");
-    popup.Invoke(Timed);
+    // 使用指针方式展开定时暂停，验证双击时间窗内拦截指针余波、但立即放行键盘/UIA。
+    popup.Invoke(Timed, true);
     co_await NextNativeFrame();
     popup.root.UpdateLayout();
     RECT withOptions{};
@@ -1001,11 +1017,55 @@ winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::u
         popup.rowLabels[FirstOption].Text() == L"Pause for 5 minutes" &&
         popup.rowLabels[FirstOption + 3].Text() == L"Pause for 1 hour" &&
         popup.rowLabels[UntilResumed].Text() == L"Pause until resumed manually");
-    // The second click of a double-click does not choose an option.
-    popup.Invoke(UntilResumed);
+    // 负对照：指针展开后 <500ms 内的第二次指针点击必须被拦截。
+    popup.Invoke(UntilResumed, true);
     require(popup.pending[UntilResumed] == 0);
-    popup.Invoke(Timed);
+    // 同在指针展开后的 <500ms 护栏期内（未清零 timedOpenedAt）：验证真实键盘 Enter 消息经由
+    // InputSiteWindowClass -> button.PreviewKeyDown（清除残留 pointerClickPending）-> Click -> Invoke(..., false) 立即放行。
+    {
+        HWND inputSite = nullptr;
+        EnumChildWindows(popup.window, [](HWND child, LPARAM result) -> BOOL {
+            wchar_t kind[64]{};
+            if (!GetClassNameW(child, kind, 64) || std::wstring_view{kind} != L"InputSiteWindowClass") return TRUE;
+            *reinterpret_cast<HWND *>(result) = child;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&inputSite));
+        require(inputSite != nullptr && GetWindowThreadProcessId(inputSite, nullptr) == GetCurrentThreadId());
+        require(popup.buttons[FirstOption].Focus(FocusState::Keyboard));
+        co_await NextNativeFrame();
+        // 故意置位残留指针标志，验证真实键盘 PreviewKeyDown 会先将其清零再由 Click 放行。
+        popup.pointerClickPending[FirstOption] = true;
+        const auto bits = 1u | (MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC) << 16);
+        const auto elapsedBeforeKey = GetTickCount64() - popup.timedOpenedAt;
+        require(elapsedBeforeKey < GetDoubleClickTime());
+        winrt::check_bool(PostMessageW(inputSite, WM_KEYDOWN, VK_RETURN, static_cast<LPARAM>(bits)));
+        co_await NextNativeFrame();
+        winrt::check_bool(PostMessageW(inputSite, WM_KEYUP, VK_RETURN, static_cast<LPARAM>(bits | (3u << 30))));
+        for (int frame = 0; frame < 15 && popup.pending[FirstOption] == 0; ++frame) co_await NextNativeFrame();
+        const auto elapsedAfterKey = GetTickCount64() - popup.timedOpenedAt;
+        std::fprintf(stderr,
+            "WinUI tray pointer-guard keyboard bypass check: pending=%llu elapsedMs=%llu dblClickMs=%u pointerFlag=%d\n",
+            static_cast<unsigned long long>(popup.pending[FirstOption]),
+            static_cast<unsigned long long>(elapsedAfterKey),
+            static_cast<unsigned>(GetDoubleClickTime()),
+            popup.pointerClickPending[FirstOption] ? 1 : 0);
+        require(popup.pending[FirstOption] != 0 && !popup.pointerClickPending[FirstOption] &&
+            elapsedAfterKey < GetDoubleClickTime());
+        popup.Complete(popup.pending[FirstOption], false);
+        require(popup.pending[FirstOption] == 0 && popup.timedOpen);
+    }
+    // 夹具 2（矮屏钳制）：屏幕高度不足以在锚点上方展开时，产品窗口必须合法钳制在屏幕顶部 [0, 403]。
+    const auto savedPlacement = popup.placement;
+    popup.placement = {{378, 360, 402, 384}, {0, 0, 640, 420}, {0, 0, 640, 480}, 1.0};
+    popup.Place();
+    RECT clampedOptions{};
+    require(GetWindowRect(popup.window, &clampedOptions) &&
+        clampedOptions.top == 0 &&
+        clampedOptions.bottom == static_cast<LONG>(ContentHeight(true, true)));
+    popup.placement = savedPlacement;
+    popup.Invoke(Timed, false);
     require(!popup.timedOpen && popup.buttons[FirstOption].Visibility() == Visibility::Collapsed);
+    popup.Place();
     stage = 27807;
     popup.ObservePress(false, {});
     popup.ObservePress(true, {withUpdate.left + 1, withUpdate.top + 1});

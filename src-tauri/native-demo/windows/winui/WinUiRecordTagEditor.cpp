@@ -3,6 +3,7 @@
 #include "WinUiLanguage.h"
 #include "WinUiRecordTagEditor.h"
 #include "WinUiAppearance.h"
+#include "WinUiCapturePrivacy.h"
 #include "WinUiIconMotion.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiEditorKeys.h"
@@ -173,6 +174,7 @@ void RecordTagEditor::Show(FrameworkElement anchor, std::int64_t id, std::wstrin
     m_impl->flyout.ShouldConstrainToRootBounds(false);
     m_impl->flyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
     m_impl->flyout.Content(m_impl->root);
+    BindContentFlyoutPrivacy(m_impl->flyout);
     const auto weak = std::weak_ptr<Impl>{m_impl};
     m_impl->flyout.Opened([weak](auto const &sender, auto const &) {
         if (auto self = weak.lock(); self && sender == self->flyout) {

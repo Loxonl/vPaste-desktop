@@ -410,6 +410,7 @@ pub(crate) async fn sync_preview_browser(
             }
             let showing = !browser.is_visible().unwrap_or(false);
             if showing {
+                crate::capture_privacy::reapply_on_show(&browser);
                 browser
                     .set_focusable(should_focus)
                     .map_err(|_| "link_preview_network")?;

@@ -11,8 +11,11 @@ async function expectPasteQueueFrame(page: Page) {
     await expect(page.getByRole("button", { name: /退出粘贴队列|Exit Paste Queue/ })).toBeVisible();
 }
 
+// Windows 托盘与 TrayMenu.tsx（260px 内容 + 双侧 8px 外边距 = 276px）及当前 5 项默认高度（220px）保持一致。
+const TRAY_VIEWPORT = { width: 276, height: 220 } as const;
+
 const windows = [
-    { name: "tray", path: "/tray-menu", width: 216, height: 184, ready: "[class*='tray-menu-shell']" },
+    { name: "tray", path: "/tray-menu", width: TRAY_VIEWPORT.width, height: TRAY_VIEWPORT.height, ready: "[class*='tray-menu-shell']" },
     { name: "emoji", path: "/emoji-picker", width: 278, height: 164, ready: "[role='menu']" },
     { name: "paste-notice", path: "/paste-fallback-notice", width: 560, height: 76, ready: "section[class*='paste-fallback-notice']" },
     { name: "paste-queue", path: "/paste-queue", width: 360, height: 448, ready: "[data-testid='paste-queue']" },
@@ -78,7 +81,7 @@ test.describe("window shells", () => {
 
     test("auxiliary popups share one inset rounded surface", async ({ page }) => {
         const cases = [
-            { path: "/tray-menu", width: 216, height: 184, surface: "[class*='tray-menu-shell']" },
+            { path: "/tray-menu", width: TRAY_VIEWPORT.width, height: TRAY_VIEWPORT.height, surface: "[class*='tray-menu-shell']" },
             { path: "/emoji-picker", width: 278, height: 164, surface: "[role='menu']" },
             { path: "/tab-editor", width: 302, height: 416, surface: "[class*='tab-editor-panel']" },
             { path: "/paste-fallback-notice", width: 560, height: 76, surface: "[role='status']" },

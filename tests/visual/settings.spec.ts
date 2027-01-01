@@ -24,9 +24,22 @@ test.describe("settings preview", () => {
             }
 
             if (variant.tab === 1) {
+                const hasCaptureSwitch = process.platform === "darwin" || process.platform === "win32";
                 const switches = page.locator(".MuiSwitch-root");
-                await expect(switches).toHaveCount(process.platform === "darwin" ? 2 : 1);
-                for (const toggle of await switches.all()) {
+                await expect(switches).toHaveCount(hasCaptureSwitch ? 2 : 1);
+                // 按可访问名称显式定位数据安全开关，避免仅靠总数掩盖渲染错位。
+                const expectedLabels = [
+                    variant.lang === "zh-CN" ? "敏感内容保护" : "Sensitive content protection",
+                    ...(hasCaptureSwitch
+                        ? [variant.lang === "zh-CN"
+                            ? "录屏和共享屏幕时隐藏剪贴板窗口"
+                            : "Hide clipboard windows from screen capture"]
+                        : []),
+                ];
+                for (const label of expectedLabels) {
+                    const input = page.getByRole("checkbox", { name: label });
+                    await expect(input).toBeVisible();
+                    const toggle = input.locator("xpath=ancestor::span[contains(@class, 'MuiSwitch-root')][1]");
                     const row = toggle.locator("xpath=ancestor::li[1]");
                     const copy = (await row.locator(".MuiListItemText-root").boundingBox())!;
                     const control = (await toggle.boundingBox())!;

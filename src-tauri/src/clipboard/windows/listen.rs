@@ -19,8 +19,7 @@ use crate::clipboard::windows_app_source::{
 };
 use crate::config;
 use crate::{
-    CLIPBOARD_HISTORY_PAUSED, CLIPBOARD_IGNORE_CHANGES_UNTIL, CLIPBOARD_IGNORE_NEXT_CHANGE,
-    CLIPBOARD_INTERNAL_MARKER,
+    CLIPBOARD_IGNORE_CHANGES_UNTIL, CLIPBOARD_IGNORE_NEXT_CHANGE, CLIPBOARD_INTERNAL_MARKER,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -148,6 +147,8 @@ struct AppSource {
 #[derive(Default)]
 struct ClipboardSnapshot {
     sequence: u32,
+    /// 记录采集启动时的暂停代次，用于 worker 入库前复核跨暂停/恢复切换。
+    pause_generation: u64,
     context: Option<clipboard::CaptureContext>,
     app_source: AppSource,
     ownerless_foreground_exe: Option<PathBuf>,
@@ -199,6 +200,7 @@ impl ClipboardSnapshot {
             && earlier.ownerless_foreground_exe.as_deref()
                 == Some(self.app_source.exe_path.as_path());
         earlier.is_plain_text_candidate()
+            && self.pause_generation == earlier.pause_generation
             && (self.html.is_some() || self.rtf.is_some())
             && self.gif.is_none()
             && self.files.is_none()
@@ -373,12 +375,13 @@ fn is_internal_clipboard_window_active() -> bool {
     now_millis() < CLIPBOARD_IGNORE_CHANGES_UNTIL.load(Ordering::SeqCst)
 }
 
-fn is_clipboard_history_paused() -> bool {
-    CLIPBOARD_HISTORY_PAUSED.load(Ordering::SeqCst)
-}
-
 fn is_ignored_app_source(app_source: &str) -> bool {
     ignores_app(&config::get().ignored_app_sources, app_source)
+}
+
+/// 统一校验快照在 worker 入库前是否仍处于同一未暂停代次；若已失效则跳过图标解析与写库。
+fn should_commit_windows_snapshot(snapshot: &ClipboardSnapshot) -> bool {
+    crate::history_pause::is_windows_capture_valid(snapshot.sequence, snapshot.pause_generation)
 }
 
 pub fn start(app: AppHandle) {
@@ -402,6 +405,15 @@ pub fn start(app: AppHandle) {
                 let snapshot = &mut buffered.snapshot;
                 let sequence = snapshot.sequence;
                 let epoch = snapshot.context.unwrap().queue_epoch;
+                // 入库与图标提取前最终核验暂停代次与恢复基准，避免跨暂停边界补采落盘。
+                if !should_commit_windows_snapshot(snapshot) {
+                    complete_capture(sequence, Ok(None));
+                    info!(
+                        "skip clipboard snapshot superseded by pause transition sequence={}",
+                        sequence
+                    );
+                    continue;
+                }
                 let started = Instant::now();
                 if diagnostics::enabled() {
                     info!(
@@ -464,26 +476,35 @@ pub fn start(app: AppHandle) {
                 continue;
             }
             LATEST_CAPTURE_SEQUENCE.store(sequence, Ordering::SeqCst);
-            if is_clipboard_history_paused() {
+            let Some(pause_generation) = crate::history_pause::begin_windows_capture(sequence)
+            else {
                 complete_capture(sequence, Ok(None));
                 continue;
-            }
+            };
             let start = Instant::now();
             let mut context = clipboard::CaptureContext::from(crate::paste_queue::is_active());
-            let snapshot_result = read_snapshot_with_retry(&monitor, &mut sequence, &mut context);
+            let snapshot_result =
+                read_snapshot_with_retry(&monitor, &mut sequence, &mut context, pause_generation);
             sequence_deduper.last_processed = Some(sequence);
             let result = match snapshot_result {
                 Ok(Some(snapshot)) => {
                     let sequence = snapshot.sequence;
                     sequence_deduper.last_processed = Some(sequence);
                     LATEST_CAPTURE_SEQUENCE.store(sequence, Ordering::SeqCst);
-                    info!(
-                        "clipboard snapshot read in {}ms",
-                        start.elapsed().as_millis()
-                    );
-                    buffer_snapshot(snapshot, &sender, &buffered_bytes)
+                    if !should_commit_windows_snapshot(&snapshot) {
+                        complete_capture(sequence, Ok(None));
+                        Ok(())
+                    } else {
+                        info!(
+                            "clipboard snapshot read in {}ms",
+                            start.elapsed().as_millis()
+                        );
+                        buffer_snapshot(snapshot, &sender, &buffered_bytes)
+                    }
                 }
                 Ok(None) => {
+                    // 确保换序后因暂停/基准提前中止时同步推进最新序列号并完结等待方。
+                    LATEST_CAPTURE_SEQUENCE.store(sequence, Ordering::SeqCst);
                     complete_capture(sequence, Ok(None));
                     Ok(())
                 }
@@ -550,8 +571,9 @@ fn read_snapshot_with_retry(
     monitor: &CaptureMonitor,
     sequence: &mut u32,
     context: &mut clipboard::CaptureContext,
+    pause_generation: u64,
 ) -> Result<Option<ClipboardSnapshot>, String> {
-    retry_snapshot_read(
+    retry_snapshot_read_with_pause_guard(
         sequence,
         context,
         || {
@@ -560,11 +582,13 @@ fn read_snapshot_with_retry(
                 clipboard::CaptureContext::from(crate::paste_queue::is_active()),
             )
         },
+        |seq| crate::history_pause::is_windows_capture_valid(seq, pause_generation),
         |sequence, attempt, zero_tracker, context, trace| {
             LATEST_CAPTURE_SEQUENCE.store(sequence, Ordering::SeqCst);
             read_snapshot(
                 monitor,
                 sequence,
+                pause_generation,
                 !zero_tracker.is_final_attempt && attempt < READ_ATTEMPTS,
                 zero_tracker,
                 context,
@@ -575,10 +599,28 @@ fn read_snapshot_with_retry(
     )
 }
 
+#[cfg(test)]
 fn retry_snapshot_read(
     sequence: &mut u32,
     context: &mut clipboard::CaptureContext,
+    current_copy: impl FnMut() -> (u32, clipboard::CaptureContext),
+    read: impl FnMut(
+        u32,
+        usize,
+        &mut ZeroFailureTracker,
+        clipboard::CaptureContext,
+        &ReadTrace,
+    ) -> Result<Option<ClipboardSnapshot>, String>,
+    wait: impl FnMut(Duration),
+) -> Result<Option<ClipboardSnapshot>, String> {
+    retry_snapshot_read_with_pause_guard(sequence, context, current_copy, |_| true, read, wait)
+}
+
+fn retry_snapshot_read_with_pause_guard(
+    sequence: &mut u32,
+    context: &mut clipboard::CaptureContext,
     mut current_copy: impl FnMut() -> (u32, clipboard::CaptureContext),
+    mut can_capture: impl FnMut(u32) -> bool,
     mut read: impl FnMut(
         u32,
         usize,
@@ -606,6 +648,11 @@ fn retry_snapshot_read(
             same_sequence_attempt = 0;
             zero_tracker.reset();
         }
+        // 每次重试及换序追赶前均复核暂停状态、代次与恢复基准，防止暂停期间的新复制被顺带补采。
+        if !can_capture(*sequence) {
+            ReadTrace::new(*sequence, attempt + 1).event("skip_pause_transition", false, None);
+            return Ok(None);
+        }
         same_sequence_attempt += 1;
         if attempt + 1 == max_attempts
             && same_sequence_attempt == 1
@@ -622,6 +669,10 @@ fn retry_snapshot_read(
                 if crate::clipboard_budget::is_limit_error(&err) {
                     trace.event("size_limit", true, None);
                     return Err(err);
+                }
+                if !can_capture(*sequence) {
+                    trace.event("skip_pause_transition", false, None);
+                    return Ok(None);
                 }
                 if attempt + 1 == max_attempts {
                     break;
@@ -648,11 +699,16 @@ fn retry_snapshot_read(
 fn read_snapshot(
     monitor: &CaptureMonitor,
     sequence: u32,
+    pause_generation: u64,
     should_retry_file_hint: bool,
     zero_tracker: &mut ZeroFailureTracker,
     context: clipboard::CaptureContext,
     trace: &ReadTrace,
 ) -> Result<Option<ClipboardSnapshot>, String> {
+    if !crate::history_pause::is_windows_capture_valid(sequence, pause_generation) {
+        trace.event("skip_pause_transition", false, None);
+        return Ok(None);
+    }
     let _access = super::lock_clipboard_access();
     trace.event("access_lock_acquired", false, None);
     let _clipboard = trace
@@ -665,6 +721,10 @@ fn read_snapshot(
         return Err(crate::language::translate_current(
             "Clipboard changed; reading the latest content again.",
         ));
+    }
+    if !crate::history_pause::is_windows_capture_valid(sequence, pause_generation) {
+        trace.event("skip_pause_transition", false, None);
+        return Ok(None);
     }
     let (app_source, ownerless_foreground_exe) = clipboard_app_source();
     let internal_requested = should_skip_internal_clipboard_change();
@@ -828,8 +888,17 @@ fn read_snapshot(
         trace.event("file_list_not_ready", true, None);
         return Err("file list format is not ready yet".to_string());
     }
+    let final_sequence = clipboard_sequence_number();
+    // 读尾再次校验暂停代次与最终序列号，确保读取过程中若进入暂停或切代立即丢弃快照。
+    if !crate::history_pause::is_windows_capture_valid(sequence, pause_generation)
+        || !crate::history_pause::is_windows_capture_valid(final_sequence, pause_generation)
+    {
+        trace.event("skip_pause_transition_tail", false, None);
+        return Ok(None);
+    }
     let snapshot = ClipboardSnapshot {
-        sequence: clipboard_sequence_number(),
+        sequence: final_sequence,
+        pause_generation,
         context: Some(context),
         app_source,
         ownerless_foreground_exe,
@@ -4763,9 +4832,14 @@ mod tests {
                     time: 1000,
                     queue_epoch: None,
                 };
-                let mut snapshot = read_snapshot_with_retry(&monitor, &mut sequence, &mut context)
-                    .unwrap()
-                    .unwrap();
+                let mut snapshot = read_snapshot_with_retry(
+                    &monitor,
+                    &mut sequence,
+                    &mut context,
+                    crate::history_pause::pause_generation(),
+                )
+                .unwrap()
+                .unwrap();
                 snapshot.app_source.name = if case.group == "word" {
                     "WINWORD"
                 } else {
@@ -4866,9 +4940,14 @@ mod tests {
                 time: 1000,
                 queue_epoch: None,
             };
-            let mut snapshot = read_snapshot_with_retry(&monitor, &mut sequence, &mut context)
-                .unwrap()
-                .expect("published Word row must not be skipped");
+            let mut snapshot = read_snapshot_with_retry(
+                &monitor,
+                &mut sequence,
+                &mut context,
+                crate::history_pause::pause_generation(),
+            )
+            .unwrap()
+            .expect("published Word row must not be skipped");
             assert!(
                 snapshot.html.is_some(),
                 "capture must retain the native HTML format"
@@ -4939,9 +5018,14 @@ mod tests {
             time: 1000,
             queue_epoch: None,
         };
-        let mut snapshot = read_snapshot_with_retry(&monitor, &mut sequence, &mut context)
-            .unwrap()
-            .unwrap();
+        let mut snapshot = read_snapshot_with_retry(
+            &monitor,
+            &mut sequence,
+            &mut context,
+            crate::history_pause::pause_generation(),
+        )
+        .unwrap()
+        .unwrap();
         snapshot.app_source.name = "WINWORD".into();
         let hash = parse_snapshot(&mut snapshot).unwrap().unwrap();
         let item = clipboard::try_get_by_hash(&hash).unwrap();
@@ -5016,9 +5100,14 @@ mod tests {
                 time: 1000 + copy,
                 queue_epoch: None,
             };
-            let mut snapshot = read_snapshot_with_retry(&monitor, &mut sequence, &mut context)
-                .unwrap()
-                .unwrap();
+            let mut snapshot = read_snapshot_with_retry(
+                &monitor,
+                &mut sequence,
+                &mut context,
+                crate::history_pause::pause_generation(),
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(snapshot.text.as_deref(), Some(""));
             assert_eq!(
                 rich_preview_text(None, snapshot.rtf.as_deref()).as_deref(),
@@ -5092,14 +5181,19 @@ mod tests {
                         time: 1,
                         queue_epoch: None,
                     };
-                    let result = read_snapshot_with_retry(&monitor, &mut current, &mut context)
-                        .map(|snapshot| {
-                            assert!(
-                                snapshot.is_none(),
-                                "internal markers still apply to requested captures"
-                            );
-                            None
-                        });
+                    let result = read_snapshot_with_retry(
+                        &monitor,
+                        &mut current,
+                        &mut context,
+                        crate::history_pause::pause_generation(),
+                    )
+                    .map(|snapshot| {
+                        assert!(
+                            snapshot.is_none(),
+                            "internal markers still apply to requested captures"
+                        );
+                        None
+                    });
                     complete_capture(current, result);
                     return true;
                 }
@@ -5465,16 +5559,20 @@ mod tests {
             queue_epoch: None,
         };
         let mut tracker = ZeroFailureTracker::default();
+        let pause_generation = crate::history_pause::pause_generation();
         assert!(read_snapshot(
             &monitor,
             sequence,
+            pause_generation,
             false,
             &mut tracker,
             context,
             &ReadTrace::new(sequence, 1)
         )
         .is_err());
-        let captured = read_snapshot_with_retry(&monitor, &mut sequence, &mut context).unwrap();
+        let captured =
+            read_snapshot_with_retry(&monitor, &mut sequence, &mut context, pause_generation)
+                .unwrap();
         assert_eq!(sequence, published_sequence);
         assert!(context.time > 1);
         assert!(
@@ -5501,6 +5599,7 @@ mod tests {
                 match read_snapshot(
                     &monitor,
                     sequence,
+                    crate::history_pause::pause_generation(),
                     false,
                     &mut tracker,
                     clipboard::CaptureContext {
@@ -7140,5 +7239,99 @@ mod tests {
             "IDAT 损坏 PNG 绝不能原样写入富文本附件: {}",
             meta.png_path
         );
+    }
+
+    #[test]
+    fn retry_catch_up_aborts_immediately_when_paused_and_releases_completion_waiter() {
+        let mut sequence = 500;
+        let mut context = clipboard::CaptureContext::from(false);
+        let attempts = std::cell::Cell::new(0usize);
+        let paused = std::cell::Cell::new(false);
+
+        let result = retry_snapshot_read_with_pause_guard(
+            &mut sequence,
+            &mut context,
+            || {
+                if attempts.get() == 0 {
+                    (500, clipboard::CaptureContext::from(false))
+                } else {
+                    // 第一次读取失败后用户暂停并复制了敏感内容（序列号切至 501）。
+                    paused.set(true);
+                    (501, clipboard::CaptureContext::from(false))
+                }
+            },
+            |_| !paused.get(),
+            |seq, _attempt, _zero_tracker, _ctx, _trace| {
+                attempts.set(attempts.get() + 1);
+                if seq == 500 {
+                    Err("OpenClipboard busy".to_string())
+                } else {
+                    panic!("进入暂停后换序到 501 绝不可再触发快照读取");
+                }
+            },
+            |_| {},
+        );
+        assert!(result.unwrap().is_none());
+        assert_eq!(sequence, 501);
+        assert_eq!(attempts.get(), 1);
+
+        // 模拟主循环 Ok(None) 路径同步推进序列号并调用 complete_capture，验证 wait_for_capture 不悬停。
+        LATEST_CAPTURE_SEQUENCE.store(sequence, Ordering::SeqCst);
+        complete_capture(sequence, Ok(None));
+        let completion = CAPTURE_COMPLETION
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .and_then(|entry| entry.result_for(501));
+        assert_eq!(completion, Some(Ok(None)));
+    }
+
+    #[test]
+    fn rich_completion_does_not_coalesce_across_pause_generations() {
+        let ctx1 = clipboard::CaptureContext {
+            time: 1_000,
+            queue_epoch: None,
+        };
+        let ctx2 = clipboard::CaptureContext {
+            time: 1_020,
+            queue_epoch: None,
+        };
+        let app = AppSource {
+            name: "QQ".to_string(),
+            icon_path: String::new(),
+            exe_path: PathBuf::from(r"C:\QQ\QQ.exe"),
+        };
+        let plain = ClipboardSnapshot {
+            sequence: 10,
+            pause_generation: 1,
+            context: Some(ctx1),
+            app_source: app.clone(),
+            text: Some("hello".to_string()),
+            ..Default::default()
+        };
+        let rich_same_gen = ClipboardSnapshot {
+            sequence: 11,
+            pause_generation: 1,
+            context: Some(ctx2),
+            app_source: app.clone(),
+            text: Some("hello".to_string()),
+            html: Some(b"<p>hello</p>".to_vec()),
+            ..Default::default()
+        };
+        let rich_new_gen = ClipboardSnapshot {
+            pause_generation: 2,
+            ..rich_same_gen
+        };
+        assert!(!rich_new_gen.is_rich_completion_of(&plain));
+        let rich_same_gen = ClipboardSnapshot {
+            sequence: 11,
+            pause_generation: 1,
+            context: Some(ctx2),
+            app_source: app,
+            text: Some("hello".to_string()),
+            html: Some(b"<p>hello</p>".to_vec()),
+            ..Default::default()
+        };
+        assert!(rich_same_gen.is_rich_completion_of(&plain));
     }
 }

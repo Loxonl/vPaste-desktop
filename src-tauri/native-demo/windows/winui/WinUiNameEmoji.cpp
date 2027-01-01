@@ -3,6 +3,7 @@
 #include "WinUiLanguage.h"
 #include "WinUiNameEmoji.h"
 #include "WinUiAppearance.h"
+#include "WinUiCapturePrivacy.h"
 
 #include <algorithm>
 #include <memory>
@@ -123,7 +124,9 @@ Button NameEmojiButton(const TextBox &target) {
     Flyout flyout;
     flyout.ShouldConstrainToRootBounds(false);
     flyout.Placement(Controls::Primitives::FlyoutPlacementMode::TopEdgeAlignedLeft);
-    flyout.Content(root); button.Flyout(flyout);
+    flyout.Content(root);
+    BindContentFlyoutPrivacy(flyout);
+    button.Flyout(flyout);
     RefreshNameEmojiLanguage(button);
     UpdateTrigger(button, target);
     const auto weakTarget = winrt::make_weak(target);

@@ -7,6 +7,8 @@ interface PersistSettingsOptions<TConfig, TPaths> {
     applyConfig: (config: TConfig) => void;
     applyStoragePaths: (paths: TPaths) => void;
     serialize: (config: TConfig) => string;
+    /** 保存失败时优先重读后端权威配置回填界面，避免残留陈旧或错位状态。 */
+    reloadAuthoritativeConfig?: () => Promise<TConfig | null>;
 }
 
 export async function persistSettings<TConfig, TSaveResult, TPaths>({
@@ -16,6 +18,7 @@ export async function persistSettings<TConfig, TSaveResult, TPaths>({
     applyConfig,
     applyStoragePaths,
     serialize,
+    reloadAuthoritativeConfig,
 }: PersistSettingsOptions<TConfig, TPaths>): Promise<TSaveResult> {
     applyConfig(nextConfig);
 
@@ -25,7 +28,15 @@ export async function persistSettings<TConfig, TSaveResult, TPaths>({
             config: serialize(nextConfig),
         });
     } catch (cause) {
-        applyConfig(previousConfig);
+        let authoritative: TConfig | null = null;
+        if (reloadAuthoritativeConfig) {
+            try {
+                authoritative = await reloadAuthoritativeConfig();
+            } catch (reloadCause) {
+                console.warn("Failed to reload authoritative settings after save failure", reloadCause);
+            }
+        }
+        applyConfig(authoritative ?? previousConfig);
         throw cause;
     }
     try {

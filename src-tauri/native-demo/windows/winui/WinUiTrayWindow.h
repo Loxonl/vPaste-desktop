@@ -30,7 +30,6 @@ public:
     void Complete(std::uint64_t request, bool succeeded);
 #ifdef _DEBUG
     HWND Handle() const;
-    void TestOpenTimedPause();
     winrt::Microsoft::UI::Xaml::FrameworkElement TestRoot() const;
     friend winrt::Windows::Foundation::IAsyncAction TestTrayWindow(TrayWindow &tray, std::uint32_t &stage);
 #endif

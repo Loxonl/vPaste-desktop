@@ -2766,6 +2766,8 @@ fn show_clipboard_window(window: &tauri::WebviewWindow) {
             let _ = window.set_focusable(true);
         }
         if !was_visible {
+            // 重显剪贴板 WebView 主窗前复核防截屏亲和性，避免 DWM 帧重建或隐藏后失效。
+            capture_privacy::reapply_on_show(window);
             if let Err(err) = window.show() {
                 error!("Failed to show clipboard window: {:?}", err);
                 return;
@@ -6638,6 +6640,7 @@ async fn show_text_editor_window(
         if !window.is_visible().map_err(|err| err.to_string())? {
             *TEXT_EDITOR_TARGET.lock().unwrap() = Some(TextEditorTarget { hash, prepared });
             center_window_on_monitor(&window, main_panel_monitor(&app))?;
+            capture_privacy::reapply_on_show(&window);
             window.show().map_err(|err| err.to_string())?;
             window
                 .emit("text-editor-open", ())
@@ -14294,6 +14297,7 @@ fn show_paste_queue_window(
     if ui_text_scale::current() > 1.0 {
         fit_content_window_to_work_area(window)?;
     }
+    capture_privacy::reapply_on_show(window);
     window.show().map_err(|err| err.to_string())?;
     #[cfg(target_os = "macos")]
     set_macos_window_level(window, 102);
@@ -15895,6 +15899,8 @@ fn build_clipboard_window(handle: &tauri::AppHandle) -> tauri::Result<tauri::Web
         use window_vibrancy::apply_acrylic;
         let _ = apply_acrylic(&clipboard_window, Some((232, 235, 229, 30)));
         refresh_clipboard_window_frame(&clipboard_window.as_ref().window())?;
+        // 亚克力与窗口帧初始化完成后再次复核防截屏亲和性。
+        capture_privacy::reapply_on_show(&clipboard_window);
     }
 
     Ok(clipboard_window)

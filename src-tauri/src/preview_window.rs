@@ -591,6 +591,7 @@ pub(super) fn commit_preview_window(
         window
             .set_focusable(focus_target == Some(preview_focus::FocusTarget::Preview))
             .map_err(|err| err.to_string())?;
+        crate::capture_privacy::reapply_on_show(&window);
         window.show().map_err(|err| err.to_string())?;
         window.set_focusable(true).map_err(|err| err.to_string())?;
         // On macOS this API queues a floating-level write after our native

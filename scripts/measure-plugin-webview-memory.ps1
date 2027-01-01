@@ -301,6 +301,40 @@ function Evaluate-C4Series {
     }
 }
 
+function Evaluate-WindowSamples {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][double[]]$Values,
+        [Parameter(Mandatory = $true)][int]$InvalidCount,
+        [int]$SkippedChurnCount = 0,
+        [int]$MinValidSamples = 1
+    )
+    $validCount = if ($Values) { $Values.Count } else { 0 }
+    # R4 fail-closed：只要存在任何无效/跳过样本（invalidCount > 0 或 skippedChurn > 0）或有效样本低于预期完整采样数，
+    # 严禁仅靠剩余样本继续计算 P95/中位数判通过，一律判 INCOMPLETE。
+    if ($InvalidCount -gt 0 -or $SkippedChurnCount -gt 0 -or $validCount -lt $MinValidSamples) {
+        return [pscustomobject]@{
+            complete = $false
+            status = 'INCOMPLETE'
+            validCount = $validCount
+            invalidCount = $InvalidCount
+            skippedChurn = $SkippedChurnCount
+            minValidSamples = $MinValidSamples
+            median = $null
+            p95 = $null
+        }
+    }
+    return [pscustomobject]@{
+        complete = $true
+        status = 'COMPLETE'
+        validCount = $validCount
+        invalidCount = 0
+        skippedChurn = 0
+        minValidSamples = $MinValidSamples
+        median = [double](Get-Median -Values $Values)
+        p95 = [double](Get-Percentile -Values $Values -Percentile 95)
+    }
+}
+
 function Invoke-ScriptSelfTest {
     Write-Host "[SelfTest] 开始执行 Windows 门禁脚本 P1-1 / P1-2 自动化回归校验..."
     $tmpRoot = Join-Path $env:TEMP ("vpaste-gate-selftest-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -422,7 +456,25 @@ function Invoke-ScriptSelfTest {
             $selfProc.Dispose()
         }
 
-        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (8/8)"
+        # 9. R4 回归：采集窗口含 1 个有效样本 + 1 个无效样本（invalidCount=1）时严禁仅靠剩余 1 个样本算 P95 判通过，必判 INCOMPLETE/FAIL
+        $winMixedInvalid = Evaluate-WindowSamples -Values @([double]10485760.0) -InvalidCount 1 -SkippedChurnCount 0 -MinValidSamples 1
+        if ($winMixedInvalid.complete -or $winMixedInvalid.status -ne 'INCOMPLETE' -or $null -ne $winMixedInvalid.p95 -or $null -ne $winMixedInvalid.median) {
+            throw "R4 自测失败：1 个有效样本 + 1 个无效样本未 fail closed 判 INCOMPLETE！"
+        }
+        $winMixedSkipped = Evaluate-WindowSamples -Values @([double]10485760.0) -InvalidCount 0 -SkippedChurnCount 1 -MinValidSamples 1
+        if ($winMixedSkipped.complete -or $winMixedSkipped.status -ne 'INCOMPLETE' -or $null -ne $winMixedSkipped.p95) {
+            throw "R4 自测失败：1 个有效样本 + 1 个 skipped 样本未 fail closed 判 INCOMPLETE！"
+        }
+        $winInsufficient = Evaluate-WindowSamples -Values @([double]10485760.0) -InvalidCount 0 -SkippedChurnCount 0 -MinValidSamples 5
+        if ($winInsufficient.complete -or $winInsufficient.status -ne 'INCOMPLETE' -or $null -ne $winInsufficient.p95) {
+            throw "R4 自测失败：有效样本数低于预期最低完整采样数时未 fail closed 判 INCOMPLETE！"
+        }
+        $winComplete = Evaluate-WindowSamples -Values @([double]10.0, [double]20.0, [double]30.0) -InvalidCount 0 -SkippedChurnCount 0 -MinValidSamples 3
+        if (-not $winComplete.complete -or $winComplete.status -ne 'COMPLETE' -or $winComplete.p95 -ne 30.0 -or $winComplete.median -ne 20.0) {
+            throw "R4 自测失败：完整有效样本窗口未正常返回 COMPLETE 与准确 P95！"
+        }
+
+        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (9/9)"
     } finally {
         if (Test-Path -LiteralPath $tmpRoot) {
             Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -640,12 +692,16 @@ function Sample-ProcessTreeWindow {
         [int]$IntervalMs = 1000
     )
     $samples = [System.Collections.Generic.List[object]]::new()
-    $skipped = 0
+    $invalidCount = 0
+    $skippedChurn = 0
+    $minValidSamples = [math]::Max(1, [int][math]::Floor($DurationSeconds * 0.5))
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) {
         $snap = Get-ProcessTreeSnapshot -RootPid $RootPid -RootCreationDate $RootCreationDate -PluginWebViewDataDir $PluginWebViewDataDir
-        if ($null -eq $snap -or -not $snap.valid) {
-            $skipped++
+        if ($null -eq $snap) {
+            $skippedChurn++
+        } elseif (-not $snap.valid) {
+            $invalidCount++
         } else {
             $samples.Add($snap)
         }
@@ -656,7 +712,12 @@ function Sample-ProcessTreeWindow {
     }
     return [pscustomobject]@{
         samples = $samples
-        skippedChurn = $skipped
+        validCount = $samples.Count
+        invalidCount = $invalidCount
+        skippedChurn = $skippedChurn
+        totalInvalidOrSkipped = ($invalidCount + $skippedChurn)
+        minValidSamples = $minValidSamples
+        complete = ($invalidCount -eq 0 -and $skippedChurn -eq 0 -and $samples.Count -ge $minValidSamples)
     }
 }
 
@@ -752,14 +813,18 @@ try {
     $null = Send-HarnessCommand -Payload @{ action = 'ping' }
     $c0Sample = Sample-ProcessTreeWindow -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf -DurationSeconds $BaselineSeconds
     if ($c0Sample.samples.Count -eq 0) {
-        throw "C0 基线采样点为 0，无法建立基线。"
+        throw "C0 基线采样点为 0（invalid=$($c0Sample.invalidCount), skipped=$($c0Sample.skippedChurn)），无法建立基线。"
     }
     $c0Commits = @($c0Sample.samples | ForEach-Object { [double]$_.totalPrivateCommitBytes })
     $c0HostCommits = @($c0Sample.samples | ForEach-Object { [double]$_.hostPrivateCommitBytes })
-    $c0MaxWv = [int]($c0Sample.samples | Measure-Object webviewProcessCount -Maximum).Maximum
+    $c0Eval = Evaluate-WindowSamples -Values $c0Commits -InvalidCount $c0Sample.invalidCount -SkippedChurnCount $c0Sample.skippedChurn -MinValidSamples $c0Sample.minValidSamples
+    if (-not $c0Eval.complete) {
+        $missingPoints.Add("c0_baseline_window(valid=$($c0Sample.validCount),invalid=$($c0Sample.invalidCount),skipped=$($c0Sample.skippedChurn))")
+    }
+    $c0MaxWv = if ($c0Eval.complete) { [int]($c0Sample.samples | Measure-Object webviewProcessCount -Maximum).Maximum } else { $null }
     $baseCommitBytes = [double](Get-Median -Values $c0Commits)
     $baseHostBytes = [double](Get-Median -Values $c0HostCommits)
-    Write-Host ("[C0] Base PrivateCommit Median = {0:N3} MiB (MaxWebViewProcs={1}, samples={2})" -f (To-MiB $baseCommitBytes), $c0MaxWv, $c0Sample.samples.Count)
+    Write-Host ("[C0] Base PrivateCommit Median = {0:N3} MiB (MaxWebViewProcs={1}, valid={2}, invalid={3}, skipped={4})" -f (To-MiB $baseCommitBytes), $c0MaxWv, $c0Sample.validCount, $c0Sample.invalidCount, $c0Sample.skippedChurn)
 
     # ---------------- C1: 无窗逻辑执行 (20 轮 x 64 KiB, 0 WebView) ----------------
     Write-Host "[C1] 执行无窗文本逻辑基准 (20 轮 x 64 KiB)..."
@@ -773,15 +838,16 @@ try {
     $c2ColdAck = Send-HarnessCommand -Payload @{ action = 'open_declarative'; slot = 0; cardCount = 50; textBytes = 20480 }
     $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 0; steps = 12 }
     $c2Active = Sample-ProcessTreeWindow -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf -DurationSeconds $ActiveSeconds
-    if ($c2Active.samples.Count -eq 0) {
-        $missingPoints.Add('c2_active_samples')
+    $c2Deltas = @($c2Active.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
+    $c2Eval = Evaluate-WindowSamples -Values $c2Deltas -InvalidCount $c2Active.invalidCount -SkippedChurnCount $c2Active.skippedChurn -MinValidSamples $c2Active.minValidSamples
+    if (-not $c2Eval.complete) {
+        $missingPoints.Add("c2_active_window(valid=$($c2Active.validCount),invalid=$($c2Active.invalidCount),skipped=$($c2Active.skippedChurn))")
         $c2DeltaP95Bytes = $null
         $c2DeltaMedianBytes = $null
         $c2LastRoleBreakdown = $null
     } else {
-        $c2Deltas = @($c2Active.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
-        $c2DeltaP95Bytes = [double](Get-Percentile -Values $c2Deltas -Percentile 95)
-        $c2DeltaMedianBytes = [double](Get-Median -Values $c2Deltas)
+        $c2DeltaP95Bytes = $c2Eval.p95
+        $c2DeltaMedianBytes = $c2Eval.median
         $c2LastRoleBreakdown = ($c2Active.samples | Select-Object -Last 1).byRoleBytes
     }
     Write-Host ("[C2] ColdReadyMs=$($c2ColdAck.data.createToReadyMs) Components=$($c2ColdAck.data.page.componentCount) ActiveDeltaP95={0} MiB" -f $(if ($null -ne $c2DeltaP95Bytes) { To-MiB $c2DeltaP95Bytes } else { 'INCOMPLETE' }))
@@ -836,12 +902,13 @@ try {
     $c2W3Ack = Send-HarnessCommand -Payload @{ action = 'open_declarative'; slot = 2; cardCount = 50; textBytes = 20480 }
     $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 2; steps = 6 }
     $c23wActive = Sample-ProcessTreeWindow -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf -DurationSeconds 12
-    if ($c23wActive.samples.Count -eq 0) {
-        $missingPoints.Add('c2_3w_samples')
+    $c23wDeltas = @($c23wActive.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
+    $c23wEval = Evaluate-WindowSamples -Values $c23wDeltas -InvalidCount $c23wActive.invalidCount -SkippedChurnCount $c23wActive.skippedChurn -MinValidSamples $c23wActive.minValidSamples
+    if (-not $c23wEval.complete) {
+        $missingPoints.Add("c2_3w_window(valid=$($c23wActive.validCount),invalid=$($c23wActive.invalidCount),skipped=$($c23wActive.skippedChurn))")
         $c23wDeltaP95Bytes = $null
     } else {
-        $c23wDeltas = @($c23wActive.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
-        $c23wDeltaP95Bytes = [double](Get-Percentile -Values $c23wDeltas -Percentile 95)
+        $c23wDeltaP95Bytes = $c23wEval.p95
     }
     $marginalW2Bytes = if ($null -ne $delta2WBytes -and $null -ne $c2DeltaP95Bytes) { $delta2WBytes - $c2DeltaP95Bytes } else { $null }
     $marginalW3Bytes = if ($null -ne $c23wDeltaP95Bytes -and $null -ne $delta2WBytes) { $c23wDeltaP95Bytes - $delta2WBytes } else { $null }
@@ -882,15 +949,17 @@ try {
     Write-Host "[C3] 打开 32 MiB/40MP 离线画布 (2048px 预览 + 4 瓦片 + 20 涂鸦 + 5 马赛克)..."
     $c3OpenAck = Send-HarnessCommand -Payload @{ action = 'open_canvas_c3'; width = 8000; height = 5000; previewMaxEdge = 2048 } -TimeoutSeconds 35
     $c3Active = Sample-ProcessTreeWindow -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf -DurationSeconds 12
-    if ($c3Active.samples.Count -eq 0) {
-        $missingPoints.Add('c3_active_samples')
+    $c3WvDeltas = @($c3Active.samples | ForEach-Object { [double]$_.webviewPrivateCommitBytes })
+    $c3TotalDeltas = @($c3Active.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
+    $c3WvEval = Evaluate-WindowSamples -Values $c3WvDeltas -InvalidCount $c3Active.invalidCount -SkippedChurnCount $c3Active.skippedChurn -MinValidSamples $c3Active.minValidSamples
+    $c3TotalEval = Evaluate-WindowSamples -Values $c3TotalDeltas -InvalidCount $c3Active.invalidCount -SkippedChurnCount $c3Active.skippedChurn -MinValidSamples $c3Active.minValidSamples
+    if (-not $c3WvEval.complete -or -not $c3TotalEval.complete) {
+        $missingPoints.Add("c3_active_window(valid=$($c3Active.validCount),invalid=$($c3Active.invalidCount),skipped=$($c3Active.skippedChurn))")
         $c3WvP95Bytes = $null
         $c3TotalP95Bytes = $null
     } else {
-        $c3WvDeltas = @($c3Active.samples | ForEach-Object { [double]$_.webviewPrivateCommitBytes })
-        $c3TotalDeltas = @($c3Active.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
-        $c3WvP95Bytes = [double](Get-Percentile -Values $c3WvDeltas -Percentile 95)
-        $c3TotalP95Bytes = [double](Get-Percentile -Values $c3TotalDeltas -Percentile 95)
+        $c3WvP95Bytes = $c3WvEval.p95
+        $c3TotalP95Bytes = $c3TotalEval.p95
     }
     Write-Host ("[C3] CanvasReadyMs=$($c3OpenAck.data.createToReadyMs) Tiles=$($c3OpenAck.data.page.tilesLoaded)/4 WebViewP95={0} MiB TotalDeltaP95={1} MiB" -f $(if ($null -ne $c3WvP95Bytes) { To-MiB $c3WvP95Bytes } else { 'INCOMPLETE' }), $(if ($null -ne $c3TotalP95Bytes) { To-MiB $c3TotalP95Bytes } else { 'INCOMPLETE' }))
 
@@ -1009,7 +1078,9 @@ $c2Residual60MiB = $c2ResidualCurve["t${PostCloseWaitSeconds}s"].deltaMiB
 $c3Residual60MiB = $c3ResidualCurve["t${PostCloseWaitSeconds}s"].deltaMiB
 $allC2ResValid = (@($checkpoints | Where-Object { $c2ResidualCurve["t${_}s"].valid -ne $true }).Count -eq 0)
 $allC3ResValid = (@($checkpoints | Where-Object { $c3ResidualCurve["t${_}s"].valid -ne $true }).Count -eq 0)
-$measurementComplete = ($missingPoints.Count -eq 0 -and $c4Eval.complete -and $allC2ResValid -and $allC3ResValid)
+$totalWindowInvalidCount = $c0Sample.invalidCount + $c2Active.invalidCount + $c23wActive.invalidCount + $c3Active.invalidCount
+$totalWindowSkippedChurn = $c0Sample.skippedChurn + $c2Active.skippedChurn + $c23wActive.skippedChurn + $c3Active.skippedChurn
+$measurementComplete = ($missingPoints.Count -eq 0 -and $totalWindowInvalidCount -eq 0 -and $totalWindowSkippedChurn -eq 0 -and $c4Eval.complete -and $allC2ResValid -and $allC3ResValid)
 
 $secPage = $secAck.data.page
 $zeroOutboundPass = (
@@ -1040,8 +1111,8 @@ $gates = [ordered]@{
     }
     c0_zero_webview = [pscustomobject]@{
         threshold = '0 WebView processes'
-        observed = "$c0MaxWv"
-        pass = ($c0MaxWv -eq 0)
+        observed = if ($null -ne $c0MaxWv) { "$c0MaxWv" } else { "INCOMPLETE (invalid=$($c0Sample.invalidCount), skipped=$($c0Sample.skippedChurn))" }
+        pass = ($null -ne $c0MaxWv -and $c0MaxWv -eq 0)
     }
     c1_headless_zero_webview = [pscustomobject]@{
         threshold = '0 WebView processes'
@@ -1159,7 +1230,9 @@ $reportObj = [ordered]@{
         c0 = [ordered]@{
             durationSeconds = $BaselineSeconds
             sampleCount = $c0Sample.samples.Count
+            invalidCount = $c0Sample.invalidCount
             skippedChurn = $c0Sample.skippedChurn
+            complete = $c0Eval.complete
             basePrivateCommitMiB = To-MiB $baseCommitBytes
             baseHostCommitMiB = To-MiB $baseHostBytes
             maxWebviewProcessCount = $c0MaxWv
@@ -1173,6 +1246,10 @@ $reportObj = [ordered]@{
             warmReadyP50Ms = $warmReadyP50
             warmReadyP95Ms = $warmReadyP95
             componentCount = $c2ColdAck.data.page.componentCount
+            sampleCount = $c2Active.validCount
+            invalidCount = $c2Active.invalidCount
+            skippedChurn = $c2Active.skippedChurn
+            complete = $c2Eval.complete
             activeDeltaMedianMiB = if ($null -ne $c2DeltaMedianBytes) { To-MiB $c2DeltaMedianBytes } else { $null }
             activeDeltaP95MiB = if ($null -ne $c2DeltaP95Bytes) { To-MiB $c2DeltaP95Bytes } else { $null }
             activeRoleBreakdownBytes = $c2LastRoleBreakdown
@@ -1182,6 +1259,10 @@ $reportObj = [ordered]@{
         c2_3w = [ordered]@{
             w2ReadyMs = $c2W2Ack.data.createToReadyMs
             w3ReadyMs = $c2W3Ack.data.createToReadyMs
+            sampleCount = $c23wActive.validCount
+            invalidCount = $c23wActive.invalidCount
+            skippedChurn = $c23wActive.skippedChurn
+            complete = $c23wEval.complete
             twoWindowDeltaMiB = if ($null -ne $delta2WBytes) { To-MiB $delta2WBytes } else { $null }
             threeWindowDeltaP95MiB = if ($null -ne $c23wDeltaP95Bytes) { To-MiB $c23wDeltaP95Bytes } else { $null }
             marginalW2MiB = if ($null -ne $marginalW2Bytes) { To-MiB $marginalW2Bytes } else { $null }
@@ -1190,6 +1271,10 @@ $reportObj = [ordered]@{
         }
         c3 = [ordered]@{
             open = $c3OpenAck.data
+            sampleCount = $c3Active.validCount
+            invalidCount = $c3Active.invalidCount
+            skippedChurn = $c3Active.skippedChurn
+            complete = ($c3WvEval.complete -and $c3TotalEval.complete)
             webviewActiveP95MiB = if ($null -ne $c3WvP95Bytes) { To-MiB $c3WvP95Bytes } else { $null }
             totalActiveDeltaP95MiB = if ($null -ne $c3TotalP95Bytes) { To-MiB $c3TotalP95Bytes } else { $null }
             export10Mp = $c3Export10MpAck.data

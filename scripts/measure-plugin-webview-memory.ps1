@@ -335,6 +335,74 @@ function Evaluate-WindowSamples {
     }
 }
 
+function Resolve-C0Baseline {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][double[]]$TotalCommits,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][double[]]$HostCommits,
+        [Parameter(Mandatory = $true)][int]$InvalidCount,
+        [int]$SkippedChurnCount = 0,
+        [int]$MinValidSamples = 1
+    )
+    $totalEval = Evaluate-WindowSamples -Values $TotalCommits -InvalidCount $InvalidCount -SkippedChurnCount $SkippedChurnCount -MinValidSamples $MinValidSamples
+    $hostEval = Evaluate-WindowSamples -Values $HostCommits -InvalidCount $InvalidCount -SkippedChurnCount $SkippedChurnCount -MinValidSamples $MinValidSamples
+    if (-not $totalEval.complete -or -not $hostEval.complete) {
+        # R5 fail-closed：C0 基线不完整时严禁调用 Get-Median 计算非 null 基线，必须保持 $null
+        return [pscustomobject]@{
+            complete = $false
+            status = 'INCOMPLETE'
+            baseCommitBytes = $null
+            baseHostBytes = $null
+            totalEval = $totalEval
+            hostEval = $hostEval
+        }
+    }
+    return [pscustomobject]@{
+        complete = $true
+        status = 'COMPLETE'
+        baseCommitBytes = $totalEval.median
+        baseHostBytes = $hostEval.median
+        totalEval = $totalEval
+        hostEval = $hostEval
+    }
+}
+
+function Compute-DeltaBytes {
+    param(
+        [Nullable[double]]$ObservedBytes,
+        [Nullable[double]]$BaselineBytes
+    )
+    if ($null -eq $ObservedBytes -or $null -eq $BaselineBytes) {
+        return $null
+    }
+    return [double]($ObservedBytes - $BaselineBytes)
+}
+
+function Evaluate-DeltaWindowSamples {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][double[]]$ObservedBytes,
+        [Nullable[double]]$BaselineBytes,
+        [Parameter(Mandatory = $true)][int]$InvalidCount,
+        [int]$SkippedChurnCount = 0,
+        [int]$MinValidSamples = 1
+    )
+    # R5 fail-closed：当 C0 基线为 $null 时，所有下游 delta 与 P95 必须自动保持 $null 并判 INCOMPLETE
+    if ($null -eq $BaselineBytes) {
+        return [pscustomobject]@{
+            complete = $false
+            status = 'INCOMPLETE'
+            reason = 'c0_baseline_incomplete'
+            validCount = if ($ObservedBytes) { $ObservedBytes.Count } else { 0 }
+            invalidCount = $InvalidCount
+            skippedChurn = $SkippedChurnCount
+            minValidSamples = $MinValidSamples
+            median = $null
+            p95 = $null
+        }
+    }
+    $deltas = @($ObservedBytes | ForEach-Object { [double]($_ - $BaselineBytes) })
+    return Evaluate-WindowSamples -Values $deltas -InvalidCount $InvalidCount -SkippedChurnCount $SkippedChurnCount -MinValidSamples $MinValidSamples
+}
+
 function Invoke-ScriptSelfTest {
     Write-Host "[SelfTest] 开始执行 Windows 门禁脚本 P1-1 / P1-2 自动化回归校验..."
     $tmpRoot = Join-Path $env:TEMP ("vpaste-gate-selftest-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -474,7 +542,22 @@ function Invoke-ScriptSelfTest {
             throw "R4 自测失败：完整有效样本窗口未正常返回 COMPLETE 与准确 P95！"
         }
 
-        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (9/9)"
+        # 10. R5 回归：C0 baseline 不完整时，baseCommitBytes/baseHostBytes 及全部下游 C2/C2-3W/C3 delta 与 P95 必须保持 $null 且整体 FAIL
+        $c0Bad = Resolve-C0Baseline -TotalCommits @([double]104857600.0) -HostCommits @([double]104857600.0) -InvalidCount 1 -SkippedChurnCount 0 -MinValidSamples 1
+        if ($c0Bad.complete -or $c0Bad.status -ne 'INCOMPLETE' -or $null -ne $c0Bad.baseCommitBytes -or $null -ne $c0Bad.baseHostBytes) {
+            throw "R5 自测失败：C0 不完整时 baseCommitBytes/baseHostBytes 未保持 null！"
+        }
+        $c2Downstream = Evaluate-DeltaWindowSamples -ObservedBytes @([double]209715200.0, [double]220200960.0) -BaselineBytes $c0Bad.baseCommitBytes -InvalidCount 0 -SkippedChurnCount 0 -MinValidSamples 2
+        $c23wDownstream = Evaluate-DeltaWindowSamples -ObservedBytes @([double]314572800.0, [double]325058560.0) -BaselineBytes $c0Bad.baseCommitBytes -InvalidCount 0 -SkippedChurnCount 0 -MinValidSamples 2
+        $c3Downstream = Evaluate-DeltaWindowSamples -ObservedBytes @([double]230686720.0, [double]241172480.0) -BaselineBytes $c0Bad.baseCommitBytes -InvalidCount 0 -SkippedChurnCount 0 -MinValidSamples 2
+        $singlePointDelta = Compute-DeltaBytes -ObservedBytes ([double]209715200.0) -BaselineBytes $c0Bad.baseCommitBytes
+        $hostDelta = Compute-DeltaBytes -ObservedBytes ([double]109051904.0) -BaselineBytes $c0Bad.baseHostBytes
+        $overallPassWhenC0Bad = ($c0Bad.complete -and $c2Downstream.complete -and $c23wDownstream.complete -and $c3Downstream.complete -and $null -ne $c2Downstream.p95 -and $null -ne $singlePointDelta -and $null -ne $hostDelta)
+        if ($overallPassWhenC0Bad -or $null -ne $c2Downstream.p95 -or $null -ne $c2Downstream.median -or $null -ne $c23wDownstream.p95 -or $null -ne $c3Downstream.p95 -or $null -ne $singlePointDelta -or $null -ne $hostDelta) {
+            throw "R5 自测失败：C0 不完整时下游 delta/P95 未保持 null 或整体未 FAIL！"
+        }
+
+        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (10/10)"
     } finally {
         if (Test-Path -LiteralPath $tmpRoot) {
             Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -817,14 +900,15 @@ try {
     }
     $c0Commits = @($c0Sample.samples | ForEach-Object { [double]$_.totalPrivateCommitBytes })
     $c0HostCommits = @($c0Sample.samples | ForEach-Object { [double]$_.hostPrivateCommitBytes })
-    $c0Eval = Evaluate-WindowSamples -Values $c0Commits -InvalidCount $c0Sample.invalidCount -SkippedChurnCount $c0Sample.skippedChurn -MinValidSamples $c0Sample.minValidSamples
-    if (-not $c0Eval.complete) {
+    $c0Base = Resolve-C0Baseline -TotalCommits $c0Commits -HostCommits $c0HostCommits -InvalidCount $c0Sample.invalidCount -SkippedChurnCount $c0Sample.skippedChurn -MinValidSamples $c0Sample.minValidSamples
+    $c0Eval = $c0Base.totalEval
+    if (-not $c0Base.complete) {
         $missingPoints.Add("c0_baseline_window(valid=$($c0Sample.validCount),invalid=$($c0Sample.invalidCount),skipped=$($c0Sample.skippedChurn))")
     }
-    $c0MaxWv = if ($c0Eval.complete) { [int]($c0Sample.samples | Measure-Object webviewProcessCount -Maximum).Maximum } else { $null }
-    $baseCommitBytes = [double](Get-Median -Values $c0Commits)
-    $baseHostBytes = [double](Get-Median -Values $c0HostCommits)
-    Write-Host ("[C0] Base PrivateCommit Median = {0:N3} MiB (MaxWebViewProcs={1}, valid={2}, invalid={3}, skipped={4})" -f (To-MiB $baseCommitBytes), $c0MaxWv, $c0Sample.validCount, $c0Sample.invalidCount, $c0Sample.skippedChurn)
+    $c0MaxWv = if ($c0Base.complete) { [int]($c0Sample.samples | Measure-Object webviewProcessCount -Maximum).Maximum } else { $null }
+    $baseCommitBytes = $c0Base.baseCommitBytes
+    $baseHostBytes = $c0Base.baseHostBytes
+    Write-Host ("[C0] Base PrivateCommit Median = {0} MiB (MaxWebViewProcs={1}, valid={2}, invalid={3}, skipped={4})" -f $(if ($null -ne $baseCommitBytes) { To-MiB $baseCommitBytes } else { 'INCOMPLETE' }), $c0MaxWv, $c0Sample.validCount, $c0Sample.invalidCount, $c0Sample.skippedChurn)
 
     # ---------------- C1: 无窗逻辑执行 (20 轮 x 64 KiB, 0 WebView) ----------------
     Write-Host "[C1] 执行无窗文本逻辑基准 (20 轮 x 64 KiB)..."
@@ -838,10 +922,10 @@ try {
     $c2ColdAck = Send-HarnessCommand -Payload @{ action = 'open_declarative'; slot = 0; cardCount = 50; textBytes = 20480 }
     $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 0; steps = 12 }
     $c2Active = Sample-ProcessTreeWindow -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf -DurationSeconds $ActiveSeconds
-    $c2Deltas = @($c2Active.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
-    $c2Eval = Evaluate-WindowSamples -Values $c2Deltas -InvalidCount $c2Active.invalidCount -SkippedChurnCount $c2Active.skippedChurn -MinValidSamples $c2Active.minValidSamples
+    $c2Observed = @($c2Active.samples | ForEach-Object { [double]$_.totalPrivateCommitBytes })
+    $c2Eval = Evaluate-DeltaWindowSamples -ObservedBytes $c2Observed -BaselineBytes $baseCommitBytes -InvalidCount $c2Active.invalidCount -SkippedChurnCount $c2Active.skippedChurn -MinValidSamples $c2Active.minValidSamples
     if (-not $c2Eval.complete) {
-        $missingPoints.Add("c2_active_window(valid=$($c2Active.validCount),invalid=$($c2Active.invalidCount),skipped=$($c2Active.skippedChurn))")
+        $missingPoints.Add("c2_active_window(valid=$($c2Active.validCount),invalid=$($c2Active.invalidCount),skipped=$($c2Active.skippedChurn),baseNull=$($null -eq $baseCommitBytes))")
         $c2DeltaP95Bytes = $null
         $c2DeltaMedianBytes = $null
         $c2LastRoleBreakdown = $null
@@ -897,15 +981,15 @@ try {
     $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 1; steps = 6 }
     Start-Sleep -Seconds 3
     $snap2W = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-    $delta2WBytes = if ($null -ne $snap2W -and $snap2W.valid) { [double]($snap2W.totalPrivateCommitBytes - $baseCommitBytes) } else { $missingPoints.Add('c2_2w_snapshot'); $null }
+    $delta2WBytes = if ($null -ne $snap2W -and $snap2W.valid -and $null -ne $baseCommitBytes) { Compute-DeltaBytes -ObservedBytes ([double]$snap2W.totalPrivateCommitBytes) -BaselineBytes $baseCommitBytes } else { $missingPoints.Add('c2_2w_snapshot'); $null }
 
     $c2W3Ack = Send-HarnessCommand -Payload @{ action = 'open_declarative'; slot = 2; cardCount = 50; textBytes = 20480 }
     $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 2; steps = 6 }
     $c23wActive = Sample-ProcessTreeWindow -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf -DurationSeconds 12
-    $c23wDeltas = @($c23wActive.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
-    $c23wEval = Evaluate-WindowSamples -Values $c23wDeltas -InvalidCount $c23wActive.invalidCount -SkippedChurnCount $c23wActive.skippedChurn -MinValidSamples $c23wActive.minValidSamples
+    $c23wObserved = @($c23wActive.samples | ForEach-Object { [double]$_.totalPrivateCommitBytes })
+    $c23wEval = Evaluate-DeltaWindowSamples -ObservedBytes $c23wObserved -BaselineBytes $baseCommitBytes -InvalidCount $c23wActive.invalidCount -SkippedChurnCount $c23wActive.skippedChurn -MinValidSamples $c23wActive.minValidSamples
     if (-not $c23wEval.complete) {
-        $missingPoints.Add("c2_3w_window(valid=$($c23wActive.validCount),invalid=$($c23wActive.invalidCount),skipped=$($c23wActive.skippedChurn))")
+        $missingPoints.Add("c2_3w_window(valid=$($c23wActive.validCount),invalid=$($c23wActive.invalidCount),skipped=$($c23wActive.skippedChurn),baseNull=$($null -eq $baseCommitBytes))")
         $c23wDeltaP95Bytes = $null
     } else {
         $c23wDeltaP95Bytes = $c23wEval.p95
@@ -929,9 +1013,10 @@ try {
             $snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
             if ($null -eq $snap -or -not $snap.valid) { Start-Sleep -Milliseconds 150 }
         }
-        $snapValid = ($null -ne $snap -and $snap.valid)
+        $snapValid = ($null -ne $snap -and $snap.valid -and $null -ne $baseCommitBytes)
         if (-not $snapValid) { $missingPoints.Add("c2_residual_t${cp}s") }
-        $deltaMiB = if ($snapValid) { To-MiB ([double]($snap.totalPrivateCommitBytes - $baseCommitBytes)) } else { $null }
+        $deltaBytes = if ($snapValid) { Compute-DeltaBytes -ObservedBytes ([double]$snap.totalPrivateCommitBytes) -BaselineBytes $baseCommitBytes } else { $null }
+        $deltaMiB = if ($null -ne $deltaBytes) { To-MiB $deltaBytes } else { $null }
         $c2ResidualCurve["t${cp}s"] = [pscustomobject]@{
             seconds = $cp
             valid = $snapValid
@@ -949,12 +1034,12 @@ try {
     Write-Host "[C3] 打开 32 MiB/40MP 离线画布 (2048px 预览 + 4 瓦片 + 20 涂鸦 + 5 马赛克)..."
     $c3OpenAck = Send-HarnessCommand -Payload @{ action = 'open_canvas_c3'; width = 8000; height = 5000; previewMaxEdge = 2048 } -TimeoutSeconds 35
     $c3Active = Sample-ProcessTreeWindow -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf -DurationSeconds 12
-    $c3WvDeltas = @($c3Active.samples | ForEach-Object { [double]$_.webviewPrivateCommitBytes })
-    $c3TotalDeltas = @($c3Active.samples | ForEach-Object { [double]($_.totalPrivateCommitBytes - $baseCommitBytes) })
-    $c3WvEval = Evaluate-WindowSamples -Values $c3WvDeltas -InvalidCount $c3Active.invalidCount -SkippedChurnCount $c3Active.skippedChurn -MinValidSamples $c3Active.minValidSamples
-    $c3TotalEval = Evaluate-WindowSamples -Values $c3TotalDeltas -InvalidCount $c3Active.invalidCount -SkippedChurnCount $c3Active.skippedChurn -MinValidSamples $c3Active.minValidSamples
+    $c3WvObserved = @($c3Active.samples | ForEach-Object { [double]$_.webviewPrivateCommitBytes })
+    $c3TotalObserved = @($c3Active.samples | ForEach-Object { [double]$_.totalPrivateCommitBytes })
+    $c3WvEval = Evaluate-WindowSamples -Values $c3WvObserved -InvalidCount $c3Active.invalidCount -SkippedChurnCount $c3Active.skippedChurn -MinValidSamples $c3Active.minValidSamples
+    $c3TotalEval = Evaluate-DeltaWindowSamples -ObservedBytes $c3TotalObserved -BaselineBytes $baseCommitBytes -InvalidCount $c3Active.invalidCount -SkippedChurnCount $c3Active.skippedChurn -MinValidSamples $c3Active.minValidSamples
     if (-not $c3WvEval.complete -or -not $c3TotalEval.complete) {
-        $missingPoints.Add("c3_active_window(valid=$($c3Active.validCount),invalid=$($c3Active.invalidCount),skipped=$($c3Active.skippedChurn))")
+        $missingPoints.Add("c3_active_window(valid=$($c3Active.validCount),invalid=$($c3Active.invalidCount),skipped=$($c3Active.skippedChurn),baseNull=$($null -eq $baseCommitBytes))")
         $c3WvP95Bytes = $null
         $c3TotalP95Bytes = $null
     } else {
@@ -967,14 +1052,14 @@ try {
     $c3Export10MpAck = Send-HarnessCommand -Payload @{ action = 'export_canvas_c3'; width = 8000; height = 5000; exportWidth = 4096; exportHeight = 2560 } -TimeoutSeconds 45
     Start-Sleep -Seconds 5
     $c3Post10Snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-    $c3HostDelta5s10MpBytes = if ($null -ne $c3Post10Snap -and $c3Post10Snap.valid) { [double]($c3Post10Snap.hostPrivateCommitBytes - $baseHostBytes) } else { $missingPoints.Add('c3_post_export_10mp'); $null }
+    $c3HostDelta5s10MpBytes = if ($null -ne $c3Post10Snap -and $c3Post10Snap.valid -and $null -ne $baseHostBytes) { Compute-DeltaBytes -ObservedBytes ([double]$c3Post10Snap.hostPrivateCommitBytes) -BaselineBytes $baseHostBytes } else { $missingPoints.Add('c3_post_export_10mp'); $null }
     Write-Host ("[C3-Export-10MP] Exported=$($c3Export10MpAck.data.exportedWidth)x$($c3Export10MpAck.data.exportedHeight) ($($c3Export10MpAck.data.exportedMegapixels) MP, $($c3Export10MpAck.data.encodedBytes) B, $($c3Export10MpAck.data.elapsedMs) ms) HostDeltaAfter5s={0} MiB" -f $(if ($null -ne $c3HostDelta5s10MpBytes) { To-MiB $c3HostDelta5s10MpBytes } else { 'INCOMPLETE' }))
 
     Write-Host "[C3-Export-40MP] 执行真 40MP (8000x5000) 全尺寸合成导出并监测导出后 5s 宿主回落..."
     $c3Export40MpAck = Send-HarnessCommand -Payload @{ action = 'export_canvas_c3'; width = 8000; height = 5000 } -TimeoutSeconds 90
     Start-Sleep -Seconds 5
     $c3Post40Snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-    $c3HostDelta5s40MpBytes = if ($null -ne $c3Post40Snap -and $c3Post40Snap.valid) { [double]($c3Post40Snap.hostPrivateCommitBytes - $baseHostBytes) } else { $missingPoints.Add('c3_post_export_40mp'); $null }
+    $c3HostDelta5s40MpBytes = if ($null -ne $c3Post40Snap -and $c3Post40Snap.valid -and $null -ne $baseHostBytes) { Compute-DeltaBytes -ObservedBytes ([double]$c3Post40Snap.hostPrivateCommitBytes) -BaselineBytes $baseHostBytes } else { $missingPoints.Add('c3_post_export_40mp'); $null }
     Write-Host ("[C3-Export-40MP] Exported=$($c3Export40MpAck.data.exportedWidth)x$($c3Export40MpAck.data.exportedHeight) ($($c3Export40MpAck.data.exportedMegapixels) MP, $($c3Export40MpAck.data.encodedBytes) B, $($c3Export40MpAck.data.elapsedMs) ms) HostDeltaAfter5s={0} MiB" -f $(if ($null -ne $c3HostDelta5s40MpBytes) { To-MiB $c3HostDelta5s40MpBytes } else { 'INCOMPLETE' }))
 
     Write-Host "[C3-Close] 关闭画布窗并采样 0/5/15/30/${PostCloseWaitSeconds}s 残差曲线..."
@@ -989,9 +1074,10 @@ try {
             $snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
             if ($null -eq $snap -or -not $snap.valid) { Start-Sleep -Milliseconds 150 }
         }
-        $snapValid = ($null -ne $snap -and $snap.valid)
+        $snapValid = ($null -ne $snap -and $snap.valid -and $null -ne $baseCommitBytes)
         if (-not $snapValid) { $missingPoints.Add("c3_residual_t${cp}s") }
-        $deltaMiB = if ($snapValid) { To-MiB ([double]($snap.totalPrivateCommitBytes - $baseCommitBytes)) } else { $null }
+        $deltaBytes = if ($snapValid) { Compute-DeltaBytes -ObservedBytes ([double]$snap.totalPrivateCommitBytes) -BaselineBytes $baseCommitBytes } else { $null }
+        $deltaMiB = if ($null -ne $deltaBytes) { To-MiB $deltaBytes } else { $null }
         $c3ResidualCurve["t${cp}s"] = [pscustomobject]@{
             seconds = $cp
             valid = $snapValid
@@ -1020,7 +1106,7 @@ try {
         }
         $readyMs = [double]$openAck.data.createToReadyMs
         if ($r -ge 2) { $warmReadyList.Add($readyMs) }
-        if ($null -eq $snap -or -not $snap.valid) {
+        if ($null -eq $snap -or -not $snap.valid -or $null -eq $baseCommitBytes) {
             $missingPoints.Add("c4_round_$r")
             $c4Rounds.Add([pscustomobject]@{
                 round = $r
@@ -1035,13 +1121,14 @@ try {
                 userObjects = $null
             })
         } else {
+            $c4DeltaBytes = Compute-DeltaBytes -ObservedBytes ([double]$snap.totalPrivateCommitBytes) -BaselineBytes $baseCommitBytes
             $c4Rounds.Add([pscustomobject]@{
                 round = $r
                 valid = $true
                 reused = [bool]$openAck.data.reused
                 createToReadyMs = $readyMs
                 totalCommitMiB = To-MiB $snap.totalPrivateCommitBytes
-                deltaMiB = To-MiB ([double]($snap.totalPrivateCommitBytes - $baseCommitBytes))
+                deltaMiB = To-MiB $c4DeltaBytes
                 webviewProcessCount = $snap.webviewProcessCount
                 handles = $snap.handles
                 gdiObjects = $snap.gdiObjects
@@ -1232,9 +1319,9 @@ $reportObj = [ordered]@{
             sampleCount = $c0Sample.samples.Count
             invalidCount = $c0Sample.invalidCount
             skippedChurn = $c0Sample.skippedChurn
-            complete = $c0Eval.complete
-            basePrivateCommitMiB = To-MiB $baseCommitBytes
-            baseHostCommitMiB = To-MiB $baseHostBytes
+            complete = $c0Base.complete
+            basePrivateCommitMiB = if ($null -ne $baseCommitBytes) { To-MiB $baseCommitBytes } else { $null }
+            baseHostCommitMiB = if ($null -ne $baseHostBytes) { To-MiB $baseHostBytes } else { $null }
             maxWebviewProcessCount = $c0MaxWv
         }
         c1 = [ordered]@{

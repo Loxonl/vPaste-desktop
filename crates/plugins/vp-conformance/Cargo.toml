@@ -6,4 +6,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
+vp-contract = { path = "../vp-contract" }
+vp-policy = { path = "../vp-policy" }
+vp-store = { path = "../vp-store" }
 serde_json.workspace = true

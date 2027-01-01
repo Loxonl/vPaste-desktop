@@ -24,7 +24,10 @@ const EDGES: &[(&str, &str)] = &[
 
 // Fail closed on new transitive crates, renamed imports and path/git substitutes.
 const EXTERNAL: &str = "serde serde_core serde_derive serde_json itoa memchr zmij \
-                        proc-macro2 quote syn unicode-ident static_assertions";
+                        proc-macro2 quote syn unicode-ident static_assertions \
+                        rusqlite libsqlite3-sys cc find-msvc-tools shlex pkg-config vcpkg \
+                        bitflags fallible-iterator fallible-streaming-iterator hashlink smallvec \
+                        hashbrown ahash cfg-if once_cell version_check zerocopy zerocopy-derive";
 
 fn metadata() -> Value {
     // Cargo runs tests in the package directory, even when reusing a test binary.
@@ -87,6 +90,11 @@ fn check(meta: &Value) -> Result<(), String> {
             let target_id = dep["pkg"].as_str().unwrap();
             let to = names[target_id];
             next.push(target_id);
+            if (to == "rusqlite" && !matches!(from, "vp-store" | "vp-conformance"))
+                || (to == "libsqlite3-sys" && from != "rusqlite")
+            {
+                return Err(format!("forbidden edge {from} -> {to}"));
+            }
             if from == "vp-conformance" {
                 if dep["dep_kinds"]
                     .as_array()
@@ -146,6 +154,9 @@ fn rejects_forbidden_edges_even_behind_worker_dependencies() {
         ("vp-package", "vp-ports"),
         ("vp-host", "vp-conformance"),
         ("serde_core", "vp-provider"),
+        ("vp-runtime", "rusqlite"),
+        ("vp-worker-image", "libsqlite3-sys"),
+        ("serde_core", "rusqlite"),
     ] {
         let mut meta = original.clone();
         let id = |name: &str| {

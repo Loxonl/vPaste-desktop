@@ -115,7 +115,8 @@ fn feedback_uses_only_known_locations_and_fixed_repairs() {
             effect: Effect::None,
         },
     );
-    diagnostic.file = DiagnosticFile::parse("manifest.json");
+    let package = VerifiedPackagePaths::new(["manifest.json"]).unwrap();
+    diagnostic.file = package.resolve("manifest.json");
     diagnostic.position = SourcePosition::new(1, 842);
     diagnostic.json_pointer = JsonPointer::parse("/ui/components/4/type");
     diagnostic.permissions_changed = Some(true);
@@ -147,7 +148,7 @@ fn rejects_untrusted_diagnostic_text() {
         "copy user input",
         "https://example.org/?key=CANARY",
     ] {
-        assert!(from_value::<DiagnosticFile>(json!(text)).is_err());
+        assert!(from_value::<UnverifiedPackagePath>(json!(text)).is_err());
         assert!(from_value::<RepairHint>(json!(text)).is_err());
         assert!(from_value::<FaultSubcode>(json!(text)).is_err());
         assert!(JsonPointer::parse(text).is_none());
@@ -207,8 +208,41 @@ fn subcodes_have_stable_spellings_separate_from_primary_codes() {
 }
 
 #[test]
+fn package_paths_reject_the_entire_table_on_any_collision_or_invalid_entry() {
+    for pair in [
+        ["a.js", "A.js"],
+        ["a.js", "a.js"],
+        ["modules/Text/a.js", "modules/text/A.js"],
+        ["a.js", "../outside.js"],
+        ["a.js", "./b.js"],
+        ["a.js", "ui/secret.json"],
+    ] {
+        assert!(VerifiedPackagePaths::new(pair).is_none(), "{pair:?}");
+    }
+    let names = (0..=VPKG_FILES).map(|n| format!("m{n}.js"));
+    assert!(VerifiedPackagePaths::new(names.clone().take(VPKG_FILES)).is_some());
+    assert!(VerifiedPackagePaths::new(names).is_none());
+}
+
+#[test]
+fn diagnostics_bind_only_exact_members_of_the_supplied_table() {
+    let package = VerifiedPackagePaths::new(["manifest.json", "modules/A.js"]).unwrap();
+    assert!(package.resolve("main.js").is_none());
+    assert!(package.resolve("modules/a.js").is_none());
+    assert!(package.resolve_import("./modules/a.js").is_none());
+    assert!(package.resolve_import("./other.js").is_none());
+    assert!(package.resolve_import("././modules/A.js").is_none());
+    let file = package.resolve_import("./modules/A.js").unwrap();
+    assert_eq!(package.resolve("modules/A.js"), Some(file.clone()));
+    let mut diagnostic = DiagnosticV1::new(1, Fault::TEMPORARY);
+    assert!(to_value(&diagnostic).unwrap().get("file").is_none());
+    diagnostic.file = Some(file);
+    assert_eq!(to_value(diagnostic).unwrap()["file"], "modules/A.js");
+}
+
+#[test]
 fn canonical_files_and_static_imports_have_distinct_inputs() {
-    for path in [
+    let paths = [
         "manifest.json",
         "main.js",
         "providers/deepl-v1.eu.json",
@@ -216,16 +250,18 @@ fn canonical_files_and_static_imports_have_distinct_inputs() {
         "modules/text/format_words.js",
         "ui/forms/editor.json",
         "ui/images/help.png",
-    ] {
-        let file = DiagnosticFile::parse(path).unwrap();
+    ];
+    let package = VerifiedPackagePaths::new(paths).unwrap();
+    for path in paths {
+        let file = package.resolve(path).unwrap();
         assert_eq!(to_value(&file).unwrap(), path);
-        assert_eq!(from_value::<DiagnosticFile>(json!(path)).unwrap(), file);
-        assert!(DiagnosticFile::from_import(path).is_none());
+        assert!(from_value::<UnverifiedPackagePath>(json!(path)).is_ok());
+        assert!(package.resolve_import(path).is_none());
         let import = format!("./{path}");
-        assert!(DiagnosticFile::parse(&import).is_none());
-        assert!(from_value::<DiagnosticFile>(json!(import)).is_err());
+        assert!(package.resolve(&import).is_none());
+        assert!(from_value::<UnverifiedPackagePath>(json!(import)).is_err());
         assert_eq!(
-            DiagnosticFile::from_import(&import),
+            package.resolve_import(&import),
             path.ends_with(".js").then_some(file)
         );
     }
@@ -240,23 +276,25 @@ fn path_limits_include_the_leaf_and_exclude_the_import_prefix() {
         "x".repeat(63)
     );
     assert_eq!(long.len(), 192);
+    let package = VerifiedPackagePaths::new([&deep, &long]).unwrap();
     for path in [&deep, &long] {
-        assert!(DiagnosticFile::from_import(&format!("./{path}")).is_some());
-        assert!(from_value::<DiagnosticFile>(json!(path)).is_ok());
+        assert!(package.resolve_import(&format!("./{path}")).is_some());
+        assert!(from_value::<UnverifiedPackagePath>(json!(path)).is_ok());
     }
-    assert!(DiagnosticFile::parse(&format!("providers/{}.json", "a".repeat(63))).is_some());
+    assert!(VerifiedPackagePaths::new([format!("providers/{}.json", "a".repeat(63))]).is_some());
     for invalid in [
         format!("a/{deep}"),
         format!("b{long}"),
         format!("providers/{}.json", "a".repeat(64)),
     ] {
-        assert!(DiagnosticFile::parse(&invalid).is_none());
-        assert!(from_value::<DiagnosticFile>(json!(invalid)).is_err());
+        assert!(VerifiedPackagePaths::new([&invalid]).is_none());
+        assert!(from_value::<UnverifiedPackagePath>(json!(invalid)).is_err());
     }
 }
 
 #[test]
 fn file_inputs_fail_closed_even_through_serde() {
+    let package = VerifiedPackagePaths::new(["main.js"]).unwrap();
     for path in [
         "",
         ".",
@@ -288,13 +326,13 @@ fn file_inputs_fail_closed_even_through_serde() {
         "modules/sk-CANARY.js",
         "ui/secret.json",
     ] {
-        assert!(DiagnosticFile::parse(path).is_none(), "{path}");
-        assert!(DiagnosticFile::from_import(&format!("./{path}")).is_none());
-        assert!(from_value::<DiagnosticFile>(json!(path)).is_err());
+        assert!(VerifiedPackagePaths::new([path]).is_none(), "{path}");
+        assert!(package.resolve_import(&format!("./{path}")).is_none());
+        assert!(from_value::<UnverifiedPackagePath>(json!(path)).is_err());
     }
-    assert!(serde_json::from_str::<DiagnosticFile>(r#""ui/\u002e\u002e/x.json""#).is_err());
+    assert!(serde_json::from_str::<UnverifiedPackagePath>(r#""ui/\u002e\u002e/x.json""#).is_err());
     for spoof in [json!({"file":"main.js"}), json!(["main.js"]), json!(1)] {
-        assert!(from_value::<DiagnosticFile>(spoof.clone()).is_err());
+        assert!(from_value::<UnverifiedPackagePath>(spoof.clone()).is_err());
         assert!(from_value::<JsonPointer>(spoof).is_err());
     }
 }

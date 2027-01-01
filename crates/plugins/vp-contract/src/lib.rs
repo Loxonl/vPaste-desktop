@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 pub const SDK_TRACK: &str = "sdk-v1";
@@ -174,27 +175,61 @@ impl Fault {
     };
 }
 
-/// Only use verified public package entries. Omit sensitive names even when
-/// syntactically valid. Membership and collision checks belong to the importer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String")]
+/// Only an exact package member can be exported. No wire constructor.
+/// ```compile_fail
+/// let _ = serde_json::from_str::<vp_contract::DiagnosticFile>(r#""main.js""#);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiagnosticFile(String);
 
-impl TryFrom<String> for DiagnosticFile {
+/// Validates the complete supplied name list, not package contents or provenance.
+pub struct VerifiedPackagePaths(BTreeSet<String>);
+
+impl VerifiedPackagePaths {
+    pub fn new(paths: impl IntoIterator<Item = impl AsRef<str>>) -> Option<Self> {
+        let mut members = BTreeSet::new();
+        let mut folded = BTreeSet::new();
+        for path in paths {
+            let UnverifiedPackagePath(name) = UnverifiedPackagePath::parse(path.as_ref())?;
+            if members.len() == limits::VPKG_FILES || !folded.insert(name.to_ascii_lowercase()) {
+                return None;
+            }
+            members.insert(name);
+        }
+        Some(Self(members))
+    }
+
+    pub fn resolve(&self, path: &str) -> Option<DiagnosticFile> {
+        self.0.get(path).cloned().map(DiagnosticFile)
+    }
+
+    /// Only a static JS import can carry a single leading "./".
+    pub fn resolve_import(&self, specifier: &str) -> Option<DiagnosticFile> {
+        let path = specifier.strip_prefix("./")?;
+        path.strip_suffix(".js")?;
+        self.resolve(path)
+    }
+}
+
+/// Syntax only. Single-file and pre-import failures without a verified table
+/// must omit DiagnosticV1.file. Omit sensitive names even when syntactically valid.
+/// ```compile_fail,E0308
+/// use vp_contract::{DiagnosticV1, Fault, UnverifiedPackagePath};
+/// let mut diagnostic = DiagnosticV1::new(1, Fault::TEMPORARY);
+/// diagnostic.file = UnverifiedPackagePath::parse("main.js");
+/// ```
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct UnverifiedPackagePath(String);
+
+impl TryFrom<String> for UnverifiedPackagePath {
     type Error = &'static str;
     fn try_from(path: String) -> Result<Self, Self::Error> {
         Self::parse(&path).ok_or("invalid diagnostic file")
     }
 }
 
-impl DiagnosticFile {
-    /// Only a static JS import can carry a single leading "./".
-    pub fn from_import(specifier: &str) -> Option<Self> {
-        let path = specifier.strip_prefix("./")?;
-        path.strip_suffix(".js")?;
-        Self::parse(path)
-    }
-
+impl UnverifiedPackagePath {
     pub fn parse(path: &str) -> Option<Self> {
         if path.len() > 192 || path.split('/').count() > limits::VPKG_DEPTH {
             return None;

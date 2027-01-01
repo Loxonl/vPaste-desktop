@@ -92,15 +92,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-PYTHON_BIN=""
-if command -v python3 >/dev/null 2>&1; then
-  PYTHON_BIN="python3"
-elif command -v python >/dev/null 2>&1; then
-  PYTHON_BIN="python"
+# R3：严格仅接受 python3（移除 python fallback），并校验主版本为 3 且 >= 3.8
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 (>= 3.8) is strictly required; fallback to 'python' is forbidden." >&2
+  exit 2
 fi
-
-if [[ -z "$PYTHON_BIN" ]]; then
-  echo "Error: python3 is required for strict footprint parsing, OLS 95% CI, and TCP canary verification." >&2
+PYTHON_BIN="python3"
+if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if (sys.version_info.major == 3 and sys.version_info.minor >= 8) else 1)' >/dev/null 2>&1; then
+  PY_VER="$("$PYTHON_BIN" --version 2>&1 || echo 'unknown')"
+  echo "Error: python3 >= 3.8 is required, got: ${PY_VER}" >&2
   exit 2
 fi
 

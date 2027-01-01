@@ -36,6 +36,106 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# 导入 Win32 CreateDirectoryW（原子独占创建目录，消除 TOCTOU）与 GetGuiResources（严格核查 LastWin32Error）
+if (-not ('VpasteGateNative' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class VpasteGateNative {
+    public const uint GR_GDIOBJECTS = 0;
+    public const uint GR_USEROBJECTS = 1;
+    public const int ERROR_INVALID_HANDLE = 6;
+    public const int ERROR_ALREADY_EXISTS = 183;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+    [DllImport("kernel32.dll")]
+    public static extern void SetLastError(uint dwErrCode);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
+
+    public static bool TryCreateDirectoryExclusive(string path, out int win32Error) {
+        SetLastError(0);
+        bool created = CreateDirectoryW(path, IntPtr.Zero);
+        win32Error = created ? 0 : Marshal.GetLastWin32Error();
+        return created;
+    }
+
+    public static bool TryReadGuiResources(IntPtr hProcess, out uint gdiObjects, out uint userObjects, out int win32Error) {
+        gdiObjects = 0;
+        userObjects = 0;
+        if (hProcess == IntPtr.Zero) {
+            win32Error = ERROR_INVALID_HANDLE;
+            return false;
+        }
+        SetLastError(0);
+        uint gdi = GetGuiResources(hProcess, GR_GDIOBJECTS);
+        int gdiErr = Marshal.GetLastWin32Error();
+        if (gdi == 0 && gdiErr != 0) {
+            win32Error = gdiErr;
+            return false;
+        }
+        SetLastError(0);
+        uint usr = GetGuiResources(hProcess, GR_USEROBJECTS);
+        int usrErr = Marshal.GetLastWin32Error();
+        if (usr == 0 && usrErr != 0) {
+            win32Error = usrErr;
+            return false;
+        }
+        gdiObjects = gdi;
+        userObjects = usr;
+        win32Error = 0;
+        return true;
+    }
+}
+"@
+}
+
+function Read-ProcessGuiResources {
+    param([System.Diagnostics.Process]$Process)
+    $handle = [IntPtr]::Zero
+    try {
+        $handle = $Process.Handle
+    } catch {
+        return [pscustomobject]@{
+            valid = $false
+            gdiObjects = $null
+            userObjects = $null
+            win32Error = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            error = $_.Exception.Message
+        }
+    }
+    return Read-ProcessGuiResourcesByHandle -Handle $handle
+}
+
+function Read-ProcessGuiResourcesByHandle {
+    param([IntPtr]$Handle)
+    [uint32]$gdi = 0
+    [uint32]$userObj = 0
+    [int]$win32Err = 0
+    $ok = [VpasteGateNative]::TryReadGuiResources($Handle, [ref]$gdi, [ref]$userObj, [ref]$win32Err)
+    if (-not $ok) {
+        return [pscustomobject]@{
+            valid = $false
+            gdiObjects = $null
+            userObjects = $null
+            win32Error = $win32Err
+            error = "GetGuiResources failed (Win32Error=$win32Err)"
+        }
+    }
+    return [pscustomobject]@{
+        valid = $true
+        gdiObjects = [int]$gdi
+        userObjects = [int]$userObj
+        win32Error = 0
+        error = $null
+    }
+}
+
 function Initialize-ExclusiveDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -52,19 +152,19 @@ function Initialize-ExclusiveDirectory {
             throw "$RoleName 目录名必须以 '$RequiredLeafPrefix' 开头以防误碰生产目录: $fullPath"
         }
     }
-    # P1-2：严格独占新建——无论该路径是文件、符号链接还是已有目录（尤其是含非预期内容），一律直接拒绝，绝不复用或强行覆写
-    if (Test-Path -LiteralPath $fullPath) {
-        $existingCount = 0
-        if (Test-Path -LiteralPath $fullPath -PathType Container) {
-            $existingCount = @(Get-ChildItem -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue).Count
-        }
-        throw "$RoleName 目标路径已存在（拒绝复用或覆盖已有目录/标记，existingItems=$existingCount），请指定全新独占路径: $fullPath"
-    }
     $parent = Split-Path -Parent $fullPath
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         $null = New-Item -ItemType Directory -Path $parent -Force
     }
-    $null = [System.IO.Directory]::CreateDirectory($fullPath)
+    # P1-2 (R3)：直接调用 Win32 CreateDirectoryW 原子独占新建并核查 ERROR_ALREADY_EXISTS (183)，彻底消除 TOCTOU 竞态
+    [int]$win32Err = 0
+    $created = [VpasteGateNative]::TryCreateDirectoryExclusive($fullPath, [ref]$win32Err)
+    if (-not $created) {
+        if ($win32Err -eq [VpasteGateNative]::ERROR_ALREADY_EXISTS) {
+            throw "$RoleName 目标路径已存在（Win32 ERROR_ALREADY_EXISTS=183，原子独占创建拒绝复用或覆盖），请指定全新独占路径: $fullPath"
+        }
+        throw "$RoleName 原子独占创建失败（Win32Error=$win32Err）: $fullPath"
+    }
     return $fullPath
 }
 
@@ -265,14 +365,64 @@ function Invoke-ScriptSelfTest {
             throw "P1-2 自测失败：非空已有 OutputDir 未被拒绝！"
         }
 
-        # 5. P1-2 回归：全新独占目录必须创建成功
+        # 5. P1-2 回归：全新独占目录必须通过 CreateDirectoryW 创建成功，且二次重复调用必须以 ERROR_ALREADY_EXISTS 原子拒绝
         $freshProfile = Join-Path $tmpRoot 'vpaste-plugin-gate-fresh'
         $created = Initialize-ExclusiveDirectory -Path $freshProfile -RoleName 'ProfileDir' -RequiredLeafPrefix 'vpaste-plugin-gate-'
         if (-not (Test-Path -LiteralPath $created -PathType Container)) {
             throw "P1-2 自测失败：全新独占 ProfileDir 创建失败！"
         }
+        $atomicDuplicateRejected = $false
+        try {
+            $null = Initialize-ExclusiveDirectory -Path $freshProfile -RoleName 'ProfileDir' -RequiredLeafPrefix 'vpaste-plugin-gate-'
+        } catch {
+            if ($_.Exception.Message -match 'ERROR_ALREADY_EXISTS=183') {
+                $atomicDuplicateRejected = $true
+            }
+        }
+        if (-not $atomicDuplicateRejected) {
+            throw "P1-2 自测失败：CreateDirectoryW 二次重复创建未返回 ERROR_ALREADY_EXISTS=183！"
+        }
 
-        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (5/5)"
+        # 6. R3 回归：GetGuiResources / OpenProcess 失败时（零句柄或无效句柄）严禁返回 0 标 valid，必须返回 valid=false 且 GDI/USER 为 null
+        $zeroGui = Read-ProcessGuiResourcesByHandle -Handle ([IntPtr]::Zero)
+        if ($zeroGui.valid -or $null -ne $zeroGui.gdiObjects -or $null -ne $zeroGui.userObjects -or $zeroGui.win32Error -eq 0) {
+            throw "R3 自测失败：零句柄调用 GetGuiResources 未 fail-closed！"
+        }
+        $badGui = Read-ProcessGuiResourcesByHandle -Handle ([IntPtr]::new(0xDEAD))
+        if ($badGui.valid -or $null -ne $badGui.gdiObjects -or $null -ne $badGui.userObjects -or $badGui.win32Error -eq 0) {
+            throw "R3 自测失败：无效句柄调用 GetGuiResources 未通过 LastWin32Error 判 invalid！"
+        }
+
+        # 7. R3 回归：将 GetGuiResources 失败的 invalid 快照注入 C4 序列，必须导致该轮 fail closed 并判 INCOMPLETE/FAIL
+        $guiFailRounds = @()
+        for ($i = 1; $i -le 50; $i++) {
+            if ($i -eq 48) {
+                $guiFailRounds += [pscustomobject]@{
+                    round = $i; valid = $badGui.valid; deltaMiB = 2.0; handles = 1200; gdiObjects = $badGui.gdiObjects; userObjects = $badGui.userObjects
+                }
+            } else {
+                $guiFailRounds += [pscustomobject]@{
+                    round = $i; valid = $true; deltaMiB = 2.0; handles = 1200; gdiObjects = 13; userObjects = 55
+                }
+            }
+        }
+        $evalGuiFail = Evaluate-C4Series -Rounds $guiFailRounds -ExpectedRounds 50
+        if ($evalGuiFail.complete -or $evalGuiFail.status -ne 'INCOMPLETE' -or $evalGuiFail.slopeGatePass -or $evalGuiFail.resourceGatePass) {
+            throw "R3 自测失败：含 GetGuiResources 失败快照的 C4 序列未 fail closed！"
+        }
+
+        # 8. R3 回归：当前进程真实有效句柄必须成功读取 GDI/USER 且标 valid=true
+        $selfProc = Get-Process -Id $PID
+        try {
+            $selfGui = Read-ProcessGuiResources -Process $selfProc
+            if (-not $selfGui.valid -or $null -eq $selfGui.gdiObjects -or $null -eq $selfGui.userObjects) {
+                throw "R3 自测失败：当前有效进程句柄未能正常读取 GetGuiResources！"
+            }
+        } finally {
+            $selfProc.Dispose()
+        }
+
+        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (8/8)"
     } finally {
         if (Test-Path -LiteralPath $tmpRoot) {
             Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -283,22 +433,6 @@ function Invoke-ScriptSelfTest {
 if ($SelfTest) {
     Invoke-ScriptSelfTest
     exit 0
-}
-
-# 导入 Win32 GetGuiResources 以精确采集 GDI / USER 对象计数（用于 C4 抗泄漏监控）
-if (-not ('VpasteGateNative' -as [type])) {
-    Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-
-public static class VpasteGateNative {
-    public const uint GR_GDIOBJECTS = 0;
-    public const uint GR_USEROBJECTS = 1;
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
-}
-"@
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -425,20 +559,18 @@ function Get-ProcessTreeSnapshot {
     $totalHandles = 0L
     $totalGdi = 0L
     $totalUser = 0L
+    $guiValid = $true
 
     foreach ($pidKey in $ids) {
         try {
             $proc = Get-Process -Id $pidKey -ErrorAction Stop
             $cmdLine = if ($procMap.ContainsKey($pidKey)) { [string]$procMap[$pidKey].CommandLine } else { '' }
             $role = Classify-WebViewRole -ProcessName $proc.ProcessName -CommandLine $cmdLine
-            $gdi = 0
-            $userObj = 0
-            try {
-                if ($proc.Handle -ne [IntPtr]::Zero) {
-                    $gdi = [int][VpasteGateNative]::GetGuiResources($proc.Handle, [VpasteGateNative]::GR_GDIOBJECTS)
-                    $userObj = [int][VpasteGateNative]::GetGuiResources($proc.Handle, [VpasteGateNative]::GR_USEROBJECTS)
-                }
-            } catch {}
+            # R3 fail-closed：GetGuiResources 或 OpenProcess 失败时严禁转 0 标 valid，必须记 null 且标 snapshot invalid
+            $gui = Read-ProcessGuiResources -Process $proc
+            if (-not $gui.valid) {
+                $guiValid = $false
+            }
 
             $commit = [int64]$proc.PrivateMemorySize64
             $ws = [int64]$proc.WorkingSet64
@@ -455,8 +587,10 @@ function Get-ProcessTreeSnapshot {
             $roleTotals[$role] += $commit
 
             $totalHandles += $handles
-            $totalGdi += $gdi
-            $totalUser += $userObj
+            if ($guiValid -and $gui.valid) {
+                $totalGdi += [int64]$gui.gdiObjects
+                $totalUser += [int64]$gui.userObjects
+            }
 
             $rows.Add([pscustomobject]@{
                 pid = $pidKey
@@ -465,8 +599,9 @@ function Get-ProcessTreeSnapshot {
                 privateCommitBytes = $commit
                 workingSetBytes = $ws
                 handles = $handles
-                gdiObjects = $gdi
-                userObjects = $userObj
+                gdiObjects = $gui.gdiObjects
+                userObjects = $gui.userObjects
+                guiValid = $gui.valid
             })
         } catch {
             if ($pidKey -eq $RootPid) {
@@ -480,6 +615,7 @@ function Get-ProcessTreeSnapshot {
     $totalCommit = ($rows | Measure-Object privateCommitBytes -Sum).Sum
     $totalWs = ($rows | Measure-Object workingSetBytes -Sum).Sum
     return [pscustomobject]@{
+        valid = $guiValid
         timestampUtc = [DateTime]::UtcNow.ToString('o')
         totalPrivateCommitBytes = [int64]$totalCommit
         hostPrivateCommitBytes = [int64]$hostCommit
@@ -488,8 +624,8 @@ function Get-ProcessTreeSnapshot {
         webviewProcessCount = $webviewCount
         processCount = $rows.Count
         handles = [int64]$totalHandles
-        gdiObjects = [int64]$totalGdi
-        userObjects = [int64]$totalUser
+        gdiObjects = if ($guiValid) { [int64]$totalGdi } else { $null }
+        userObjects = if ($guiValid) { [int64]$totalUser } else { $null }
         byRoleBytes = $roleTotals
         processes = $rows
     }
@@ -508,7 +644,7 @@ function Sample-ProcessTreeWindow {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) {
         $snap = Get-ProcessTreeSnapshot -RootPid $RootPid -RootCreationDate $RootCreationDate -PluginWebViewDataDir $PluginWebViewDataDir
-        if ($null -eq $snap) {
+        if ($null -eq $snap -or -not $snap.valid) {
             $skipped++
         } else {
             $samples.Add($snap)
@@ -629,7 +765,7 @@ try {
     Write-Host "[C1] 执行无窗文本逻辑基准 (20 轮 x 64 KiB)..."
     $c1Ack = Send-HarnessCommand -Payload @{ action = 'run_c1_headless'; rounds = 20; payloadBytes = 65536 }
     $c1Snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-    $c1MaxWv = if ($null -ne $c1Snap) { [int]$c1Snap.webviewProcessCount } else { $missingPoints.Add('c1_snapshot'); $null }
+    $c1MaxWv = if ($null -ne $c1Snap -and $c1Snap.valid) { [int]$c1Snap.webviewProcessCount } else { $missingPoints.Add('c1_snapshot'); $null }
     Write-Host ("[C1] Done totalMs=$($c1Ack.data.totalMs) p95Us=$($c1Ack.data.p95Us) WebViewProcs=$c1MaxWv")
 
     # ---------------- C2: 单窗声明式 16 组件 + 零外联对抗 + A11y/IME ----------------
@@ -695,7 +831,7 @@ try {
     $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 1; steps = 6 }
     Start-Sleep -Seconds 3
     $snap2W = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-    $delta2WBytes = if ($null -ne $snap2W) { [double]($snap2W.totalPrivateCommitBytes - $baseCommitBytes) } else { $missingPoints.Add('c2_2w_snapshot'); $null }
+    $delta2WBytes = if ($null -ne $snap2W -and $snap2W.valid) { [double]($snap2W.totalPrivateCommitBytes - $baseCommitBytes) } else { $missingPoints.Add('c2_2w_snapshot'); $null }
 
     $c2W3Ack = Send-HarnessCommand -Payload @{ action = 'open_declarative'; slot = 2; cardCount = 50; textBytes = 20480 }
     $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 2; steps = 6 }
@@ -722,21 +858,22 @@ try {
         $waitMs = [int]($cp * 1000 - $closeWatch.Elapsed.TotalMilliseconds)
         if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
         $snap = $null
-        for ($retry = 0; $retry -lt 5 -and $null -eq $snap; $retry++) {
+        for ($retry = 0; $retry -lt 5 -and ($null -eq $snap -or -not $snap.valid); $retry++) {
             $snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-            if ($null -eq $snap) { Start-Sleep -Milliseconds 150 }
+            if ($null -eq $snap -or -not $snap.valid) { Start-Sleep -Milliseconds 150 }
         }
-        if ($null -eq $snap) { $missingPoints.Add("c2_residual_t${cp}s") }
-        $deltaMiB = if ($null -ne $snap) { To-MiB ([double]($snap.totalPrivateCommitBytes - $baseCommitBytes)) } else { $null }
+        $snapValid = ($null -ne $snap -and $snap.valid)
+        if (-not $snapValid) { $missingPoints.Add("c2_residual_t${cp}s") }
+        $deltaMiB = if ($snapValid) { To-MiB ([double]($snap.totalPrivateCommitBytes - $baseCommitBytes)) } else { $null }
         $c2ResidualCurve["t${cp}s"] = [pscustomobject]@{
             seconds = $cp
-            valid = ($null -ne $snap)
+            valid = $snapValid
             deltaMiB = $deltaMiB
-            totalCommitMiB = if ($null -ne $snap) { To-MiB $snap.totalPrivateCommitBytes } else { $null }
-            hostCommitMiB = if ($null -ne $snap) { To-MiB $snap.hostPrivateCommitBytes } else { $null }
-            webviewCommitMiB = if ($null -ne $snap) { To-MiB $snap.webviewPrivateCommitBytes } else { $null }
-            webviewProcessCount = if ($null -ne $snap) { $snap.webviewProcessCount } else { $null }
-            byRoleBytes = if ($null -ne $snap) { $snap.byRoleBytes } else { $null }
+            totalCommitMiB = if ($snapValid) { To-MiB $snap.totalPrivateCommitBytes } else { $null }
+            hostCommitMiB = if ($snapValid) { To-MiB $snap.hostPrivateCommitBytes } else { $null }
+            webviewCommitMiB = if ($snapValid) { To-MiB $snap.webviewPrivateCommitBytes } else { $null }
+            webviewProcessCount = if ($snapValid) { $snap.webviewProcessCount } else { $null }
+            byRoleBytes = if ($snapValid) { $snap.byRoleBytes } else { $null }
         }
         Write-Host ("  [C2 Residual t={0}s] delta={1} MiB, webviewProcs={2}" -f $cp, $c2ResidualCurve["t${cp}s"].deltaMiB, $c2ResidualCurve["t${cp}s"].webviewProcessCount)
     }
@@ -761,14 +898,14 @@ try {
     $c3Export10MpAck = Send-HarnessCommand -Payload @{ action = 'export_canvas_c3'; width = 8000; height = 5000; exportWidth = 4096; exportHeight = 2560 } -TimeoutSeconds 45
     Start-Sleep -Seconds 5
     $c3Post10Snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-    $c3HostDelta5s10MpBytes = if ($null -ne $c3Post10Snap) { [double]($c3Post10Snap.hostPrivateCommitBytes - $baseHostBytes) } else { $missingPoints.Add('c3_post_export_10mp'); $null }
+    $c3HostDelta5s10MpBytes = if ($null -ne $c3Post10Snap -and $c3Post10Snap.valid) { [double]($c3Post10Snap.hostPrivateCommitBytes - $baseHostBytes) } else { $missingPoints.Add('c3_post_export_10mp'); $null }
     Write-Host ("[C3-Export-10MP] Exported=$($c3Export10MpAck.data.exportedWidth)x$($c3Export10MpAck.data.exportedHeight) ($($c3Export10MpAck.data.exportedMegapixels) MP, $($c3Export10MpAck.data.encodedBytes) B, $($c3Export10MpAck.data.elapsedMs) ms) HostDeltaAfter5s={0} MiB" -f $(if ($null -ne $c3HostDelta5s10MpBytes) { To-MiB $c3HostDelta5s10MpBytes } else { 'INCOMPLETE' }))
 
     Write-Host "[C3-Export-40MP] 执行真 40MP (8000x5000) 全尺寸合成导出并监测导出后 5s 宿主回落..."
     $c3Export40MpAck = Send-HarnessCommand -Payload @{ action = 'export_canvas_c3'; width = 8000; height = 5000 } -TimeoutSeconds 90
     Start-Sleep -Seconds 5
     $c3Post40Snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-    $c3HostDelta5s40MpBytes = if ($null -ne $c3Post40Snap) { [double]($c3Post40Snap.hostPrivateCommitBytes - $baseHostBytes) } else { $missingPoints.Add('c3_post_export_40mp'); $null }
+    $c3HostDelta5s40MpBytes = if ($null -ne $c3Post40Snap -and $c3Post40Snap.valid) { [double]($c3Post40Snap.hostPrivateCommitBytes - $baseHostBytes) } else { $missingPoints.Add('c3_post_export_40mp'); $null }
     Write-Host ("[C3-Export-40MP] Exported=$($c3Export40MpAck.data.exportedWidth)x$($c3Export40MpAck.data.exportedHeight) ($($c3Export40MpAck.data.exportedMegapixels) MP, $($c3Export40MpAck.data.encodedBytes) B, $($c3Export40MpAck.data.elapsedMs) ms) HostDeltaAfter5s={0} MiB" -f $(if ($null -ne $c3HostDelta5s40MpBytes) { To-MiB $c3HostDelta5s40MpBytes } else { 'INCOMPLETE' }))
 
     Write-Host "[C3-Close] 关闭画布窗并采样 0/5/15/30/${PostCloseWaitSeconds}s 残差曲线..."
@@ -779,20 +916,21 @@ try {
         $waitMs = [int]($cp * 1000 - $c3Watch.Elapsed.TotalMilliseconds)
         if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
         $snap = $null
-        for ($retry = 0; $retry -lt 5 -and $null -eq $snap; $retry++) {
+        for ($retry = 0; $retry -lt 5 -and ($null -eq $snap -or -not $snap.valid); $retry++) {
             $snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-            if ($null -eq $snap) { Start-Sleep -Milliseconds 150 }
+            if ($null -eq $snap -or -not $snap.valid) { Start-Sleep -Milliseconds 150 }
         }
-        if ($null -eq $snap) { $missingPoints.Add("c3_residual_t${cp}s") }
-        $deltaMiB = if ($null -ne $snap) { To-MiB ([double]($snap.totalPrivateCommitBytes - $baseCommitBytes)) } else { $null }
+        $snapValid = ($null -ne $snap -and $snap.valid)
+        if (-not $snapValid) { $missingPoints.Add("c3_residual_t${cp}s") }
+        $deltaMiB = if ($snapValid) { To-MiB ([double]($snap.totalPrivateCommitBytes - $baseCommitBytes)) } else { $null }
         $c3ResidualCurve["t${cp}s"] = [pscustomobject]@{
             seconds = $cp
-            valid = ($null -ne $snap)
+            valid = $snapValid
             deltaMiB = $deltaMiB
-            totalCommitMiB = if ($null -ne $snap) { To-MiB $snap.totalPrivateCommitBytes } else { $null }
-            hostCommitMiB = if ($null -ne $snap) { To-MiB $snap.hostPrivateCommitBytes } else { $null }
-            webviewCommitMiB = if ($null -ne $snap) { To-MiB $snap.webviewPrivateCommitBytes } else { $null }
-            webviewProcessCount = if ($null -ne $snap) { $snap.webviewProcessCount } else { $null }
+            totalCommitMiB = if ($snapValid) { To-MiB $snap.totalPrivateCommitBytes } else { $null }
+            hostCommitMiB = if ($snapValid) { To-MiB $snap.hostPrivateCommitBytes } else { $null }
+            webviewCommitMiB = if ($snapValid) { To-MiB $snap.webviewPrivateCommitBytes } else { $null }
+            webviewProcessCount = if ($snapValid) { $snap.webviewProcessCount } else { $null }
         }
         Write-Host ("  [C3 Residual t={0}s] delta={1} MiB, webviewProcs={2}" -f $cp, $c3ResidualCurve["t${cp}s"].deltaMiB, $c3ResidualCurve["t${cp}s"].webviewProcessCount)
     }
@@ -807,13 +945,13 @@ try {
         $null = Send-HarnessCommand -Payload @{ action = 'close_window'; slot = 0 }
         Start-Sleep -Milliseconds 600
         $snap = $null
-        for ($retry = 0; $retry -lt 5 -and $null -eq $snap; $retry++) {
+        for ($retry = 0; $retry -lt 5 -and ($null -eq $snap -or -not $snap.valid); $retry++) {
             $snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
-            if ($null -eq $snap) { Start-Sleep -Milliseconds 150 }
+            if ($null -eq $snap -or -not $snap.valid) { Start-Sleep -Milliseconds 150 }
         }
         $readyMs = [double]$openAck.data.createToReadyMs
         if ($r -ge 2) { $warmReadyList.Add($readyMs) }
-        if ($null -eq $snap) {
+        if ($null -eq $snap -or -not $snap.valid) {
             $missingPoints.Add("c4_round_$r")
             $c4Rounds.Add([pscustomobject]@{
                 round = $r

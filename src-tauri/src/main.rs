@@ -113,6 +113,7 @@ use preview_motion::{PreviewRect, PreviewRequests};
 use preview_window::*;
 mod browser_preview;
 mod paste_queue_activation;
+mod plugin_gate_harness;
 #[cfg(any(target_os = "windows", test))]
 mod portable_autostart;
 mod preview_focus;
@@ -16680,6 +16681,13 @@ fn main() {
         eprintln!("Isolated memory profiling requires a Debug build");
         std::process::exit(2);
     }
+    let plugin_gate_active = match plugin_gate_harness::configure() {
+        Ok(active) => active,
+        Err(error) => {
+            eprintln!("Plugin gate harness startup failed: {error}");
+            std::process::exit(2);
+        }
+    };
     #[cfg(target_os = "windows")]
     if windows_main_shortcut::run_if_requested() {
         return;
@@ -16700,7 +16708,7 @@ fn main() {
     }
     let update_restart = startup_panel::is_update_restart(std::env::args_os(), APP_VERSION);
 
-    if !memory_profile_active() {
+    if !memory_profile_active() && !plugin_gate_active {
         if let Err(err) = runtime_mode::configure_webview_data_directory() {
             let message = format!("vPaste portable mode could not start:\n\n{err}");
             show_startup_error(&message);
@@ -16713,6 +16721,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     if !main_panel_mode::WINDOWS_INTERNAL_RC
         && !memory_profile_active()
+        && !plugin_gate_active
         && !local_acceptance_no_capture()
     {
         if let Err(err) = portable_autostart::reconcile_before_single_instance() {
@@ -16761,9 +16770,10 @@ fn main() {
         .manage(auxiliary_windows::Readiness::default())
         .manage(release_changelog::ChangelogWindow::default())
         .manage(background_resources::BackgroundResources::default());
+    let builder = plugin_gate_harness::register_protocols(builder);
     #[cfg(target_os = "windows")]
     let builder = builder.plugin(ui_text_scale::plugin());
-    let builder = if memory_profile_active() {
+    let builder = if memory_profile_active() || plugin_gate_active {
         builder
     } else {
         builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -17043,6 +17053,17 @@ fn main() {
                 app.handle().exit(0);
                 return Ok(());
             }
+            if let Some(gate_profile) = plugin_gate_harness::active_profile_dir() {
+                let gate_dir_str = gate_profile.to_string_lossy().into_owned();
+                *GLOBAL_APP_DATA_DIR
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = Some(gate_dir_str);
+                plugin_gate_harness::setup(app.handle()).map_err(|error| {
+                    eprintln!("Plugin gate harness setup failed: {error}");
+                    io::Error::other(error)
+                })?;
+                return Ok(());
+            }
             let default_app_data_dir: PathBuf = {
                 #[cfg(debug_assertions)]
                 if let Some(root) = memory_profile::directory() {
@@ -17311,7 +17332,8 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(plugin_gate_harness::wrap_invoke_handler(
+            tauri::generate_handler![
             #[cfg(debug_assertions)]
             memory_profile::memory_profile_record,
             #[cfg(debug_assertions)]
@@ -17510,7 +17532,8 @@ fn main() {
             history_image_dimensions,
             history_image_is_gif,
             history_file_data_url
-        ])
+            ],
+        ))
         .build(context)
         .expect("build vpaste failed")
         .run(|app, event| {
@@ -17522,7 +17545,9 @@ fn main() {
                 // With no main WebView, the last auxiliary window can be Tauri's
                 // last window. Closing it must not stop the clipboard service.
                 // Explicit Quit/restart requests carry a code and still proceed.
-                if main_panel_mode::keeps_background_alive(*code) {
+                if main_panel_mode::keeps_background_alive(*code)
+                    || (plugin_gate_harness::is_enabled() && code.is_none())
+                {
                     api.prevent_exit();
                 }
             }

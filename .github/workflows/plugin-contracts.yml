@@ -1,0 +1,35 @@
+name: Plugin contracts
+
+on:
+  pull_request:
+    branches: [main, v3/plugin-platform]
+    paths:
+      - crates/plugins/**
+      - .github/workflows/plugin-contracts.yml
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    strategy:
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/crates/plugins/target
+    defaults:
+      run:
+        working-directory: crates/plugins
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo check --workspace --locked
+      - name: Test contracts, ports and dependency graph
+        run: cargo test --workspace --locked

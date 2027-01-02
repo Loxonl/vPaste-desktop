@@ -16719,13 +16719,16 @@ fn main() {
     // The single-instance plugin may terminate this process before Tauri setup.
     // Refresh an opted-in portable path first so moving the folder still works.
     #[cfg(target_os = "windows")]
-    if !main_panel_mode::WINDOWS_INTERNAL_RC
-        && !memory_profile_active()
-        && !plugin_gate_active
-        && !local_acceptance_no_capture()
-    {
-        if let Err(err) = portable_autostart::reconcile_before_single_instance() {
-            eprintln!("Failed to reconcile portable autostart before single-instance setup: {err}");
+    if !plugin_gate_active {
+        if !main_panel_mode::WINDOWS_INTERNAL_RC
+            && !memory_profile_active()
+            && !local_acceptance_no_capture()
+        {
+            if let Err(err) = portable_autostart::reconcile_before_single_instance() {
+                eprintln!(
+                    "Failed to reconcile portable autostart before single-instance setup: {err}"
+                );
+            }
         }
     }
 

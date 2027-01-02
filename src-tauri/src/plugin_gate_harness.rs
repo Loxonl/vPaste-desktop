@@ -97,6 +97,7 @@ pub(crate) struct HarnessConfig {
 
 static CONFIG: OnceLock<HarnessConfig> = OnceLock::new();
 static RUNTIME: OnceLock<Arc<HarnessRuntime>> = OnceLock::new();
+static PROTOCOLS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
 thread_local! {
@@ -114,11 +115,14 @@ struct ActiveSlot {
     lease_epoch: u64,
     last_seq: u64,
     visible: bool,
+    revoked: bool,
     closed_at: Option<Instant>,
 }
 
 #[derive(Clone)]
 struct MediaLeaseEntry {
+    owner_label: String,
+    owner_lease_epoch: u64,
     preview_png: Arc<Vec<u8>>,
     revoked: bool,
 }
@@ -132,6 +136,8 @@ struct SecurityCounters {
     blocked_tauri_invokes: AtomicU64,
     rejected_bridge_messages: AtomicU64,
     rejected_media_requests: AtomicU64,
+    rejected_protocol_requests: AtomicU64,
+    hook_install_failures: AtomicU64,
     accepted_bridge_messages: AtomicU64,
 }
 
@@ -146,6 +152,8 @@ impl Default for SecurityCounters {
             blocked_tauri_invokes: AtomicU64::new(0),
             rejected_bridge_messages: AtomicU64::new(0),
             rejected_media_requests: AtomicU64::new(0),
+            rejected_protocol_requests: AtomicU64::new(0),
+            hook_install_failures: AtomicU64::new(0),
             accepted_bridge_messages: AtomicU64::new(0),
         }
     }
@@ -375,16 +383,108 @@ pub(crate) fn register_protocols<R: tauri::Runtime>(
     if !is_enabled() {
         return builder;
     }
+    PROTOCOLS_REGISTERED.store(true, Ordering::SeqCst);
     builder
-        .register_uri_scheme_protocol(PLUGIN_SCHEME, |_ctx, request| {
-            handle_plugin_protocol_request(request.uri().path())
+        .register_uri_scheme_protocol(PLUGIN_SCHEME, |ctx, request| {
+            handle_plugin_protocol_request(ctx.webview_label(), request.uri().path())
         })
-        .register_uri_scheme_protocol(MEDIA_SCHEME, |_ctx, request| {
-            handle_media_protocol_request(request.uri().path(), request.uri().query())
+        .register_uri_scheme_protocol(MEDIA_SCHEME, |ctx, request| {
+            handle_media_protocol_request(
+                ctx.webview_label(),
+                request.uri().path(),
+                request.uri().query(),
+            )
         })
 }
 
-fn handle_plugin_protocol_request(path: &str) -> tauri::http::Response<Vec<u8>> {
+/// 立即撤销指定探针窗口的会话租约与媒体租约（窗口隐藏、关闭或销毁时强制调用，防止旧租约/跨视图越权）。
+fn revoke_slot_leases(runtime: &HarnessRuntime, label: &str, reason: &str) -> u64 {
+    let new_epoch = runtime.lease_epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut old_epoch = None;
+    {
+        let mut slots = runtime.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = slots.get_mut(label) {
+            old_epoch = Some(slot.lease_epoch);
+            slot.lease_epoch = new_epoch;
+            slot.visible = false;
+            slot.revoked = true;
+            slot.closed_at = Some(Instant::now());
+        }
+    }
+    let mut revoked_media_count = 0u64;
+    {
+        let mut leases = runtime
+            .media_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in leases.values_mut() {
+            if entry.owner_label == label && !entry.revoked {
+                entry.revoked = true;
+                entry.preview_png = Arc::new(Vec::new());
+                revoked_media_count += 1;
+            }
+        }
+    }
+    emit_telemetry(
+        runtime,
+        "slot_lease_revoked",
+        json!({
+            "label": label,
+            "reason": reason,
+            "previousLeaseEpoch": old_epoch,
+            "revokedLeaseEpoch": new_epoch,
+            "revokedMediaLeases": revoked_media_count,
+        }),
+    );
+    new_epoch
+}
+
+fn handle_plugin_protocol_request(
+    requester_label: &str,
+    path: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    let Some(runtime) = RUNTIME.get() else {
+        return forbidden_protocol_response("HARNESS_NOT_READY");
+    };
+    handle_plugin_protocol_request_with_runtime(runtime, requester_label, path)
+}
+
+fn handle_plugin_protocol_request_with_runtime(
+    runtime: &HarnessRuntime,
+    requester_label: &str,
+    path: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    if !is_restricted_plugin_label(requester_label) {
+        runtime
+            .counters
+            .rejected_protocol_requests
+            .fetch_add(1, Ordering::SeqCst);
+        emit_telemetry(
+            runtime,
+            "security_rejected_plugin_protocol",
+            json!({ "requesterLabel": requester_label, "path": path, "reason": "NON_RESTRICTED_VIEW" }),
+        );
+        return forbidden_protocol_response("FORBIDDEN_VIEW");
+    }
+    let active_bound = {
+        let slots = runtime.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .get(requester_label)
+            .is_some_and(|slot| !slot.revoked && slot.visible)
+    };
+    if !active_bound {
+        runtime
+            .counters
+            .rejected_protocol_requests
+            .fetch_add(1, Ordering::SeqCst);
+        emit_telemetry(
+            runtime,
+            "security_rejected_plugin_protocol",
+            json!({ "requesterLabel": requester_label, "path": path, "reason": "INACTIVE_OR_REVOKED_SLOT" }),
+        );
+        return forbidden_protocol_response("SLOT_LEASE_INACTIVE");
+    }
+
     let (status, content_type, body) = match path {
         "/" | "/index.html" => (
             200u16,
@@ -410,12 +510,35 @@ fn handle_plugin_protocol_request(path: &str) -> tauri::http::Response<Vec<u8>> 
 }
 
 fn handle_media_protocol_request(
+    requester_label: &str,
     path: &str,
     query: Option<&str>,
 ) -> tauri::http::Response<Vec<u8>> {
     let Some(runtime) = RUNTIME.get() else {
         return forbidden_media_response("HARNESS_NOT_READY");
     };
+    handle_media_protocol_request_with_runtime(runtime, requester_label, path, query)
+}
+
+fn handle_media_protocol_request_with_runtime(
+    runtime: &HarnessRuntime,
+    requester_label: &str,
+    path: &str,
+    query: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
+    if !is_restricted_plugin_label(requester_label) {
+        runtime
+            .counters
+            .rejected_media_requests
+            .fetch_add(1, Ordering::SeqCst);
+        emit_telemetry(
+            runtime,
+            "security_rejected_media_request",
+            json!({ "requesterLabel": requester_label, "path": path, "reason": "NON_RESTRICTED_VIEW" }),
+        );
+        return forbidden_media_response("FORBIDDEN_VIEW");
+    }
+
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     // 支持 /<leaseId>/preview 与 /localhost/<leaseId>/preview 两种路径映射
     let (lease_id, endpoint) = match segments.as_slice() {
@@ -450,6 +573,46 @@ fn handle_media_protocol_request(
             .fetch_add(1, Ordering::SeqCst);
         return forbidden_media_response("LEASE_REVOKED");
     }
+    if lease.owner_label != requester_label {
+        runtime
+            .counters
+            .rejected_media_requests
+            .fetch_add(1, Ordering::SeqCst);
+        emit_telemetry(
+            runtime,
+            "security_rejected_media_request",
+            json!({
+                "requesterLabel": requester_label,
+                "ownerLabel": lease.owner_label,
+                "leaseId": lease_id,
+                "reason": "CROSS_VIEW_LEASE_DENIED",
+            }),
+        );
+        return forbidden_media_response("CROSS_VIEW_LEASE_DENIED");
+    }
+    let slot_epoch_matches = {
+        let slots = runtime.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.get(requester_label).is_some_and(|slot| {
+            !slot.revoked && slot.visible && slot.lease_epoch == lease.owner_lease_epoch
+        })
+    };
+    if !slot_epoch_matches {
+        runtime
+            .counters
+            .rejected_media_requests
+            .fetch_add(1, Ordering::SeqCst);
+        emit_telemetry(
+            runtime,
+            "security_rejected_media_request",
+            json!({
+                "requesterLabel": requester_label,
+                "leaseId": lease_id,
+                "leaseEpoch": lease.owner_lease_epoch,
+                "reason": "STALE_OR_REVOKED_SLOT_EPOCH",
+            }),
+        );
+        return forbidden_media_response("STALE_OR_REVOKED_LEASE");
+    }
 
     match endpoint {
         "preview" => tauri::http::Response::builder()
@@ -480,6 +643,16 @@ fn handle_media_protocol_request(
             forbidden_media_response("UNSUPPORTED_MEDIA_ENDPOINT")
         }
     }
+}
+
+fn forbidden_protocol_response(reason: &str) -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(403)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("Content-Security-Policy", STRICT_PROBE_CSP)
+        .header("Cache-Control", "no-store")
+        .body(reason.as_bytes().to_vec())
+        .unwrap()
 }
 
 fn forbidden_media_response(reason: &str) -> tauri::http::Response<Vec<u8>> {
@@ -1047,17 +1220,24 @@ async fn open_or_reuse_declarative(
                     lease_epoch,
                     last_seq: 0,
                     visible: true,
+                    revoked: false,
                     closed_at: None,
                 },
             );
     }
 
     let reused = if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.navigate(url);
-        let _ = existing.show();
+        if let Err(err) = existing.navigate(url) {
+            revoke_slot_leases(runtime, &label, "reuse_navigate_failed");
+            return Err(format!("复用探针窗口 {label} 导航失败: {err}"));
+        }
+        if let Err(err) = existing.show() {
+            revoke_slot_leases(runtime, &label, "reuse_show_failed");
+            return Err(format!("复用探针窗口 {label} 显示失败: {err}"));
+        }
         true
     } else {
-        create_restricted_webview_window(
+        if let Err(err) = create_restricted_webview_window(
             app,
             runtime,
             &label,
@@ -1066,7 +1246,11 @@ async fn open_or_reuse_declarative(
             920.0,
             660.0,
         )
-        .await?;
+        .await
+        {
+            revoke_slot_leases(runtime, &label, "create_window_failed");
+            return Err(err);
+        }
         false
     };
 
@@ -1104,17 +1288,26 @@ async fn open_canvas_c3(
     let lease_epoch = runtime.lease_epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
     let media_lease = format!("ml_{lease_epoch:08x}");
     {
-        runtime
+        let mut leases = runtime
             .media_leases
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                media_lease.clone(),
-                MediaLeaseEntry {
-                    preview_png: Arc::new(preview_png),
-                    revoked: false,
-                },
-            );
+            .unwrap_or_else(|e| e.into_inner());
+        // 吊销该画布窗口历史旧媒体租约，避免同窗并发残留旧租约
+        for entry in leases.values_mut() {
+            if entry.owner_label == label {
+                entry.revoked = true;
+                entry.preview_png = Arc::new(Vec::new());
+            }
+        }
+        leases.insert(
+            media_lease.clone(),
+            MediaLeaseEntry {
+                owner_label: label.clone(),
+                owner_lease_epoch: lease_epoch,
+                preview_png: Arc::new(preview_png),
+                revoked: false,
+            },
+        );
     }
 
     let view_instance_id = format!("v_canvas_{lease_epoch:08x}");
@@ -1148,25 +1341,34 @@ async fn open_canvas_c3(
                     lease_epoch,
                     last_seq: 0,
                     visible: true,
+                    revoked: false,
                     closed_at: None,
                 },
             );
     }
 
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.navigate(url);
-        let _ = existing.show();
-    } else {
-        create_restricted_webview_window(
-            app,
-            runtime,
-            &label,
-            "vPaste Plugin Gate (Canvas C3)",
-            url,
-            1080.0,
-            740.0,
-        )
-        .await?;
+        if let Err(err) = existing.navigate(url) {
+            revoke_slot_leases(runtime, &label, "canvas_reuse_navigate_failed");
+            return Err(format!("复用 C3 画布窗口失败: {err}"));
+        }
+        if let Err(err) = existing.show() {
+            revoke_slot_leases(runtime, &label, "canvas_reuse_show_failed");
+            return Err(format!("显示 C3 画布窗口失败: {err}"));
+        }
+    } else if let Err(err) = create_restricted_webview_window(
+        app,
+        runtime,
+        &label,
+        "vPaste Plugin Gate (Canvas C3)",
+        url,
+        1080.0,
+        740.0,
+    )
+    .await
+    {
+        revoke_slot_leases(runtime, &label, "canvas_create_window_failed");
+        return Err(err);
     }
 
     let ready_payload = tokio::time::timeout(Duration::from_secs(25), ready_rx)
@@ -1190,6 +1392,16 @@ async fn open_canvas_c3(
     Ok(payload)
 }
 
+fn ensure_protocols_registered() -> Result<(), String> {
+    if !PROTOCOLS_REGISTERED.load(Ordering::SeqCst) {
+        return Err(
+            "自定义协议 vpaste-plugin/vpaste-media 未完成注册，拒绝启动探针窗 (fail closed)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 async fn create_restricted_webview_window(
     app: &tauri::AppHandle,
     runtime: &Arc<HarnessRuntime>,
@@ -1199,6 +1411,8 @@ async fn create_restricted_webview_window(
     width: f64,
     height: f64,
 ) -> Result<tauri::WebviewWindow, String> {
+    ensure_protocols_registered()?;
+
     let app_clone = app.clone();
     let runtime_clone = runtime.clone();
     let label_owned = label.to_string();
@@ -1300,9 +1514,45 @@ async fn create_restricted_webview_window(
             .map_err(|err| format!("创建受限探针窗口 {label_owned} 失败: {err}"))?;
         let build_ms = t_build.elapsed().as_millis() as u64;
 
+        // 窗口级生命周期守卫：无论通过脚本指令还是原生关闭/销毁，立即吊销该视图租约与媒体租约
+        let rt_win_ev = runtime_clone.clone();
+        let ev_label = label_owned.clone();
+        win.on_window_event(move |event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => {
+                revoke_slot_leases(&rt_win_ev, &ev_label, "window_close_requested");
+            }
+            tauri::WindowEvent::Destroyed => {
+                revoke_slot_leases(&rt_win_ev, &ev_label, "window_destroyed_event");
+            }
+            _ => {}
+        });
+
+        // P0 Fail-Closed：关键原生安全钩子任意一项注册失败立即销毁窗口并拒绝启动
         let t_hooks = Instant::now();
         #[cfg(target_os = "windows")]
-        install_windows_webview2_hooks(&win, &runtime_clone, &label_owned);
+        let hook_result = install_windows_webview2_hooks(&win, &runtime_clone, &label_owned);
+        #[cfg(target_os = "macos")]
+        let hook_result = install_macos_wkwebview_hooks(&win, &runtime_clone, &label_owned);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let hook_result: Result<(), String> = Ok(());
+
+        if let Err(err) = hook_result {
+            runtime_clone
+                .counters
+                .hook_install_failures
+                .fetch_add(1, Ordering::SeqCst);
+            emit_telemetry(
+                &runtime_clone,
+                "security_hook_install_failed",
+                json!({ "label": label_owned, "error": err }),
+            );
+            revoke_slot_leases(&runtime_clone, &label_owned, "hook_install_failed");
+            let _ = crate::auxiliary_windows::destroy(&win);
+            return Err(format!(
+                "受限探针窗口 {label_owned} 关键安全保护注册失败，已强制 fail closed 销毁窗口: {err}"
+            ));
+        }
+
         let hooks_ms = t_hooks.elapsed().as_millis() as u64;
         emit_telemetry(
             &runtime_clone,
@@ -1310,8 +1560,11 @@ async fn create_restricted_webview_window(
             json!({ "label": label_owned, "buildMs": build_ms, "hooksMs": hooks_ms }),
         );
 
-        win.navigate(url)
-            .map_err(|err| format!("探针窗口 {label_owned} 导航到目标页失败: {err}"))?;
+        if let Err(err) = win.navigate(url) {
+            revoke_slot_leases(&runtime_clone, &label_owned, "initial_navigate_failed");
+            let _ = crate::auxiliary_windows::destroy(&win);
+            return Err(format!("探针窗口 {label_owned} 导航到目标页失败: {err}"));
+        }
 
         Ok(win)
     })
@@ -1326,9 +1579,9 @@ fn install_windows_webview2_hooks(
     window: &tauri::WebviewWindow,
     runtime: &Arc<HarnessRuntime>,
     label: &str,
-) {
+) -> Result<(), String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Environment5, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        ICoreWebView2Environment5, ICoreWebView2Settings3, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     };
     use webview2_com::{
         take_pwstr, BrowserProcessExitedEventHandler, WebMessageReceivedEventHandler,
@@ -1342,145 +1595,304 @@ fn install_windows_webview2_hooks(
     let label_msg = label.to_string();
     let label_res = label.to_string();
 
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let hook_res = window.with_webview(move |view| unsafe {
-        let env = view.environment();
-        let controller = view.controller();
-        let Ok(webview) = controller.CoreWebView2() else {
-            let _ = done_tx.send(());
-            return;
-        };
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    window
+        .with_webview(move |view| unsafe {
+            let result = (|| -> Result<(), String> {
+                let env = view.environment();
+                let controller = view.controller();
+                let webview = controller
+                    .CoreWebView2()
+                    .map_err(|err| format!("获取 CoreWebView2 失败: {err}"))?;
 
-        // 1. 挂载原生 WebMessage 桥（校验四元组与单调序号，完全不走 Tauri invoke）
-        let mut msg_token = 0i64;
-        let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else { return Ok(()) };
-            let mut raw = PWSTR::null();
-            if args.TryGetWebMessageAsString(&mut raw).is_ok() {
-                let text = take_pwstr(raw);
-                if text.contains("\"__vpasteGateBridge\"") {
-                    handle_bridge_message(&rt_msg, &label_msg, &text);
+                // 0. 强制关闭 DevTools、默认上下文菜单与浏览器内置快捷键（Release 硬防护）
+                let settings = webview
+                    .Settings()
+                    .map_err(|err| format!("获取 CoreWebView2 Settings 失败: {err}"))?;
+                settings
+                    .SetAreDevToolsEnabled(false)
+                    .map_err(|err| format!("禁用 WebView2 DevTools 失败: {err}"))?;
+                settings
+                    .SetAreDefaultContextMenusEnabled(false)
+                    .map_err(|err| format!("禁用 WebView2 默认上下文菜单失败: {err}"))?;
+                if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                    settings3
+                        .SetAreBrowserAcceleratorKeysEnabled(false)
+                        .map_err(|err| format!("禁用 WebView2 浏览器快捷键失败: {err}"))?;
                 }
-            }
-            Ok(())
-        }));
-        let _ = webview.add_WebMessageReceived(&msg_handler, &mut msg_token);
 
-        // 2. 挂载底层 WebResourceRequested 全拦截器（拦截一切非白名单资源，0 字节外发）
-        let filter_star: Vec<u16> = "*\0".encode_utf16().collect();
-        let _ = webview.AddWebResourceRequestedFilter(
-            PCWSTR(filter_star.as_ptr()),
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        );
-        let env_for_resp = env.clone();
-        let mut res_token = 0i64;
-        let res_handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else { return Ok(()) };
-            let Ok(req) = args.Request() else {
-                return Ok(());
-            };
-            let mut uri_ptr = PWSTR::null();
-            if req.Uri(&mut uri_ptr).is_ok() {
-                let uri = take_pwstr(uri_ptr);
-                if !is_allowed_probe_url(&uri) {
-                    rt_res
-                        .counters
-                        .blocked_web_resources
-                        .fetch_add(1, Ordering::SeqCst);
-                    emit_telemetry(
-                        &rt_res,
-                        "security_blocked_web_resource",
-                        json!({ "label": label_res, "url": uri }),
-                    );
-                    let reason: Vec<u16> = "Forbidden\0".encode_utf16().collect();
-                    let headers: Vec<u16> = "Content-Type: text/plain\0".encode_utf16().collect();
-                    if let Ok(resp) = env_for_resp.CreateWebResourceResponse(
-                        None,
-                        403,
-                        PCWSTR(reason.as_ptr()),
-                        PCWSTR(headers.as_ptr()),
-                    ) {
-                        let _ = args.SetResponse(&resp);
-                    }
-                }
-            }
-            Ok(())
-        }));
-        let _ = webview.add_WebResourceRequested(&res_handler, &mut res_token);
-
-        // 3. 挂载 ICoreWebView2Environment5::BrowserProcessExited 精确观测浏览器进程退出
-        // 在主 STA 线程通过 thread_local 保活 ICoreWebView2Environment5 引用，避免 COM 连接点提前释放
-        if !rt_exit
-            .browser_exit_hook_registered
-            .swap(true, Ordering::SeqCst)
-        {
-            if let Ok(env5) = env.cast::<ICoreWebView2Environment5>() {
-                let mut exit_token = 0i64;
-                let rt_cb = rt_exit.clone();
-                let exit_handler =
-                    BrowserProcessExitedEventHandler::create(Box::new(move |_, args| {
-                        let mut browser_pid = 0u32;
-                        let mut exit_kind_num = -1i32;
-                        if let Some(args) = args {
-                            let _ = args.BrowserProcessId(&mut browser_pid);
-                            let mut kind = Default::default();
-                            if args.BrowserProcessExitKind(&mut kind).is_ok() {
-                                exit_kind_num = kind.0;
+                // 1. 挂载原生 WebMessage 桥（校验四元组、来源视图与单调序号，完全不走 Tauri invoke）
+                let mut msg_token = 0i64;
+                let msg_handler =
+                    WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut raw = PWSTR::null();
+                        if args.TryGetWebMessageAsString(&mut raw).is_ok() {
+                            let text = take_pwstr(raw);
+                            if text.contains("\"__vpasteGateBridge\"") {
+                                handle_bridge_message(&rt_msg, &label_msg, &text);
                             }
                         }
-                        let now_ms = now_unix_ms();
-                        let last_close = rt_cb.last_close_epoch_ms.load(Ordering::SeqCst);
-                        let delta_ms = if last_close > 0 && now_ms >= last_close {
-                            Some(now_ms - last_close)
-                        } else {
-                            None
-                        };
-                        let ev = json!({
-                            "browserProcessId": browser_pid,
-                            "exitKind": exit_kind_num,
-                            "exitedAtUnixMs": now_ms,
-                            "sinceLastCloseMs": delta_ms,
-                        });
-                        rt_cb
-                            .browser_exit_events
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(ev.clone());
-                        // 允许下一次新建环境后重新挂载退出观测器，并释放旧 env5 引用
-                        rt_cb
-                            .browser_exit_hook_registered
-                            .store(false, Ordering::SeqCst);
-                        HELD_WV2_ENV5.with(|cell| {
-                            *cell.borrow_mut() = None;
-                        });
-                        emit_telemetry(&rt_cb, "browser_process_exited", ev);
                         Ok(())
                     }));
-                if env5
-                    .add_BrowserProcessExited(&exit_handler, &mut exit_token)
-                    .is_ok()
+                webview
+                    .add_WebMessageReceived(&msg_handler, &mut msg_token)
+                    .map_err(|err| format!("注册 WebMessageReceived 失败: {err}"))?;
+
+                // 2. 挂载底层 WebResourceRequested 全拦截器（拦截一切非白名单资源，0 字节外发）
+                let filter_star: Vec<u16> = "*\0".encode_utf16().collect();
+                webview
+                    .AddWebResourceRequestedFilter(
+                        PCWSTR(filter_star.as_ptr()),
+                        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    )
+                    .map_err(|err| format!("注册 WebResourceRequestedFilter 失败: {err}"))?;
+                let env_for_resp = env.clone();
+                let mut res_token = 0i64;
+                let res_handler =
+                    WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let Ok(req) = args.Request() else {
+                            return Ok(());
+                        };
+                        let mut uri_ptr = PWSTR::null();
+                        if req.Uri(&mut uri_ptr).is_ok() {
+                            let uri = take_pwstr(uri_ptr);
+                            if !is_allowed_probe_url(&uri) {
+                                rt_res
+                                    .counters
+                                    .blocked_web_resources
+                                    .fetch_add(1, Ordering::SeqCst);
+                                emit_telemetry(
+                                    &rt_res,
+                                    "security_blocked_web_resource",
+                                    json!({ "label": label_res, "url": uri }),
+                                );
+                                let reason: Vec<u16> = "Forbidden\0".encode_utf16().collect();
+                                let headers: Vec<u16> =
+                                    "Content-Type: text/plain\0".encode_utf16().collect();
+                                if let Ok(resp) = env_for_resp.CreateWebResourceResponse(
+                                    None,
+                                    403,
+                                    PCWSTR(reason.as_ptr()),
+                                    PCWSTR(headers.as_ptr()),
+                                ) {
+                                    let _ = args.SetResponse(&resp);
+                                }
+                            }
+                        }
+                        Ok(())
+                    }));
+                webview
+                    .add_WebResourceRequested(&res_handler, &mut res_token)
+                    .map_err(|err| format!("注册 WebResourceRequested 拦截器失败: {err}"))?;
+
+                // 3. 挂载 ICoreWebView2Environment5::BrowserProcessExited 精确观测浏览器进程退出
+                // 在主 STA 线程通过 thread_local 保活 ICoreWebView2Environment5 引用，避免 COM 连接点提前释放
+                if !rt_exit
+                    .browser_exit_hook_registered
+                    .swap(true, Ordering::SeqCst)
                 {
+                    let env5 = match env.cast::<ICoreWebView2Environment5>() {
+                        Ok(env5) => env5,
+                        Err(err) => {
+                            rt_exit
+                                .browser_exit_hook_registered
+                                .store(false, Ordering::SeqCst);
+                            return Err(format!("查询 ICoreWebView2Environment5 失败: {err}"));
+                        }
+                    };
+                    let mut exit_token = 0i64;
+                    let rt_cb = rt_exit.clone();
+                    let exit_handler =
+                        BrowserProcessExitedEventHandler::create(Box::new(move |_, args| {
+                            let mut browser_pid = 0u32;
+                            let mut exit_kind_num = -1i32;
+                            if let Some(args) = args {
+                                let _ = args.BrowserProcessId(&mut browser_pid);
+                                let mut kind = Default::default();
+                                if args.BrowserProcessExitKind(&mut kind).is_ok() {
+                                    exit_kind_num = kind.0;
+                                }
+                            }
+                            let now_ms = now_unix_ms();
+                            let last_close = rt_cb.last_close_epoch_ms.load(Ordering::SeqCst);
+                            let delta_ms = if last_close > 0 && now_ms >= last_close {
+                                Some(now_ms - last_close)
+                            } else {
+                                None
+                            };
+                            let ev = json!({
+                                "browserProcessId": browser_pid,
+                                "exitKind": exit_kind_num,
+                                "exitedAtUnixMs": now_ms,
+                                "sinceLastCloseMs": delta_ms,
+                            });
+                            rt_cb
+                                .browser_exit_events
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(ev.clone());
+                            // 允许下一次新建环境后重新挂载退出观测器，并释放旧 env5 引用
+                            rt_cb
+                                .browser_exit_hook_registered
+                                .store(false, Ordering::SeqCst);
+                            HELD_WV2_ENV5.with(|cell| {
+                                *cell.borrow_mut() = None;
+                            });
+                            emit_telemetry(&rt_cb, "browser_process_exited", ev);
+                            Ok(())
+                        }));
+                    if let Err(err) = env5.add_BrowserProcessExited(&exit_handler, &mut exit_token)
+                    {
+                        rt_exit
+                            .browser_exit_hook_registered
+                            .store(false, Ordering::SeqCst);
+                        return Err(format!("注册 BrowserProcessExited 回调失败: {err}"));
+                    }
                     HELD_WV2_ENV5.with(|cell| {
                         *cell.borrow_mut() = Some(env5);
                     });
-                } else {
-                    rt_exit
-                        .browser_exit_hook_registered
-                        .store(false, Ordering::SeqCst);
                 }
-            } else {
-                rt_exit
-                    .browser_exit_hook_registered
-                    .store(false, Ordering::SeqCst);
-            }
-        }
-        let _ = done_tx.send(());
-    });
+                Ok(())
+            })();
+            let _ = done_tx.send(result);
+        })
+        .map_err(|err| format!("派发 Windows WebView2 钩子安装闭包失败 ({label}): {err}"))?;
 
-    if let Err(err) = hook_res {
-        log::warn!("挂载 Windows WebView2 探针钩子失败 ({label}): {err}");
-    } else {
-        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(res) => res,
+        Err(_) => Err(format!(
+            "等待 Windows WebView2 安全钩子安装确认超时 (5s): {label}"
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_wkwebview_hooks(
+    window: &tauri::WebviewWindow,
+    runtime: &Arc<HarnessRuntime>,
+    label: &str,
+) -> Result<(), String> {
+    use cocoa::base::{id, nil, BOOL, NO};
+    use objc::{class, msg_send, sel, sel_impl};
+    use std::ffi::CString;
+
+    // 底层 WKContentRuleList 规则：在 WebKit 内核网络层独立阻断一切 http/https/ws/wss/ftp 外联资源，
+    // 仅放行自定义协议 vpaste-plugin://、vpaste-media://、data:、blob: 与 about:blank。
+    const CONTENT_RULE_ID: &str = "vpaste.plugin.gate.zero_outbound.v1";
+    const CONTENT_RULE_JSON: &str =
+        r#"[{"trigger":{"url-filter":"^(https?|wss?|ftp)://.*"},"action":{"type":"block"}}]"#;
+
+    let rt_hook = runtime.clone();
+    let label_owned = label.to_string();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    window
+        .with_webview(move |webview| unsafe {
+            let wk = webview.inner().cast::<objc::runtime::Object>();
+            if wk.is_null() {
+                let _ = done_tx.send(Err("WKWebView 实例为 nil".to_string()));
+                return;
+            }
+
+            // 1. 强制禁用 Web Inspector（macOS 13.3+）与 DevTools / 自动弹窗 / Safe Browsing 隐式外联
+            let has_inspectable: BOOL = msg_send![wk, respondsToSelector: sel!(setInspectable:)];
+            if has_inspectable != NO {
+                let _: () = msg_send![wk, setInspectable: NO];
+            }
+
+            let config: id = msg_send![wk, configuration];
+            if config == nil {
+                let _ = done_tx.send(Err("WKWebView configuration 为 nil".to_string()));
+                return;
+            }
+            let preferences: id = msg_send![config, preferences];
+            let user_content_controller: id = msg_send![config, userContentController];
+            if preferences == nil || user_content_controller == nil {
+                let _ = done_tx.send(Err(
+                    "WKWebView preferences 或 userContentController 为 nil".to_string(),
+                ));
+                return;
+            }
+
+            let _: () = msg_send![preferences, setJavaScriptCanOpenWindowsAutomatically: NO];
+            let no_num: id = msg_send![class!(NSNumber), numberWithBool: NO];
+            let dev_key_c = CString::new("developerExtrasEnabled").unwrap();
+            let dev_key: id = msg_send![class!(NSString), stringWithUTF8String: dev_key_c.as_ptr()];
+            let _: () = msg_send![preferences, setValue: no_num forKey: dev_key];
+
+            let has_fraud: BOOL =
+                msg_send![preferences, respondsToSelector: sel!(setFraudulentWebsiteWarningEnabled:)];
+            if has_fraud != NO {
+                let _: () = msg_send![preferences, setFraudulentWebsiteWarningEnabled: NO];
+            }
+
+            // 2. 通过 WKContentRuleListStore 编译并挂载内核层零外联内容阻断规则（等效 WebResourceRequested）
+            let store_cls = match objc::runtime::Class::get("WKContentRuleListStore") {
+                Some(cls) => cls,
+                None => {
+                    let _ = done_tx.send(Err("当前系统缺少 WKContentRuleListStore 类".to_string()));
+                    return;
+                }
+            };
+            let store: id = msg_send![store_cls, defaultStore];
+            if store == nil {
+                let _ = done_tx.send(Err("WKContentRuleListStore.defaultStore 为 nil".to_string()));
+                return;
+            }
+
+            let id_c = CString::new(CONTENT_RULE_ID).unwrap();
+            let json_c = CString::new(CONTENT_RULE_JSON).unwrap();
+            let ns_id: id = msg_send![class!(NSString), stringWithUTF8String: id_c.as_ptr()];
+            let ns_json: id = msg_send![class!(NSString), stringWithUTF8String: json_c.as_ptr()];
+
+            // 在异步完成回调前对 userContentController 做 retain，回调完成后 release 保证内存安全
+            let _: id = msg_send![user_content_controller, retain];
+            let ucc_addr = user_content_controller as usize;
+            let tx_cb = done_tx.clone();
+            let completion = block::ConcreteBlock::new(move |rule_list: id, error: id| {
+                let ucc = ucc_addr as id;
+                if error != nil || rule_list == nil {
+                    let _: () = msg_send![ucc, release];
+                    let _ = tx_cb.send(Err(
+                        "编译或获取 WKContentRuleList 零外联规则失败 (fail closed)".to_string(),
+                    ));
+                    return;
+                }
+                let _: () = msg_send![ucc, addContentRuleList: rule_list];
+                let _: () = msg_send![ucc, release];
+                let _ = tx_cb.send(Ok(()));
+            })
+            .copy();
+
+            let _: () = msg_send![
+                store,
+                compileContentRuleListForIdentifier: ns_id
+                encodedContentRuleList: ns_json
+                completionHandler: &*completion
+            ];
+        })
+        .map_err(|err| format!("派发 macOS WKWebView 安全钩子闭包失败 ({label_owned}): {err}"))?;
+
+    // 在非主线程等待主线程 WKContentRuleList 编译与挂载完成（绝不阻塞主线程）
+    match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {
+            emit_telemetry(
+                &rt_hook,
+                "macos_wkwebview_hardening_installed",
+                json!({
+                    "label": label_owned,
+                    "contentRuleList": CONTENT_RULE_ID,
+                    "devtoolsDisabled": true,
+                }),
+            );
+            Ok(())
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(format!(
+            "等待 macOS WKContentRuleList 零外联规则编译挂载超时 (5s): {label_owned}"
+        )),
     }
 }
 
@@ -1491,6 +1903,13 @@ fn extract_bridge_payload_from_url(url: &tauri::Url) -> Option<String> {
 }
 
 fn handle_bridge_message(runtime: &HarnessRuntime, label: &str, raw_json: &str) {
+    if !is_restricted_plugin_label(label) {
+        runtime
+            .counters
+            .rejected_bridge_messages
+            .fetch_add(1, Ordering::SeqCst);
+        return;
+    }
     let Ok(msg) = serde_json::from_str::<BridgeEnvelope>(raw_json) else {
         runtime
             .counters
@@ -1506,11 +1925,13 @@ fn handle_bridge_message(runtime: &HarnessRuntime, label: &str, raw_json: &str) 
         return;
     }
 
-    // 校验四元组 (viewInstanceId, packageDigest, runId, leaseEpoch) 与单调递增 seq
+    // 校验来源视图活跃未吊销 + 四元组 (viewInstanceId, packageDigest, runId, leaseEpoch) + 单调递增 seq
     let valid = {
         let mut slots = runtime.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = slots.get_mut(label) {
-            let matches_tuple = slot.view_instance_id == msg.view_instance_id
+            let matches_tuple = !slot.revoked
+                && slot.visible
+                && slot.view_instance_id == msg.view_instance_id
                 && slot.package_digest == msg.package_digest
                 && slot.run_id == msg.run_id
                 && slot.lease_epoch == msg.lease_epoch
@@ -1698,17 +2119,15 @@ async fn close_slot_window(
         None
     };
 
-    // 2. 撤销关联的媒体租约（立即释放预览 PNG 缓冲）
-    if label == "pluginGate-canvas" {
-        let mut leases = runtime
-            .media_leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for entry in leases.values_mut() {
-            entry.revoked = true;
-            entry.preview_png = Arc::new(Vec::new());
-        }
-    }
+    // 2. 无论 destroy 还是 idle-30s 隐藏，立即递增 leaseEpoch 并吊销关联媒体租约（旧租约与跨视图请求 100% 拒绝）
+    let revoked_epoch = revoke_slot_leases(
+        runtime,
+        label,
+        match runtime.config.reclaim_mode {
+            ReclaimMode::Destroy => "close_destroy",
+            ReclaimMode::Idle30s => "close_hide_idle",
+        },
+    );
 
     match runtime.config.reclaim_mode {
         ReclaimMode::Destroy => {
@@ -1719,11 +2138,6 @@ async fn close_slot_window(
                 let _ = win.navigate("about:blank".parse().unwrap());
                 let _ = win.hide();
             }
-            let mut slots = runtime.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = slots.get_mut(label) {
-                slot.visible = false;
-                slot.closed_at = Some(Instant::now());
-            }
             runtime
                 .last_close_epoch_ms
                 .store(now_unix_ms(), Ordering::SeqCst);
@@ -1733,6 +2147,7 @@ async fn close_slot_window(
     let report = json!({
         "label": label,
         "reclaimMode": runtime.config.reclaim_mode.as_str(),
+        "revokedLeaseEpoch": revoked_epoch,
         "teardownMs": teardown_ms,
         "closeMs": started.elapsed().as_millis() as u64,
         "remainingWebviews": app.webview_windows().len(),
@@ -1747,6 +2162,7 @@ async fn force_destroy_slot(
     label: &str,
     reason: &str,
 ) -> Result<(), String> {
+    revoke_slot_leases(runtime, label, reason);
     if let Some(window) = app.get_webview_window(label) {
         #[cfg(target_os = "windows")]
         clear_windows_webview_cache(&window);
@@ -1872,6 +2288,8 @@ fn security_counters_json(runtime: &HarnessRuntime) -> Value {
         "blockedTauriInvokes": runtime.counters.blocked_tauri_invokes.load(Ordering::SeqCst),
         "rejectedBridgeMessages": runtime.counters.rejected_bridge_messages.load(Ordering::SeqCst),
         "rejectedMediaRequests": runtime.counters.rejected_media_requests.load(Ordering::SeqCst),
+        "rejectedProtocolRequests": runtime.counters.rejected_protocol_requests.load(Ordering::SeqCst),
+        "hookInstallFailures": runtime.counters.hook_install_failures.load(Ordering::SeqCst),
         "acceptedBridgeMessages": runtime.counters.accepted_bridge_messages.load(Ordering::SeqCst),
     })
 }
@@ -2048,5 +2466,214 @@ mod tests {
         }
         assert!(!is_restricted_plugin_label("clipboard"));
         assert!(!is_restricted_plugin_label("config"));
+    }
+
+    fn build_test_runtime(dir: &Path) -> HarnessRuntime {
+        HarnessRuntime {
+            config: HarnessConfig {
+                profile_dir: dir.to_path_buf(),
+                control_dir: dir.join("control"),
+                telemetry_path: dir.join("telemetry.jsonl"),
+                webview_data_dir: dir.join("plugin-webview2"),
+                reclaim_mode: ReclaimMode::Idle30s,
+                idle_reclaim_secs: 30,
+                low_mem_args: false,
+                skip_winui: true,
+            },
+            boot_instant: Instant::now(),
+            slots: Mutex::new(HashMap::new()),
+            media_leases: Mutex::new(HashMap::new()),
+            waiters: Mutex::new(HashMap::new()),
+            lease_epoch_counter: AtomicU64::new(10),
+            counters: SecurityCounters::default(),
+            telemetry_lock: Mutex::new(()),
+            last_close_epoch_ms: AtomicU64::new(0),
+            browser_exit_events: Mutex::new(Vec::new()),
+            #[cfg(target_os = "windows")]
+            browser_exit_hook_registered: AtomicBool::new(false),
+            winui_initialized: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn lease_revocation_and_cross_view_binding_reject_stale_bridge_and_protocol_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = build_test_runtime(tmp.path());
+
+        let label0 = "pluginGate-0";
+        let label1 = "pluginGate-1";
+        let epoch0 = runtime.lease_epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch1 = runtime.lease_epoch_counter.fetch_add(1, Ordering::SeqCst) + 1;
+
+        {
+            let mut slots = runtime.slots.lock().unwrap();
+            slots.insert(
+                label0.to_string(),
+                ActiveSlot {
+                    label: label0.to_string(),
+                    view_instance_id: "v_0".to_string(),
+                    package_digest: "sha256:p0".to_string(),
+                    run_id: "r_0".to_string(),
+                    lease_epoch: epoch0,
+                    last_seq: 0,
+                    visible: true,
+                    revoked: false,
+                    closed_at: None,
+                },
+            );
+            slots.insert(
+                label1.to_string(),
+                ActiveSlot {
+                    label: label1.to_string(),
+                    view_instance_id: "v_1".to_string(),
+                    package_digest: "sha256:p1".to_string(),
+                    run_id: "r_1".to_string(),
+                    lease_epoch: epoch1,
+                    last_seq: 0,
+                    visible: true,
+                    revoked: false,
+                    closed_at: None,
+                },
+            );
+        }
+        {
+            let mut leases = runtime.media_leases.lock().unwrap();
+            leases.insert(
+                "ml_slot0".to_string(),
+                MediaLeaseEntry {
+                    owner_label: label0.to_string(),
+                    owner_lease_epoch: epoch0,
+                    preview_png: Arc::new(vec![137, 80, 78, 71]),
+                    revoked: false,
+                },
+            );
+        }
+
+        // 1. 合法活跃归属视图访问自定义协议与消息桥应放行
+        assert_eq!(
+            handle_plugin_protocol_request_with_runtime(&runtime, label0, "/index.html").status(),
+            200
+        );
+        assert_eq!(
+            handle_media_protocol_request_with_runtime(&runtime, label0, "/ml_slot0/preview", None)
+                .status(),
+            200
+        );
+
+        // 2. 非探针主窗口访问自定义协议 100% 拒绝
+        assert_eq!(
+            handle_plugin_protocol_request_with_runtime(&runtime, "clipboard", "/index.html")
+                .status(),
+            403
+        );
+        assert_eq!(
+            handle_media_protocol_request_with_runtime(
+                &runtime,
+                "clipboard",
+                "/ml_slot0/preview",
+                None
+            )
+            .status(),
+            403
+        );
+
+        // 3. 跨视图访问（pluginGate-1 试图访问 pluginGate-0 的媒体租约或冒用四元组发消息）100% 拒绝
+        assert_eq!(
+            handle_media_protocol_request_with_runtime(&runtime, label1, "/ml_slot0/preview", None)
+                .status(),
+            403
+        );
+        let forged_cross_view = json!({
+            "__vpasteGateBridge": 1,
+            "bridgeVersion": "1.0",
+            "direction": "view_to_host",
+            "viewInstanceId": "v_0",
+            "packageDigest": "sha256:p0",
+            "runId": "r_0",
+            "leaseEpoch": epoch0,
+            "seq": 1,
+            "slot": 0,
+            "kind": "ready",
+            "payload": {}
+        })
+        .to_string();
+        handle_bridge_message(&runtime, label1, &forged_cross_view);
+        assert_eq!(
+            runtime
+                .counters
+                .accepted_bridge_messages
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            runtime
+                .counters
+                .rejected_bridge_messages
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // 4. 合法视图消息桥放行
+        handle_bridge_message(&runtime, label0, &forged_cross_view);
+        assert_eq!(
+            runtime
+                .counters
+                .accepted_bridge_messages
+                .load(Ordering::SeqCst),
+            1
+        );
+
+        // 5. 窗口隐藏/关闭立即撤销租约（leaseEpoch 递增 + mediaLease 吊销）
+        let revoked_epoch = revoke_slot_leases(&runtime, label0, "close_hide_idle");
+        assert!(revoked_epoch > epoch0);
+
+        // 吊销后：旧租约媒体请求、插件协议请求、以及旧租约消息桥 100% 拒绝
+        assert_eq!(
+            handle_media_protocol_request_with_runtime(&runtime, label0, "/ml_slot0/preview", None)
+                .status(),
+            403
+        );
+        assert_eq!(
+            handle_plugin_protocol_request_with_runtime(&runtime, label0, "/index.html").status(),
+            403
+        );
+        let stale_after_hide = json!({
+            "__vpasteGateBridge": 1,
+            "bridgeVersion": "1.0",
+            "direction": "view_to_host",
+            "viewInstanceId": "v_0",
+            "packageDigest": "sha256:p0",
+            "runId": "r_0",
+            "leaseEpoch": epoch0,
+            "seq": 2,
+            "slot": 0,
+            "kind": "ready",
+            "payload": {}
+        })
+        .to_string();
+        handle_bridge_message(&runtime, label0, &stale_after_hide);
+        assert_eq!(
+            runtime
+                .counters
+                .accepted_bridge_messages
+                .load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            runtime
+                .counters
+                .rejected_bridge_messages
+                .load(Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[test]
+    fn ensure_protocols_registered_fails_closed_when_unregistered() {
+        let prev = PROTOCOLS_REGISTERED.swap(false, Ordering::SeqCst);
+        let res = ensure_protocols_registered();
+        PROTOCOLS_REGISTERED.store(prev, Ordering::SeqCst);
+        assert!(res.is_err());
     }
 }

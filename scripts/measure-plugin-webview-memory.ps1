@@ -11,6 +11,7 @@ param(
     [switch]$SkipWinUi,
     [switch]$SkipBuild,
     [switch]$SelfTest,
+    [switch]$AllowActiveBaselineFail,
     [ValidateRange(5, 120)]
     [int]$BaselineSeconds = 30,
     [ValidateRange(5, 120)]
@@ -23,14 +24,20 @@ param(
 
 <#
 .SYNOPSIS
-    vPaste 3.0.0 Milestone 0 (PR4) — Windows Release 受限插件 WebView 内存与安全门禁实测脚本（R2 加固版）。
+    vPaste 3.0.0 Milestone 0 (PR4) — Windows Release 受限插件 WebView 内存与安全门禁实测脚本（R6 加固版）。
 .DESCRIPTION
-    严格遵循 Master RFC v1 D8 与 RFC 专章 C 门禁协议：
-    - 独占新建隔离 ProfileDir 与 OutputDir（已存在或非空直接拒绝报错，绝不复用或覆写标记）；
+    严格遵循 Master RFC v1 D8 与红队复审加固要求：
+    - 独占新建隔离 ProfileDir 与 OutputDir（Win32 CreateDirectoryW 原子创建，已存在直接拒绝）；
     - 使用独立隔离 CARGO_TARGET_DIR，绝不触碰运行中的桌面 vPaste.exe 或真实剪贴板历史；
     - 严禁缺测按 0 值入回归或均值/P95 统计：任何采样点缺失一律记为 null 并直接判 INCOMPLETE / FAIL；
-    - C3 导出同时实测 10.49MP (4096x2560) 裁剪参照与真 40MP (8000x5000) 全尺寸导出 + 5s 宿主回落；
-    - 支持 -SelfTest 运行内置回归测试（验证缺测必判 INCOMPLETE/FAIL 与已有非空目录必拒绝）。
+    - 偶数样本中位数严格取中间两数平均；逐帧保存绝对时间戳（timestampUtc/timestampUnixMs）与原始字节数；
+    - C4 50 轮关闭后等待自然回收周期采集 0/5/15/30/60s 残差曲线；句柄/GDI/USER 严禁严格单调递增且要求斜率<=0 或 95% CI 下界<=0；
+    - 退出码语义（严格 fail-closed）：
+        0 = 全部预注册门禁 PASS（或显式指定 -AllowActiveBaselineFail 且仅活跃期 3 项内存基座超标）；
+        1 = 存在门禁 FAIL；
+        2 = 参数/目录/构建前置错误；
+        3 = 采样不完整（INCOMPLETE）。
+    - 支持 -SelfTest 运行内置回归测试。
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -183,13 +190,98 @@ function Get-Median {
     param([double[]]$Values)
     if (-not $Values -or $Values.Count -eq 0) { return $null }
     $sorted = @($Values | Sort-Object)
-    $mid = [math]::Floor(($sorted.Count - 1) / 2)
-    return [double]$sorted[$mid]
+    $n = $sorted.Count
+    if (($n % 2) -eq 1) {
+        return [double]$sorted[[math]::Floor($n / 2)]
+    }
+    $hi = [int]($n / 2)
+    $lo = $hi - 1
+    return ([double]$sorted[$lo] + [double]$sorted[$hi]) / 2.0
 }
 
 function To-MiB {
     param([double]$Bytes)
     return [math]::Round($Bytes / 1048576.0, 3)
+}
+
+function Test-ResourceTrendPass {
+    param([double[]]$YValues)
+    if (-not $YValues -or $YValues.Count -lt 3) {
+        return [pscustomobject]@{
+            pass = $false
+            strictlyIncreasing = $false
+            slope = $null
+            ci95Low = $null
+            ci95High = $null
+        }
+    }
+    $strictlyInc = $true
+    for ($i = 1; $i -lt $YValues.Count; $i++) {
+        if ($YValues[$i] -le $YValues[$i - 1]) {
+            $strictlyInc = $false
+            break
+        }
+    }
+    $reg = Compute-OlsSlopeCi95 -YValues $YValues
+    # 收紧判据：严禁严格单调递增，且要求末 10 轮斜率 <= 0 或 95% CI 下界 <= 0（消除正容差放行单调泄露）
+    $passed = (-not $strictlyInc) -and ($null -ne $reg.slope) -and ($null -ne $reg.ci95Low) -and (($reg.slope -le 0.0) -or ($reg.ci95Low -le 0.0))
+    return [pscustomobject]@{
+        pass = $passed
+        strictlyIncreasing = $strictlyInc
+        slope = $reg.slope
+        ci95Low = $reg.ci95Low
+        ci95High = $reg.ci95High
+    }
+}
+
+function Resolve-GateExitCode {
+    param(
+        [bool]$MeasurementComplete,
+        [AllowEmptyCollection()][string[]]$FailedGates,
+        [bool]$AllowActiveBaselineFail
+    )
+    if (-not $MeasurementComplete) {
+        return 3
+    }
+    if (-not $FailedGates -or $FailedGates.Count -eq 0) {
+        return 0
+    }
+    if ($AllowActiveBaselineFail) {
+        $activeBaselineGates = @(
+            'c2_single_window_active_delta_p95',
+            'c2_3w_total_delta_p95',
+            'c3_canvas_webview_p95'
+        )
+        $nonActiveFailures = @($FailedGates | Where-Object { $activeBaselineGates -notcontains $_ })
+        if ($nonActiveFailures.Count -eq 0) {
+            return 0
+        }
+    }
+    return 1
+}
+
+function Format-FrameRecord {
+    param(
+        [object]$Snapshot,
+        [Nullable[double]]$BaselineBytes
+    )
+    $deltaBytes = if ($null -ne $BaselineBytes) {
+        [int64]([double]$Snapshot.totalPrivateCommitBytes - [double]$BaselineBytes)
+    } else {
+        $null
+    }
+    return [pscustomobject]@{
+        timestampUtc = $Snapshot.timestampUtc
+        timestampUnixMs = $Snapshot.timestampUnixMs
+        totalPrivateCommitBytes = [int64]$Snapshot.totalPrivateCommitBytes
+        hostPrivateCommitBytes = [int64]$Snapshot.hostPrivateCommitBytes
+        webviewPrivateCommitBytes = [int64]$Snapshot.webviewPrivateCommitBytes
+        deltaBytes = $deltaBytes
+        webviewProcessCount = [int]$Snapshot.webviewProcessCount
+        handles = [int64]$Snapshot.handles
+        gdiObjects = $Snapshot.gdiObjects
+        userObjects = $Snapshot.userObjects
+    }
 }
 
 function Compute-OlsSlopeCi95 {
@@ -277,12 +369,12 @@ function Evaluate-C4Series {
     $tailUser = @($tailRounds | ForEach-Object { [double]$_.userObjects })
 
     $reg = Compute-OlsSlopeCi95 -YValues $tailDeltas
-    $handlesSlope = (Compute-OlsSlopeCi95 -YValues $tailHandles).slope
-    $gdiSlope = (Compute-OlsSlopeCi95 -YValues $tailGdi).slope
-    $userSlope = (Compute-OlsSlopeCi95 -YValues $tailUser).slope
+    $handlesTrend = Test-ResourceTrendPass -YValues $tailHandles
+    $gdiTrend = Test-ResourceTrendPass -YValues $tailGdi
+    $userTrend = Test-ResourceTrendPass -YValues $tailUser
 
     $slopePass = ($null -ne $reg.slope -and $null -ne $reg.ci95Low -and $reg.slope -le 0.1 -and $reg.ci95Low -le 0.0)
-    $resPass = ($null -ne $handlesSlope -and $null -ne $gdiSlope -and $null -ne $userSlope -and $handlesSlope -le 2.0 -and $gdiSlope -le 1.0 -and $userSlope -le 1.0)
+    $resPass = ($handlesTrend.pass -and $gdiTrend.pass -and $userTrend.pass)
 
     return [pscustomobject]@{
         complete = $true
@@ -291,13 +383,16 @@ function Evaluate-C4Series {
         validRounds = $validCount
         missingRounds = 0
         tailRegression = $reg
-        handlesSlope = $handlesSlope
-        gdiSlope = $gdiSlope
-        userSlope = $userSlope
+        handlesSlope = $handlesTrend.slope
+        gdiSlope = $gdiTrend.slope
+        userSlope = $userTrend.slope
+        handlesTrend = $handlesTrend
+        gdiTrend = $gdiTrend
+        userTrend = $userTrend
         slopeGatePass = $slopePass
         resourceGatePass = $resPass
         slopeObserved = "slope=$($reg.slope) MiB/轮, CI95=[$($reg.ci95Low), $($reg.ci95High)] ($validCount/$ExpectedRounds valid)"
-        resourceObserved = "handlesSlope=$handlesSlope, gdiSlope=$gdiSlope, userSlope=$userSlope ($validCount/$ExpectedRounds valid)"
+        resourceObserved = "handles(slope=$($handlesTrend.slope),ciLow=$($handlesTrend.ci95Low),strictInc=$($handlesTrend.strictlyIncreasing)), gdi(slope=$($gdiTrend.slope),ciLow=$($gdiTrend.ci95Low),strictInc=$($gdiTrend.strictlyIncreasing)), user(slope=$($userTrend.slope),ciLow=$($userTrend.ci95Low),strictInc=$($userTrend.strictlyIncreasing)) ($validCount/$ExpectedRounds valid)"
     }
 }
 
@@ -557,7 +652,60 @@ function Invoke-ScriptSelfTest {
             throw "R5 自测失败：C0 不完整时下游 delta/P95 未保持 null 或整体未 FAIL！"
         }
 
-        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (10/10)"
+        # 11. R6 回归：偶数样本中位数必须严格取中间两数平均，奇数样本取中间值
+        $evenMed = Get-Median -Values @([double]40.0, [double]10.0, [double]30.0, [double]20.0)
+        $oddMed = Get-Median -Values @([double]30.0, [double]10.0, [double]20.0)
+        if ($evenMed -ne 25.0 -or $oddMed -ne 20.0) {
+            throw "R6 自测失败：中位数公式错误 (even=$evenMed, odd=$oddMed)！"
+        }
+
+        # 12. R6 回归：句柄严格单调递增（如 1267..1276）与显著正向增长（CI95Low > 0）必判 FAIL，平稳无泄漏序列判 PASS
+        $strictIncHandles = @([double]1267, 1268, 1269, 1270, 1271, 1272, 1273, 1274, 1275, 1276)
+        $trendStrict = Test-ResourceTrendPass -YValues $strictIncHandles
+        if ($trendStrict.pass -or -not $trendStrict.strictlyIncreasing) {
+            throw "R6 自测失败：严格单调递增句柄序列 (1267..1276) 未被判 FAIL！"
+        }
+        $driftHandles = @([double]1267, 1267, 1269, 1270, 1271, 1272, 1273, 1274, 1275, 1276)
+        $trendDrift = Test-ResourceTrendPass -YValues $driftHandles
+        if ($trendDrift.pass) {
+            throw "R6 自测失败：显著正向增长句柄序列 (ci95Low > 0) 未被判 FAIL！"
+        }
+        $noisyFlatHandles = @([double]1200, 1202, 1199, 1201, 1200, 1202, 1199, 1200, 1201, 1200)
+        $trendFlat = Test-ResourceTrendPass -YValues $noisyFlatHandles
+        if (-not $trendFlat.pass) {
+            throw "R6 自测失败：无泄漏波动句柄序列未被判 PASS！"
+        }
+        # 端到端通过 Evaluate-C4Series 验证严格递增句柄必判 FAIL
+        $leakRounds = @()
+        for ($i = 1; $i -le 50; $i++) {
+            $hVal = if ($i -gt 40) { 1266 + ($i - 40) } else { 1266 }
+            $leakRounds += [pscustomobject]@{
+                round = $i; valid = $true; deltaMiB = 2.0; handles = $hVal; gdiObjects = 13; userObjects = 55
+            }
+        }
+        $evalLeak = Evaluate-C4Series -Rounds $leakRounds -ExpectedRounds 50
+        if ($evalLeak.resourceGatePass) {
+            throw "R6 自测失败：C4 末 10 轮句柄严格递增 (1267..1276) 未导致 resourceGatePass FAIL！"
+        }
+
+        # 13. R6 回归：门禁退出码严格 fail-closed 验证
+        if ((Resolve-GateExitCode -MeasurementComplete $true -FailedGates @() -AllowActiveBaselineFail $false) -ne 0) {
+            throw "R6 自测失败：全 PASS 退出码应为 0！"
+        }
+        if ((Resolve-GateExitCode -MeasurementComplete $false -FailedGates @('measurement_completeness') -AllowActiveBaselineFail $true) -ne 3) {
+            throw "R6 自测失败：INCOMPLETE 即使带 AllowActiveBaselineFail 也必须返回 3！"
+        }
+        if ((Resolve-GateExitCode -MeasurementComplete $true -FailedGates @('c2_single_window_active_delta_p95') -AllowActiveBaselineFail $false) -ne 1) {
+            throw "R6 自测失败：默认模式任一门禁 FAIL 必须返回非零 (1)！"
+        }
+        if ((Resolve-GateExitCode -MeasurementComplete $true -FailedGates @('c2_single_window_active_delta_p95', 'c2_3w_total_delta_p95', 'c3_canvas_webview_p95') -AllowActiveBaselineFail $true) -ne 0) {
+            throw "R6 自测失败：显式 -AllowActiveBaselineFail 且仅活跃基座门禁失败时应返回 0！"
+        }
+        if ((Resolve-GateExitCode -MeasurementComplete $true -FailedGates @('c2_single_window_active_delta_p95', 'c4_post_50round_60s_residual') -AllowActiveBaselineFail $true) -ne 1) {
+            throw "R6 自测失败：非活跃基座门禁（残差/安全/句柄）失败时即使带 AllowActiveBaselineFail 也必须返回非零 (1)！"
+        }
+
+        Write-Host "[SelfTest] ALL_PS1_SELFTESTS_PASSED (13/13)"
     } finally {
         if (Test-Path -LiteralPath $tmpRoot) {
             Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -749,9 +897,11 @@ function Get-ProcessTreeSnapshot {
 
     $totalCommit = ($rows | Measure-Object privateCommitBytes -Sum).Sum
     $totalWs = ($rows | Measure-Object workingSetBytes -Sum).Sum
+    $nowUtc = [DateTimeOffset]::UtcNow
     return [pscustomobject]@{
         valid = $guiValid
-        timestampUtc = [DateTime]::UtcNow.ToString('o')
+        timestampUtc = $nowUtc.ToString('o')
+        timestampUnixMs = $nowUtc.ToUnixTimeMilliseconds()
         totalPrivateCommitBytes = [int64]$totalCommit
         hostPrivateCommitBytes = [int64]$hostCommit
         webviewPrivateCommitBytes = [int64]$webviewCommit
@@ -843,7 +993,7 @@ $osInfo = Get-CimInstance Win32_OperatingSystem
 $wv2Udf = Join-Path $ProfileDir 'plugin-webview2'
 
 Write-Host "================================================================="
-Write-Host "vPaste 3.0.0 M0-PR4 Windows 受限 WebView 门禁实测 (R2)"
+Write-Host "vPaste 3.0.0 M0-PR4 Windows 受限 WebView 门禁实测 (R6)"
 Write-Host "Binary      : $exePath"
 Write-Host "SHA256      : $binarySha256"
 Write-Host "Git SHA     : $gitSha"
@@ -1020,11 +1170,20 @@ try {
         $c2ResidualCurve["t${cp}s"] = [pscustomobject]@{
             seconds = $cp
             valid = $snapValid
+            timestampUtc = if ($snapValid) { $snap.timestampUtc } else { [DateTimeOffset]::UtcNow.ToString('o') }
+            timestampUnixMs = if ($snapValid) { $snap.timestampUnixMs } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+            deltaBytes = if ($null -ne $deltaBytes) { [int64]$deltaBytes } else { $null }
             deltaMiB = $deltaMiB
+            totalPrivateCommitBytes = if ($snapValid) { [int64]$snap.totalPrivateCommitBytes } else { $null }
+            hostPrivateCommitBytes = if ($snapValid) { [int64]$snap.hostPrivateCommitBytes } else { $null }
+            webviewPrivateCommitBytes = if ($snapValid) { [int64]$snap.webviewPrivateCommitBytes } else { $null }
             totalCommitMiB = if ($snapValid) { To-MiB $snap.totalPrivateCommitBytes } else { $null }
             hostCommitMiB = if ($snapValid) { To-MiB $snap.hostPrivateCommitBytes } else { $null }
             webviewCommitMiB = if ($snapValid) { To-MiB $snap.webviewPrivateCommitBytes } else { $null }
             webviewProcessCount = if ($snapValid) { $snap.webviewProcessCount } else { $null }
+            handles = if ($snapValid) { $snap.handles } else { $null }
+            gdiObjects = if ($snapValid) { $snap.gdiObjects } else { $null }
+            userObjects = if ($snapValid) { $snap.userObjects } else { $null }
             byRoleBytes = if ($snapValid) { $snap.byRoleBytes } else { $null }
         }
         Write-Host ("  [C2 Residual t={0}s] delta={1} MiB, webviewProcs={2}" -f $cp, $c2ResidualCurve["t${cp}s"].deltaMiB, $c2ResidualCurve["t${cp}s"].webviewProcessCount)
@@ -1081,23 +1240,37 @@ try {
         $c3ResidualCurve["t${cp}s"] = [pscustomobject]@{
             seconds = $cp
             valid = $snapValid
+            timestampUtc = if ($snapValid) { $snap.timestampUtc } else { [DateTimeOffset]::UtcNow.ToString('o') }
+            timestampUnixMs = if ($snapValid) { $snap.timestampUnixMs } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+            deltaBytes = if ($null -ne $deltaBytes) { [int64]$deltaBytes } else { $null }
             deltaMiB = $deltaMiB
+            totalPrivateCommitBytes = if ($snapValid) { [int64]$snap.totalPrivateCommitBytes } else { $null }
+            hostPrivateCommitBytes = if ($snapValid) { [int64]$snap.hostPrivateCommitBytes } else { $null }
+            webviewPrivateCommitBytes = if ($snapValid) { [int64]$snap.webviewPrivateCommitBytes } else { $null }
             totalCommitMiB = if ($snapValid) { To-MiB $snap.totalPrivateCommitBytes } else { $null }
             hostCommitMiB = if ($snapValid) { To-MiB $snap.hostPrivateCommitBytes } else { $null }
             webviewCommitMiB = if ($snapValid) { To-MiB $snap.webviewPrivateCommitBytes } else { $null }
             webviewProcessCount = if ($snapValid) { $snap.webviewProcessCount } else { $null }
+            handles = if ($snapValid) { $snap.handles } else { $null }
+            gdiObjects = if ($snapValid) { $snap.gdiObjects } else { $null }
+            userObjects = if ($snapValid) { $snap.userObjects } else { $null }
         }
         Write-Host ("  [C3 Residual t={0}s] delta={1} MiB, webviewProcs={2}" -f $cp, $c3ResidualCurve["t${cp}s"].deltaMiB, $c3ResidualCurve["t${cp}s"].webviewProcessCount)
     }
 
-    # ---------------- C4: 连续 50 轮开闭循环（P1-1：严禁缺测填 0，必须 50/50 非空） ----------------
-    Write-Host "[C4] 执行连续 ${CycleRounds} 轮开闭循环（记录热启耗时、每轮末 Commit/Handles/GDI/USER）..."
+    # ---------------- C4: 连续 50 轮开闭循环 + 第 50 轮后自然回收 60s 残差曲线 ----------------
+    Write-Host "[C4] 执行连续 ${CycleRounds} 轮开闭循环（记录热启耗时、每轮末绝对时间戳与原始字节/句柄）..."
     $c4Rounds = [System.Collections.Generic.List[object]]::new()
     $warmReadyList = [System.Collections.Generic.List[double]]::new()
+    $c4FinalCloseWatch = $null
     for ($r = 1; $r -le $CycleRounds; $r++) {
         $openAck = Send-HarnessCommand -Payload @{ action = 'open_declarative'; slot = 0; cardCount = 50; textBytes = 20480 }
         $null = Send-HarnessCommand -Payload @{ action = 'interact_declarative'; slot = 0; steps = 4 }
         $null = Send-HarnessCommand -Payload @{ action = 'close_window'; slot = 0 }
+        if ($r -eq $CycleRounds) {
+            # 第 50 轮关闭瞬间立即启动自然回收计时器（严禁立即 shutdown）
+            $c4FinalCloseWatch = [System.Diagnostics.Stopwatch]::StartNew()
+        }
         Start-Sleep -Milliseconds 600
         $snap = $null
         for ($retry = 0; $retry -lt 5 -and ($null -eq $snap -or -not $snap.valid); $retry++) {
@@ -1108,11 +1281,18 @@ try {
         if ($r -ge 2) { $warmReadyList.Add($readyMs) }
         if ($null -eq $snap -or -not $snap.valid -or $null -eq $baseCommitBytes) {
             $missingPoints.Add("c4_round_$r")
+            $nowUtc = [DateTimeOffset]::UtcNow
             $c4Rounds.Add([pscustomobject]@{
                 round = $r
                 valid = $false
+                timestampUtc = $nowUtc.ToString('o')
+                timestampUnixMs = $nowUtc.ToUnixTimeMilliseconds()
                 reused = [bool]$openAck.data.reused
                 createToReadyMs = $readyMs
+                totalPrivateCommitBytes = $null
+                hostPrivateCommitBytes = $null
+                webviewPrivateCommitBytes = $null
+                deltaBytes = $null
                 totalCommitMiB = $null
                 deltaMiB = $null
                 webviewProcessCount = $null
@@ -1125,8 +1305,14 @@ try {
             $c4Rounds.Add([pscustomobject]@{
                 round = $r
                 valid = $true
+                timestampUtc = $snap.timestampUtc
+                timestampUnixMs = $snap.timestampUnixMs
                 reused = [bool]$openAck.data.reused
                 createToReadyMs = $readyMs
+                totalPrivateCommitBytes = [int64]$snap.totalPrivateCommitBytes
+                hostPrivateCommitBytes = [int64]$snap.hostPrivateCommitBytes
+                webviewPrivateCommitBytes = [int64]$snap.webviewPrivateCommitBytes
+                deltaBytes = [int64]$c4DeltaBytes
                 totalCommitMiB = To-MiB $snap.totalPrivateCommitBytes
                 deltaMiB = To-MiB $c4DeltaBytes
                 webviewProcessCount = $snap.webviewProcessCount
@@ -1139,6 +1325,45 @@ try {
             $cur = $c4Rounds[$r - 1]
             Write-Host ("  [C4 Round {0}/{1}] valid={2} readyMs={3} delta={4} MiB handles={5} gdi={6} user={7} wvProcs={8}" -f $r, $CycleRounds, $cur.valid, $readyMs, $cur.deltaMiB, $cur.handles, $cur.gdiObjects, $cur.userObjects, $cur.webviewProcessCount)
         }
+    }
+
+    # P1（R6）：第 50 轮关闭后严禁立即 shutdown，等待完整自然回收周期并采集 0/5/15/30/60s 残差曲线
+    Write-Host "[C4-PostClose] 等待第 ${CycleRounds} 轮后自然回收并采样 0/5/15/30/${PostCloseWaitSeconds}s 残差曲线..."
+    if ($null -eq $c4FinalCloseWatch) {
+        $c4FinalCloseWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    }
+    $c4PostResidualCurve = [ordered]@{}
+    foreach ($cp in $checkpoints) {
+        $waitMs = [int]($cp * 1000 - $c4FinalCloseWatch.Elapsed.TotalMilliseconds)
+        if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
+        $snap = $null
+        for ($retry = 0; $retry -lt 5 -and ($null -eq $snap -or -not $snap.valid); $retry++) {
+            $snap = Get-ProcessTreeSnapshot -RootPid $rootPid -RootCreationDate $rootCreation -PluginWebViewDataDir $wv2Udf
+            if ($null -eq $snap -or -not $snap.valid) { Start-Sleep -Milliseconds 150 }
+        }
+        $snapValid = ($null -ne $snap -and $snap.valid -and $null -ne $baseCommitBytes)
+        if (-not $snapValid) { $missingPoints.Add("c4_post_residual_t${cp}s") }
+        $deltaBytes = if ($snapValid) { Compute-DeltaBytes -ObservedBytes ([double]$snap.totalPrivateCommitBytes) -BaselineBytes $baseCommitBytes } else { $null }
+        $deltaMiB = if ($null -ne $deltaBytes) { To-MiB $deltaBytes } else { $null }
+        $c4PostResidualCurve["t${cp}s"] = [pscustomobject]@{
+            seconds = $cp
+            valid = $snapValid
+            timestampUtc = if ($snapValid) { $snap.timestampUtc } else { [DateTimeOffset]::UtcNow.ToString('o') }
+            timestampUnixMs = if ($snapValid) { $snap.timestampUnixMs } else { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+            deltaBytes = if ($null -ne $deltaBytes) { [int64]$deltaBytes } else { $null }
+            deltaMiB = $deltaMiB
+            totalPrivateCommitBytes = if ($snapValid) { [int64]$snap.totalPrivateCommitBytes } else { $null }
+            hostPrivateCommitBytes = if ($snapValid) { [int64]$snap.hostPrivateCommitBytes } else { $null }
+            webviewPrivateCommitBytes = if ($snapValid) { [int64]$snap.webviewPrivateCommitBytes } else { $null }
+            totalCommitMiB = if ($snapValid) { To-MiB $snap.totalPrivateCommitBytes } else { $null }
+            hostCommitMiB = if ($snapValid) { To-MiB $snap.hostPrivateCommitBytes } else { $null }
+            webviewCommitMiB = if ($snapValid) { To-MiB $snap.webviewPrivateCommitBytes } else { $null }
+            webviewProcessCount = if ($snapValid) { $snap.webviewProcessCount } else { $null }
+            handles = if ($snapValid) { $snap.handles } else { $null }
+            gdiObjects = if ($snapValid) { $snap.gdiObjects } else { $null }
+            userObjects = if ($snapValid) { $snap.userObjects } else { $null }
+        }
+        Write-Host ("  [C4 Post-50 Residual t={0}s] delta={1} MiB, webviewProcs={2}" -f $cp, $c4PostResidualCurve["t${cp}s"].deltaMiB, $c4PostResidualCurve["t${cp}s"].webviewProcessCount)
     }
 
     $c4Eval = Evaluate-C4Series -Rounds $c4Rounds.ToArray() -ExpectedRounds $CycleRounds
@@ -1160,14 +1385,16 @@ if (Test-Path -LiteralPath $telemetrySrc) {
     Copy-Item -LiteralPath $telemetrySrc -Destination $telemetryDst -Force
 }
 
-# ---------------- 对照 Master RFC v1 D8 全部预注册红线判定（缺测必判 INCOMPLETE / FAIL） ----------------
+# ---------------- 对照 Master RFC v1 D8 全部 16 项预注册红线判定（缺测必判 INCOMPLETE / FAIL） ----------------
 $c2Residual60MiB = $c2ResidualCurve["t${PostCloseWaitSeconds}s"].deltaMiB
 $c3Residual60MiB = $c3ResidualCurve["t${PostCloseWaitSeconds}s"].deltaMiB
+$c4Residual60MiB = $c4PostResidualCurve["t${PostCloseWaitSeconds}s"].deltaMiB
 $allC2ResValid = (@($checkpoints | Where-Object { $c2ResidualCurve["t${_}s"].valid -ne $true }).Count -eq 0)
 $allC3ResValid = (@($checkpoints | Where-Object { $c3ResidualCurve["t${_}s"].valid -ne $true }).Count -eq 0)
+$allC4ResValid = (@($checkpoints | Where-Object { $c4PostResidualCurve["t${_}s"].valid -ne $true }).Count -eq 0)
 $totalWindowInvalidCount = $c0Sample.invalidCount + $c2Active.invalidCount + $c23wActive.invalidCount + $c3Active.invalidCount
 $totalWindowSkippedChurn = $c0Sample.skippedChurn + $c2Active.skippedChurn + $c23wActive.skippedChurn + $c3Active.skippedChurn
-$measurementComplete = ($missingPoints.Count -eq 0 -and $totalWindowInvalidCount -eq 0 -and $totalWindowSkippedChurn -eq 0 -and $c4Eval.complete -and $allC2ResValid -and $allC3ResValid)
+$measurementComplete = ($missingPoints.Count -eq 0 -and $totalWindowInvalidCount -eq 0 -and $totalWindowSkippedChurn -eq 0 -and $c4Eval.complete -and $allC2ResValid -and $allC3ResValid -and $allC4ResValid)
 
 $secPage = $secAck.data.page
 $zeroOutboundPass = (
@@ -1251,8 +1478,13 @@ $gates = [ordered]@{
         observed = $c4Eval.slopeObserved
         pass = $c4Eval.slopeGatePass
     }
+    c4_post_50round_60s_residual = [pscustomobject]@{
+        threshold = '<= 10 MiB (natural post-50 reclaim, all checkpoints valid)'
+        observed = if ($allC4ResValid -and $null -ne $c4Residual60MiB) { "$c4Residual60MiB MiB" } else { 'INCOMPLETE' }
+        pass = ($allC4ResValid -and $null -ne $c4Residual60MiB -and [double]$c4Residual60MiB -le 10.0)
+    }
     c4_handle_gdi_user_non_monotonic = [pscustomobject]@{
-        threshold = 'tail slope <= +2 handles/round, <= +1 gdi/user/round (50/50 valid)'
+        threshold = 'non-strictly-increasing AND (tail slope <= 0 OR 95% CI low <= 0) for Handles/GDI/USER'
         observed = $c4Eval.resourceObserved
         pass = $c4Eval.resourceGatePass
     }
@@ -1271,13 +1503,13 @@ $gates = [ordered]@{
 $failedGates = @($gates.Keys | Where-Object { -not $gates[$_].pass })
 $overallPass = ($failedGates.Count -eq 0)
 
-$mitigationAdvice = if (-not $measurementComplete) {
+    $mitigationAdvice = if (-not $measurementComplete) {
     "测量数据不完整（INCOMPLETE：$($missingPoints -join ', ')），必须重跑完整采样，禁止依据残缺数据签字。"
 } elseif ($overallPass) {
-    "当前策略 ($ReclaimMode) 全部 15 项预注册红线 PASS，可直接作为 Windows M2 正式基线。"
+    "当前策略 ($ReclaimMode) 全部 16 项预注册红线 PASS，可直接作为 Windows M2 正式基线。"
 } elseif (-not $gates.security_zero_outbound_and_isolation.pass -or -not $gates.c0_zero_webview.pass -or -not $gates.c1_headless_zero_webview.pass) {
     "触发一票否决安全/零感红线，禁止进入 M2，须先修复隔离边界后再复测。"
-} elseif (-not $gates.c2_post_close_60s_residual.pass -or -not $gates.c3_post_close_60s_residual.pass -or -not $gates.c4_50round_slope_and_ci95.pass) {
+} elseif (-not $gates.c2_post_close_60s_residual.pass -or -not $gates.c3_post_close_60s_residual.pass -or -not $gates.c4_post_50round_60s_residual.pass -or -not $gates.c4_50round_slope_and_ci95.pass) {
     if ($ReclaimMode -eq 'destroy' -and -not $LowMemArgs) {
         "60s 残差或 50 轮斜率超标：按 D8 预案先对比 Level 2 (-ReclaimMode idle-30s) 与 Level 3 (-LowMemArgs)；若仍 >10 MiB 则升级 Level 4。"
     } else {
@@ -1292,7 +1524,7 @@ $mitigationAdvice = if (-not $measurementComplete) {
 }
 
 $reportObj = [ordered]@{
-    schemaVersion = 'm0-pr4-webview-gate-v2'
+    schemaVersion = 'm0-pr4-webview-gate-v3'
     generatedAtUtc = [DateTime]::UtcNow.ToString('o')
     platform = 'windows'
     metricTool = 'Get-Process.PrivateMemorySize64 + Win32_Process + GetGuiResources'
@@ -1320,9 +1552,12 @@ $reportObj = [ordered]@{
             invalidCount = $c0Sample.invalidCount
             skippedChurn = $c0Sample.skippedChurn
             complete = $c0Base.complete
+            basePrivateCommitBytes = if ($null -ne $baseCommitBytes) { [int64]$baseCommitBytes } else { $null }
+            baseHostCommitBytes = if ($null -ne $baseHostBytes) { [int64]$baseHostBytes } else { $null }
             basePrivateCommitMiB = if ($null -ne $baseCommitBytes) { To-MiB $baseCommitBytes } else { $null }
             baseHostCommitMiB = if ($null -ne $baseHostBytes) { To-MiB $baseHostBytes } else { $null }
             maxWebviewProcessCount = $c0MaxWv
+            frames = @($c0Sample.samples | ForEach-Object { Format-FrameRecord -Snapshot $_ -BaselineBytes $baseCommitBytes })
         }
         c1 = [ordered]@{
             workload = $c1Ack.data
@@ -1337,9 +1572,12 @@ $reportObj = [ordered]@{
             invalidCount = $c2Active.invalidCount
             skippedChurn = $c2Active.skippedChurn
             complete = $c2Eval.complete
+            activeDeltaMedianBytes = if ($null -ne $c2DeltaMedianBytes) { [int64]$c2DeltaMedianBytes } else { $null }
+            activeDeltaP95Bytes = if ($null -ne $c2DeltaP95Bytes) { [int64]$c2DeltaP95Bytes } else { $null }
             activeDeltaMedianMiB = if ($null -ne $c2DeltaMedianBytes) { To-MiB $c2DeltaMedianBytes } else { $null }
             activeDeltaP95MiB = if ($null -ne $c2DeltaP95Bytes) { To-MiB $c2DeltaP95Bytes } else { $null }
             activeRoleBreakdownBytes = $c2LastRoleBreakdown
+            frames = @($c2Active.samples | ForEach-Object { Format-FrameRecord -Snapshot $_ -BaselineBytes $baseCommitBytes })
             closeAck = $c2CloseAck.data
             residualCurve = $c2ResidualCurve
         }
@@ -1351,10 +1589,12 @@ $reportObj = [ordered]@{
             skippedChurn = $c23wActive.skippedChurn
             complete = $c23wEval.complete
             twoWindowDeltaMiB = if ($null -ne $delta2WBytes) { To-MiB $delta2WBytes } else { $null }
+            threeWindowDeltaP95Bytes = if ($null -ne $c23wDeltaP95Bytes) { [int64]$c23wDeltaP95Bytes } else { $null }
             threeWindowDeltaP95MiB = if ($null -ne $c23wDeltaP95Bytes) { To-MiB $c23wDeltaP95Bytes } else { $null }
             marginalW2MiB = if ($null -ne $marginalW2Bytes) { To-MiB $marginalW2Bytes } else { $null }
             marginalW3MiB = if ($null -ne $marginalW3Bytes) { To-MiB $marginalW3Bytes } else { $null }
             marginalAvgMiB = if ($null -ne $marginalAvgBytes) { To-MiB $marginalAvgBytes } else { $null }
+            frames = @($c23wActive.samples | ForEach-Object { Format-FrameRecord -Snapshot $_ -BaselineBytes $baseCommitBytes })
         }
         c3 = [ordered]@{
             open = $c3OpenAck.data
@@ -1362,8 +1602,11 @@ $reportObj = [ordered]@{
             invalidCount = $c3Active.invalidCount
             skippedChurn = $c3Active.skippedChurn
             complete = ($c3WvEval.complete -and $c3TotalEval.complete)
+            webviewActiveP95Bytes = if ($null -ne $c3WvP95Bytes) { [int64]$c3WvP95Bytes } else { $null }
+            totalActiveDeltaP95Bytes = if ($null -ne $c3TotalP95Bytes) { [int64]$c3TotalP95Bytes } else { $null }
             webviewActiveP95MiB = if ($null -ne $c3WvP95Bytes) { To-MiB $c3WvP95Bytes } else { $null }
             totalActiveDeltaP95MiB = if ($null -ne $c3TotalP95Bytes) { To-MiB $c3TotalP95Bytes } else { $null }
+            frames = @($c3Active.samples | ForEach-Object { Format-FrameRecord -Snapshot $_ -BaselineBytes $baseCommitBytes })
             export10Mp = $c3Export10MpAck.data
             hostDeltaAfterExport5s10MpMiB = if ($null -ne $c3HostDelta5s10MpBytes) { To-MiB $c3HostDelta5s10MpBytes } else { $null }
             export40Mp = $c3Export40MpAck.data
@@ -1380,7 +1623,11 @@ $reportObj = [ordered]@{
             handlesSlope = $c4Eval.handlesSlope
             gdiSlope = $c4Eval.gdiSlope
             userSlope = $c4Eval.userSlope
+            handlesTrend = $c4Eval.handlesTrend
+            gdiTrend = $c4Eval.gdiTrend
+            userTrend = $c4Eval.userTrend
             rounds = $c4Rounds
+            postResidualCurve = $c4PostResidualCurve
         }
         security = [ordered]@{
             canaryConnections = $canaryConnections
@@ -1397,7 +1644,7 @@ $mdPath = Join-Path $OutputDir 'report.md'
 $reportObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
 
 $mdLines = [System.Collections.Generic.List[string]]::new()
-$mdLines.Add("# vPaste 3.0.0 M0-PR4 Windows Release 受限 WebView 门禁实测报告 (R2)")
+$mdLines.Add("# vPaste 3.0.0 M0-PR4 Windows Release 受限 WebView 门禁实测报告 (R6)")
 $mdLines.Add("")
 $mdLines.Add("- **生成时间 (UTC)**：$($reportObj.generatedAtUtc)")
 $mdLines.Add("- **操作系统**：$($reportObj.os) ($($reportObj.arch))")
@@ -1429,10 +1676,12 @@ $mdLines.Add("| **真 40MP 全尺寸** | **$($c3Export40MpAck.data.exportedWidth
 
 Set-Content -LiteralPath $mdPath -Value ($mdLines -join "`n") -Encoding UTF8
 
+$exitCode = Resolve-GateExitCode -MeasurementComplete $measurementComplete -FailedGates $failedGates -AllowActiveBaselineFail ($AllowActiveBaselineFail.IsPresent)
 Write-Host "================================================================="
-Write-Host "实测完成！完整性: $(if ($measurementComplete) { 'COMPLETE' } else { 'INCOMPLETE' }) | 总判定: $(if ($overallPass) { 'PASS' } else { 'FAIL (' + ($failedGates -join ', ') + ')' })"
+Write-Host "实测完成！完整性: $(if ($measurementComplete) { 'COMPLETE' } else { 'INCOMPLETE' }) | 总判定: $(if ($overallPass) { 'PASS' } else { 'FAIL (' + ($failedGates -join ', ') + ')' }) | ExitCode: $exitCode"
 Write-Host "JSON 报告 : $jsonPath"
 Write-Host "MD 报告   : $mdPath"
 Write-Host "遥测日志  : $telemetryDst"
 Write-Host "缓解建议  : $mitigationAdvice"
 Write-Host "================================================================="
+exit $exitCode

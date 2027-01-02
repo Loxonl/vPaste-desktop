@@ -1,0 +1,17 @@
+[package]
+name = "vp-conformance"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+vp-contract = { path = "../vp-contract" }
+vp-host = { path = "../vp-host" }
+vp-platform-win = { path = "../vp-platform-win" }
+vp-platform-mac = { path = "../vp-platform-mac" }
+vp-ports = { path = "../vp-ports" }
+vp-policy = { path = "../vp-policy" }
+vp-store = { path = "../vp-store" }
+serde_json.workspace = true
